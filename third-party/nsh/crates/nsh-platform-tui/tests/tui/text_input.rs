@@ -136,6 +136,59 @@ fn readline_moves_kills_yanks_and_transposes_through_the_core_editor() {
 }
 
 #[test]
+fn yanking_with_an_empty_kill_buffer_leaves_selection_and_undo_unchanged() {
+    let (mut view, mut terminal, rx) = field("defaultValue=\"abc\" submitBehavior=\"submit\"");
+    view.handle(modified("a", true, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "changes:0 sel:0-3");
+    view.handle(modified("y", true, false, false));
+    view.handle(modified("z", true, false, false));
+    view.handle(key("Enter"));
+    draw_until(&mut view, &mut terminal, &rx, "submit:yes key:Enter");
+    assert!(super::dock::dump(&terminal).contains("changes:0 sel:0-3"));
+    let buffer = terminal.backend().buffer();
+    let text: String = (0..3).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert_eq!(text, "abc");
+    for x in 0..3 {
+        assert!(
+            buffer[(x, 0)]
+                .modifier
+                .contains(ratatui_core::style::Modifier::REVERSED)
+        );
+    }
+
+    // Two multi-character inserts create distinct undo entries (single
+    // characters merge into one typing run).
+    view.handle(key("End"));
+    view.handle(Input::Paste("de".into()));
+    view.handle(Input::Paste("fg".into()));
+    draw_until(&mut view, &mut terminal, &rx, "\"abcdefg\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:2 sel:7-7");
+    view.handle(modified("z", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "\"abcde\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:3 sel:5-5");
+    view.handle(modified("a", true, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "changes:3 sel:0-5");
+    view.handle(modified("y", true, false, false));
+    view.handle(modified("z", true, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "\"abcdefg\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:4 sel:7-7");
+    view.handle(modified("z", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "\"abcde\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:5 sel:0-5");
+    view.handle(modified("z", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "\"abc\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:6 sel:3-3");
+
+    // Killing and yanking still restore the killed content.
+    view.handle(modified("u", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "\"\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:7 sel:0-0");
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "\"abc\"");
+    draw_until(&mut view, &mut terminal, &rx, "changes:8 sel:3-3");
+}
+
+#[test]
 fn paste_is_one_edit_and_selection_uses_utf16_while_cells_use_display_width() {
     // `maxLength` counts characters: 界, 🙂, e, its accent, a and b.
     let (mut view, mut terminal, rx) = field("maxLength={6}");

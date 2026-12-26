@@ -331,10 +331,15 @@ fn images() -> &'static Images<Picture> {
         Images::new(
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
-                let picture = match bytes.rgba() {
+                let mut picture = match bytes.rgba() {
                     Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
+                if target.frames == Frames::First {
+                    // For a canvas, an icon or a poster: the pixels as Cairo draws
+                    // them, converted here instead of on the main thread.
+                    picture.texture = crate::canvas::pixels::cairo_texture(&picture.texture)?;
+                }
                 let cost = picture.cost();
                 Ok((picture.clone(), picture.natural, cost))
             },

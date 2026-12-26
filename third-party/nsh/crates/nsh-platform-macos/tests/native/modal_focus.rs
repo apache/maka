@@ -52,8 +52,8 @@ fn Scene() -> impl IntoElement {
                 let source = match kind {
                     #[cfg(feature = "editor")]
                     1 => nsh_base::editor()
-                        .on_change(|text: &SharedString| {
-                            TYPED.store(text.as_ref() == "Restored", Ordering::SeqCst);
+                        .on_change(|change: &nsh_base::EditorChange| {
+                            TYPED.store(change.value.as_ref() == "Restored", Ordering::SeqCst);
                         })
                         .size_full()
                         .into_element(),

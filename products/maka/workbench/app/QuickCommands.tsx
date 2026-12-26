@@ -54,6 +54,7 @@ import {
   C,
   lineWidth,
   PILL,
+  quietFocusStyle,
   radius,
   selectedRowStyle,
   stateLayer,
@@ -312,9 +313,10 @@ function CommandRow(props: {
   };
   const shortcut = () => commands.choice(item.key)?.shortcut;
   return (
-    <SettingsAnchor id={item.key} onReveal={() => props.list.focus(item.key)}>
+    <SettingsAnchor id={item.key} onReveal={() => props.list.focus(item.key, true)}>
       <View
         focusable
+        focusVisibleStyle={quietFocusStyle()}
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
         onFocus={() => props.list.onRowFocus(item.key)}
         style={{

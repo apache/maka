@@ -25,7 +25,7 @@ function Affix(props: { text: string; addon?: boolean; side: "start" | "end" }) 
   return (
     <If
       when={props.addon}
-      else={<Text style={{ [props.side === "start" ? "paddingLeft" : "paddingRight"]: fieldPad, fontSize: fieldFont, color: colors.muted }}>{props.text}</Text>}
+      else={<Text style={{ [props.side === "start" ? "paddingStart" : "paddingEnd"]: fieldPad, fontSize: fieldFont, color: colors.muted }}>{props.text}</Text>}
     >
       <View
         style={{
@@ -34,7 +34,7 @@ function Affix(props: { text: string; addon?: boolean; side: "start" | "end" }) 
           paddingHorizontal: fieldPad,
           // shadcn's input addon: the muted fill, a step off the field in both appearances.
           backgroundColor: token("muted"),
-          [props.side === "start" ? "borderRightWidth" : "borderLeftWidth"]: 1,
+          [props.side === "start" ? "borderEndWidth" : "borderStartWidth"]: 1,
           borderColor: colors.line,
           // The field's corners on its outer side, inside its border.
           ...(props.side === "start"
@@ -120,7 +120,7 @@ function Field(
           <Affix text={own.prefix!} addon={own.addon} side="start" />
         </If>
         <If when={leading}>
-          <View style={{ paddingLeft: fieldPad, flexDirection: "row", alignItems: "center" }}>{leading}</View>
+          <View style={{ paddingStart: fieldPad, flexDirection: "row", alignItems: "center" }}>{leading}</View>
         </If>
         <Input
           returnKeyType={own.next ? "next" : "done"}
@@ -132,18 +132,18 @@ function Field(
             {
               ...fieldText({ readonly: props.readonly, multiline: props.multiline, inWell: true }),
               // The terminal keeps one Cell between a prefix and the value.
-              paddingLeft: own.prefix && terminal ? TERMINAL_COLUMN : fieldPad,
+              paddingStart: own.prefix && terminal ? TERMINAL_COLUMN : fieldPad,
             },
             ...(Array.isArray(own.style) ? own.style : [own.style]),
           ]}
         />
         <If when={own.valid !== undefined}>
-          <View style={{ paddingRight: fieldPad, opacity: ok, transform: [{ scale: ok.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }] }}>
+          <View style={{ paddingEnd: fieldPad, opacity: ok, transform: [{ scale: ok.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }] }}>
             <Icon name="check" size={pointer ? 13 : 16} tint={colors.up} weight={2} />
           </View>
         </If>
         <If when={trailing}>
-          <View style={{ paddingRight: pointer ? 2 : 4, flexDirection: "row", alignItems: "center" }}>{trailing}</View>
+          <View style={{ paddingEnd: pointer ? 2 : 4, flexDirection: "row", alignItems: "center" }}>{trailing}</View>
         </If>
         <If when={own.suffix}>
           <Affix text={own.suffix!} addon={own.addon} side="end" />
@@ -163,8 +163,8 @@ function Field(
 
 /**
  * A small button inside a field (show the password, clear the text): its
- * name for screen readers, faint until the pointer is over it; it sinks
- * while pressed. `show` false shrinks and fades it out, untouchable. A
+ * name for screen readers, faint until the pointer is over it; it
+ * lightens while pressed. `show` false shrinks and fades it out, untouchable. A
  * terminal draws no icons: it shows `short` there, as text, in a slot with
  * a blank Cell each side (` × `) that all takes the press; the text turns
  * the accent while the pointer is over the slot or presses it, no band.
@@ -182,7 +182,7 @@ function FieldButton(props: { icon: IconName; label: string; short: string; show
       hitSlop={4}
       focusVisibleStyle={focusRing()}
       hoverStyle={{ backgroundColor: alpha(colors.text, 0.06) }}
-      activeStyle={{ backgroundColor: alpha(colors.text, 0.12), transform: [{ scale: 0.9 }] }}
+      activeStyle={{ backgroundColor: alpha(colors.text, 0.12) }}
       style={{
         // The terminal sizes it to its text, and keeps no columns for it
         // while it is hidden: its field's band then reaches the end.
@@ -231,7 +231,7 @@ function TerminalFieldButton(props: { label: string; short: string; show?: boole
         justifyContent: "center",
       }}
     >
-      <Text style={{ color: over() || held() ? colors.accent : colors.muted }}>{[...props.short].length === 1 ? props.short : ` ${props.short} `}</Text>
+      <Text style={{ color: over() || held() ? colors.text : colors.muted }}>{[...props.short].length === 1 ? props.short : ` ${props.short} `}</Text>
     </View>
   );
 }
@@ -240,7 +240,7 @@ function TerminalFieldButton(props: { label: string; short: string; show?: boole
  * title and the API on one row in the terminal, the API at its end). */
 function LinkRow(props: { icon: IconName; title: string; note: string; first?: boolean; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.98} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View
         style={
           terminal
@@ -820,7 +820,7 @@ export function Form() {
         >
           <Scroll style={{ flex: 1 }} keyboardDismissMode="interactive">
             <View style={{ padding: 16, paddingBottom: 40, gap: 16 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 8, paddingLeft: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 8, paddingStart: 4 }}>
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={{ fontSize: 24, fontWeight: "700", letterSpacing: -0.4, color: colors.text }}>A sheet</Text>
                   <Text style={{ fontSize: 13, color: colors.muted }}>Its inputs stay above the keyboard too</Text>

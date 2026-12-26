@@ -245,7 +245,15 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
-import { botRows, visibleBotRead, type BotOutbox } from './botTranscript';
+import {
+  botBefore,
+  botRows,
+  prependBotPage,
+  visibleBotRead,
+  watchBotTail,
+  type BotOutbox,
+  type BotWindow,
+} from './botTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
@@ -260,7 +268,8 @@ import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { selectionStroke } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
-import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
+import { canShowReplyActions, canShowSenderMenu } from './replyActions';
+import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -900,17 +909,20 @@ export function ChatScreen(
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
-  const botPage = signal<{ generation: number; outbox: BotOutbox }>();
+  const botPage = signal<{ generation: number; outbox: BotWindow }>();
+  const bot = computed(() => {
+    const page = botPage();
+    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
+      return page;
+  });
+  const botConnection = computed(() =>
+    props.active() && lifecycle() === 'active' && network().online && isBot()
+      ? generation()
+      : undefined,
+  );
   effect(() => {
-    const connection = generation();
-    if (
-      connection == null ||
-      !isBot() ||
-      !props.active() ||
-      lifecycle() !== 'active' ||
-      !network().online
-    )
-      return;
+    const connection = botConnection();
+    if (connection == null) return;
     cleanup(
       watchHost<BotOutbox>(
         rootId,
@@ -918,15 +930,57 @@ export function ChatScreen(
         crypto.randomUUID(),
         'watchBotOutbox',
         { sessionId, tail: true },
-        (outbox) => botPage.set({ generation: connection, outbox }),
+        (tail) => {
+          const outbox = watchBotTail(bot()?.outbox, tail, ctrl.chunks());
+          botPage.set({ generation: connection, outbox });
+        },
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
   });
-  const bot = computed(() => {
-    const page = botPage();
-    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
-      return page;
+  const botCursor = computed(() => {
+    const page = bot();
+    if (
+      page &&
+      page.generation === botConnection() &&
+      ctrl.historyFence()?.generation === page.generation
+    )
+      return botBefore(page.outbox, ctrl.chunks());
+  });
+  const botFailure = signal<{ generation: number; before: number }>();
+  const botEarlierFailed = () => {
+    const failed = botFailure();
+    return failed && failed.generation === botConnection() && failed.before === botCursor();
+  };
+  const loadingEarlier = () =>
+    ctrl.loadingEarlier() || (botCursor() != null && !botEarlierFailed());
+  effect(() => {
+    const before = botCursor();
+    const connection = botConnection();
+    if (before == null || connection == null || botEarlierFailed()) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void untracked(() =>
+      hostQuery<BotOutbox>('agent', 'botOutbox', { sessionId, before }, rootId, connection),
+    )
+      .then((older) => {
+        if (!current) return;
+        const page = bot();
+        if (!page || page.generation !== connection) return;
+        if (older.sessionId !== sessionId) {
+          botPage.set(undefined);
+          return;
+        }
+        const outbox = prependBotPage(page.outbox, before, older);
+        botPage.set({ generation: connection, outbox });
+      })
+      .catch((cause) => {
+        if (!current) return;
+        botFailure.set({ generation: connection, before });
+        console.warn('Could not load earlier Baka messages', cause);
+      });
   });
   const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
   const replies = computed(() => {
@@ -1715,7 +1769,7 @@ export function ChatScreen(
     }
   };
 
-  const detailsOpen = signal(false);
+  const detailsOpen = signal<'info' | 'invites' | null>(null);
   const roomSpace = useRoomSpaceLayout({
     rootId,
     sessionId,
@@ -1780,19 +1834,19 @@ export function ChatScreen(
       icon: 'laptopcomputer',
     };
   };
-  const openDetails = () => {
-    if (!props.active()) return;
+  const openDetails = (section: 'info' | 'invites' = 'info') => {
+    if (!props.active() || detailsOpen()) return;
     closeSearch();
     closeThinking();
     inputRef?.blur();
-    detailsOpen.set(true);
+    detailsOpen.set(section);
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
   effect(() => {
     if (!props.active() || isPairingModalOpen() || dictation.active() || codeBlockOpen())
       closeSearch();
     if (!props.active()) {
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
     }
   });
@@ -1844,7 +1898,7 @@ export function ChatScreen(
       ctrl.loading() ||
       !!ctrl.roomWindow() ||
       !hasMoreBefore() ||
-      ctrl.loadingEarlier() ||
+      loadingEarlier() ||
       ctrl.earlierFailed() !== retry
     )
       return;
@@ -1860,7 +1914,7 @@ export function ChatScreen(
         props.active() &&
         !searching() &&
         generation() === connection &&
-        !ctrl.loadingEarlier() &&
+        !loadingEarlier() &&
         !reading.canScroll() &&
         (!position || (position.index === 0 && position.offset <= 1))
       ) {
@@ -1911,10 +1965,6 @@ export function ChatScreen(
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (codeBlockOpen() || replyImage()) return;
     closeSearch();
-    if (!withinPreviewBudget(rows)) {
-      showToast(tr('This reply is too large for one image.'));
-      return;
-    }
     inputRef?.blur();
     replyImage.set(rows);
   };
@@ -2635,57 +2685,64 @@ export function ChatScreen(
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
-            <If
-              when={!selection.active() && props.hasReply}
-              else={
-                <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
-                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
-                </View>
-              }
+            <ReplyActions
+              menuEnabled={canShowSenderMenu({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+              })}
+              enabled={canShowReplyActions({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+                turn: props.turn,
+                activeRunId: ctrl.runTarget()?.runId,
+                isCompleteRow: isCompleteHistoryRow,
+              })}
+              drag={props.drag}
+              details={detailsAction(props.turn.key)}
+              onSelectMessages={props.onSelectMessages}
+              share={props.share}
+              bodies={props.turn.bodies}
+              actions={props.actions}
+              onQuote={quoteMessage}
+              fork={canFork() ? forkReply(props.turn.bodies) : undefined}
+              onAskSide={askAboutReply(props.turn.bodies)}
             >
-              <ReplyActions
-                drag={props.drag}
-                details={detailsAction(props.turn.key)}
-                onSelectMessages={props.onSelectMessages}
-                share={props.share}
-                bodies={props.turn.bodies}
-                actions={props.actions}
-                onQuote={quoteMessage}
-                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={askAboutReply(props.turn.bodies)}
+              <CollapsibleActivity
+                activity={activity()}
+                history={{
+                  summary: historyActivitySummary(props.turn),
+                  expanded: expanded(),
+                  detail: detail(),
+                  onToggle: () => toggleActivity(props.turn.activityKey),
+                  onRetry: () => retryActivity(props.turn.activityKey),
+                }}
+                renderBody={(entry) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={entry().row}
+                    projected={entry().projected}
+                  />
+                )}
               />
-            </If>
-            <CollapsibleActivity
-              activity={activity()}
-              history={{
-                summary: historyActivitySummary(props.turn),
-                expanded: expanded(),
-                detail: detail(),
-                onToggle: () => toggleActivity(props.turn.activityKey),
-                onRetry: () => retryActivity(props.turn.activityKey),
-              }}
-              renderBody={(entry) => (
-                <AssistantBody turn={props.turn} row={entry().row} projected={entry().projected} />
-              )}
-            />
-            <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => (
-                <AssistantBody
-                  turn={props.turn}
-                  row={row()}
-                  projected
-                  share={props.share}
-                  publishOutline={
-                    props.turn.bodies.length === 1 &&
-                    !expanded() &&
-                    (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-                      ? publishOutline
-                      : undefined
-                  }
-                  onSelectMessages={props.onSelectMessages}
-                />
-              )}
-            </Each>
+              <Each of={bodies().tail} key={(row) => row.key}>
+                {(row) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={row()}
+                    projected
+                    share={props.share}
+                    publishOutline={
+                      props.turn.bodies.length === 1 &&
+                      !expanded() &&
+                      (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                        ? publishOutline
+                        : undefined
+                    }
+                    onSelectMessages={props.onSelectMessages}
+                  />
+                )}
+              </Each>
+            </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}
             </Each>
@@ -2879,6 +2936,12 @@ export function ChatScreen(
         ...(ctrl.isRoom()
           ? [
               { id: 'room-spaces', label: tr('Room spaces'), icon: 'square.grid.2x2' },
+              {
+                id: 'invite-room',
+                label: tr('Invite to Room…'),
+                icon: 'person.badge.plus',
+                disabled: generation() === undefined || session().archived,
+              },
               { id: 'usage', label: tr('Room info'), icon: 'info.circle' },
             ]
           : [
@@ -2955,6 +3018,10 @@ export function ChatScreen(
       case 'room-spaces':
         if (ctrl.isRoom()) roomSpace.openSpaces();
         return;
+      case 'invite-room':
+        if (ctrl.isRoom() && generation() !== undefined && !session().archived)
+          openDetails('invites');
+        return;
       case 'usage':
         return openDetails();
       case 'message-details':
@@ -3003,7 +3070,7 @@ export function ChatScreen(
                     key: 'info',
                     symbol: 'info.circle',
                     label: tr('Room info'),
-                    onPress: openDetails,
+                    onPress: () => openDetails(),
                   },
                 ]
               : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
@@ -3044,7 +3111,11 @@ export function ChatScreen(
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
-        chatUnobstructed() && !dictation.active() && !composing() && !suggestions.visible(),
+        chatUnobstructed() &&
+        !computer() &&
+        !dictation.active() &&
+        !composing() &&
+        !suggestions.visible(),
       covered: props.covered,
       room: ctrl.isRoom()
         ? { pluginSpaceActive: roomSpace.pluginSpaceActive(), spacesOpen: roomSpace.spacesOpen() }
@@ -3471,7 +3542,7 @@ export function ChatScreen(
     const jumpTo = async (key: string, page = false) => {
       if (ctrl.isRoom()) openedTranscript = true;
       closeSearch();
-      detailsOpen.set(false);
+      detailsOpen.set(null);
       tocOpen.set(false);
       pagingDrag = undefined;
       const find = () => transcript().findIndex((item) => item.key === key);
@@ -4186,7 +4257,7 @@ export function ChatScreen(
             sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
-              searching() || ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
+              searching() || ctrl.loading() || loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
@@ -4208,7 +4279,7 @@ export function ChatScreen(
             }
             if (!searchHit()) {
               if (delta.y < 0 && !nearEnd) followLatest.set(false);
-              if (nearEnd && !ctrl.loadingEarlier()) followLatest.set(true);
+              if (nearEnd && !loadingEarlier()) followLatest.set(true);
             }
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
@@ -4279,7 +4350,7 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <If when={!searching() && !ctrl.roomWindow() && ctrl.loadingEarlier()}>
+              <If when={!searching() && !ctrl.roomWindow() && loadingEarlier()}>
                 <Text
                   style={{
                     ...type.footnote,
@@ -4291,14 +4362,20 @@ export function ChatScreen(
                 </Text>
               </If>
               <If
-                when={!searching() && !ctrl.roomWindow() && ctrl.earlierFailed() && hasMoreBefore()}
+                when={
+                  !searching() &&
+                  !ctrl.roomWindow() &&
+                  (botEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
+                }
               >
                 <View style={{ alignItems: 'center' }}>
                   <ActionButton
                     title={tr('Retry')}
                     variant="quiet"
                     compact
-                    onPress={() => startEarlier(true)}
+                    onPress={() =>
+                      botEarlierFailed() ? botFailure.set(undefined) : startEarlier(true)
+                    }
                   />
                 </View>
               </If>
@@ -4565,7 +4642,7 @@ export function ChatScreen(
               active={props.active()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
-              busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}
+              busy={loadingEarlier() || ctrl.loading() || ctrl.jumping()}
               failed={ctrl.earlierFailed()}
               offline={!hostOnline()}
               onEarlier={(signal) => {
@@ -5032,7 +5109,7 @@ export function ChatScreen(
                   width={usageWidth()}
                   limit={usageWindow()}
                   metrics={contextMetrics()}
-                  onPress={openDetails}
+                  onPress={() => openDetails()}
                 />
               </If>
 
@@ -5306,7 +5383,7 @@ export function ChatScreen(
           <TurnTocSheet
             entries={entries()}
             hasEarlier={hasMoreBefore()}
-            busy={ctrl.loadingEarlier() || ctrl.loading()}
+            busy={loadingEarlier() || ctrl.loading()}
             failed={ctrl.earlierFailed()}
             onEarlier={() => startEarlier(ctrl.earlierFailed())}
             onClose={() => tocOpen.set(false)}
@@ -5322,8 +5399,8 @@ export function ChatScreen(
               bottom: 0,
               left: 0,
               paddingTop: insets().top,
-              paddingLeft: left(),
-              paddingRight: right(),
+              paddingLeft: insets().left,
+              paddingRight: insets().right,
               paddingBottom: keyboardFrame().height || insets().bottom,
               backgroundColor: token('canvas'),
             }}
@@ -5345,6 +5422,9 @@ export function ChatScreen(
             layout={roomSpace.layout}
             activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
             installedSpaces={roomSpace.installedSpaces}
+            layoutError={roomSpace.layoutError}
+            catalogError={roomSpace.catalogError}
+            onRetry={roomSpace.openSpaces}
             escapedToChat={roomSpace.escapedFromPlugin}
             busy={roomSpace.busy}
             onSelectLocalSpace={() => roomSpace.returnToSpace()}
@@ -5357,16 +5437,17 @@ export function ChatScreen(
           <RoomInfoSheet
             ctrl={ctrl}
             item={props.item}
-            onClose={() => detailsOpen.set(false)}
+            invitesOnly={detailsOpen() === 'invites'}
+            onClose={() => detailsOpen.set(null)}
             onJump={(id) => void jumpTo(id)}
             onFiles={() => {
-              detailsOpen.set(false);
+              detailsOpen.set(null);
               openFiles();
             }}
           />
         </If>
         <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
-          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(false)}>
+          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(null)}>
             <Scroll
               contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
               testID="chat-details-scroll"

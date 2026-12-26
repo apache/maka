@@ -848,6 +848,52 @@ fn escape_during_a_drag_cancels_it() {
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
 }
 
+/// [`Workspace`] with a files dock at the left, the app counting the
+/// Escapes it hears itself.
+#[component]
+fn EscapeWorkspace() -> impl IntoElement {
+    let escapes = signal(0u32);
+    on_key("escape", move |_| escapes.update(|n| *n += 1));
+    view()
+        .child(
+            workspace()
+                .layout(with_files())
+                .width(None)
+                .height(None)
+                .compact(None)
+                .panels(Vec::new()),
+        )
+        .child(text(move || format!("escapes:{}", escapes.get())))
+}
+
+#[test]
+fn a_compact_drawer_on_its_way_out_leaves_escape_to_what_is_under_it() {
+    use std::time::Duration;
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<EscapeWorkspace>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app.press("id:toggle-left").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Panel files"), "open");
+    app.pause_clock().unwrap();
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Panel files"), "kept while it goes");
+    assert!(app.shows("escapes:0"), "the open drawer's Escape");
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.shows("escapes:1"), "the app's Escape");
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Panel files"), "gone");
+}
+
 /// Escape is the area's only while a tab is dragged: at compact width,
 /// before and after a drag, it dismisses the presented drawer.
 #[test]
@@ -1547,6 +1593,105 @@ fn a_layout_the_app_writes_again_keeps_its_groups() {
     );
 }
 
+/// A dock area whose app writes its center anew, without ids, on each
+/// press of `next`: the entries of `centers` in turn.
+#[derive(Clone, PartialEq, Props)]
+struct RewrittenProps {
+    centers: Vec<DockNode>,
+}
+
+#[component]
+fn Rewritten(props: RewrittenProps) -> impl IntoElement {
+    let step = signal(0usize);
+    let centers = props.centers.clone();
+    view()
+        .child(
+            view().w(px(800.0)).h(px(600.0)).child(
+                dock_area()
+                    .layout(move || DockAreaLayout::new(centers[step.get()].clone()))
+                    .tab_bar_class("flex-row h-6")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(80.0))
+                            .h(px(24.0))
+                    })
+                    .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Step {}", step.get())))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || step.update(|n| *n += 1)),
+        )
+}
+
+/// Starts [`Rewritten`] over `centers`, goes through them all, and expects
+/// the view of the group's tab panel to stay the one it was at first.
+fn expect_group_kept(centers: Vec<DockNode>) {
+    let steps = centers.len();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Rewritten>(move || {
+            RewrittenProps {
+                centers: centers.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Step 0").unwrap();
+    let ids = |app: &Headless| {
+        let screen = app.screen();
+        (
+            screen.id("role:tablist").unwrap(),
+            screen.id("role:tabpanel").unwrap(),
+            screen.id("id:tab-b").unwrap(),
+        )
+    };
+    let before = ids(&app);
+    for step in 1..steps {
+        app.press("id:next").unwrap();
+        app.wait_for(&format!("Step {step}")).unwrap();
+        assert_eq!(ids(&app), before, "step {step} made the group again");
+    }
+}
+
+fn tabs_without_id(panels: &[&'static str], active_index: usize) -> DockNode {
+    DockNode::Tabs {
+        id: None,
+        panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+        active_index,
+    }
+}
+
+#[test]
+fn a_center_written_as_one_tab_group_keeps_its_views() {
+    expect_group_kept(vec![
+        tabs_without_id(&["a", "b", "c"], 0),
+        // Another tab, the first one closed, one opened before it.
+        tabs_without_id(&["a", "b", "c"], 1),
+        tabs_without_id(&["b", "c"], 0),
+        tabs_without_id(&["d", "b", "c"], 0),
+    ]);
+}
+
+#[test]
+fn a_center_split_written_again_keeps_its_views_without_its_first_panel() {
+    let split = |panels: &[&'static str]| DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs_without_id(panels, 0)],
+        sizes: vec![None],
+    };
+    expect_group_kept(vec![split(&["a", "b"]), split(&["b"]), split(&["c", "b"])]);
+}
+
 #[test]
 fn a_center_emptied_of_its_last_group_takes_panels_again() {
     let mut app = start(two_groups(), 1000.0);
@@ -1829,8 +1974,7 @@ fn frame_of(app: &Headless, id: &str) -> nsh_core::Bounds<Points> {
         .bounds
 }
 
-#[test]
-fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_view() {
+fn start_strip() -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1000.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root::<Strip>())
@@ -1839,6 +1983,55 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("Tab a").unwrap();
+    app
+}
+
+fn wait_for_strip_tab(app: &mut Headless, id: &str, x: f32) {
+    app.wait_until(
+        &format!("{id} at {x}"),
+        std::time::Duration::from_secs(5),
+        |screen| {
+            screen
+                .layout_nodes()
+                .iter()
+                .any(|node| node.test_id.as_deref() == Some(id) && node.bounds.origin.x == px(x))
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn holding_a_tab_at_either_edge_scrolls_and_updates_the_drop_slot() {
+    let mut app = start_strip();
+    // From the center of a to x = 295 in the 300 point strip. Keep the
+    // pointer still while the remaining tabs scroll underneath it.
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(255.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-h", 220.0);
+    app.drop_held().unwrap();
+    wait_for_strip_tab(&mut app, "tab-a", 220.0);
+    assert_eq!(frame_of(&app, "tab-h").origin.x, px(140.0));
+
+    // Start from the scrolled position and put a back before b.
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(-255.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-b", 0.0);
+    app.drop_held().unwrap();
+    wait_for_strip_tab(&mut app, "tab-a", 0.0);
+    assert_eq!(frame_of(&app, "tab-b").origin.x, px(80.0));
+}
+
+#[test]
+fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_view() {
+    let mut app = start_strip();
 
     // A scroll view as wide as the bar holds the tabs, at their own width:
     // the last one is past the bar's end, in the scroll view.
@@ -1856,18 +2049,7 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     // The panel the ref displays: its tab comes into view, by as little as
     // shows it (its end at the bar's).
     app.press("id:show-h").unwrap();
-    app.wait_until(
-        "the displayed tab in view",
-        std::time::Duration::from_secs(5),
-        |screen| {
-            screen
-                .layout_nodes()
-                .iter()
-                .find(|node| node.test_id.as_deref() == Some("tab-h"))
-                .is_some_and(|tab| tab.bounds.origin.x == px(220.0))
-        },
-    )
-    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-h", 220.0);
 }
 
 /// Twelve panels in one group, their tabs 112 wide, in a bar that keeps

@@ -57,6 +57,12 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// The hosts of JS's components whose views went, for the core
+    /// ([`Runtime::take_ended`]).
+    ended: Vec<crate::NodeId>,
+    /// The hosts of JS's components that lost what they were placed in, for
+    /// the core ([`Runtime::take_displaced`]).
+    displaced: Vec<crate::NodeId>,
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
@@ -121,6 +127,26 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
     cleanup(move || {
         with_data(|d| d.apis.remove(&host));
     });
+}
+
+/// Tells the core once the current owner, the view of the component JS made
+/// on `host`, goes ([`Runtime::take_ended`]).
+pub(super) fn report_end(host: crate::NodeId) {
+    cleanup(move || with_data(|d| d.ended.push(host)));
+}
+
+/// Tells the core once `place`, where the component JS made on `host` is
+/// placed, goes ([`Runtime::take_displaced`]), or its `view` does, when
+/// there is nothing left to tell.
+pub(super) fn report_displaced(host: crate::NodeId, view: Owner, place: Owner) {
+    if !place.is_live() {
+        return;
+    }
+    let (watch, ()) = super::create_root(|| {
+        cleanup(move || with_data(|d| d.displaced.push(host)));
+    });
+    watch.dispose_with(place);
+    watch.dispose_with(view);
 }
 
 /// The API of type `A` the component on `host` registered.
@@ -354,6 +380,20 @@ impl Runtime {
             .collect()
     }
 
+    /// The hosts of the components JS made whose views went since the last
+    /// call: with what they were placed in, or released.
+    pub(crate) fn take_ended(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.ended)
+    }
+
+    /// The hosts of the components JS made that lost what they were placed
+    /// in since the last call, while their views stay.
+    pub(crate) fn take_displaced(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.displaced)
+    }
+
     /// The events components emitted since the last call.
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
@@ -369,6 +409,36 @@ impl Runtime {
         } else {
             graph().data.listened.remove(&host);
         }
+    }
+
+    /// Whether the component on `host` has any handler.
+    pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
+        let _entered = self.enter();
+        has_listeners(host)
+    }
+
+    /// The user typed into `input`, whose text computation `value` gives.
+    pub(crate) fn edited(&self, value: Node, input: crate::NodeId) {
+        let _entered = self.enter();
+        let Handle { id, generation } = value.0;
+        let binding = r::TextBinding { id, generation };
+        graph().edited(input, &[binding]);
+    }
+
+    /// The inputs that go back from what the user typed to the text their
+    /// bindings give, each with it: what a binding reads was written, and
+    /// the text stayed the same.
+    pub(crate) fn take_rewritten(&self) -> Vec<(crate::NodeId, String)> {
+        let _entered = self.enter();
+        let graph = graph();
+        graph
+            .take_rewritten()
+            .into_iter()
+            .filter_map(|(input, value)| {
+                let text = graph.value(value.id).as_ref()?.downcast_ref::<String>()?;
+                Some((input, text.clone()))
+            })
+            .collect()
     }
 
     /// The graph's slots in use.
@@ -441,6 +511,14 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
 pub(crate) struct Node(Handle);
 
 impl Node {
+    /// Settles this memo before queued computations under the current owner
+    /// run. Used by a list cell before it builds its row's bindings.
+    pub(crate) fn before_children(self) {
+        if self.is_live() {
+            graph().prerequisite(self.0.id);
+        }
+    }
+
     /// Whether its owner is still live (it was not disposed).
     pub(crate) fn is_live(self) -> bool {
         self.0.live()
@@ -484,6 +562,14 @@ impl Node {
         self.0.expect("a prop");
         write_signal(self.0, value);
     }
+
+    /// It was given the value it holds: nothing runs again, but an input
+    /// the user typed into goes back to a text that depends on it.
+    pub(crate) fn set_equal(self) {
+        if self.0.live() {
+            r::equal_write(Rust, self.0.id);
+        }
+    }
 }
 
 enum WriteCheck {
@@ -507,6 +593,7 @@ fn check_signal_write(handle: Handle, value: &dyn Any) -> WriteCheck {
             return WriteCheck::Gone;
         }
         if unchanged {
+            r::equal_write(Rust, id);
             return WriteCheck::Unchanged;
         }
     }
@@ -1202,14 +1289,29 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
     make_effect(Kind::Effect, func, None);
 }
 
+/// A [`render_effect`] whose `f` writes signal `into` (of the same owner)
+/// what it reads: what follows `into` follows what `f` reads.
+pub(crate) fn copy_effect(into: Node, f: impl Fn() + 'static) {
+    let func: Func = Rc::new(move |_| {
+        f();
+        None
+    });
+    let effect = make_effect(Kind::Effect, func, None);
+    graph().set_copied_by(into.0.id, effect);
+}
+
 #[inline(never)]
-fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) {
-    r::effect_at(Rust, kind, func, None, at);
+fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) -> u32 {
+    r::effect_at(Rust, kind, func, None, at)
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:
-/// `cleanup(fn)`). With no owner it never runs; under an owner disposed
-/// while it ran ([`Owner::scope`]) it runs at once.
+/// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
+/// values the owner made, which go after it, and reads its memos' last
+/// values. Nothing follows such a write any more: no memo of the owner (so
+/// not the value of its [`linked_signal`]) and nothing outside it. With no
+/// owner it never runs; under an owner disposed while it ran
+/// ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
 }
@@ -1378,6 +1480,11 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     None
 }
 
+/// The innermost context an owner sees ([`Owner::context_mark`]): its
+/// address, which stays that context's while an owner that sees it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContextMark(usize);
+
 /// Provides on the current owner what `caller` sees and the current owner
 /// does not: the frames of the types it has no value of, the nearest of
 /// each. A component placed away from the code that built its element
@@ -1499,6 +1606,16 @@ impl Owner {
         parent.0.map(|_| parent)
     }
 
+    /// Names the context this owner sees: two live owners have the same mark
+    /// when neither sees anything provided that the other does not.
+    pub(crate) fn context_mark(&self) -> ContextMark {
+        ContextMark(
+            graph()
+                .context_of(self.graph_id())
+                .map_or(0, |frame| Rc::as_ptr(&frame).addr()),
+        )
+    }
+
     /// Whether it is still live (not disposed).
     pub fn is_live(&self) -> bool {
         self.0.is_some_and(|h| h.live() && !graph().disposed(h.id))
@@ -1553,7 +1670,8 @@ impl Owner {
         }
     }
 
-    /// Disposes it: what was made under it, its cleanups first.
+    /// Disposes it: what was made under it, the last made first, then its
+    /// cleanups run, which still read and write its values ([`cleanup`]).
     pub fn dispose(&self) {
         if let Some(h) = self.0
             && h.live()
@@ -1795,7 +1913,7 @@ impl IntoReactive<String> for &String {
         Reactive::Static(self.clone())
     }
 }
-static_reactive!(super::SharedString: super::SharedString, String, &'static str);
+static_reactive!(super::SharedString: super::SharedString, String, &'static str, crate::FontFeatureSettings);
 
 /// A string where an optional one goes (`.app_class("text-sm")`).
 macro_rules! some_shared_string {

@@ -141,7 +141,7 @@ fn make(cx: Ctx) -> Raw {
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
-/// The options: `when` (`undefined`, `"always"` or `"notEditing"`),
+/// The options: `title` (a non-empty string), `when` (`undefined`, `"always"` or `"notEditing"`),
 /// `repeat`, `passThrough`, `forFocus`, `overFocused` (a boolean or
 /// `"pointer"`) and `scope` (`"app"` or `"window"`).
 fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
@@ -152,9 +152,20 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
         return Err(type_error(cx, "keymap.bind: options must be an object"));
     }
     let title = js::get(cx, options, "title")?;
-    let title = (!title.is_undefined())
-        .then(|| js::to_string(cx, title.raw()).map(Arc::from))
-        .transpose()?;
+    let title = if title.is_undefined() {
+        None
+    } else {
+        let invalid = || type_error(cx, "keymap.bind: title must be a non-empty string");
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsString(title.raw()) } {
+            return Err(invalid());
+        }
+        let text = js::to_string(cx, title.raw())?;
+        if text.trim().is_empty() {
+            return Err(invalid());
+        }
+        Some(Arc::from(text))
+    };
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
     let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
     let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
@@ -282,21 +293,24 @@ native! {
             (vec![(text, V::dup(cx, args.get(1)))], args.get(2))
         };
         let options = parse_options(cx, options)?;
-        let current = crate::window::current_node(cx);
-        let window = match options.scope {
-            Some(Scope::App) => None,
+        let current = crate::window::keymap_window(cx);
+        let window = match (options.scope, current) {
+            (Some(Scope::App), _) => None,
+            (Some(Scope::Window), crate::window::KeymapWindow::Window(id)) => Some(id),
+            (Some(Scope::Window), crate::window::KeymapWindow::Surface) => None,
             // The app root is not a window: an explicit window scope there
             // is a mistake, not an app-wide binding.
-            Some(Scope::Window) => match current {
-                Some(id) => Some(id),
-                None => {
-                    return Err(type_error(
-                        cx,
-                        "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
-                    ));
-                }
-            },
-            None => current,
+            (Some(Scope::Window), crate::window::KeymapWindow::None) => {
+                return Err(type_error(
+                    cx,
+                    "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
+                ));
+            }
+            (None, crate::window::KeymapWindow::Window(id)) => Some(id),
+            (
+                None,
+                crate::window::KeymapWindow::Surface | crate::window::KeymapWindow::None,
+            ) => None,
         };
         let (os, apple) = (os(cx), apple(cx));
         // Every binding is checked before any is made.

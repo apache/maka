@@ -197,7 +197,7 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 
 ## 用 selected 标出当前项
 
-`selected` 把按钮标为同类中的当前项，或正在打开的内容的触发器：侧栏当前显示的文件夹、生效中的筛选条件、菜单打开期间的菜单按钮（见设计指南的“交互状态”）。值由应用持有，选中状态的样式也由应用设置；屏幕阅读器会报告按钮已选中。
+`selected` 把按钮标为同类中的当前项，或正在打开的内容的触发器：侧栏当前显示的文件夹、生效中的筛选条件、菜单打开期间的菜单按钮（见设计指南的“交互状态”）。值由应用持有，选中状态的样式也由应用设置；屏幕阅读器会报告按钮已选中。在 Web 上读作已按下，用来打开内容的按钮（设置了 `hasPopup` 或 `expanded`）则按它的 `expanded` 状态读出（见[无障碍](../docs/accessibility.md)）。
 
 ```tsx tabs
 <Button
@@ -270,7 +270,7 @@ fn close(open: Signal<bool>) -> impl IntoElement {
 
 只有最内层的可按视图会响应（见[触摸与手势](../docs/touch-and-gestures.md)）：按下 `Button` 里的 `Button`，响应的是里面那个，外面的不会触发。屏幕阅读器也把按钮当作一个元素读出，标签是它的文字；在 Web 上，按钮角色会让子元素变成纯展示，里面的控件无法单独到达。改用下面的写法：
 
-- 把链接放在按钮旁边的段落里，不要放进按钮：`Text` 里的 `<Text onPress role="link">` 是段落内的链接。VoiceOver 会在链接转子里列出它，在终端和浏览器里它是键盘焦点的一站（见[Text](./text.md#links)）。按钮只保留一个操作（展开收起），标题文字放在按钮外。
+- 把链接放在按钮旁边的段落里，不要放进按钮：`Text` 里的 `<Text onPress role="link">` 是段落内的链接。VoiceOver 会在链接转子里列出它，在 Android、终端和浏览器里它是键盘焦点的一站（见[Text](./text.md#links)）。按钮只保留一个操作（展开收起），标题文字放在按钮外。
 - 并列：把链接和按钮并排放进一个 `View`，各自是独立的元素和独立的 Tab 停留点。
 
 ```tsx tabs

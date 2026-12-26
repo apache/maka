@@ -54,8 +54,8 @@ use std::{
 use nsh_core::{
     Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowKind,
-        WindowRequest, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
+        WindowKind, WindowRequest, menu_icon,
     },
     geometry::{Edges, Points},
 };
@@ -308,8 +308,20 @@ pub(crate) fn choose_open_menu(surface: &Surface, path: &[String]) -> Result<(),
 /// Closes the app's open context menu with nothing chosen.
 #[cfg(feature = "dev")]
 pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
-    if surface.chrome.tracked_popup.borrow().is_none() {
-        return Err("no context menu is open".into());
+    if surface.chrome.tracked_popup.borrow().is_some() {
+        // SAFETY: ends the menu this thread tracks.
+        let _ = unsafe { EndMenu() };
+        return Ok(());
+    }
+    let queued_edit_menu = surface
+        .chrome
+        .popup
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.edit_menu);
+    if queued_edit_menu {
+        close_edit_menu(surface);
+        return Ok(());
     }
     crate::popup_menu::cancel();
     // SAFETY: ends any native Win32 menu this thread tracks.
@@ -387,12 +399,13 @@ fn frame_thickness(hwnd: HWND) -> i32 {
     }
 }
 
-/// Pixels per point of window `hwnd`: the surface's for its own window, the
-/// monitor's for one of the app's own.
+/// Pixels per point of window `hwnd`: live HWND DPI when valid, else the
+/// surface's scale (unit tests without an HWND).
 pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
-    match crate::window::app_window_root(hwnd) {
-        Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
-        None => surface.scale(),
+    if !hwnd.is_invalid() {
+        crate::window::dpi(hwnd) as f32 / 96.0
+    } else {
+        surface.scale()
     }
 }
 
@@ -494,6 +507,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => {
+            if crate::app_window::deferred(surface, ROOT_ID, hwnd, request) {
+                return;
+            }
             // SAFETY: a plain query on the surface's live window.
             let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
             match request {
@@ -504,6 +520,13 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                     if surface.main_unshown.get() && !visible =>
                 {
                     crate::app::show_main(surface, hwnd);
+                }
+                // Shown again: hiding it dropped its swap chain, so its frame
+                // is drawn first, not once DWM composites it (#7442).
+                WindowRequest::Show | WindowRequest::Focus
+                    if !visible && !crate::window::is_minimized(hwnd) =>
+                {
+                    surface.paint();
                 }
                 _ => {}
             }
@@ -747,6 +770,17 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
     }
 }
 
+/// Whether an input's edit menu (`Command::OpenEditMenu`) is open or waiting
+/// to open (`nsh_testing::agent::Native::system_menu_open`).
+#[cfg(feature = "dev")]
+pub(crate) fn edit_menu_open(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tracking_edit_menu.get()
+        || c.popup
+            .try_borrow()
+            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.edit_menu))
+}
+
 fn popup_local(
     surface: &Surface,
     items: Vec<LocalItem>,
@@ -801,6 +835,13 @@ fn popup_local(
             tray: false,
         },
     );
+}
+
+/// A second activation while the menu loads its icons or tracks cannot
+/// open another menu, so it must not run another before-open handler.
+pub(crate) fn tray_menu_active(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tray_menu.borrow().is_some() || c.popup.borrow().as_ref().is_some_and(|p| p.tray)
 }
 
 /// Shows the tray icon's menu at `at` (in screen pixels): its items are
@@ -898,10 +939,15 @@ pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
     }
 }
 
-/// The app removed its tray icon: its open menu closes with nothing
+/// The app removed its tray icon: its waiting or open menu closes with nothing
 /// chosen, as its items are no longer the app's.
 pub(crate) fn tray_removed(surface: &Surface) {
-    if surface.chrome.tray_menu.borrow().is_some() {
+    let c = &surface.chrome;
+    if c.popup.borrow().as_ref().is_some_and(|p| p.tray) {
+        c.popup.take();
+        drop(c.popup_icons.take());
+    }
+    if c.tray_menu.borrow().is_some() {
         // SAFETY: ends the menu this thread tracks, the tray's.
         let _ = unsafe { EndMenu() };
     }
@@ -983,6 +1029,44 @@ fn toggle_maximize(hwnd: HWND) {
     };
     // SAFETY: a plain call.
     let _ = unsafe { ShowWindow(hwnd, show) };
+}
+
+/// Carries out a window caption control action (`windowControl` view or
+/// hidden title-bar button) on `hwnd`, honoring the window's attributes and
+/// full-screen state. Returns `false` when the window has no shell or refuses
+/// the action.
+pub(crate) fn window_control(surface: &Surface, hwnd: HWND, control: WindowControl) -> bool {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return false;
+    };
+    let attrs = shell.attrs();
+    match control {
+        WindowControl::Minimize if attrs.minimizable => {
+            set_hover(surface, hwnd, 0);
+            // SAFETY: a plain call.
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            true
+        }
+        WindowControl::Maximize if attrs.can_maximize() && !crate::window::is_full_screen(hwnd) => {
+            // Maximizing or restoring moves the caption buttons out from under
+            // the cursor without delivering a non-client leave first; drop
+            // hover immediately.
+            set_hover(surface, hwnd, 0);
+            toggle_maximize(hwnd);
+            true
+        }
+        WindowControl::Close if attrs.closable => {
+            // SAFETY: posting to a live window so closing does not re-enter
+            // caller dispatch (including UIA Invoke).
+            if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                shell.close_caption.set(true);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Window `hwnd` entered or left full screen: the menu bar and the title
@@ -1799,6 +1883,15 @@ fn is_button(code: u32) -> bool {
     matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
+fn button_control(code: u32) -> Option<WindowControl> {
+    match code {
+        HTMINBUTTON => Some(WindowControl::Minimize),
+        HTMAXBUTTON => Some(WindowControl::Maximize),
+        HTCLOSE => Some(WindowControl::Close),
+        _ => None,
+    }
+}
+
 fn set_hover(surface: &Surface, hwnd: HWND, code: u32) {
     if let Some(shell) = crate::window::shell(hwnd)
         && shell.hover.replace(code) != code
@@ -1919,22 +2012,10 @@ pub(crate) fn nc_mouse(
         }
         WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
         WM_NCLBUTTONUP if is_button(code) => {
-            if shell.pressed.replace(0) == code {
-                let attrs = shell.attrs();
-                match code {
-                    HTMINBUTTON if attrs.minimizable => {
-                        set_hover(surface, hwnd, 0);
-                        // SAFETY: a plain call.
-                        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-                    }
-                    HTMAXBUTTON if attrs.can_maximize() => toggle_maximize(hwnd),
-                    HTCLOSE if attrs.closable => {
-                        shell.close_caption.set(true);
-                        // SAFETY: posting to a live window.
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                    }
-                    _ => {}
-                }
+            if shell.pressed.replace(0) == code
+                && let Some(control) = button_control(code)
+            {
+                let _ = window_control(surface, hwnd, control);
             }
             crate::window::invalidate(hwnd);
             surface.invalidate();
@@ -2011,6 +2092,17 @@ fn hold_press(
         view,
     });
     Some(LRESULT(0))
+}
+
+#[cfg(test)]
+pub(crate) fn set_window_press_for_test(surface: &Surface, view: crate::view::NshView) {
+    *surface.input.window_press.borrow_mut() = Some(WindowPress {
+        hwnd: HWND::default(),
+        pixels: (0, 0),
+        at: (0.0, 0.0),
+        screen: LPARAM(0),
+        view,
+    });
 }
 
 /// Takes window `hwnd`'s held press, if any.
@@ -2364,34 +2456,48 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     }
 }
 
+thread_local! {
+    /// [`icon_format`], kept from its first use (`Some(None)`: no such font).
+    static ICON_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> = const { RefCell::new(None) };
+}
+
+/// Drops this UI thread's caption glyph format.
+pub(crate) fn clear_thread_cache() {
+    let _ = ICON_FORMAT.try_with(|format| format.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    ICON_FORMAT.with_borrow(Option::is_some)
+}
+
 /// The caption glyphs' font, the one the system's title bars use, centered
 /// in a button; `None` when no such font is installed.
-fn icon_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = icon_font().and_then(|family| {
-            let factory = crate::gfx::dwrite();
-            // SAFETY: COM calls with valid strings.
-            unsafe {
-                let format = factory
-                    .CreateTextFormat(
-                        &HSTRING::from(family),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        // The size Windows' caption buttons use.
-                        10.0,
-                        &HSTRING::new(),
-                    )
-                    .ok()?;
-                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                Some(format)
-            }
-        });
+pub(crate) fn icon_format() -> Option<IDWriteTextFormat> {
+    ICON_FORMAT.with_borrow_mut(|format| format.get_or_insert_with(make_icon_format).clone())
+}
+
+fn make_icon_format() -> Option<IDWriteTextFormat> {
+    let family = icon_font()?;
+    // SAFETY: COM calls with valid strings.
+    unsafe {
+        let format = crate::gfx::dwrite()
+            .CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                // The size Windows' caption buttons use.
+                10.0,
+                &HSTRING::new(),
+            )
+            .ok()?;
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Some(format)
     }
-    FORMAT.with(Clone::clone)
 }
 
 /// The installed icon font with the caption glyphs, newest first.
@@ -2465,6 +2571,19 @@ fn theme_menus(dark: bool) {
     });
 }
 
+/// Escapes `&` so Win32 renders it literally instead of as a mnemonic prefix.
+fn escape_menu_label(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
+/// A submenu's NUL-terminated UTF-16 title with `&` escaped.
+fn submenu_text(label: &str) -> Vec<u16> {
+    escape_menu_label(label)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
 /// A menu item's text: `&` shows as itself, the shortcut after a tab; a
 /// role's label from `labels` when it has none of its own.
 fn item_text(action: &MenuAction, labels: &MenuLabels) -> Vec<u16> {
@@ -2472,7 +2591,7 @@ fn item_text(action: &MenuAction, labels: &MenuLabels) -> Vec<u16> {
         Some(role) if action.label.is_empty() => labels.label(role),
         _ => &action.label,
     };
-    let mut text = label.replace('&', "&&");
+    let mut text = escape_menu_label(label);
     if let Some(shortcut) = &action.shortcut {
         text.push('\t');
         text.push_str(&shortcut.label());
@@ -2728,7 +2847,7 @@ fn append(
                     if !enabled {
                         flags |= MF_GRAYED;
                     }
-                    let text: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                    let text = submenu_text(label);
                     let _ = AppendMenuW(menu, flags, sub.0 as usize, PCWSTR(text.as_ptr()));
                     if let Some(source) = icon.clone().filter(|_| with_icons) {
                         icons.push(PendingIcon {
@@ -3100,7 +3219,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
                 }
             }
             #[cfg(feature = "dev")]
-            if actions.is_empty() {
+            if actions.is_empty() || edit_menu {
                 *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
             }
             surface.chrome.tracking_app_popup.set(awaited);
@@ -3160,7 +3279,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
                     let _ = SetForegroundWindow(hwnd);
                 }
                 #[cfg(feature = "dev")]
-                if actions.is_empty() {
+                if actions.is_empty() || edit_menu {
                     *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
                 }
                 surface.chrome.tracking_app_popup.set(awaited);
@@ -3206,7 +3325,10 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     {
         surface.chrome.tracked_popup.borrow_mut().take();
         if let Some((id, role)) = surface.chrome.test_choice.take() {
-            choose(surface, hwnd, id, role, area.as_ref());
+            match actions.get((id as usize).wrapping_sub(1)) {
+                Some(action) => action(surface),
+                None => choose(surface, hwnd, id, role, area.as_ref()),
+            }
         }
     }
     if let Some(entry) = entries.get(chosen.wrapping_sub(1)).copied() {
@@ -3795,6 +3917,139 @@ mod tests {
             },
         ];
         assert_ne!(menu_shape(&old), menu_shape(&nested));
+    }
+
+    #[test]
+    fn submenu_and_action_labels_escape_ampersands() {
+        let decode = |utf16: Vec<u16>| String::from_utf16(&utf16).unwrap();
+        assert_eq!(decode(submenu_text("Find & Replace")), "Find && Replace\0");
+        assert_eq!(decode(submenu_text("A & B & C")), "A && B && C\0");
+        assert_eq!(decode(submenu_text("&File")), "&&File\0");
+        assert_eq!(decode(submenu_text("&&")), "&&&&\0");
+        assert_eq!(decode(submenu_text("Plain")), "Plain\0");
+        assert_eq!(decode(submenu_text("")), "\0");
+        assert_eq!(decode(submenu_text("検索 & 置換")), "検索 && 置換\0");
+
+        let action = MenuAction {
+            id: 1,
+            label: "Copy & Paste".into(),
+            shortcut: MenuRole::Copy.shortcut(false),
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+            subtitle: None,
+        };
+        assert_eq!(
+            decode(item_text(&action, &MenuLabels::default())),
+            "Copy && Paste\tCtrl+C\0"
+        );
+    }
+
+    /// Reads the stored Win32 string and child submenu handle at `position`.
+    fn menu_item_info(menu: HMENU, position: u32) -> (String, HMENU) {
+        let mut buf = [0u16; 256];
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING | MIIM_SUBMENU,
+            dwTypeData: windows::core::PWSTR(buf.as_mut_ptr()),
+            cch: buf.len() as u32 - 1,
+            ..Default::default()
+        };
+        // SAFETY: queries a live menu created by this test with a local buffer.
+        unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.unwrap();
+        let text = String::from_utf16(&buf[..info.cch as usize]).unwrap();
+        (text, info.hSubMenu)
+    }
+
+    #[test]
+    fn appended_submenu_and_action_labels_escape_ampersands_in_win32_menus() {
+        let items = vec![
+            MenuItem::Submenu {
+                label: "Find & Replace".into(),
+                enabled: true,
+                items: vec![
+                    MenuItem::Submenu {
+                        label: "Search & Filter".into(),
+                        enabled: true,
+                        items: vec![tray_action(1, "Save & Close", None)],
+                        icon: None,
+                        symbol: None,
+                        inline: false,
+                    },
+                    tray_action(2, "Cut & Paste", None),
+                ],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+            tray_action(3, "Undo & Redo", None),
+        ];
+
+        let mut entries = Vec::new();
+        let mut icons = Vec::new();
+        // SAFETY: creates, populates, queries, and destroys a Win32 popup menu on this thread.
+        let popup = unsafe { CreatePopupMenu() }.unwrap();
+        append(
+            popup,
+            &items,
+            &MenuLabels::default(),
+            &mut entries,
+            &mut icons,
+            true,
+        );
+        let (sub_label, sub_menu) = menu_item_info(popup, 0);
+        let (nested_label, nested_menu) = menu_item_info(sub_menu, 0);
+        let (nested_action_label, nested_action_sub) = menu_item_info(nested_menu, 0);
+        let (child_action_label, child_action_sub) = menu_item_info(sub_menu, 1);
+        let (top_action_label, top_action_sub) = menu_item_info(popup, 1);
+        // SAFETY: destroys the popup menu and its attached submenus created above.
+        unsafe { DestroyMenu(popup) }.unwrap();
+
+        assert_eq!(sub_label, "Find && Replace");
+        assert!(!sub_menu.is_invalid());
+        assert_eq!(nested_label, "Search && Filter");
+        assert!(!nested_menu.is_invalid());
+        assert_eq!(nested_action_label, "Save && Close");
+        assert!(nested_action_sub.is_invalid());
+        assert_eq!(child_action_label, "Cut && Paste");
+        assert!(child_action_sub.is_invalid());
+        assert_eq!(top_action_label, "Undo && Redo");
+        assert!(top_action_sub.is_invalid());
+
+        // Menu bar top-level submenus also escape `&` (used by both the system
+        // bar and dark-theme `WM_UAHDRAWMENUITEM` `DrawTextW`).
+        let bar_items = vec![MenuItem::Submenu {
+            label: "File & Export".into(),
+            enabled: true,
+            items: vec![tray_action(4, "Open & Edit", None)],
+            icon: None,
+            symbol: None,
+            inline: false,
+        }];
+        let mut bar_entries = Vec::new();
+        let mut bar_icons = Vec::new();
+        // SAFETY: creates, populates, queries, and destroys a Win32 menu bar on this thread.
+        let bar = unsafe { CreateMenu() }.unwrap();
+        append(
+            bar,
+            &bar_items,
+            &MenuLabels::default(),
+            &mut bar_entries,
+            &mut bar_icons,
+            false,
+        );
+        let (bar_title, bar_sub) = menu_item_info(bar, 0);
+        let (bar_item_label, _) = menu_item_info(bar_sub, 0);
+        // SAFETY: destroys the menu bar and its attached submenu created above.
+        unsafe { DestroyMenu(bar) }.unwrap();
+
+        assert_eq!(bar_title, "File && Export");
+        assert!(!bar_sub.is_invalid());
+        assert_eq!(bar_item_label, "Open && Edit");
     }
 
     fn selectable_text(surface: &Surface) -> (NshView, NshView) {
@@ -4483,6 +4738,73 @@ mod tests {
         assert!(!step.after_hold);
     }
 
+    #[nsh_core::prelude::component]
+    fn RefreshTray() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::element::desktop::{MenuItem, set_tray, tray};
+
+        set_tray(tray().menu([MenuItem::new("Old")]).on_menu_open(|| {
+            let opened = std::cell::Cell::new(false);
+            set_tray(
+                tray()
+                    .menu([MenuItem::new("Updated")])
+                    .on_menu_open(move || {
+                        if opened.replace(true) {
+                            set_tray(None);
+                        }
+                    }),
+            );
+        }));
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn tray_popup_waits_for_the_apps_update() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<RefreshTray>(|| ()),
+        ));
+        let drain = || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| tx.send(()).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+        };
+        let activate = |x| {
+            crate::tray::message(
+                &surface,
+                app.hwnd(),
+                WPARAM(x),
+                LPARAM(WM_CONTEXTMENU as isize),
+            );
+        };
+        drain();
+        activate(42);
+        activate(99);
+        assert!(surface.chrome.popup.borrow().is_none());
+        drain();
+        // Inspect what WM_NSH_MENU will show without entering its modal loop.
+        let popup = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(popup.at, PopupAnchor::Screen(POINT { x: 42, y: 0 }));
+        assert!(matches!(&popup.items[0], MenuItem::Action(a) if a.label == "Updated"));
+
+        // Without another SetTray, the current menu still opens.
+        activate(42);
+        drain();
+        let unchanged = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(unchanged.items, popup.items);
+
+        // Removing the icon in the next handler cancels that opening.
+        activate(42);
+        drain();
+        assert!(surface.chrome.popup.borrow().is_none());
+        app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
     #[test]
     fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
         use nsh_core::desktop::{MenuAction, MenuItem, Tray};
@@ -4543,6 +4865,7 @@ mod tests {
         }
 
         crate::tray::set(&surface, None);
+        assert!(surface.chrome.popup.borrow().is_none());
         app.stop();
         // SAFETY: both windows belong to this test thread.
         unsafe {
@@ -4598,6 +4921,16 @@ mod tests {
             assert!(queued.edit_menu);
             assert_eq!(queued.at, PopupAnchor::Screen(expected));
             assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
+        }
+        #[cfg(feature = "dev")]
+        {
+            assert!(edit_menu_open(&surface));
+            close_edit_menu(&surface);
+            assert!(!edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(true);
+            assert!(edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(false);
+            assert!(!edit_menu_open(&surface));
         }
 
         app.stop();

@@ -120,6 +120,16 @@ pub trait Scrollable: Element {
         self
     }
 
+    /// A mouse wheel scrolls with momentum: a notch moves at once, a fast
+    /// run goes farther and coasts on (default no; the desktops; TS:
+    /// `wheelMomentum`).
+    fn wheel_momentum(mut self, on: impl IntoReactive<bool>) -> Self {
+        host::bind_prop(self.node(), on, |on| {
+            Prop::Scroll(ScrollProp::WheelMomentum(on))
+        });
+        self
+    }
+
     /// How far a mouse wheel's line scrolls (0, the default: the platform's
     /// own; the desktops; TS: `wheelLineHeight`).
     fn wheel_line_height(mut self, height: impl IntoReactive<Points>) -> Self {

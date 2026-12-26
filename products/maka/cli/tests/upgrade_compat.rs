@@ -6836,6 +6836,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

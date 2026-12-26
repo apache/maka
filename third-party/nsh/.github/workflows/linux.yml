@@ -195,10 +195,13 @@ jobs:
       - name: Check without optional features
         run: cargo clippy -p nsh-linux-app --no-default-features --features js -- -D warnings
 
-      # Each optional feature alone, so that none leans on another.
+      # Each optional feature alone, so that none leans on another. One after
+      # another: cargos side by side in one checkout can each hold the lock of
+      # a build the other waits for, and hang until the job times out.
       - name: Check each optional feature alone
         run: |
           for feature in shader editor rich-editor plot highlight math zlib crypto websocket updater svg net sound; do
+            echo "Feature $feature alone"
             cargo clippy -p nsh-linux-app --no-default-features --features "$feature" -- -D warnings
           done
 
@@ -227,6 +230,20 @@ jobs:
           # A press on a text view under a view with `can-focus` off focuses
           # it (the storage test's note is typed into this way).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib input::tests::a_press_focuses -- --nocapture
+          # Two global Alt+Right shortcuts run in order, not round robin as
+          # mnemonics (#7329).
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # An open overlay's popup the compositor took down shows again with
+          # the window's focus.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
+
+      # The tests above linked it already, for the ones that run it
+      # (`crates/nsh-cli/tests`): with other packages or none of the tests'
+      # features, Cargo would build NSH's crates again.
+      - name: Take the command line the tests built
+        id: cli
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: '[[ -x target/debug/nsh ]] || cargo build -p nsh-cli'
 
       # The apps with Rust crates build a host of their own from the
       # workspace the steps above built, so they stay in this job.
@@ -287,3 +304,17 @@ jobs:
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # On the virtual display `nsh` starts itself.
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target linux --headless
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target linux --headless
+
+      # The action saves them when the whole job succeeds. This does when only
+      # tests in windows failed: every step that builds dependencies ran, and
+      # a cache missing some would stay until its key changes.
+      - name: Save the dependencies' builds
+        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/git/db/
+            ~/.cargo/targets/shared-deps/
+          key: ${{ steps.cargo.outputs.key }}

@@ -18,7 +18,7 @@
  */
 
 import { Clipboard, cleanup, computed, effect, signal, Storage, type JSX } from 'nsh';
-import type { ApplicationHost } from 'maka/host';
+import { fetchExchangeRates } from './exchangeRates';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -152,17 +152,8 @@ function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore })
   return null;
 }
 
-export const activate: UiModule<JSX.Element>['activate'] = (context) => {
-  const host = context.application as ApplicationHost | undefined;
-  const rates = createExchangeRatesStore({
-    storage: Storage,
-    fetcher: () => {
-      if (typeof host?.exchangeRates !== 'function') {
-        return Promise.reject(new Error('Exchange rate service is unavailable in this host.'));
-      }
-      return host.exchangeRates();
-    },
-  });
+export const activate: UiModule<JSX.Element>['activate'] = () => {
+  const rates = createExchangeRatesStore({ storage: Storage, fetcher: fetchExchangeRates });
   return {
     exports: {
       tool: {

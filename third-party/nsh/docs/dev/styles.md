@@ -63,7 +63,7 @@
   `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
   laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
   resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
-  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  another commit round; moving a node into, out of, or between containers restyles what it brings, `container_moved`; a width a container
   comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /
@@ -211,6 +211,9 @@
   height accept `min-content`, `max-content` and `fit-content` (`w/h/size-min/max/fit`); min-content text measures
   each Unicode line-breaking segment with the platform text engine and caches the widest one. `flow-root` uses
   Taffy's flow-root display. Intrinsic min/max constraints remain unknown classes.
+- **Border widths** use the same whole device pixels for layout and painting. A positive width rounds down
+  to at least one device pixel at the effective pixel ratio, including UI zoom. The core keeps the declared
+  widths on the view so changing displays can resolve them again. Terminal borders use the Cell grid.
 - **`position`**: `static` uses Taffy's static positioning: it stays in flow, ignores insets and lets absolute
   descendants use the nearest positioned ancestor. The core converts containing-block offsets to native-parent
   coordinates. `fixed` retains the element's kind and uses Taffy's fixed positioning in a root-sized overlay wrapper
@@ -300,6 +303,8 @@
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
+  `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
+  background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
   drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
@@ -327,10 +332,12 @@
   by NSH's own material (`Glass.java`, [below](#android-glass)); elsewhere the blur, so give a glass
   view a blur to fall back to), `glassTintColor` (the tint of the glass on iOS 26, macOS 26 and Android 13;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
-  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
-  path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
-  testing to, `HitArea::clipped` for the desktops; it transitions between two insets and changes at once to or from
-  `none`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
+  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()`, a rounded rectangle, and `polygon()`, both with
+  linear `calc()` lengths, which only this style takes: `ClipPath` in `effects.rs` resolves the shape against the
+  view's size and is what every backend clips drawing and hit testing to, `HitArea::clipped` for the desktops. GPUI draws a
+  polygon inside the rectangle around it (`ClipPath::bounds`), the terminal also hits by it. It transitions between two insets,
+  or two polygons with the same fill rule and number of points, and changes at once otherwise. Rust's `.clip_path(..)` takes
+  the same text, or a `ClipInset`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
   duration, delay, easing) and `animation*` (Tailwind's `spin` / `ping` / `pulse` / `bounce`), `display: grid` with
   `gridTemplateColumns/Rows` (line names: `grid.rs` turns them into taffy's `grid_template_*_names`, one set per
   line between components, a `repeat()` counting as one), `gridAutoFlow/Columns/Rows`, `gridColumn/Row(Start/End)` (by
@@ -386,7 +393,7 @@
   own, in classes too (`translate-*`, `rotate-*`, `scale-*` are `translate`, `rotate`, `scale`; `rotate-x-*`, `skew-*`
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
-  Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
+  Applied right to left like CSS; Android draws skew as an animation matrix (API 29+, `Skew.java`: what maps points between a view and its parent asks `Skew.matrix`, not `getMatrix`), `zIndex` (stable order of the native views), `boxShadow`
   (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `imageRendering` (images: `auto` or `pixelated`, CSS's `image-rendering`; no Tailwind utility, as Tailwind has none; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a

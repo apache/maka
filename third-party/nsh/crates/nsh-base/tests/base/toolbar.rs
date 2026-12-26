@@ -788,3 +788,96 @@ fn an_item_that_disables_itself_gives_the_focus_to_the_next_enabled_one() {
     app.press_key("home").unwrap();
     press_focused(&mut app, "Undo");
 }
+
+fn local_direction_toolbar(axis: Axis, local_rtl: bool) -> impl IntoElement {
+    let pressed = signal(SharedString::from("none"));
+    let item = move |name: &'static str, disabled: bool| {
+        button()
+            .disabled(disabled)
+            .accessibility_label(name)
+            .on_press(move || pressed.set(name.into()))
+            .child(text(name))
+    };
+    view()
+        .w(px(600.0))
+        .child(item("Before", false))
+        .child(
+            view()
+                .direction(if local_rtl {
+                    LayoutDirection::Rtl
+                } else {
+                    LayoutDirection::Ltr
+                })
+                .child(
+                    toolbar()
+                        .axis(axis)
+                        .accessibility_label("Tools")
+                        .child(item("Undo", false))
+                        .child(item("Redo", true))
+                        .child(item("Bold", false))
+                        .child(item("Italic", false)),
+                ),
+        )
+        .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
+#[test]
+fn local_rtl_horizontal_toolbar_trades_left_and_right() {
+    #[component]
+    fn LocalRtlToolbar() -> impl IntoElement {
+        local_direction_toolbar(Axis::Horizontal, true)
+    }
+    let mut app = launch_in(nsh_testing::windowed_root::<LocalRtlToolbar>(), false);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:button[Bold]").left() < bounds("role:button[Undo]").left());
+    enter(&mut app);
+    app.press_key("left").unwrap();
+    press_focused(&mut app, "Bold");
+    app.press_key("left").unwrap();
+    press_focused(&mut app, "Italic");
+    app.press_key("right").unwrap();
+    press_focused(&mut app, "Bold");
+    app.press_key("home").unwrap();
+    press_focused(&mut app, "Undo");
+    app.press_key("end").unwrap();
+    press_focused(&mut app, "Italic");
+    app.press_key("up").unwrap();
+    app.press_key("down").unwrap();
+    press_focused(&mut app, "Italic");
+}
+
+#[test]
+fn root_rtl_with_local_ltr_horizontal_toolbar_keeps_right_as_next() {
+    #[component]
+    fn LocalLtrInRtlToolbar() -> impl IntoElement {
+        local_direction_toolbar(Axis::Horizontal, false)
+    }
+    let mut app = launch_in(nsh_testing::windowed_root::<LocalLtrInRtlToolbar>(), true);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:button[Bold]").left() > bounds("role:button[Undo]").left());
+    enter(&mut app);
+    app.press_key("right").unwrap();
+    press_focused(&mut app, "Bold");
+    app.press_key("left").unwrap();
+    press_focused(&mut app, "Undo");
+}
+
+#[test]
+fn local_rtl_vertical_toolbar_keeps_up_and_down_and_ignores_left_and_right() {
+    #[component]
+    fn LocalRtlVerticalToolbar() -> impl IntoElement {
+        local_direction_toolbar(Axis::Vertical, true)
+    }
+    let mut app = launch_in(
+        nsh_testing::windowed_root::<LocalRtlVerticalToolbar>(),
+        false,
+    );
+    enter(&mut app);
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    press_focused(&mut app, "Undo");
+    app.press_key("down").unwrap();
+    press_focused(&mut app, "Bold");
+    app.press_key("up").unwrap();
+    press_focused(&mut app, "Undo");
+}

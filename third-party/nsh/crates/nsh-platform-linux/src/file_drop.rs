@@ -78,7 +78,18 @@ fn decode_moz_url(bytes: &[u8]) -> Option<String> {
         .take_while(|&unit| unit != u16::from(b'\n') && unit != u16::from(b'\r') && unit != 0)
         .collect();
     let url = String::from_utf16(&first_line).ok()?;
+    // A browser drags a local file link as `text/x-moz-url` too; keep it
+    // for `split_value`, which sends it to the file list as a file manager
+    // drop would.
+    if is_file_url(&url) {
+        return Some(url);
+    }
     nsh_core::platform::web_link(&url)
+}
+
+fn is_file_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
 }
 
 #[derive(Default)]
@@ -384,10 +395,12 @@ fn split_value(value: &gtk::glib::Value) -> Dropped {
                 &mut dropped,
             );
         }
-    } else if let Ok(moz) = value.get::<&MozUrl>()
-        && let Some(link) = nsh_core::platform::web_link(&moz.0)
-    {
-        dropped.links.push(link);
+    } else if let Ok(moz) = value.get::<&MozUrl>() {
+        let local = is_file_url(&moz.0)
+            && gtk::gio::File::for_uri(&moz.0)
+                .path()
+                .is_some_and(|path| path.is_absolute());
+        classify_file_entry(moz.0.clone(), local, &mut dropped);
     }
     dropped
 }
@@ -745,9 +758,13 @@ mod tests {
             Some("https://example.com/nul")
         );
 
+        assert_eq!(
+            decode_moz_url(&utf16le("file:///tmp/a%20b.obj\nLocal")).as_deref(),
+            Some("file:///tmp/a%20b.obj")
+        );
+
         for rejected in [
             "javascript:alert(1)\nBookmarklet",
-            "file:///tmp/a.txt\nLocal",
             "ftp://example.com/a.zip\nArchive",
         ] {
             assert_eq!(decode_moz_url(&utf16le(rejected)), None, "{rejected}");
@@ -781,6 +798,15 @@ mod tests {
                 MozUrl::static_type()
             );
             assert_eq!(match_for(&["text/plain", "text/html"]), glib::Type::INVALID);
+
+            let local = MozUrl("file:///tmp/a%20b.obj".into()).to_value();
+            assert_eq!(
+                split_value(&local),
+                Dropped {
+                    uris: vec!["file:///tmp/a%20b.obj".into()],
+                    links: Vec::new(),
+                }
+            );
 
             let valid = MozUrl("https://Example.COM/chrome-link".into()).to_value();
             assert_eq!(

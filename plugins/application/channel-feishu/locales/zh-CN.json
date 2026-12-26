@@ -46,7 +46,7 @@
   "error.serviceUnavailable": "飞书 / Lark 通道服务暂不可用，请稍后重试。",
   "error.testFailed": "连通性测试失败。",
   "page.title": "飞书 / Lark",
-  "pairing.accountMeta": "{account} · 会话 {conversationId}",
+  "pairing.accountMeta": "{account} · 对话 {conversationId}",
   "pairing.approveButton": "批准",
   "pairing.approvedBadge": "已批准",
   "pairing.deniedBadge": "已拒绝",

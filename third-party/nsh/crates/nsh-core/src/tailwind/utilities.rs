@@ -986,7 +986,18 @@ fn steps(v: &str) -> Option<f32> {
 fn fraction(v: &str) -> Option<f32> {
     let (a, b) = v.split_once('/')?;
     let (a, b) = (int(a)?, int(b)?);
-    (b > 0.0).then(|| a / b)
+    (b > 0.0).then_some(a / b)
+}
+
+/// A CSS `<ratio>` (`2.39/1`, `4 / 3`, `16/9.5`): two positive finite numbers
+/// separated by `/`.
+fn arbitrary_ratio(v: &str) -> Option<f32> {
+    let (a, b) = v.split_once('/')?;
+    let a = css::number(a.trim())?;
+    let b = css::number(b.trim())?;
+    (a > 0.0 && b > 0.0)
+        .then_some(a / b)
+        .filter(|r| r.is_finite() && *r > 0.0)
 }
 
 /// A ring's width or offset in brackets, with or without its hint
@@ -1524,6 +1535,11 @@ pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
         let value = value.strip_suffix(']')?;
         let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
         return one(arb(K::FontFeatureSettings, &decoded)?);
+    }
+    if let Some(value) = utility.strip_prefix("[font-variation-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontVariationSettings, &decoded)?);
     }
     if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
         let normalized = rem_lengths(utility, theme.rem);
@@ -2151,6 +2167,8 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "translate-none" => Decl::Part(Part::TranslateNone),
         "scale-none" => Decl::Part(Part::ScaleNone),
         "rotate-none" => Decl::Part(Part::RotateNone),
+        "bg-clip-text" => sets(K::BackgroundClip, "text"),
+        "bg-clip-border" => sets(K::BackgroundClip, "border-box"),
         "backface-hidden" => sets(K::BackfaceVisibility, "hidden"),
         "backface-visible" => sets(K::BackfaceVisibility, "visible"),
         // NSH composes every transform alike, and flat is the default.
@@ -2425,7 +2443,7 @@ static PREFIXES: &[(&str, Handler)] = &[
         let r = match t.aspect.get(v) {
             Some(r) => *r,
             None => match arbitrary(v) {
-                Some(a) => fraction(&a.replace(' ', "")).or_else(|| arbitrary_num(&a))?,
+                Some(a) => arbitrary_ratio(&a).or_else(|| arbitrary_num(&a))?,
                 None => fraction(v)?,
             },
         };
@@ -2574,8 +2592,16 @@ static PREFIXES: &[(&str, Handler)] = &[
             });
         }
         let a = arbitrary(v)?;
-        if let Some(family) = arbitrary_hinted(&a, "family-name") {
+        if let Some(family) =
+            arbitrary_hinted(&a, "family-name").or_else(|| arbitrary_hinted(&a, "generic-name"))
+        {
+            if family.trim().is_empty() {
+                return None;
+            }
             return one(sets(K::FontFamily, unquote_single_family(family)));
+        }
+        if let Some(weight) = arbitrary_hinted(&a, "number") {
+            return one(setn(K::FontWeight, arbitrary_num(weight)?));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),

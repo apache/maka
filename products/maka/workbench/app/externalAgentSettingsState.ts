@@ -19,6 +19,7 @@
 
 import { batch, cleanup, signal } from 'nsh';
 import type {
+  AgentExternalAcpCandidate,
   AgentExternalAgents,
   AgentExternalRuntime,
   DeploymentRef,
@@ -77,6 +78,29 @@ export type CustomAcpRemoveState = {
   id: string;
   name: string;
 };
+
+export type AcpDiscoveryState = {
+  loading: boolean;
+  verifying: boolean;
+  verified: boolean;
+  candidates: AgentExternalAcpCandidate[];
+  error: string | null;
+  query: string;
+};
+
+export function filterAcpCandidates(
+  candidates: readonly AgentExternalAcpCandidate[],
+  query: string,
+): AgentExternalAcpCandidate[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...candidates];
+  return candidates.filter(
+    (candidate) =>
+      candidate.name.toLowerCase().includes(needle) ||
+      candidate.executable.toLowerCase().includes(needle) ||
+      candidate.args.some((arg) => arg.toLowerCase().includes(needle)),
+  );
+}
 
 const RESERVED_RUNTIME_IDS = new Set(['antigravity', 'codex', 'claude']);
 
@@ -235,6 +259,15 @@ export function createExternalAgentSettings(
   } | null>(null);
   const editor = signal<CustomAcpEditorState | null>(null);
   const removeTarget = signal<CustomAcpRemoveState | null>(null);
+  const discovery = signal<AcpDiscoveryState>({
+    loading: false,
+    verifying: false,
+    verified: false,
+    candidates: [],
+    error: null,
+    query: '',
+  });
+  let discoveryRead = 0;
   const binding = signal<Binding>({ kind: 'current' });
   const readFailure = signal<string | null>(null);
   const reading = signal(false);
@@ -283,6 +316,17 @@ export function createExternalAgentSettings(
       },
     };
   };
+  const resetDiscovery = () => {
+    discoveryRead += 1;
+    discovery.set({
+      loading: false,
+      verifying: false,
+      verified: false,
+      candidates: [],
+      error: null,
+      query: '',
+    });
+  };
   const clearView = () => {
     view.set(view() + 1);
     const observed = configuration();
@@ -291,6 +335,7 @@ export function createExternalAgentSettings(
     editor.set(null);
     removeTarget.set(null);
     catalog.set(null);
+    resetDiscovery();
   };
   const invalidate = () => {
     read += 1;
@@ -588,6 +633,42 @@ export function createExternalAgentSettings(
       enabled,
     };
   };
+  const loadCandidates = async (reset: boolean, probe: boolean) => {
+    const token = ++discoveryRead;
+    const previous = discovery();
+    batch(() => {
+      discovery.set({
+        loading: true,
+        verifying: probe,
+        verified: reset ? false : previous.verified,
+        candidates: reset ? [] : previous.candidates,
+        error: null,
+        query: reset ? '' : discovery().query,
+      });
+    });
+    try {
+      const result = await host.query('agent', 'externalAcpCandidates', { probe });
+      if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
+      discovery.set({
+        loading: false,
+        verifying: false,
+        verified: probe,
+        candidates: result.candidates,
+        error: null,
+        query: discovery().query,
+      });
+    } catch (error) {
+      if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
+      discovery.set({
+        loading: false,
+        verifying: false,
+        verified: reset ? false : previous.verified,
+        candidates: reset ? [] : previous.candidates,
+        error: errorMessage(error),
+        query: discovery().query,
+      });
+    }
+  };
   const openAddAcp = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || !basis()) return;
     view.set(view() + 1);
@@ -606,12 +687,14 @@ export function createExternalAgentSettings(
       acknowledged: false,
       error: null,
     });
+    void loadCandidates(true, false);
   };
   const openEditAcp = (request: ExternalAgentAction & { runtime: string }) => {
     const original = basis();
     if (!current(request) || disabled() || !original) return;
     const item = runtimes().find((r) => r.id === request.runtime && r.kind === 'acp');
     if (!item) return;
+    resetDiscovery();
     void (async () => {
       try {
         readFailure.set(null);
@@ -651,6 +734,31 @@ export function createExternalAgentSettings(
     view.set(view() + 1);
     editor.set(null);
     removeTarget.set(null);
+    resetDiscovery();
+  };
+  const refreshAcpDiscovery = (request: ExternalAgentAction) => {
+    if (!current(request) || disabled() || editor()?.mode !== 'add' || discovery().loading) return;
+    void loadCandidates(false, false);
+  };
+  const verifyAcpDiscovery = (request: ExternalAgentAction) => {
+    if (!current(request) || disabled() || editor()?.mode !== 'add' || discovery().loading) return;
+    void loadCandidates(false, true);
+  };
+  const setAcpDiscoveryQuery = (request: ExternalAgentAction & { value: string }) => {
+    if (!current(request) || editor()?.mode !== 'add') return;
+    discovery.set({ ...discovery(), query: request.value });
+  };
+  const useAcpCandidate = (
+    request: ExternalAgentAction & { candidate: AgentExternalAcpCandidate },
+  ) => {
+    if (!current(request) || disabled() || editor()?.mode !== 'add') return;
+    const { name, executable, args, configured } = request.candidate;
+    if (configured || !name.trim() || !executable.trim()) return;
+    updateEditor({
+      name,
+      executable,
+      argsText: formatCommandArgs(args),
+    });
   };
   const keepEditorOnConflict = async (draft: CustomAcpEditorState, latest?: Basis) => {
     try {
@@ -660,6 +768,7 @@ export function createExternalAgentSettings(
         basis: nextBasis,
         error: changed().message,
       };
+      let downgraded = false;
       if (draft.mode === 'edit') {
         const currentItem = nextBasis.target.runtimes.find(
           (item) => item.id === draft.id && item.kind === 'acp',
@@ -697,6 +806,7 @@ export function createExternalAgentSettings(
             wasEnabled: false,
             acknowledged: false,
           };
+          downgraded = true;
         }
       }
       batch(() => {
@@ -704,6 +814,10 @@ export function createExternalAgentSettings(
         view.set(view() + 1);
         editor.set(nextDraft);
       });
+      if (downgraded) {
+        resetDiscovery();
+        void loadCandidates(true, false);
+      }
     } catch (refreshError) {
       failBasis(refreshError instanceof BasisMismatchError ? refreshError : changed());
     }
@@ -915,6 +1029,7 @@ export function createExternalAgentSettings(
     confirmation.set(null);
     editor.set(null);
     removeTarget.set(null);
+    resetDiscovery();
     view.set(view() + 1);
   };
   const reset = () => {
@@ -933,6 +1048,7 @@ export function createExternalAgentSettings(
     confirmation,
     editor,
     removeTarget,
+    discovery,
     loading,
     checking,
     disabled,
@@ -947,6 +1063,10 @@ export function createExternalAgentSettings(
     openEditAcp,
     updateEditor,
     closeEditor,
+    refreshAcpDiscovery,
+    verifyAcpDiscovery,
+    setAcpDiscoveryQuery,
+    useAcpCandidate,
     saveAcp,
     requestRemoveAcp,
     cancelRemoveAcp,

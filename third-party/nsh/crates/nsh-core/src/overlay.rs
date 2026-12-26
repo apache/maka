@@ -250,6 +250,31 @@ pub fn place(
     } else {
         asked
     };
+    place_on(anchor, extent, area, config, side, rtl)
+}
+
+/// Places an overlay of `extent` on `side` of `anchor` without flipping
+/// sides, keeping it inside `area` as far as it fits.
+pub(crate) fn place_on(
+    anchor: Bounds<Points>,
+    extent: Size<Points>,
+    area: Bounds<Points>,
+    config: &OverlayConfig,
+    side: Placement,
+    rtl: bool,
+) -> Placed {
+    let (w, h) = (extent.width.0, extent.height.0);
+    let (left, top) = (anchor.origin.x.0, anchor.origin.y.0);
+    let (right, bottom) = (anchor.right().0, anchor.bottom().0);
+    let (area_left, area_top) = (area.origin.x.0, area.origin.y.0);
+    let (area_right, area_bottom) = (area.right().0, area.bottom().0);
+    let gap = config.offset.0;
+    let room = match side {
+        Placement::Top => top - gap - area_top,
+        Placement::Bottom => area_bottom - bottom - gap,
+        Placement::Left => left - gap - area_left,
+        Placement::Right => area_right - right - gap,
+    };
     let (start, end) = if side.is_horizontal() || !rtl {
         (Align::Start, Align::End)
     } else {
@@ -272,7 +297,7 @@ pub fn place(
         Points(keep(x, area_left, area_right, w)),
         Points(keep(y, area_top, area_bottom, h)),
     );
-    let room = room(side).max(0.0);
+    let room = room.max(0.0);
     let available = if side.is_horizontal() {
         size(Points(room), Points((area_bottom - area_top).max(0.0)))
     } else {
@@ -301,17 +326,25 @@ pub fn place_fitted(
     rtl: bool,
 ) -> Placed {
     let chosen = place(anchor, natural, area, config, rtl);
-    let shown = if chosen.placement.is_horizontal() {
-        size(natural.width.min(chosen.available.width), natural.height)
+    place_fitted_on(anchor, natural, area, config, chosen.placement, rtl)
+}
+
+/// Like [`place_fitted`], kept on `side` without flipping.
+pub(crate) fn place_fitted_on(
+    anchor: Bounds<Points>,
+    natural: Size<Points>,
+    area: Bounds<Points>,
+    config: &OverlayConfig,
+    side: Placement,
+    rtl: bool,
+) -> Placed {
+    let probe = place_on(anchor, natural, area, config, side, rtl);
+    let shown = if side.is_horizontal() {
+        size(natural.width.min(probe.available.width), natural.height)
     } else {
-        size(natural.width, natural.height.min(chosen.available.height))
+        size(natural.width, natural.height.min(probe.available.height))
     };
-    // It fits on that side at that size: `place` keeps it there.
-    let config = OverlayConfig {
-        placement: chosen.placement,
-        ..*config
-    };
-    place(anchor, shown, area, &config, rtl)
+    place_on(anchor, shown, area, config, side, rtl)
 }
 
 /// `bounds` less `inset` on every side (never negative).

@@ -5,7 +5,15 @@
 //! without libtest's harness, on the process's own.
 
 #[cfg(target_os = "macos")]
+#[path = "support/display.rs"]
+mod display;
+
+#[cfg(target_os = "macos")]
 fn main() {
+    if display::asleep() {
+        println!("hidden_animation: skipped, the display is asleep");
+        return;
+    }
     macos::run();
 }
 

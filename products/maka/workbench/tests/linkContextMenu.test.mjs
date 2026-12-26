@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseMarkdownLink } from '../../web-nsh/src/lib/markdownLink.ts';
+import { parseMarkdownLink } from '../app/markdownLink.ts';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
@@ -138,7 +138,7 @@ test('performCopyLink notifies on clipboard success and reports errors without f
   assert.deepEqual(errors, [boom]);
 });
 
-const local = { localFolderPicker: true, markdownLink: parseMarkdownLink };
+const local = { localFolderPicker: true };
 
 test('only local desktop disk links can offer file actions', () => {
   for (const url of [
@@ -473,5 +473,41 @@ test('macOS .app bundle links only reveal, including in shared menus, while non-
       'openAndReveal',
       os,
     );
+  }
+});
+
+test('Markdown decodes path bytes after splitting the query, fragment and line suffix', () => {
+  for (const [url, path, line, column, endLine] of [
+    ['file://localhost/src/a%23b?raw=1#L12C3-L15', '/src/a#b', 11, 2, 14],
+    ['C:\\src\\lib.rs:2:1', 'C:\\src\\lib.rs', 1, 0, null],
+    ['Cargo.toml:9', 'Cargo.toml', 8, null, null],
+    ['src/文.ts:8#l3:2', 'src/文.ts:8', 2, 1, null],
+  ]) {
+    assert.deepEqual(parseMarkdownLink(url), {
+      kind: 'disk',
+      pathBytes: Buffer.from(path).toString('base64'),
+      line,
+      column,
+      endLine,
+    });
+  }
+  assert.equal(parseMarkdownLink('%ff').pathBytes, '/w==');
+  assert.deepEqual(parseMarkdownLink('maka://runtime/attachments/id_1-a'), {
+    kind: 'attachment',
+    id: 'id_1-a',
+  });
+  assert.deepEqual(parseMarkdownLink('HTTPS://Example.COM:443/a b'), {
+    kind: 'remote',
+    uri: 'https://example.com/a%20b',
+  });
+  for (const bad of [
+    'attachment:a.b',
+    'attachment:foo/bar',
+    'javascript:1',
+    'file://server/share',
+    '%00',
+    'https://x/\n',
+  ]) {
+    assert.throws(() => parseMarkdownLink(bad), Error);
   }
 });

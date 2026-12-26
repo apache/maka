@@ -79,3 +79,21 @@ test('the example picked last keeps the code and the address when an earlier one
   expect(playground.code()).toBe('code B');
   expect(playground.address()).toBe('#demo=b');
 });
+
+test("an effect's source is asked for below the site's base, which a version's build has without a slash at its end", async () => {
+  const { env } = import.meta as unknown as { env: Record<string, string | undefined> };
+  const before = env.BASE_URL;
+  env.BASE_URL = '/versions/main';
+  const { BASE } = await import(`../src/lib/site?${env.BASE_URL}`);
+  if (before === undefined) delete env.BASE_URL;
+  else env.BASE_URL = before;
+
+  const asked: string[] = [];
+  const fetch = async (address: string) => {
+    asked.push(address);
+    return new Response('code');
+  };
+  const demoSource = new Function('DEMOS', 'BASE', 'fetch', `${new Bun.Transpiler({ loader: 'ts' }).transformSync(extractFunction('async function demoSource(name: string)'))} return demoSource;`)({}, BASE, fetch);
+  expect(await demoSource('fx-some-effect')).toBe('code');
+  expect(asked).toEqual(['/versions/main/effects/some-effect/source.txt']);
+});

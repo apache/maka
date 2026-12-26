@@ -3,7 +3,7 @@
 //! a selection highlights the whole line; a run of its font's own height
 //! carries none.
 
-use nsh_core::{AttributedText, Points, ResolvedTextStyle, TextEngine};
+use nsh_core::{AttributedText, FontFamily, Points, ResolvedTextStyle, TextEngine};
 
 use crate::text::{WebLayout, WebTextEngine};
 
@@ -144,4 +144,40 @@ fn a_lines_ascender_reaches_its_baseline() {
     // Leading 4 (2 above), and an odd leading floored above.
     assert_eq!(line(Some(20.0)), (14.0, 6.0, 20.0, 14.0));
     assert_eq!(line(Some(21.0)), (14.0, 7.0, 21.0, 14.0));
+}
+
+#[test]
+fn an_empty_text_is_as_tall_as_its_first_line() {
+    // It has no spans: its line is the text's own style's (its strut).
+    let engine = WebTextEngine::default();
+    // The browser has no metrics for this face, so its line grows with its
+    // size; the stub answers the same ones for every loaded face.
+    let big = ResolvedTextStyle {
+        font_size: Points(20.0),
+        font_family: Some(FontFamily::new("unloaded")),
+        ..ResolvedTextStyle::default()
+    };
+    let spaced = |line_height: f32| ResolvedTextStyle {
+        line_height: Points(line_height),
+        ..big
+    };
+    for style in [big, spaced(40.0), spaced(12.0)] {
+        let line = |s: &str| {
+            let mut t = AttributedText {
+                paragraph_strut: Some(style),
+                ..AttributedText::default()
+            };
+            t.push(s, style);
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(Points(100.0)));
+            let lines = engine.lines(&engine.layout(&p, size));
+            assert_eq!(lines.len(), 1, "{s:?}");
+            (
+                size.height,
+                lines[0].height,
+                engine.first_baseline(&p, size.width),
+            )
+        };
+        assert_eq!(line(""), line("x"), "{style:?}");
+    }
 }

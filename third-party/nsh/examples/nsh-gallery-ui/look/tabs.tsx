@@ -1,11 +1,12 @@
 // What tab strips and segmented controls look like, shared by the gallery's
 // `Segmented`, its Tabs demo and the website's demos (through `demo.ts`):
-// a flat track whose selected segment is a thumb on it, a pill
-// strip, and an underlined strip whose line travels to the selected tab.
+// a sunk track whose selected segment is a flat thumb on it, the same as a
+// strip across its row, and an underlined strip whose line travels to the selected tab.
 import type { TextStyle, ViewStyle } from "nsh";
 import { platform, Text, View } from "nsh";
 import { Icon, type IconName } from "../icons";
 import { colors, finish, focusRing, follow, hovered, motion, radius, terminal } from "../theme";
+import { dropEasing } from "./press";
 import { controlSize } from "./surface";
 
 const pointer = platform.desktop;
@@ -23,8 +24,10 @@ export interface TabState {
 
 /** The props a tab's or segment's look gives it (a `Tab`, a `Radio`). */
 export interface TabLook {
+  /** `group`: under the pointer the label inside brightens. */
+  readonly class: string;
   readonly style: ViewStyle;
-  readonly hoverStyle: ViewStyle | undefined;
+  readonly hoverStyle?: ViewStyle | undefined;
   readonly activeStyle?: ViewStyle;
   readonly focusVisibleStyle: ViewStyle;
   readonly disabledStyle: ViewStyle;
@@ -32,6 +35,16 @@ export interface TabLook {
 
 /** Under the pointer, a tab that is neither selected (its thumb shows) nor disabled. */
 const hoverOf = (state: TabState) => (read(state.selected) || read(state.disabled) ? undefined : hovered());
+
+/** The class of a strip's `Tabs`: the group its thumb takes a press from. */
+const stripClass = "group/strip";
+
+/** The thumb while its strip is pressed: a drop of water, a little larger all round. */
+const thumbDrop = `${dropEasing} group-active/strip:scale-x-[1.05] group-active/strip:scale-y-[1.14] group-active/strip:opacity-85`;
+
+/** The label of a tab or segment: muted, the text's color once selected or under the pointer. */
+const labelClass = (selected: boolean) =>
+  selected ? "text-foreground" : "text-muted-foreground group-hover:text-foreground transition-colors duration-150 motion-reduce:transition-none";
 
 /** A segmented control's size: 24 / 30 points with a pointer, 32 / 36 on a touch screen. */
 export type SegmentedSize = "small" | "regular";
@@ -45,14 +58,14 @@ export interface SegmentedLookOptions {
 }
 
 /**
- * A segmented control's look: a flat track (`style`, on `Tabs` or a
+ * A segmented control's look: a sunk track without an edge (`colors.well`, `style`, on `Tabs` or a
  * `RadioGroup`) as wide as its labels with a pointer (30 points high,
- * 12-point labels, the thumb's corners 6 and the track's 8), spanning the
+ * 12-point labels, thumb and track round at their ends), spanning the
  * row on a touch screen or with `fill`; the selected segment's thumb,
- * on the track in the page's color with a soft drop (`finish.thumb`), as `Tabs`' traveling `indicatorStyle` or as
+ * flat, in one crisp edge (`finish.thumb`), as `Tabs`' traveling `indicatorStyle` or as
  * a `Radio`'s `checkedStyle` (`thumbStyle`); each segment's props
- * (`segment(state)`: hover, the focus ring, dimmed while disabled) and its
- * label's (`label(selected)`, `count`).
+ * (`segment(state)`: the focus ring, dimmed while disabled) and its
+ * label's (`label(selected)`, brighter under the pointer, `count`).
  */
 export function segmentedLook(o?: SegmentedLookOptions) {
   const small = o?.size === "small";
@@ -61,20 +74,21 @@ export function segmentedLook(o?: SegmentedLookOptions) {
   const inset = 2;
   // Small is as tall as a small button with a pointer (24), so the two sit level in a row.
   const height = pointer ? (small ? 24 : 30) : small ? 32 : 36;
-  const corner = pointer ? 6 : 7;
+  const corner = (height - 2 * inset) / 2;
   const thumb = (): ViewStyle => ({ borderRadius: corner, borderCurve: "continuous", borderWidth: 1, ...finish.thumb });
   return {
+    class: stripClass,
+    indicatorClass: thumbDrop,
     get style(): ViewStyle {
       return {
         height,
         flexDirection: "row",
         alignSelf: spread ? "stretch" : "flex-start",
         padding: inset,
-        // Segments keep the same gap from each other as from the track, so a hovered one never touches the thumb.
         gap: inset,
         borderRadius: corner + inset,
         borderCurve: "continuous",
-        backgroundColor: colors.track,
+        backgroundColor: colors.well,
       };
     },
     /** The thumb as `Tabs`' indicator, which the core springs to the selected tab. */
@@ -85,8 +99,9 @@ export function segmentedLook(o?: SegmentedLookOptions) {
     get thumbStyle(): ViewStyle {
       return thumb();
     },
-    segment(state: TabState): TabLook {
+    segment(_state: TabState): TabLook {
       return {
+        class: "group",
         // A clear edge the thumb's takes over, so a checked segment keeps its size.
         style: {
           ...(spread ? { flex: 1, paddingHorizontal: 7 } : { paddingHorizontal: 9 }),
@@ -99,21 +114,19 @@ export function segmentedLook(o?: SegmentedLookOptions) {
           justifyContent: "center",
           gap: 5,
         },
-        get hoverStyle() {
-          return hoverOf(state);
-        },
         get focusVisibleStyle() {
           return focusRing();
         },
         disabledStyle: { opacity: 0.5 },
       };
     },
-    label(selected: Live<boolean | undefined>): TextStyle {
+    /** The label's props (spread on its `Text`). */
+    label(selected: Live<boolean | undefined>) {
       return {
-        numberOfLines: 1,
-        fontSize: pointer ? 12 : small ? 13 : 14,
-        fontWeight: "500",
-        color: read(selected) ? colors.text : colors.muted,
+        get class(): string {
+          return labelClass(!!read(selected));
+        },
+        style: { numberOfLines: 1, fontSize: pointer ? 12 : small ? 13 : 14, fontWeight: "500" } as TextStyle,
       };
     },
     get count(): TextStyle {
@@ -123,37 +136,38 @@ export function segmentedLook(o?: SegmentedLookOptions) {
 }
 
 /**
- * A tab strip's look, the gallery's section switcher: a capsule track
+ * A tab strip's look, the gallery's section switcher: a track
  * `controlSize.tabs` high (30 with a pointer, 40 on a touch screen), sunk
- * into the surface with a hairline edge, the tabs sharing its width; the
- * selected tab's pill (`indicatorStyle`, `finish.thumb`) springs to the next
- * one natively. `tab(state)`: a tab's props (hover on the others, the focus
+ * into the surface, the tabs sharing its width; the
+ * selected tab's thumb (`indicatorStyle`, `finish.thumb`) springs to the next
+ * one natively. `tab(state)`: a tab's props (the focus
  * ring, dimmed while disabled). Pair each tab with a `TabTitle`.
  */
 export function tabsLook() {
-  // The track's padding: a tab is a pill inside it.
-  const inset = 3;
-  const inner = controlSize.tabs - 2 * inset;
+  // The track's padding: a tab sits inside it.
+  const inset = 2;
+  const corner = (controlSize.tabs - 2 * inset) / 2;
   return {
+    class: stripClass,
+    indicatorClass: thumbDrop,
     get style(): ViewStyle {
       return {
         height: controlSize.tabs,
         flexDirection: "row",
         gap: 2,
         padding: inset,
-        borderRadius: controlSize.tabs / 2,
-        backgroundColor: colors.track,
+        borderRadius: corner + inset,
+        borderCurve: "continuous",
+        backgroundColor: colors.well,
       };
     },
     get indicatorStyle(): ViewStyle {
-      return { top: inset, bottom: inset, borderRadius: inner / 2, borderWidth: 1, ...finish.thumb };
+      return { top: inset, bottom: inset, borderRadius: corner, borderCurve: "continuous", borderWidth: 1, ...finish.thumb };
     },
-    tab(state: TabState): TabLook {
+    tab(_state: TabState): TabLook {
       return {
-        style: { flex: 1, paddingHorizontal: 6, borderRadius: inner / 2, borderWidth: 1, borderColor: "transparent", alignItems: "center", justifyContent: "center" },
-        get hoverStyle() {
-          return hoverOf(state);
-        },
+        class: "group",
+        style: { flex: 1, paddingHorizontal: 6, borderRadius: corner, borderCurve: "continuous", borderWidth: 1, borderColor: "transparent", alignItems: "center", justifyContent: "center" },
         get focusVisibleStyle() {
           return focusRing();
         },
@@ -165,7 +179,7 @@ export function tabsLook() {
 
 /**
  * An underlined tab strip's look: tabs as wide as their labels
- * (`controlSize.tabs` high), a 2-point accent line (`indicatorStyle`) at the
+ * (`controlSize.tabs` high), a 2-point line in the text's color (`indicatorStyle`) at the
  * strip's bottom that travels and stretches to the selected tab, over a
  * hairline (`rule`, a view under the strip: outside a scroll view holding
  * it, so its clipping never cuts the line). `tab(state)`: a tab's props
@@ -178,13 +192,14 @@ export function underlineTabsLook() {
       return { flexDirection: "row", gap: 2, paddingTop: 3 };
     },
     get indicatorStyle(): ViewStyle {
-      return { bottom: 0, height: 2, borderRadius: 1, backgroundColor: colors.accent };
+      return { bottom: 0, height: 2, borderRadius: 1, backgroundColor: colors.text };
     },
     get rule(): ViewStyle {
       return { pointerEvents: "none", position: "absolute", left: 0, right: 0, bottom: 0, height: 1, backgroundColor: colors.line };
     },
     tab(state: TabState): TabLook {
       return {
+        class: "group",
         get style(): ViewStyle {
           return { height: controlSize.tabs, paddingHorizontal: 8, marginBottom: 4, borderRadius: radius.control, borderWidth: 1, borderColor: "transparent", justifyContent: "center" };
         },
@@ -233,11 +248,11 @@ export function TabTitle(props: { name: string; selected: boolean; count?: numbe
         </View>
       </If>
       <Text
+        class={labelClass(props.selected)}
         style={{
           numberOfLines: 1,
           fontSize: 13,
           fontWeight: "500",
-          color: on.interpolate({ inputRange: [0, 1], outputRange: [colors.muted, colors.text] }),
           textDecorationLine: terminal && props.underline && props.selected ? "underline" : "none",
         }}
       >

@@ -2,14 +2,28 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Backticks and ASCII whitespace in a code block's language are written as
+//! character references.
+//! A character reference keeps the first space or tab on a paragraph
+//! line from turning its indentation into block syntax.
+//! A reference for the last space or tab keeps it from being trimmed
+//! or turning a soft break into a hard break.
 //! A URL in a link label keeps the enclosing link's destination and title.
+//! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
-//! The writer encodes CR and LF in destinations and titles as character
-//! references and encloses destinations with spaces or other ASCII
+//! The writer encodes CR and LF in labels, destinations and titles as
+//! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
+//! When bold and italic start together, the longer run opens first.
+//! Headings use character references for leading and trailing spaces and tabs.
+//! Multiline headings use setext underlines where possible. A hard break
+//! at the end or in levels three to six reads back as a text newline.
+//! Adjacent lists of the same type use alternating markers so they
+//! read back as separate lists with their own starting numbers.
+//! A list item's first block can start just below its marker.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -19,15 +33,18 @@
 //! reads back as it was.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeSet, HashMap},
+    fmt::Write as _,
 };
 
 use markdown::mdast;
 use serde_json::Value;
 
-use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
+use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
+    mdast_parse::{html_end, to_mdast},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
@@ -230,7 +247,7 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and leading whitespace, which Markdown
+        // empty paragraphs and whitespace-only lines, which Markdown
         // collapses, so no schema is lossless.
         let _ = schema;
         false
@@ -250,9 +267,9 @@ const PART: usize = 16 * 1024;
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
     let parse = |text: &str| {
-        markdown::to_mdast(text, &markdown::ParseOptions::gfm())
+        to_mdast(text, markdown::ParseOptions::gfm())
             .map(Mdast)
-            .map_err(|e| FormatError::Markdown(e.to_string()))
+            .map_err(FormatError::Markdown)
     };
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
@@ -404,38 +421,6 @@ fn item_body(line: &str) -> Option<&str> {
     matches!(bytes.get(marker), Some(b' ' | b'\t')).then(|| &line[marker + 1..])
 }
 
-/// The text that ends an HTML block a blank line does not end, starting
-/// `line` (lower case), CommonMark's kinds 1 to 5.
-fn html_end(line: &str) -> Option<&'static str> {
-    for tag in ["script", "pre", "style", "textarea"] {
-        if let Some(after) = line[1..].strip_prefix(tag)
-            && after
-                .chars()
-                .next()
-                .is_none_or(|c| c == '>' || c.is_whitespace())
-        {
-            return Some(match tag {
-                "script" => "</script>",
-                "pre" => "</pre>",
-                "style" => "</style>",
-                _ => "</textarea>",
-            });
-        }
-    }
-    if line.starts_with("<!--") {
-        Some("-->")
-    } else if line.starts_with("<?") {
-        Some("?>")
-    } else if line.starts_with("<![cdata[") {
-        Some("]]>")
-    } else if line[1..].starts_with('!') && line[2..].starts_with(|c: char| c.is_ascii_alphabetic())
-    {
-        Some(">")
-    } else {
-        None
-    }
-}
-
 /// Reads mdast into the schema's nodes.
 struct Reader<'a> {
     schema: &'a Schema,
@@ -502,6 +487,29 @@ impl Reader<'_> {
         self.node(&self.names.paragraph, Attrs::new(), inline)
     }
 
+    /// Adds the textblock `make` makes of `content` to `out`. Markdown's
+    /// images are inline, but a schema's may be blocks, which no textblock
+    /// holds: those split it ([`block_image::runs`]).
+    fn textblocks(
+        &self,
+        content: Vec<Node>,
+        make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
+        out: &mut Vec<Node>,
+    ) -> Result<(), FormatError> {
+        if content.is_empty() {
+            out.push(make(content)?);
+            return Ok(());
+        }
+        for run in block_image::runs(&content, &self.names.hard_break) {
+            if run[0].is_inline() {
+                out.push(make(run)?);
+            } else {
+                out.extend(run);
+            }
+        }
+        Ok(())
+    }
+
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
         if self.depth.get() >= MAX_DEPTH {
             let text = plain_text(nodes);
@@ -520,16 +528,20 @@ impl Reader<'_> {
         match node {
             mdast::Node::Paragraph(p) => {
                 let inline = self.inlines(&p.children, &[]);
-                out.push(self.paragraph(inline)?);
+                self.textblocks(inline, |inline| self.paragraph(inline), out)?;
             }
             mdast::Node::Heading(h) => {
                 let inline = self.inlines(&h.children, &[]);
                 if self.has_node(&n.heading) {
                     let mut attrs = Attrs::new();
                     attrs.insert(n.heading_level.clone(), Value::from(h.depth));
-                    out.push(self.node(&n.heading, attrs, inline)?);
+                    self.textblocks(
+                        inline,
+                        |inline| self.node(&n.heading, attrs.clone(), inline),
+                        out,
+                    )?;
                 } else {
-                    out.push(self.paragraph(inline)?);
+                    self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                 }
             }
             mdast::Node::Blockquote(q) => {
@@ -648,7 +660,7 @@ impl Reader<'_> {
                 _ => {
                     let inline = self.inlines(std::slice::from_ref(other), &[]);
                     if !inline.is_empty() {
-                        out.push(self.paragraph(inline)?);
+                        self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                     }
                 }
             },
@@ -692,9 +704,14 @@ impl Reader<'_> {
                 {
                     attrs.insert(TEXT_ALIGN.into(), Value::from(align));
                 }
-                let paragraph = self.node(&self.names.paragraph, attrs, inline)?;
+                let mut blocks = Vec::new();
+                self.textblocks(
+                    inline,
+                    |inline| self.node(&self.names.paragraph, attrs.clone(), inline),
+                    &mut blocks,
+                )?;
                 cells.push(
-                    ty.create(None, Fragment::from(vec![paragraph]), Vec::new())
+                    ty.create(None, Fragment::from(blocks), Vec::new())
                         .map_err(make)?,
                 );
             }
@@ -819,11 +836,17 @@ impl Reader<'_> {
         attrs.insert("src".into(), Value::from(url));
         attrs.insert("alt".into(), Value::from(alt));
         attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        // A block takes no marks (a linked image's link).
+        let inline = self
+            .schema
+            .node_type(&self.names.image)
+            .is_some_and(|ty| ty.is_inline());
+        let node_marks = if inline { marks.to_vec() } else { Vec::new() };
         match self.schema.node(
             &self.names.image,
             Some(attrs),
             Fragment::empty(),
-            marks.to_vec(),
+            node_marks,
         ) {
             Ok(node) => out.push(node),
             Err(_) => out.extend(self.text(alt, marks.to_vec())),
@@ -840,6 +863,21 @@ fn is_html_table(html: &str) -> bool {
     html.trim_start()
         .get(..6)
         .is_some_and(|start| start.eq_ignore_ascii_case("<table"))
+}
+
+/// An image node as Markdown: `![alt](src "title")`.
+fn image_text(node: &Node) -> String {
+    let attr = |key: &str| {
+        node.attrs()
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    format!(
+        "![{}]({})",
+        escape(attr("alt"), false, true, 0),
+        destination(attr("src"), attr("title"))
+    )
 }
 
 fn is_block(node: &mdast::Node) -> bool {
@@ -871,16 +909,24 @@ impl Writer<'_> {
     /// Blocks separated by blank lines, or inline content as one line.
     fn fragment(&self, fragment: &Fragment) -> String {
         if fragment.child_count() > 0 && fragment.child(0).is_inline() {
-            return self.inline(fragment);
+            return self.inline(fragment, None);
         }
+        self.block_nodes(fragment.children())
+    }
+
+    fn block_nodes(&self, nodes: &[Node]) -> String {
         let mut parts = Vec::new();
-        for i in 0..fragment.child_count() {
-            parts.push(self.block(fragment.child(i)));
+        // Blank lines can separate items of one loose list. Only a
+        // change of marker separates adjacent lists of the same type.
+        for run in nodes.chunk_by(|a, b| a.ty() == b.ty()) {
+            for (i, node) in run.iter().enumerate() {
+                parts.push(self.block(node, i % 2 == 1));
+            }
         }
         parts.join("\n\n")
     }
 
-    fn block(&self, node: &Node) -> String {
+    fn block(&self, node: &Node, alternate_list_marker: bool) -> String {
         let n = self.names;
         let name = node.ty().name();
         if name == n.heading {
@@ -890,15 +936,35 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            // A final run of hashes after a space or tab closes an ATX
-            // heading. Escaping the first hash keeps the whole run as text.
-            let mut title = self.inline(node.content());
-            let end = title.trim_end_matches([' ', '\t']);
-            let before = end.trim_end_matches('#');
-            if before.len() < end.len() && before.ends_with([' ', '\t']) {
-                title.insert(before.len(), '\\');
+            let mut title = self.inline(node.content(), Some(level));
+            // ATX headings end at the first line break. Setext headings
+            // can span lines and express the first two levels.
+            let setext = level <= 2 && title.contains('\n');
+            if !setext {
+                // A final run of hashes after a space or tab closes an ATX
+                // heading. Escaping the first hash keeps the whole run as text.
+                let end = title.trim_end_matches([' ', '\t']);
+                let before = end.trim_end_matches('#');
+                if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                    title.insert(before.len(), '\\');
+                }
             }
-            format!("{} {title}", "#".repeat(level as usize))
+            // Both forms trim whitespace. Protect just the outermost
+            // space or tab after the inline writer has closed the marks.
+            for (space, reference) in [(' ', "&#32;"), ('\t', "&#9;")] {
+                if title.starts_with(space) {
+                    title.replace_range(..1, reference);
+                }
+                if title.ends_with(space) {
+                    title.replace_range(title.len() - 1.., reference);
+                }
+            }
+            if setext {
+                title.push_str(if level == 1 { "\n===" } else { "\n---" });
+                title
+            } else {
+                format!("{} {title}", "#".repeat(level as usize))
+            }
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -909,15 +975,18 @@ impl Writer<'_> {
                 .get(&n.code_language)
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let lang = code_language(lang);
             format!("{fence}{lang}\n{text}\n{fence}")
         } else if name == n.horizontal_rule {
             "---".into()
         } else if name == n.bullet_list || name == n.ordered_list || name == n.task_list {
-            self.list(node, name == n.ordered_list)
+            self.list(node, alternate_list_marker)
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
         } else if node.is_textblock() {
-            self.inline(node.content())
+            self.inline(node.content(), None)
+        } else if name == n.image {
+            image_text(node)
         } else if node.is_leaf() {
             String::new()
         } else {
@@ -957,7 +1026,7 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let text = self.inline(paragraph.content());
+                let text = self.inline(paragraph.content(), None);
                 if text.contains('\n') {
                     return None;
                 }
@@ -986,7 +1055,10 @@ impl Writer<'_> {
         (width? > 0).then(|| lines.join("\n"))
     }
 
-    fn list(&self, node: &Node, ordered: bool) -> String {
+    fn list(&self, node: &Node, alternate: bool) -> String {
+        let ordered = node.ty().name() == self.names.ordered_list;
+        let delimiter = if alternate { ')' } else { '.' };
+        let bullet = if alternate { "+ " } else { "- " };
         let start = node
             .attrs()
             .get(&self.names.list_start)
@@ -999,9 +1071,9 @@ impl Writer<'_> {
         for i in 0..node.child_count() {
             let child = node.child(i);
             let marker = if ordered {
-                format!("{}. ", start + i as u64)
+                format!("{}{delimiter} ", start + i as u64)
             } else {
-                "- ".to_string()
+                bullet.to_string()
             };
             let indent = " ".repeat(marker.len());
             let marker = if child.ty().name() == self.names.task_item {
@@ -1014,10 +1086,29 @@ impl Writer<'_> {
             } else {
                 marker
             };
-            let body = self.blocks(node.child(i));
             let mut item = String::new();
-            for (j, line) in body.split('\n').enumerate() {
-                if j == 0 {
+            let blocks = child.content().children();
+            // The starter schema fills in a paragraph before a leading
+            // block. A blank line after a bare marker ends the item, so
+            // put the block on the very next line, indented as usual.
+            // A task's checkbox needs text on its own line, which an image
+            // is, so there it follows the checkbox.
+            let body = if let [first, next, ..] = blocks
+                && first.ty().name() == self.names.paragraph
+                && first.child_count() == 0
+                && next.ty().name() != self.names.paragraph
+                && (child.ty().name() == self.names.list_item
+                    || next.ty().name() == self.names.image)
+            {
+                if child.ty().name() == self.names.list_item {
+                    item.push_str(marker.trim_end());
+                }
+                self.block_nodes(&blocks[1..])
+            } else {
+                self.blocks(child)
+            };
+            for line in body.split('\n') {
+                if item.is_empty() {
                     item.push_str(&marker);
                 } else {
                     item.push('\n');
@@ -1033,7 +1124,7 @@ impl Writer<'_> {
     }
 
     /// A textblock's inline content with its marks.
-    fn inline(&self, block: &Fragment) -> String {
+    fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
         let n = self.names;
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
@@ -1050,6 +1141,25 @@ impl Writer<'_> {
                 .cloned()
                 .collect();
             let code = child.marks().iter().any(|m| m.ty.name() == n.code);
+            let linked = marks.iter().any(|m| m.ty.name() == n.link);
+            // Move a whitespace-only link with its label. Only keep emphasis
+            // already open that can close after the link or continues past it.
+            if linked
+                && !code
+                && marks.len() > 1
+                && let Some(text) = child.text()
+                && !text.is_ascii()
+                && text.chars().all(|c| self.edge_space(c, &marks))
+            {
+                let next = block
+                    .children()
+                    .get(i + 1)
+                    .filter(|node| touches_mark(node));
+                marks.retain(|m| {
+                    m.ty.name() == n.link
+                        || (m.is_in_set(&open) && next.is_none_or(|node| m.is_in_set(node.marks())))
+                });
+            }
             // Marks already open stay open: they go first, so `*a **b***`
             // does not close and reopen the emphasis around `b`.
             let keep = open
@@ -1058,50 +1168,92 @@ impl Writer<'_> {
                 .count();
             marks.retain(|m| !open[..keep].iter().any(|o| o.eq(m)));
             marks.splice(0..0, open[..keep].iter().cloned());
+            // Closing an enclosing link or strike can split a run of
+            // nested emphasis even though the next node continues it.
+            let reopen_emphasis = open
+                .get(keep)
+                .is_some_and(|m| m.ty.name() == n.link || m.ty.name() == n.strike)
+                && self.has_nested_emphasis(&open[keep + 1..])
+                && marks[keep..].iter().any(|m| {
+                    (m.ty.name() == n.strong || m.ty.name() == n.emphasis)
+                        && m.is_in_set(&open[keep..])
+                });
             // Close the open marks this child does not continue, from the
             // innermost, with trailing whitespace moved after them.
             if keep < open.len() {
-                let trimmed = out.trim_end_matches([' ', '\t']).len();
-                let ws = out.split_off(trimmed);
-                for mark in open.drain(keep..).rev() {
-                    out.push_str(&self.close(&mark));
-                }
-                out.push_str(&ws);
+                self.close_marks(&mut out, &open[keep..], Some(child));
+                open.truncate(keep);
             }
-            let content = if let Some(text) = child.text() {
+            let mut content = if let Some(text) = child.text() {
                 if code {
                     code_span(text)
                 } else {
-                    let linked = marks.iter().any(|m| m.ty.name() == n.link);
-                    escape(text, line_start, !linked)
+                    // Keep the reference outside any opening marks, like
+                    // the spaces below. A blank last line after a break
+                    // needs its indentation too, unlike a blank paragraph.
+                    let (text, line_start) = if line_start
+                        && heading_level.is_none()
+                        && let Some(reference) = text.chars().next().and_then(space_reference)
+                        && (block.child_count() > 1
+                            || !text.trim_start_matches([' ', '\t']).is_empty())
+                    {
+                        out.push_str(reference);
+                        (&text[1..], false)
+                    } else {
+                        (text, line_start)
+                    };
+                    // A heading run that must stay on one line needs the
+                    // same line ending references as a link label.
+                    let single_line =
+                        heading_level.is_some_and(|level| heading_needs_references(text, level));
+                    // A bare www. can become a link once the leading
+                    // spaces move outside the opening delimiter.
+                    let start = if keep < marks.len() {
+                        text.len()
+                            - text
+                                .trim_start_matches(|c| self.edge_space(c, &marks[keep..]))
+                                .len()
+                    } else {
+                        0
+                    };
+                    escape(text, line_start, linked || single_line, start)
                 }
             } else if child.ty().name() == n.hard_break {
-                "\\\n".to_string()
+                // A hard break needs a following line in the same block.
+                if heading_level.is_some_and(|level| level > 2 || i + 1 == block.child_count()) {
+                    LINE_FEED_REFERENCE.to_string()
+                } else {
+                    "\\\n".to_string()
+                }
             } else if child.ty().name() == n.image {
-                let attr = |k: &str| {
-                    child
-                        .attrs()
-                        .get(k)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
-                format!(
-                    "![{}]({})",
-                    escape(&attr("alt"), false, false),
-                    destination(&attr("src"), &attr("title"))
-                )
+                image_text(child)
             } else {
                 String::new()
             };
+            // A soft break can start the next run after trailing spaces
+            // have moved outside the previous run's closing marks.
+            if i > 0 && heading_level.is_none() && content.starts_with(['\r', '\n']) {
+                escape_trailing_space(&mut out);
+            }
             if keep < marks.len() {
+                // Keep an internal space inside the reopened run. Only
+                // the first character has to touch the delimiter.
+                if reopen_emphasis && content.starts_with([' ', '\t']) {
+                    let space = if content.starts_with(' ') {
+                        "&#32;"
+                    } else {
+                        "&#9;"
+                    };
+                    content.replace_range(..1, space);
+                }
                 // Leading whitespace stays outside the delimiters, which
                 // must touch the text to open. When nothing follows the
                 // whitespace (or the node has no Markdown form), skip
                 // opening marks so they do not close empty.
-                let trimmed = content.trim_start_matches([' ', '\t']);
+                let trimmed = content.trim_start_matches(|c| self.edge_space(c, &marks[keep..]));
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
+                    self.nest_emphasis(&mut marks, keep, &block.children()[i + 1..], &out);
                     for mark in &marks[keep..] {
                         // A `!` before a link's `[` would make it an image.
                         // `escape` sees one text node at a time, so such a
@@ -1119,13 +1271,100 @@ impl Writer<'_> {
             }
             line_start = out.ends_with('\n');
         }
-        let trimmed = out.trim_end_matches([' ', '\t']).len();
-        let ws = out.split_off(trimmed);
-        for mark in open.drain(..).rev() {
-            out.push_str(&self.close(&mark));
+        let trailing_space = self.close_marks(&mut out, &open, None);
+        // Keep the reference outside the marks. Leave blank paragraphs alone.
+        if trailing_space && heading_level.is_none() {
+            escape_trailing_space(&mut out);
         }
-        out.push_str(&ws);
         out
+    }
+
+    // Unicode spaces prevent emphasis and strike delimiters from opening
+    // or closing. They are ordinary text in link labels and paragraphs.
+    fn edge_space(&self, c: char, marks: &[Mark]) -> bool {
+        matches!(c, ' ' | '\t')
+            || (unicode_space(c) && marks.iter().any(|m| m.ty.name() != self.names.link))
+    }
+
+    /// Close the innermost mark first, inserting the delimiters before any
+    /// trailing spaces. Return whether nonblank text ends in those spaces.
+    fn close_marks(&self, out: &mut String, marks: &[Mark], next: Option<&Node>) -> bool {
+        // A link's brackets protect its label, unless a following word
+        // needs a space after the outer delimiter for it to close.
+        let mut at = if marks.last().is_some_and(|m| m.ty.name() == self.names.link)
+            && !next.is_some_and(touches_mark)
+        {
+            out.trim_end_matches([' ', '\t']).len()
+        } else {
+            out.trim_end_matches(|c| self.edge_space(c, marks)).len()
+        };
+        // A delimiter cannot close against a soft break. Keep the first
+        // space after the break inside the mark as a reference.
+        if at < out.len()
+            && out[..at].ends_with(['\r', '\n'])
+            && let Some(c) = out[at..].chars().next().filter(|&c| unicode_space(c))
+        {
+            let reference = format!("&#{};", u32::from(c));
+            out.replace_range(at..at + c.len_utf8(), &reference);
+            at += reference.len();
+        }
+        let trailing_space = at != 0 && at < out.len();
+        for mark in marks.iter().rev() {
+            let close = self.close(mark);
+            out.insert_str(at, &close);
+            at += close.len();
+        }
+        trailing_space
+    }
+
+    fn has_nested_emphasis(&self, marks: &[Mark]) -> bool {
+        marks.len() >= 2
+            && marks.iter().any(|m| m.ty.name() == self.names.strong)
+            && marks.iter().any(|m| m.ty.name() == self.names.emphasis)
+    }
+
+    /// When strong and emphasis start together, open the longer run
+    /// first. Closing both and reopening strong would write `*****`.
+    fn nest_emphasis(&self, marks: &mut [Mark], keep: usize, rest: &[Node], before: &str) {
+        if !self.has_nested_emphasis(&marks[keep..]) {
+            return;
+        }
+        // Keep the asterisks together inside links and strikethrough.
+        // Their brackets or tildes separate the runs when they end.
+        // After a word, `~~***` cannot open strikethrough.
+        let mut start = keep;
+        for name in [&self.names.link, &self.names.strike] {
+            let Some(i) = marks[start..].iter().position(|m| m.ty.name() == name) else {
+                continue;
+            };
+            if name == &self.names.strike && start == 0 && before.ends_with(char::is_alphanumeric) {
+                marks[i..].rotate_left(1);
+            } else {
+                marks[start..=start + i].rotate_right(1);
+                start += 1;
+            }
+        }
+        let (outer, pair) = marks.split_at_mut(start);
+        let [first, second, ..] = pair else {
+            return;
+        };
+        for node in rest {
+            let next = node.marks();
+            if !outer.iter().all(|m| m.is_in_set(next)) || !second.is_in_set(next) {
+                break;
+            }
+            if !first.is_in_set(next) {
+                // A new link already separates the closing and opening
+                // stars. Wrapping it could put a closing star in a word.
+                if !next
+                    .iter()
+                    .any(|m| m.ty.name() == self.names.link && !m.is_in_set(outer))
+                {
+                    pair.swap(0, 1);
+                }
+                break;
+            }
+        }
     }
 
     fn open(&self, mark: &Mark) -> String {
@@ -1182,6 +1421,37 @@ fn longest_run(text: &str, c: char) -> usize {
     best
 }
 
+/// Setext headings can span lines, but a blank line ends the heading
+/// and whitespace at a line boundary can be lost or become a hard break.
+fn heading_needs_references(text: &str, level: u64) -> bool {
+    if !text.contains(['\r', '\n']) {
+        return false;
+    }
+    level > 2
+        || text.contains('\r')
+        || text
+            .split('\n')
+            .any(|line| line.is_empty() || line.trim_ascii().len() != line.len())
+}
+
+/// A backtick fence cannot have a backtick in its info string. Markdown
+/// splits off the language before decoding escapes and references, so
+/// keep whitespace in that token and protect literal escapes too.
+fn code_language(lang: &str) -> Cow<'_, str> {
+    if !lang.bytes().any(|b| b == b'`' || b.is_ascii_whitespace()) {
+        return Cow::Borrowed(lang);
+    }
+    let mut out = String::with_capacity(lang.len() + 4);
+    for c in lang.chars() {
+        if matches!(c, '`' | '\\' | '&') || c.is_ascii_whitespace() {
+            let _ = write!(out, "&#{};", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
@@ -1216,14 +1486,51 @@ fn starts_character_reference(rest: &str) -> bool {
     }
 }
 
+const LINE_FEED_REFERENCE: &str = "&#10;";
+
+fn unicode_space(c: char) -> bool {
+    c >= '\u{a0}' && c.is_whitespace()
+}
+
+fn touches_mark(node: &Node) -> bool {
+    node.text()
+        .is_none_or(|s| !s.starts_with(char::is_whitespace))
+}
+
+/// A reference protects whitespace at either end of a paragraph line.
+fn space_reference(c: char) -> Option<&'static str> {
+    match c {
+        ' ' => Some("&#32;"),
+        '\t' => Some("&#9;"),
+        _ => None,
+    }
+}
+
+/// Only the last space or tab needs a reference. The rest are then
+/// ordinary text, even before a soft break.
+fn escape_trailing_space(out: &mut String) {
+    if let Some(reference) = out.chars().next_back().and_then(space_reference) {
+        out.pop();
+        out.push_str(reference);
+    }
+}
+
+/// Literal line endings can split a label or title into blocks and are
+/// forbidden in destinations.
+fn line_ending_reference(c: char) -> Option<&'static str> {
+    match c {
+        '\r' => Some("&#13;"),
+        '\n' => Some(LINE_FEED_REFERENCE),
+        _ => None,
+    }
+}
+
 /// A link or image destination and its optional quoted title.
 fn destination(url: &str, title: &str) -> String {
     fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
         for (i, c) in value.char_indices() {
-            // Line endings are forbidden in destinations and can start a
-            // new block even inside a quoted title.
-            if matches!(c, '\r' | '\n') {
-                out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+            if let Some(reference) = line_ending_reference(c) {
+                out.push_str(reference);
                 continue;
             }
             if c == '\\'
@@ -1316,13 +1623,31 @@ fn autolink_separator(before: &str, rest: &[char]) -> bool {
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool, escape_autolinks: bool) -> String {
+/// `start` counts the leading bytes of whitespace outside the marks.
+fn escape(text: &str, mut line_start: bool, in_label: bool, start: usize) -> String {
+    let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
+    // GFM reads escapes inside a bare URL literally. Break the autolink
+    // even in a label when it could swallow a backslash or a character reference.
+    let escape_autolinks = !in_label
+        || chars
+            .iter()
+            .any(|&c| inline_special(c) || matches!(c, '\r' | '\n' | '&'));
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if line_start {
+            // The writer handles the initial indentation before opening
+            // marks. A soft break can start another line within this node.
+            if i > 0
+                && let Some(reference) = space_reference(c)
+            {
+                out.push_str(reference);
+                line_start = false;
+                i += 1;
+                continue;
+            }
             match c {
                 '#' | '>' | '-' | '+' | '=' => out.push('\\'),
                 d if d.is_ascii_digit() => {
@@ -1343,7 +1668,18 @@ fn escape(text: &str, mut line_start: bool, escape_autolinks: bool) -> String {
             }
         }
         match c {
-            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|' => out.push('\\'),
+            '\r' | '\n' if !in_label => {
+                // Do not leave the opening delimiter against a soft break.
+                if out.len() == start
+                    && let Some(c) = out.chars().next_back().filter(|&c| unicode_space(c))
+                {
+                    out.pop();
+                    let _ = write!(out, "&#{};", u32::from(c));
+                } else {
+                    escape_trailing_space(&mut out);
+                }
+            }
+            c if inline_special(c) => out.push('\\'),
             '&' if chars
                 .get(i + 1)
                 .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '#') =>
@@ -1351,13 +1687,19 @@ fn escape(text: &str, mut line_start: bool, escape_autolinks: bool) -> String {
                 out.push('\\')
             }
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
-            ':' | '.' | '@' if escape_autolinks && autolink_separator(&out, &chars[i..]) => {
+            ':' | '.' | '@'
+                if escape_autolinks && autolink_separator(&out[start..], &chars[i..]) =>
+            {
                 out.push('\\')
             }
             _ => {}
         }
-        out.push(c);
-        line_start = c == '\n';
+        if in_label && let Some(reference) = line_ending_reference(c) {
+            out.push_str(reference);
+        } else {
+            out.push(c);
+        }
+        line_start = !in_label && c == '\n';
         i += 1;
     }
     out
@@ -1385,7 +1727,15 @@ mod tests {
     use crate::rich_editor::extensions::starter;
 
     fn round_trip(md: &str) -> (Node, String) {
-        let schema = starter::schema();
+        round_trip_in(starter::schema(), md)
+    }
+
+    /// [`round_trip`] with images in the text.
+    fn round_trip_inline(md: &str) -> (Node, String) {
+        round_trip_in(starter::inline_image_schema(), md)
+    }
+
+    fn round_trip_in(schema: Schema, md: &str) -> (Node, String) {
         let f = MarkdownFormat::default();
         let doc = f.parse(&schema, md).unwrap();
         let out = f.serialize(&doc).unwrap();
@@ -1443,6 +1793,150 @@ mod tests {
     }
 
     #[test]
+    fn backticks_in_code_languages_keep_the_following_blocks_outside() {
+        for lang in ["foo`bar", "`first", "last`", "a``b", "`"] {
+            let md = format!("~~~{lang}\nhello\n~~~\n\n# After\n\nBody\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(1).ty().name(), "heading");
+            assert_eq!(doc.child(2).ty().name(), "paragraph");
+        }
+    }
+
+    #[test]
+    fn code_language_references_keep_the_fence_longer_than_the_code() {
+        let md = "````a&#96;b\n```\n~~~\n````\n\nAfter\n";
+        assert_eq!(round_trip(md).1, md);
+    }
+
+    #[test]
+    fn backticks_in_code_languages_preserve_literal_escapes() {
+        let (doc, _) = round_trip("~~~a&#92;`&amp;copy;&#32;b\nx\n~~~\n");
+        assert_eq!(
+            doc.child(0).attrs().get("language"),
+            Some(&Value::from("a\\`&copy; b"))
+        );
+    }
+
+    #[test]
+    fn whitespace_in_code_languages_stays_in_one_token() {
+        for (encoded, lang) in [
+            ("Objective&#32;C", "Objective C"),
+            ("&#9;one&#9;two&#32;", "\tone\ttwo "),
+            ("&#32;", " "),
+            ("a&#12;b", "a\x0cb"),
+            ("a&#92;*&#32;&#38;copy;", "a\\* &copy;"),
+        ] {
+            let md = format!("```{encoded}\nhello\n```\n");
+            let (doc, out) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn line_endings_in_code_languages_stay_out_of_the_code() {
+        for (encoded, lang) in [
+            ("a&#10;b", "a\nb"),
+            ("a&#13;b", "a\rb"),
+            ("a&#13;&#10;b", "a\r\nb"),
+        ] {
+            let md = format!("~~~{encoded}\nhello\n~~~\n\n# After\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(0).text_content(), "hello");
+            assert_eq!(doc.child(1).ty().name(), "heading");
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_their_level_and_content() {
+        for md in [
+            "First\nsecond\nthird\n===\n",
+            "Release notes\nSecond line ###\n---\n\nBody\n",
+            "> First\n> second\n> ---\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
+        }
+        round_trip("Release notes\n[Guide](/doc) ###\n---\n\nBody\n");
+        round_trip("> First\n> **second**\n> ---\n");
+    }
+
+    #[test]
+    fn multiline_headings_preserve_line_endings_that_would_split_or_trim_text() {
+        for md in [
+            "First\rsecond\n---",
+            "# First&#10;&#10;second",
+            "## First&#10; second",
+            "## &#10;First&#10;",
+            "First&#13;&#10;&#13;&#10;second\n---",
+            "### First&#10;second",
+            r"### https\://example.org&#10;second",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_hard_breaks() {
+        for md in ["One\\\ntwo\n===\n", "One  \ntwo\n---\n"] {
+            let (doc, _) = round_trip(md);
+            assert_eq!(doc.child(0).child(1).ty().name(), "hardBreak");
+        }
+    }
+
+    #[test]
+    fn heading_breaks_without_markdown_syntax_read_as_newlines() {
+        let schema = starter::schema();
+        let doc = DomParser::from_schema(&schema).parse(
+            "<h3>One<br>two</h3><h2>End<br></h2>",
+            &ParseOptions::default(),
+        );
+        let md = MarkdownFormat::default().serialize(&doc).unwrap();
+        assert_eq!(md, "### One&#10;two\n\n## End&#10;\n");
+        let (back, out) = round_trip(&md);
+        assert_eq!(back.child(0).text_content(), "One\ntwo");
+        assert_eq!(back.child(1).text_content(), "End\n");
+        assert_eq!(out, md);
+    }
+
+    #[test]
+    fn headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "# &#32;# Plan\n",
+            "## Plan&#9;\n",
+            "### &#9;  Plan  &#32;\n",
+            "#### &#32;**Plan**&#9;\n",
+            "##### &#9;[Plan](/plan)&#32;\n",
+            "###### &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "&#32;First\\\nsecond&#9;\n===\n",
+            "### &#32;First&#10;second&#9;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+        let (_, out) = round_trip("> &#9;**First**\n> second&#32;\n> ---\n");
+        assert_eq!(out, "> ## &#9;**First**&#10;second&#32;\n");
+    }
+
+    #[test]
     fn headings_keep_literal_trailing_hashes() {
         for (md, expected) in [
             ("# Version \\#\n", "# Version \\#\n"),
@@ -1462,10 +1956,8 @@ mod tests {
 
     #[test]
     fn heading_hashes_before_trailing_whitespace_are_escaped() {
-        let schema = starter::schema();
-        let f = MarkdownFormat::default();
-        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
-        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
+        let (_, out) = round_trip("# Version &#35;&#32;&#9;\n");
+        assert_eq!(out, "# Version \\# &#9;\n");
     }
 
     #[test]
@@ -1474,6 +1966,67 @@ mod tests {
         assert_eq!(out, "- a\n\n- b\n\n  - nested\n\n3. three\n4. four\n");
         assert_eq!(doc.child(0).ty().name(), "bulletList");
         assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(3)));
+    }
+
+    #[test]
+    fn list_items_keep_their_first_block() {
+        for (md, kind) in [
+            ("- # Heading\n- next\n", "heading"),
+            ("- > quote\n- next\n", "blockquote"),
+            ("- ```rs\n  let x = 1;\n  ```\n- next\n", "codeBlock"),
+            ("- - nested\n- next\n", "bulletList"),
+            ("- 3. nested\n- next\n", "orderedList"),
+            ("- ***\n- next\n", "horizontalRule"),
+        ] {
+            let (doc, _) = round_trip(md);
+            let list = doc.child(0);
+            assert_eq!(list.child_count(), 2);
+            assert_eq!(list.child(0).child(1).ty().name(), kind);
+        }
+    }
+
+    #[test]
+    fn ordered_list_items_indent_the_first_block_to_the_marker_width() {
+        let md = "9. > quote\n10. # Heading\n\n    More\n\n11. next\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child(0).attrs().get("start"), Some(&Value::from(9)));
+        assert_eq!(
+            out,
+            "9.\n   > quote\n\n10.\n    # Heading\n\n    More\n\n11. next\n"
+        );
+    }
+
+    #[test]
+    fn nested_list_items_keep_their_first_block() {
+        let md = "-\n  -\n    # Heading\n\n  - next\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
+    }
+
+    #[test]
+    fn adjacent_ordered_lists_keep_their_starts() {
+        let md = "1. one\n\n5) five\n6) six\n\n1. restart\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child_count(), 3);
+        assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(5)));
+        assert_eq!(out, md);
+    }
+
+    #[test]
+    fn adjacent_bullet_and_task_lists_stay_separate() {
+        for md in [
+            "- a\n\n+ b\n+ c\n\n- d\n",
+            "- [x] done\n\n+ [ ] next\n\n- [x] last\n",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child_count(), 3);
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn adjacent_list_markers_are_local_to_each_container() {
+        let md = "- outer\n\n+ next\n\n  - nested\n\n  + another\n\nAfter\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
     }
 
     #[test]
@@ -1753,6 +2306,57 @@ mod tests {
     }
 
     #[test]
+    fn nested_emphasis_keeps_the_longer_mark_open() {
+        for (md, expected) in [
+            ("**_重要_：请保存**", "***重要*：请保存**"),
+            ("__*Note* to self__", "***Note* to self**"),
+            ("*__Note__: save*", "***Note**: save*"),
+            ("**_both_**", "***both***"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_spans_inline_nodes() {
+        for md in [
+            "[**_Note_: save**](/guide)",
+            "**_one [two](/guide) three_: save**",
+            "**_one ~~two~~ three_!**",
+            "**_one\\\ntwo_!**",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_respects_link_and_strike_boundaries() {
+        for md in [
+            "**_[first](/a) last_: save**",
+            "pre**_[Note](/a)\tanother_!**",
+            "pre[***Note***](/a)**next**",
+            "[***Note***](/a)[**ok**](/b)tail",
+            "~~***Note!***~~***next***",
+            "pre*__~~Note~~ another__!*",
+            "~~***Note***~~[**ok**](/b)tail",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_is_independent_of_schema_order() {
+        let mut spec = starter::schema_spec();
+        spec.marks.reverse();
+        let schema = Schema::new(spec).unwrap();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "*__Note__: save*").unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
+    }
+
+    #[test]
     fn code_spans_preserve_surrounding_spaces() {
         for md in [
             "`  a  `\n",
@@ -1788,6 +2392,30 @@ mod tests {
             out.trim_end(),
             r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
         );
+    }
+
+    #[test]
+    fn urls_in_link_text_do_not_accumulate_backslashes() {
+        for md in [
+            "https://example.org/file_name",
+            r#"[https://example.org/a*b](/guide "Guide")"#,
+            "[www.example.org/a~b][doc]\n\n[doc]: /guide",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
+    }
+
+    #[test]
+    fn urls_in_image_alt_text_do_not_accumulate_backslashes() {
+        for md in [
+            "![https://example.org/file_name](/map.png)",
+            r#"![http://example.org/a\b](/map.png "Map")"#,
+            "![www.example.org/a|b][map]\n\n[map]: /map.png",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
     }
 
     #[test]
@@ -1836,7 +2464,7 @@ mod tests {
                 continue;
             }
             let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
-            let (_, out) = round_trip(&md);
+            let (_, out) = round_trip_inline(&md);
             assert_eq!(out.trim_end(), md);
         }
     }
@@ -1883,6 +2511,32 @@ mod tests {
     fn reference_image_title_preserves_blank_lines_and_literal_references() {
         let (_, out) = round_trip("![map][id]\n\n[id]: /map.png \"a&#10;&#10;&amp;#10;\"");
         assert_eq!(out.trim_end(), r#"![map](/map.png "a&#10;&#10;\&#10;")"#);
+    }
+
+    #[test]
+    fn link_text_and_image_alt_preserve_blank_lines() {
+        for md in [
+            r#"[first&#10;&#10;last](/doc "Guide")"#,
+            r#"![first&#13;&#10;&#13;&#10;last](/map.png "Map")"#,
+            r"[a&#13;  &#13;b](/doc)",
+            r"![a&#10;&#10;\&#10;](/map.png)",
+            r"[**a&#10;&#10;b**](/doc)",
+            r"[![a&#10;&#10;b](/map.png)](/doc)",
+            r"[https\://example.org&#10;&#10;guide](/doc)",
+            r"[https\://example.org\&#10;\&#10;guide](/doc)",
+            r"![www\.example.org&#13;&#10;&#13;&#10;map](/map.png)",
+        ] {
+            let (_, out) = round_trip_inline(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_labels_preserve_blank_lines() {
+        let (_, out) = round_trip_inline(
+            "[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png",
+        );
+        assert_eq!(out, "[a&#10;&#10;b](/doc) ![c&#10;&#10;d](/map.png)\n");
     }
 
     #[test]
@@ -1946,6 +2600,124 @@ mod tests {
         let (doc, out) = round_trip("one\\\ntwo\n");
         assert_eq!(out, "one\\\ntwo\n");
         assert_eq!(doc.child(0).child(1).ty().name(), "hardBreak");
+
+        let md = "one\ntwo\n\n[three\\\nfour](/doc)\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child(1).child(1).ty().name(), "hardBreak");
+    }
+
+    #[test]
+    fn paragraph_indentation_does_not_start_a_block() {
+        for md in [
+            "&#32;# Title",
+            "&#32; - item",
+            "&#32;  1. item",
+            "&#32;> quote",
+            "&#32;---",
+            "&#32;   plain text",
+            "&#9;code",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child(0).ty().name(), "paragraph");
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_survives_breaks_and_containers() {
+        for md in [
+            "first\n&#32;# second",
+            "first\\\n&#32;- second",
+            "first\\\n&#9;second",
+            "> &#32;# Title",
+            "- &#32;   **bold**",
+            "3. &#9;[label](/doc)",
+            "&#32;   ![map](/map.png)",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let text = "  # Plan";
+        let fragment = Fragment::from(vec![schema.text(text, Vec::new())]);
+        let md = f.serialize_fragment(&fragment);
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).ty().name(), "paragraph");
+        assert_eq!(blocks.child(0).text_content(), text);
+    }
+
+    #[test]
+    fn paragraph_indentation_leaves_code_literal() {
+        for md in ["`first\n    second`\n", "```rs\n    code\n```\n"] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_round_trips() {
+        for md in [
+            "\u{a0}&#32;\n",
+            "\u{3000}&#9;\n",
+            "text&#32;\n",
+            "text &#32;\n",
+            "text\t&#9;\n",
+            "&#32;text&#32;\n",
+            "**bold**&#32;\n",
+            "first\\\n&#32; &#9;\n",
+            "> quote&#9;\n",
+            "- item &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_keeps_soft_breaks() {
+        for md in [
+            "first &#32;\nsecond",
+            "first&#9;\nsecond",
+            "first &#32;\rsecond",
+            "first &#32;\r\nsecond",
+            "**first &#32;\nsecond**",
+            "&#32;**&#32;\nsecond**",
+            "a ~~&#12288;\nb~~",
+            "a **b\n&#160;** c",
+            "> first &#32;\n> second",
+            "- first &#32;\n  second",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let bold = schema.mark("bold", None).unwrap();
+        let fragment = Fragment::from(vec![
+            schema.text("first  ", vec![bold]),
+            schema.text("\nsecond\t", Vec::new()),
+        ]);
+        let md = f.serialize_fragment(&fragment);
+        assert_eq!(md, "**first** &#32;\nsecond&#9;");
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).text_content(), "first  \nsecond\t");
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_leaves_hard_breaks_and_code_alone() {
+        for md in [
+            "first  \\\nsecond\n",
+            "`first  \nsecond`\n",
+            "```rs\nfirst  \nsecond\t\n```\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
     }
 
     #[test]
@@ -1971,6 +2743,50 @@ mod tests {
             MarkdownFormat::default().serialize(&doc).unwrap(),
             "a **b** c\n"
         );
+    }
+
+    #[test]
+    fn unicode_spaces_move_outside_emphasis_and_strikethrough() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for (input, expected) in [
+            ("pla&#110;**&#160;A**", "plan\u{a0}**A**"),
+            ("**&#160;www.example.org**", "\u{a0}**www\\.example.org**"),
+            ("[**&#160;**](/u)", "[\u{a0}](/u)"),
+            ("~~A[&#12288;](/u)~~&#20057;", "~~A~~[\u{3000}](/u)乙"),
+            ("**A[B&#160;](/u)**&#20057;", "**A[B](/u)**\u{a0}乙"),
+            ("## *计划&#12288;*", "## *计划*\u{3000}"),
+            (
+                "&#30002;~~&#12288;旧&#8239;~~&#20057;",
+                "甲\u{3000}~~旧~~\u{202f}乙",
+            ),
+            (
+                "**one *&#8195;two&#160;* three**",
+                "**one \u{2003}*two*\u{a0} three**",
+            ),
+            ("***&#160;***", "\u{a0}"),
+        ] {
+            let doc = f.parse(&schema, input).unwrap();
+            let out = f.serialize(&doc).unwrap();
+            assert_eq!(out, format!("{expected}\n"));
+            let (again, stable) = round_trip(&out);
+            assert_eq!(again.text_content(), doc.text_content());
+            assert_eq!(stable, out);
+        }
+    }
+
+    #[test]
+    fn unicode_spaces_in_text_links_and_code_stay_literal() {
+        for md in [
+            "a\u{a0}**one\u{202f}two**\u{3000}b\n",
+            "[\u{a0}Plan\u{3000}](/guide)\n",
+            "**A [\u{a0}](/guide)**\n",
+            "~~A [\u{3000}B\u{202f}](/guide)~~ C\n",
+            "**A [\u{a0}](/guide)B**\n",
+            "`\u{202f}code\u{a0}`\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
     }
 
     #[test]
@@ -2027,7 +2843,7 @@ mod tests {
                     schema.text(" ", vec![bold.clone()]),
                 ]
             ),
-            "*foo* \n"
+            "*foo*&#32;\n"
         );
 
         // 2. Whitespace-only marked text before another marked node opens cleanly on text.
@@ -2039,7 +2855,7 @@ mod tests {
                     schema.text("hi", vec![bold.clone()]),
                 ]
             ),
-            "   **hi**\n"
+            "&#32;  **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2049,7 +2865,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone(), italic.clone()]),
                 ]
             ),
-            "   ***hi***\n"
+            "&#32;  ***hi***\n"
         );
         assert_eq!(
             serialize_para(
@@ -2059,7 +2875,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone()]),
                 ]
             ),
-            "    **hi**\n"
+            "&#32;   **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2069,7 +2885,7 @@ mod tests {
                     schema.text("hi", vec![italic.clone()]),
                 ]
             ),
-            "   *hi*\n"
+            "&#32;  *hi*\n"
         );
 
         // 3. An already-open mark keeps spanning a whitespace-only node (and moves

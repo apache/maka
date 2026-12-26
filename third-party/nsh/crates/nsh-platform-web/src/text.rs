@@ -14,6 +14,7 @@
 //! the runs and caret offsets stay in logical order.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ops::Range,
     rc::Rc,
@@ -26,10 +27,15 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use self::css::{css_font, font_variant_numeric};
+#[cfg(test)]
+pub(crate) use self::joining::joining_type;
 use self::{
-    css::{figure_width, measured_by_char},
+    css::{FontSettings, figure_width, measured_by_char},
     hit::Stop,
+};
+pub(crate) use self::{
+    css::{css_font, font_variant_numeric},
+    joining::{JOIN_END, JOIN_START, JoiningType},
 };
 use crate::ffi;
 
@@ -37,13 +43,15 @@ mod bidi;
 mod css;
 pub(crate) use css::family_list;
 mod hit;
+mod joining;
 mod wrap;
 
 /// The placeholder character of an inline attachment.
 const OBJECT: char = '\u{fffc}';
 
-/// What a style's width cache is keyed by: font, numeric variant, explicit features.
-type StyleKey = (Arc<str>, Option<Arc<str>>, nsh_core::FontFeatureSettings);
+/// What a style's width cache is keyed by: font, numeric variant, explicit
+/// features and variable font axes.
+type StyleKey = (Arc<str>, Option<Arc<str>>, FontSettings);
 
 /// Maximum cached token widths across all styles before the table resets.
 const MAX_CACHED_WIDTHS: usize = 20_000;
@@ -70,14 +78,9 @@ impl WidthCache {
     }
 }
 
-fn measure_one(
-    font: &str,
-    numeric: Option<&str>,
-    features: nsh_core::FontFeatureSettings,
-    text: &str,
-) -> f32 {
-    if numeric.is_some() || features != Default::default() {
-        ffi::measure_numeric_text(font, numeric.unwrap_or("normal"), features.css(), text)
+fn measure_one(font: &str, numeric: Option<&str>, settings: FontSettings, text: &str) -> f32 {
+    if numeric.is_some() || settings != Default::default() {
+        ffi::measure_numeric_text(font, numeric.unwrap_or("normal"), &settings.css(), text)
     } else {
         ffi::measure_text(font, text)
     }
@@ -97,13 +100,41 @@ fn style_key(run: &RunStyle) -> StyleKey {
     (
         run.font.clone(),
         run.numeric.clone(),
-        run.style.font_feature_settings,
+        FontSettings::of(&run.style),
     )
+}
+
+/// `text` wrapped with synthetic U+200D at the edges indicated by `join`
+/// (`JOIN_START | JOIN_END`), borrowing `text` without allocating when `join == 0`.
+#[inline]
+fn shaped_cow(text: &str, join: u8) -> Cow<'_, str> {
+    match join & (JOIN_START | JOIN_END) {
+        0 => Cow::Borrowed(text),
+        JOIN_START => {
+            let mut s = String::with_capacity(text.len() + '\u{200d}'.len_utf8());
+            s.push('\u{200d}');
+            s.push_str(text);
+            Cow::Owned(s)
+        }
+        JOIN_END => {
+            let mut s = String::with_capacity(text.len() + '\u{200d}'.len_utf8());
+            s.push_str(text);
+            s.push('\u{200d}');
+            Cow::Owned(s)
+        }
+        _ => {
+            let mut s = String::with_capacity(text.len() + 2 * '\u{200d}'.len_utf8());
+            s.push('\u{200d}');
+            s.push_str(text);
+            s.push('\u{200d}');
+            Cow::Owned(s)
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct WebTextEngine {
-    /// Width of `(font, numeric variant, explicit features)` -> `text`.
+    /// Width of `(font, numeric variant, font settings)` -> `text`.
     widths: RefCell<WidthCache>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
@@ -143,7 +174,7 @@ impl WebTextEngine {
         &self,
         font: &Arc<str>,
         numeric: Option<&Arc<str>>,
-        features: nsh_core::FontFeatureSettings,
+        settings: FontSettings,
         text: &str,
     ) -> f32 {
         if text.is_empty() {
@@ -152,11 +183,13 @@ impl WebTextEngine {
         // A figure is measured by its characters and pairs, each once: a
         // live value lays the page out for no new one, and its strings, new
         // on every update, stay out of the cache.
-        if features == Default::default() && text.chars().nth(1).is_some() && measured_by_char(text)
+        if settings.features == Default::default()
+            && text.chars().nth(1).is_some()
+            && measured_by_char(text)
         {
-            return figure_width(text, |part| self.measured(font, numeric, features, part));
+            return figure_width(text, |part| self.measured(font, numeric, settings, part));
         }
-        self.measured(font, numeric, features, text)
+        self.measured(font, numeric, settings, text)
     }
 
     /// The width of `text` measured whole, cached.
@@ -164,10 +197,10 @@ impl WebTextEngine {
         &self,
         font: &Arc<str>,
         numeric: Option<&Arc<str>>,
-        features: nsh_core::FontFeatureSettings,
+        settings: FontSettings,
         text: &str,
     ) -> f32 {
-        let style_key = (font.clone(), numeric.cloned(), features);
+        let style_key = (font.clone(), numeric.cloned(), settings);
         if let Some(&w) = self
             .widths
             .borrow()
@@ -177,7 +210,7 @@ impl WebTextEngine {
         {
             return w;
         }
-        let w = measure_one(font, numeric.map(Arc::as_ref), features, text);
+        let w = measure_one(font, numeric.map(Arc::as_ref), settings, text);
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
         if widths.entries > MAX_CACHED_WIDTHS {
@@ -187,12 +220,13 @@ impl WebTextEngine {
         w
     }
 
-    fn run_width(&self, run: &RunStyle, text: &str) -> f32 {
+    fn run_width(&self, run: &RunStyle, text: &str, join: u8) -> f32 {
+        let shaped = shaped_cow(text, join);
         let advance = self.width(
             &run.font,
             run.numeric.as_ref(),
-            run.style.font_feature_settings,
-            text,
+            FontSettings::of(&run.style),
+            &shaped,
         );
         with_letter_spacing(run, text, advance)
     }
@@ -220,7 +254,7 @@ impl WebTextEngine {
             }
         }
 
-        // Deduplicate span styles by `(font, numeric, features)` so multiple
+        // Deduplicate span styles by `(font, numeric, settings)` so multiple
         // spans with identical font metrics share cache lookups and batch tokens.
         let mut unique_keys: Vec<StyleKey> = Vec::new();
         let mut style_to_canon: Vec<Option<usize>> = vec![None; styles.len()];
@@ -255,16 +289,17 @@ impl WebTextEngine {
                     }
                 });
                 let style_map = cached_maps[canon_i];
-                let text: &str = &atom.text;
-                let is_figure = run.style.font_feature_settings == Default::default()
-                    && text.chars().nth(1).is_some()
-                    && measured_by_char(text);
+                let clean: &str = &atom.text;
+                let is_figure = atom.join == 0
+                    && run.style.font_feature_settings == Default::default()
+                    && clean.chars().nth(1).is_some()
+                    && measured_by_char(clean);
                 if is_figure {
                     let mut all_cached = true;
                     let mut prev_start: Option<usize> = None;
-                    for (i, c) in text.char_indices() {
+                    for (i, c) in clean.char_indices() {
                         let end = i + c.len_utf8();
-                        let ch = &text[i..end];
+                        let ch = &clean[i..end];
                         if style_map.and_then(|m| m.get(ch)).is_none() {
                             all_cached = false;
                             let owned: Box<str> = Box::from(ch);
@@ -273,7 +308,7 @@ impl WebTextEngine {
                             }
                         }
                         if let Some(start) = prev_start {
-                            let pair = &text[start..end];
+                            let pair = &clean[start..end];
                             if style_map.and_then(|m| m.get(pair)).is_none() {
                                 all_cached = false;
                                 let owned: Box<str> = Box::from(pair);
@@ -286,19 +321,22 @@ impl WebTextEngine {
                     }
                     if all_cached {
                         let map = style_map.expect("all figure parts cached");
-                        let advance = figure_width(text, |part| map[part]);
-                        atom.width = with_letter_spacing(run, text, advance);
+                        let advance = figure_width(clean, |part| map[part]);
+                        atom.width = with_letter_spacing(run, clean, advance);
                     } else {
                         unresolved.push(idx);
                     }
-                } else if let Some(&advance) = style_map.and_then(|m| m.get(text)) {
-                    atom.width = with_letter_spacing(run, text, advance);
                 } else {
-                    let owned: Box<str> = Box::from(text);
-                    if pending_seen.insert((canon_i, owned.clone())) {
-                        pending.push((canon_i, owned));
+                    let shaped = shaped_cow(clean, atom.join);
+                    if let Some(&advance) = style_map.and_then(|m| m.get(shaped.as_ref())) {
+                        atom.width = with_letter_spacing(run, clean, advance);
+                    } else {
+                        let owned: Box<str> = shaped.into_owned().into_boxed_str();
+                        if pending_seen.insert((canon_i, owned.clone())) {
+                            pending.push((canon_i, owned));
+                        }
+                        unresolved.push(idx);
                     }
-                    unresolved.push(idx);
                 }
             };
 
@@ -323,8 +361,8 @@ impl WebTextEngine {
 
         if pending.len() == 1 {
             let (canon_i, text) = pending.pop().unwrap();
-            let (font, numeric, features) = &unique_keys[canon_i];
-            let w = measure_one(font, numeric.as_deref(), *features, &text);
+            let (font, numeric, settings) = &unique_keys[canon_i];
+            let w = measure_one(font, numeric.as_deref(), *settings, &text);
             self.widths
                 .borrow_mut()
                 .insert(unique_keys[canon_i].clone(), text, w);
@@ -338,7 +376,7 @@ impl WebTextEngine {
             for &(canon_i, ref text) in &pending {
                 let batch_style = *batch_style_map[canon_i].get_or_insert_with(|| {
                     let idx = (styles_meta.len() / 6) as u32;
-                    let (font, numeric, features) = &unique_keys[canon_i];
+                    let (font, numeric, settings) = &unique_keys[canon_i];
                     let push_str = |buf: &mut Vec<u8>, s: &str| -> (u32, u32) {
                         let off = buf.len() as u32;
                         buf.extend_from_slice(s.as_bytes());
@@ -347,7 +385,7 @@ impl WebTextEngine {
                     let (fo, fl) = push_str(&mut styles_buf, font);
                     let (no, nl) =
                         push_str(&mut styles_buf, numeric.as_deref().unwrap_or("normal"));
-                    let (eo, el) = push_str(&mut styles_buf, features.css());
+                    let (eo, el) = push_str(&mut styles_buf, &settings.css());
                     styles_meta.extend_from_slice(&[fo, fl, no, nl, eo, el]);
                     idx
                 });
@@ -378,16 +416,18 @@ impl WebTextEngine {
             let run = &styles[style_i];
             let canon_i = style_to_canon[style_i].expect("unresolved atom visited");
             let map = &cache.by_style[&unique_keys[canon_i]];
-            let text: &str = &atom.text;
-            let advance = if run.style.font_feature_settings == Default::default()
-                && text.chars().nth(1).is_some()
-                && measured_by_char(text)
+            let clean: &str = &atom.text;
+            let advance = if atom.join == 0
+                && run.style.font_feature_settings == Default::default()
+                && clean.chars().nth(1).is_some()
+                && measured_by_char(clean)
             {
-                figure_width(text, |part| map[part])
+                figure_width(clean, |part| map[part])
             } else {
-                map[text]
+                let shaped = shaped_cow(clean, atom.join);
+                map[shaped.as_ref()]
             };
-            atom.width = with_letter_spacing(run, text, advance);
+            atom.width = with_letter_spacing(run, clean, advance);
         }
     }
 
@@ -441,8 +481,12 @@ impl WebTextEngine {
                         continue;
                     };
                     // Measured in the whole drawn run: an ellipsis or a
-                    // neighbouring piece can change bidi ordering.
-                    let base = u32::try_from(before.encode_utf16().count()).unwrap_or(0);
+                    // neighbouring piece can change bidi ordering, and edge
+                    // joiners shape cursive glyphs at style boundaries.
+                    debug_assert!(!drawn.ellipsis || drawn.join & JOIN_END == 0);
+                    let lead = u32::from(drawn.join & JOIN_START != 0);
+                    let base = lead
+                        .saturating_add(u32::try_from(before.encode_utf16().count()).unwrap_or(0));
                     let mut ranges = Vec::new();
                     let (mut byte, mut unit) = (0, base);
                     while byte < text.len() {
@@ -457,15 +501,16 @@ impl WebTextEngine {
                         unit = end;
                         byte = next;
                     }
+                    let shaped = shaped_cow(&drawn.text, drawn.join);
                     let mut boxes = vec![[0.0; 2]; ranges.len()];
                     ffi::text_cluster_boxes(
                         &run.font,
                         (
                             run.numeric.as_deref().unwrap_or(""),
-                            run.style.font_feature_settings.css(),
+                            &FontSettings::of(&run.style).css(),
                         ),
-                        run.style.letter_spacing.0,
-                        &drawn.text,
+                        (run.style.letter_spacing.0, drawn.word_spacing),
+                        &shaped,
                         drawn.rtl,
                         &ranges,
                         &mut boxes,
@@ -553,6 +598,8 @@ struct Atom {
     end: u32,
     /// A character of a word wider than a line ([`wrap::Item::in_wide_word`]).
     in_wide_word: bool,
+    /// Synthetic U+200D needed at this piece's edges (`JOIN_START | JOIN_END`).
+    join: u8,
 }
 
 /// What [`WebTextEngine::prepare`] makes.
@@ -604,6 +651,12 @@ pub(crate) struct Run {
     /// box that tall around its baseline, so a selection highlights the
     /// whole line, as a browser's own text does.
     pub(crate) line_height: Option<f32>,
+    /// What each of its spaces is wider by on a justified line (CSS
+    /// `word-spacing`), 0 where it holds none or its line is not spread.
+    pub(crate) word_spacing: f32,
+    /// Synthetic U+200D at run edges (`JOIN_START | JOIN_END`) where a style
+    /// boundary splits two cursive characters that join across it.
+    pub(crate) join: u8,
 }
 
 /// A box of a span background, behind the runs.
@@ -652,6 +705,58 @@ impl WebLayout {
         })
     }
 
+    /// The inline views of `text`, in text order: where the layout put each
+    /// (in the content box), and among the runs
+    /// (as [`attachment_place`](Self::attachment_place)); `None` for one cut off
+    /// with the lines after `numberOfLines`. The padding of spans is no view,
+    /// and hidden views are left out, as [`AttributedText::visible_text`]
+    /// leaves out both: the views stand for its placeholders one by one.
+    pub(crate) fn inline_views(&self, text: &AttributedText) -> Vec<Option<InlineView>> {
+        if text.attachments.is_empty() {
+            return Vec::new();
+        }
+        // Each attachment's run by its offset, line by line.
+        let mut beside = FxHashMap::default();
+        let mut waiting = Vec::new();
+        for line in &self.hit {
+            let mut before = None;
+            for part in &line.parts {
+                match (&part.text, before) {
+                    (Some(t), _) => {
+                        // Those before the first run of their line, or alone
+                        // on lines above.
+                        for at in waiting.drain(..) {
+                            beside.insert(at, (t.run, RunSide::Before));
+                        }
+                        before = Some(t.run);
+                    }
+                    (None, Some(run)) => {
+                        beside.insert(part.start, (run, RunSide::After));
+                    }
+                    (None, None) => waiting.push(part.start),
+                }
+            }
+        }
+        // Alone on the last lines: after the break that led to them.
+        for at in waiting {
+            let end = self.runs.len().checked_sub(1);
+            beside.insert(
+                at,
+                end.map_or((0, RunSide::Before), |run| (run, RunSide::AfterBreak)),
+            );
+        }
+        text.attachments
+            .iter()
+            .zip(&self.attachments)
+            .filter(|(a, _)| a.height > Points::ZERO && !text.hidden_at(a.index))
+            .map(|(a, at)| {
+                let (x, y) = (*at)?;
+                let &(run, side) = beside.get(&a.index).unwrap_or(&(0, RunSide::Before));
+                Some(InlineView { x, y, run, side })
+            })
+            .collect()
+    }
+
     /// Where a copy of the text puts the attachment at UTF-16 offset
     /// `index` among the runs, which hold no attachments: after the
     /// characters of run `r` (`false`: before the line's break after them)
@@ -686,6 +791,27 @@ impl WebLayout {
         }
         None
     }
+}
+
+/// Where an inline view of a text is: see [`WebLayout::inline_views`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InlineView {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    /// The run it is read beside, and on which side.
+    pub(crate) run: usize,
+    pub(crate) side: RunSide,
+}
+
+/// Where an inline view is beside a run; `nsh.js` (`placeInline`) reads the
+/// numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RunSide {
+    /// After its characters, before its line's break.
+    After = 0,
+    Before = 1,
+    /// After its line's break.
+    AfterBreak = 2,
 }
 
 /// A line's drawn pieces, for hit testing, and where the caret can stand on
@@ -905,6 +1031,18 @@ struct Part {
     /// The `…` of a truncated last line, which is drawn but belongs to no
     /// offset.
     ellipsis: bool,
+    /// Synthetic U+200D at this piece's edges (`JOIN_START | JOIN_END`).
+    join: u8,
+}
+
+impl Part {
+    /// Its characters that CSS `word-spacing` widens.
+    fn spaces(&self) -> usize {
+        self.text
+            .chars()
+            .filter(|c| matches!(c, ' ' | '\u{a0}'))
+            .count()
+    }
 }
 
 impl From<&Atom> for Part {
@@ -918,6 +1056,7 @@ impl From<&Atom> for Part {
             start: atom.start,
             attachment: None,
             ellipsis: false,
+            join: atom.join,
         }
     }
 }
@@ -929,6 +1068,17 @@ struct PositionedPart {
     level: unicode_bidi::Level,
     /// Logical piece and byte inside it, for restoring DOM and hit order.
     order: (usize, usize),
+}
+
+/// How much wider each space of a line gets to take up its `free` width. 0
+/// for a line without spaces, and for one with a tab: `word-spacing` moves
+/// the browser's tab stops too, and what tabs line up should stay so.
+fn spread_per_space(line: &[PositionedPart], free: f32) -> f32 {
+    let spaces: usize = line.iter().map(|p| p.part.spaces()).sum();
+    if spaces == 0 || line.iter().any(|p| p.part.text.contains('\t')) {
+        return 0.0;
+    }
+    free / spaces as f32
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
@@ -1105,6 +1255,21 @@ impl WebTextEngine {
                     AtomKind::Attachment(w, ..) => (w, Rc::clone(&empty)),
                     AtomKind::Newline => (0.0, Rc::clone(&empty)),
                 };
+                let join = if kind == AtomKind::Text {
+                    let start_bit = if joining::joins_across(units, start as usize) {
+                        JOIN_START
+                    } else {
+                        0
+                    };
+                    let end_bit = if joining::joins_across(units, end as usize) {
+                        JOIN_END
+                    } else {
+                        0
+                    };
+                    start_bit | end_bit
+                } else {
+                    0
+                };
                 atoms.push(Atom {
                     text,
                     style: index,
@@ -1114,6 +1279,7 @@ impl WebTextEngine {
                     start,
                     end,
                     in_wide_word: false,
+                    join,
                 });
             };
             // Walk by extended grapheme clusters (with a byte fast path on
@@ -1152,6 +1318,7 @@ impl WebTextEngine {
                         push(out, &s[pos..next], AtomKind::Text, at, at + len);
                         if glue && let Some(atom) = out.last_mut() {
                             atom.padding_glue = true;
+                            atom.join = 0;
                         }
                         pos = next;
                     } else {
@@ -1246,11 +1413,31 @@ impl WebTextEngine {
         let old_end = old_len - suffix;
         let delta = i64::from(new_len) - i64::from(old_len);
         let moved = |at: u32| (i64::from(at) + delta) as u32;
-        // From the first atom the edit touches (a word typed on grows)
-        // to the first one after the edit and the character before it.
-        let first = atoms.partition_point(|a| a.end < prefix);
-        let from = atoms.get(first).map_or(prefix, |a| a.start.min(prefix));
-        let old_after = atoms.partition_point(|a| a.start <= old_end);
+        // From the first atom the edit touches (a word typed on grows, or
+        // an atom before the edit whose cursive edge join changes across
+        // any intervening transparent marks) to the first one after the
+        // edit and any transparent marks following it.
+        let mut join_prefix = prefix as usize;
+        while let Some((prev, c)) = joining::prev_char(units, join_prefix) {
+            if joining::joining_type(c) != JoiningType::Transparent {
+                break;
+            }
+            join_prefix = prev;
+        }
+        let join_prefix = join_prefix as u32;
+        let mut join_old_end = old_end as usize;
+        while let Some((next, c)) = joining::next_char(&old.units, join_old_end) {
+            if joining::joining_type(c) != JoiningType::Transparent {
+                break;
+            }
+            join_old_end = next;
+        }
+        let join_old_end = join_old_end as u32;
+        let first = atoms.partition_point(|a| a.end < join_prefix);
+        let from = atoms
+            .get(first)
+            .map_or(join_prefix, |a| a.start.min(join_prefix));
+        let old_after = atoms.partition_point(|a| a.start <= join_old_end);
         let old_to = atoms.get(old_after).map_or(old_len, |a| a.start);
         let to = moved(old_to);
         // Spans, styles and attachments the same before `from` and after
@@ -1468,7 +1655,24 @@ impl WebTextEngine {
                 s[..at].trim_end()
             }
         };
-        let fits = |&at: &usize| self.run_width(run, fragment(at)) <= room + 0.01;
+        let fragment_join = |at: usize, frag: &str| -> u8 {
+            if frag.is_empty() {
+                return 0;
+            }
+            if suffix {
+                if frag.len() == s.len() - at {
+                    atom.join & JOIN_END
+                } else {
+                    0
+                }
+            } else {
+                atom.join & JOIN_START
+            }
+        };
+        let fits = |&at: &usize| {
+            let frag = fragment(at);
+            self.run_width(run, frag, fragment_join(at, frag)) <= room + 0.01
+        };
         let &at = if ends.len() > 16 && run.style.letter_spacing.0 >= 0.0 {
             ends[..ends.partition_point(fits)].last()
         } else {
@@ -1478,12 +1682,14 @@ impl WebTextEngine {
         if text.is_empty() {
             return None;
         }
+        let join = fragment_join(at, text);
         let mut part = Part::from(atom);
         if suffix {
             part.start = atom.end - text.encode_utf16().count() as u32;
         }
         part.text = text.into();
-        part.width = self.run_width(run, text);
+        part.join = join;
+        part.width = self.run_width(run, text, join);
         Some(part)
     }
 
@@ -1491,35 +1697,101 @@ impl WebTextEngine {
     /// gives the prefix half the advance and the suffix the room left.
     fn clamped_parts(&self, atoms: &[Atom], p: &Prepared, available: f32) -> Vec<Part> {
         let style = atoms.last().map_or(0, |a| a.style);
-        let ellipsis = self.run_width(&p.styles[style as usize], "…");
+        let ellipsis = self.run_width(&p.styles[style as usize], "…", 0);
         let budget = available - ellipsis;
         let mut pieces = Vec::new();
         let mut used = 0.0;
-        let mut left = 0;
+        let mut left: usize = 0;
         let mut prefix_bytes = 0;
+        let edge_part = |atom: &Atom, clear: u8| -> Part {
+            let mut part = Part::from(atom);
+            if part.kind == AtomKind::Text && part.join & clear != 0 {
+                part.join &= !clear;
+                part.width = self.run_width(&p.styles[part.style as usize], &part.text, part.join);
+            }
+            part
+        };
         if p.ellipsize != EllipsizeMode::Head {
             let limit = if p.ellipsize == EllipsizeMode::Middle {
                 budget / 2.0
             } else {
                 budget
             };
-            for atom in atoms {
-                if used + atom.width > limit + 0.01 {
-                    if let Some(part) =
-                        self.fit_edge(atom, &p.styles[atom.style as usize], limit - used, None)
-                    {
+            let mut prefix_atoms: Vec<usize> = Vec::new();
+            for (i, atom) in atoms.iter().enumerate() {
+                let first_on_line = pieces.is_empty();
+                let candidate = if first_on_line {
+                    edge_part(atom, JOIN_START)
+                } else {
+                    Part::from(atom)
+                };
+                if used + candidate.width > limit + 0.01 {
+                    let mut edge_atom = atom.clone();
+                    if first_on_line {
+                        edge_atom.join &= !JOIN_START;
+                    }
+                    if let Some(part) = self.fit_edge(
+                        &edge_atom,
+                        &p.styles[edge_atom.style as usize],
+                        limit - used,
+                        None,
+                    ) {
                         used += part.width;
                         prefix_bytes = part.text.len();
                         pieces.push(part);
+                        prefix_atoms.push(i);
                     }
                     break;
                 }
-                used += atom.width;
-                pieces.push(Part::from(atom));
-                left += 1;
+                used += candidate.width;
+                pieces.push(candidate);
+                prefix_atoms.push(i);
+                left = i + 1;
             }
             while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
                 used -= space.width;
+                prefix_atoms.pop();
+            }
+            // Nothing follows the prefix before `…`: drop any trailing joiner,
+            // trimming atoms until the unjoined final form fits in `limit`.
+            while let Some(last) = pieces.last_mut()
+                && last.join & JOIN_END != 0
+            {
+                let unjoined = last.join & !JOIN_END;
+                let w = self.run_width(&p.styles[last.style as usize], &last.text, unjoined);
+                if used - last.width + w <= limit + 0.01 {
+                    used = used - last.width + w;
+                    last.join = unjoined;
+                    last.width = w;
+                    break;
+                }
+                let popped = pieces.pop().unwrap();
+                used -= popped.width;
+                let atom_idx = prefix_atoms.pop().unwrap();
+                left = atom_idx;
+                let mut edge_atom = atoms[atom_idx].clone();
+                if pieces.is_empty() {
+                    edge_atom.join &= !JOIN_START;
+                }
+                if let Some(part) = self.fit_edge(
+                    &edge_atom,
+                    &p.styles[edge_atom.style as usize],
+                    limit - used,
+                    None,
+                ) {
+                    used += part.width;
+                    prefix_bytes = part.text.len();
+                    pieces.push(part);
+                    prefix_atoms.push(atom_idx);
+                    break;
+                }
+                while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
+                    used -= space.width;
+                    prefix_atoms.pop();
+                }
+            }
+            if pieces.is_empty() {
+                prefix_bytes = 0;
             }
         }
         pieces.push(Part {
@@ -1531,31 +1803,218 @@ impl WebTextEngine {
             start: 0,
             attachment: None,
             ellipsis: true,
+            join: 0,
         });
         if p.ellipsize != EllipsizeMode::Tail {
             let first = pieces.len();
+            let mut suffix_atoms: Vec<(usize, usize)> = Vec::new();
             for (i, atom) in atoms[left..].iter().enumerate().rev() {
                 // The two cuts can fall inside the same word. Never repeat
                 // its prefix, even when only a hard break forced the clamp.
                 let from = if i == 0 { prefix_bytes } else { 0 };
-                if from > 0 || used + atom.width > budget + 0.01 {
+                let last_on_line = pieces.len() == first;
+                let candidate = if last_on_line {
+                    edge_part(atom, JOIN_END)
+                } else {
+                    Part::from(atom)
+                };
+                if from > 0 || used + candidate.width > budget + 0.01 {
+                    let mut edge_atom = atom.clone();
+                    if last_on_line {
+                        edge_atom.join &= !JOIN_END;
+                    }
                     if let Some(part) = self.fit_edge(
-                        atom,
-                        &p.styles[atom.style as usize],
+                        &edge_atom,
+                        &p.styles[edge_atom.style as usize],
                         budget - used,
                         Some(from),
                     ) {
+                        used += part.width;
+                        suffix_atoms.push((left + i, from));
                         pieces.push(part);
                     }
                     break;
                 }
-                used += atom.width;
-                pieces.push(Part::from(atom));
+                used += candidate.width;
+                suffix_atoms.push((left + i, from));
+                pieces.push(candidate);
             }
-            while pieces.pop_if(|p| p.kind == AtomKind::Space).is_some() {}
+            while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
+                used -= space.width;
+                suffix_atoms.pop();
+            }
             pieces[first..].reverse();
+            suffix_atoms.reverse();
+            // Nothing precedes the suffix after `…`: drop any leading joiner,
+            // trimming atoms until the unjoined initial form fits in `budget`.
+            while let Some(head) = pieces.get_mut(first)
+                && head.join & JOIN_START != 0
+            {
+                let unjoined = head.join & !JOIN_START;
+                let w = self.run_width(&p.styles[head.style as usize], &head.text, unjoined);
+                if used - head.width + w <= budget + 0.01 {
+                    head.join = unjoined;
+                    head.width = w;
+                    break;
+                }
+                let removed = pieces.remove(first);
+                used -= removed.width;
+                let (atom_idx, from) = suffix_atoms.remove(0);
+                let mut edge_atom = atoms[atom_idx].clone();
+                if pieces.len() == first {
+                    edge_atom.join &= !JOIN_END;
+                }
+                if let Some(part) = self.fit_edge(
+                    &edge_atom,
+                    &p.styles[edge_atom.style as usize],
+                    budget - used,
+                    Some(from),
+                ) {
+                    pieces.insert(first, part);
+                    suffix_atoms.insert(0, (atom_idx, from));
+                    break;
+                }
+                while pieces.get(first).is_some_and(|p| p.kind == AtomKind::Space) {
+                    let space = pieces.remove(first);
+                    used -= space.width;
+                    suffix_atoms.remove(0);
+                }
+            }
         }
         pieces
+    }
+
+    /// Greedy line filling for split wide words that contain cursive edge
+    /// joiners: line breaks account for the unjoined width of the first and
+    /// last pieces once `layout` strips edge joiners at line boundaries.
+    fn fill_joined_lines(&self, p: &Prepared, atoms: &[Atom], max: f32) -> wrap::Filled {
+        let edge_width = |idx: usize, clear: u8| -> f32 {
+            let atom = &atoms[idx];
+            if atom.kind != AtomKind::Text || atom.join & clear == 0 {
+                atom.width
+            } else {
+                self.run_width(
+                    &p.styles[atom.style as usize],
+                    &atom.text,
+                    atom.join & !clear,
+                )
+            }
+        };
+        let drawn_line_width = |start: usize, end: usize| -> f32 {
+            let Some(rel) = atoms[start..end]
+                .iter()
+                .rposition(|a| a.kind != AtomKind::Space)
+            else {
+                return 0.0;
+            };
+            let last = start + rel;
+            if last == start {
+                edge_width(start, JOIN_START | JOIN_END)
+            } else {
+                let middle: f32 = atoms[start + 1..last].iter().map(|a| a.width).sum();
+                edge_width(start, JOIN_START) + middle + edge_width(last, JOIN_END)
+            }
+        };
+        let line_indent = |start: usize| -> f32 {
+            let first = start == 0
+                || atoms
+                    .get(start - 1)
+                    .is_some_and(|a| a.kind == AtomKind::Newline);
+            if first { p.indent } else { 0.0 }
+        };
+        let mut filled = wrap::Filled {
+            lines: Vec::new(),
+            next: Vec::new(),
+            stopped: None,
+        };
+        let mut start = 0;
+        let mut interior_advance = 0.0f32;
+        let mut indent = line_indent(start);
+        let mut limit = (max - indent).max(0.0);
+        let mut i = 0;
+        while i < atoms.len() {
+            let atom = &atoms[i];
+            match atom.kind {
+                AtomKind::Newline => {
+                    filled.lines.push(wrap::Line {
+                        start,
+                        end: i,
+                        width: drawn_line_width(start, i),
+                        indent,
+                    });
+                    filled.next.push(i);
+                    start = i + 1;
+                    interior_advance = 0.0;
+                    indent = line_indent(start);
+                    limit = (max - indent).max(0.0);
+                }
+                AtomKind::Space => {
+                    interior_advance += if i == start {
+                        edge_width(start, JOIN_START)
+                    } else {
+                        atom.width
+                    };
+                }
+                AtomKind::Text | AtomKind::Attachment(..) => {
+                    let cand = if i == start {
+                        edge_width(start, JOIN_START | JOIN_END)
+                    } else {
+                        interior_advance + edge_width(i, JOIN_END)
+                    };
+                    if start < i && cand > limit + 0.01 {
+                        let pick = (start + 1..=i)
+                            .rev()
+                            .find(|&j| {
+                                wrap::breaks_between(&atoms[j - 1], &atoms[j])
+                                    && drawn_line_width(start, j) <= limit + 0.01
+                            })
+                            .or_else(|| {
+                                (start + 1..=i).rev().find(|&j| {
+                                    wrap::cut_between(&atoms[j - 1], &atoms[j])
+                                        && drawn_line_width(start, j) <= limit + 0.01
+                                })
+                            })
+                            .or_else(|| {
+                                (start + 1..=i)
+                                    .find(|&j| wrap::breaks_between(&atoms[j - 1], &atoms[j]))
+                            })
+                            .or_else(|| {
+                                (start + 1..=i)
+                                    .find(|&j| wrap::cut_between(&atoms[j - 1], &atoms[j]))
+                            });
+                        if let Some(at) = pick {
+                            filled.lines.push(wrap::Line {
+                                start,
+                                end: at,
+                                width: drawn_line_width(start, at),
+                                indent,
+                            });
+                            filled.next.push(i);
+                            start = at;
+                            interior_advance = 0.0;
+                            indent = line_indent(start);
+                            limit = (max - indent).max(0.0);
+                            i = at;
+                            continue;
+                        }
+                    }
+                    interior_advance += if i == start {
+                        edge_width(start, JOIN_START)
+                    } else {
+                        atom.width
+                    };
+                }
+            }
+            i += 1;
+        }
+        filled.lines.push(wrap::Line {
+            start,
+            end: atoms.len(),
+            width: drawn_line_width(start, atoms.len()),
+            indent,
+        });
+        filled.next.push(atoms.len());
+        filled
     }
 
     /// The lines of `p` with its words wider than a line (`wide`, ranges
@@ -1584,6 +2043,11 @@ impl WebTextEngine {
                             break;
                         };
                         let len = u32::try_from(cluster.encode_utf16().count()).unwrap_or(0);
+                        let join = if atom.padding_glue {
+                            0
+                        } else {
+                            joining::slice_join(&atom.text, atom.join, from..to)
+                        };
                         split_indices.push(atoms.len());
                         atoms.push(Atom {
                             width: 0.0,
@@ -1594,6 +2058,7 @@ impl WebTextEngine {
                             start: at,
                             end: at + len,
                             in_wide_word: true,
+                            join,
                         });
                         at += len;
                         from = to;
@@ -1603,7 +2068,12 @@ impl WebTextEngine {
             }
         }
         self.measure_atoms_subset(&p.styles, &mut atoms, Some(&split_indices));
-        let filled = wrap::fill_from(&atoms, max, p.indent, 0, |_| false);
+        let filled = match max {
+            Some(max) if atoms.iter().any(|a| a.join != 0) => {
+                self.fill_joined_lines(p, &atoms, max)
+            }
+            _ => wrap::fill_from(&atoms, max, p.indent, 0, |_| false),
+        };
         let lines = Self::line_boxes(p, &atoms, &filled);
         Broken {
             key,
@@ -1778,7 +2248,9 @@ impl WebTextEngine {
             });
         }
         if styles.is_empty() {
-            let style = ResolvedTextStyle::default();
+            // An empty text has no spans: its line is its own style's, as
+            // tall as the line that fills in.
+            let style = text.paragraph_strut_or_first();
             let font: Arc<str> = css_font(&style).into();
             let (ascent, descent) = self.metrics(&font, style.font_size.0);
             styles.push(RunStyle {
@@ -1866,7 +2338,7 @@ impl TextEngine for WebTextEngine {
                     .checked_sub(1)
                     .and_then(|i| atoms.get(i))
                     .map_or(0, |a| a.style);
-                let ellipsis = self.run_width(&prepared.styles[style as usize], "…");
+                let ellipsis = self.run_width(&prepared.styles[style as usize], "…", 0);
                 width = width.max(last.width + last.indent + ellipsis);
             }
         }
@@ -1961,6 +2433,25 @@ impl TextEngine for WebTextEngine {
             } else {
                 shown.iter().map(Part::from).collect()
             };
+            // A soft wrap across a split wide word (or a clipped line cut)
+            // breaks the cursive connection across the line boundary.
+            if let Some(first) = pieces.first_mut()
+                && first.join & JOIN_START != 0
+            {
+                first.join &= !JOIN_START;
+                first.width =
+                    self.run_width(&styles[first.style as usize], &first.text, first.join);
+            }
+            if let Some(last_piece) = pieces.last_mut()
+                && last_piece.join & JOIN_END != 0
+            {
+                last_piece.join &= !JOIN_END;
+                last_piece.width = self.run_width(
+                    &styles[last_piece.style as usize],
+                    &last_piece.text,
+                    last_piece.join,
+                );
+            }
             // A cut can skip attachments before a retained suffix. Match
             // their original slots rather than renumbering visible ones.
             for part in &mut pieces {
@@ -1994,12 +2485,17 @@ impl TextEngine for WebTextEngine {
                 } else {
                     Rc::from(&source.text[slice.bytes.clone()])
                 };
+                let join = if attachment {
+                    0
+                } else {
+                    joining::slice_join(&source.text, source.join, slice.bytes.clone())
+                };
                 let width = if attachment
                     || (slice.bytes.start == 0 && slice.bytes.end == source.text.len())
                 {
                     source.width
                 } else {
-                    self.run_width(&styles[source.style as usize], &text)
+                    self.run_width(&styles[source.style as usize], &text, join)
                 };
                 let start =
                     source.start + source.text[..slice.bytes.start].encode_utf16().count() as u32;
@@ -2013,14 +2509,33 @@ impl TextEngine for WebTextEngine {
                         start,
                         attachment: source.attachment,
                         ellipsis: source.ellipsis,
+                        join,
                     },
                     x: 0.0,
                     level: slice.level,
                     order: (slice.piece, slice.bytes.start),
                 });
             }
-            let width: f32 = visual.iter().map(|p| p.part.width).sum();
-            let free = (available - width).max(0.0);
+            let ends_paragraph = matches!(
+                atoms.get(line.end).map(|a| a.kind),
+                None | Some(AtomKind::Newline)
+            );
+            let mut width: f32 = visual.iter().map(|p| p.part.width).sum();
+            let mut free = (available - width).max(0.0);
+            // A justified line that wrapped spreads the width it leaves over
+            // its spaces. The rest start as unjustified text does.
+            let spread = if prepared.align == TextAlign::Justify && !ends_paragraph && !clamped {
+                spread_per_space(&visual, free)
+            } else {
+                0.0
+            };
+            if spread > 0.0 {
+                for p in &mut visual {
+                    p.part.width += spread * p.part.spaces() as f32;
+                }
+                width += free;
+                free = 0.0;
+            }
             let align = match prepared.align {
                 TextAlign::Auto | TextAlign::Justify if prepared.rtl => TextAlign::Right,
                 TextAlign::Auto | TextAlign::Justify => TextAlign::Left,
@@ -2101,6 +2616,11 @@ impl TextEngine for WebTextEngine {
                 }
                 let s = &styles[style as usize];
                 let len = text.len();
+                let word_spacing = if spread > 0.0 && part.spaces() > 0 {
+                    spread
+                } else {
+                    0.0
+                };
                 let index = runs.len();
                 let (run, byte) = match runs.last_mut() {
                     Some(r)
@@ -2110,6 +2630,9 @@ impl TextEngine for WebTextEngine {
                         r.x = r.x.min(x);
                         r.text.push_str(text);
                         r.ellipsis |= ellipsis;
+                        r.word_spacing = r.word_spacing.max(word_spacing);
+                        r.join =
+                            (r.join & JOIN_START) | if ellipsis { 0 } else { part.join & JOIN_END };
                         (index.saturating_sub(1), byte)
                     }
                     _ => {
@@ -2126,6 +2649,8 @@ impl TextEngine for WebTextEngine {
                             links: Vec::new(),
                             ellipsis,
                             after: String::new(),
+                            word_spacing,
+                            join: if ellipsis { 0 } else { part.join },
                         });
                         (index, 0)
                     }
@@ -2207,10 +2732,6 @@ impl TextEngine for WebTextEngine {
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
-            let ends_paragraph = matches!(
-                atoms.get(line.end).map(|a| a.kind),
-                None | Some(AtomKind::Newline)
-            );
             let keep_spaces = ends_paragraph
                 && !clamped
                 && !prepared.rtl

@@ -45,9 +45,11 @@ import {
   isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
+  menuLabelStyle,
+  menuSeparatorStyle,
+  captionTextStyle,
   quietFocusStyle,
   radius,
-  sectionHeaderTextStyle,
   selectedRowStyle,
   stateLayer,
   textTooltip,
@@ -310,15 +312,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         </Button>
       }
     >
-      <Text
-        style={{
-          ...sectionHeaderTextStyle(),
-          paddingHorizontal: 8,
-          paddingVertical: 6,
-        }}
-      >
-        {tr('Computers')}
-      </Text>
+      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
       <Button
         accessibilityLabel={tr('All')}
         selected={props.fleet.computerFilter() === null}
@@ -327,7 +321,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
           open.set(false);
         }}
         style={{
-          height: 30,
+          height: 32,
           paddingHorizontal: 8,
           borderRadius: radius(8),
           flexDirection: 'row',
@@ -336,7 +330,6 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
           ...(props.fleet.computerFilter() === null ? selectedRowStyle() : {}),
         }}
         surface="subtle"
-        focusStyle={quietFocusStyle()}
       >
         <Icon
           name="globe"
@@ -346,7 +339,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         <Text
           style={{
             flex: 1,
-            fontSize: fontSizes.body,
+            ...captionTextStyle,
             fontWeight:
               props.fleet.computerFilter() === null ? fontWeights.medium : fontWeights.regular,
             color: C.text,
@@ -359,14 +352,7 @@ function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: Root
         </If>
       </Button>
 
-      <View
-        style={{
-          height: lineWidth(),
-          backgroundColor: C.lineSoft,
-          marginVertical: 4,
-          marginHorizontal: 4,
-        }}
-      />
+      <View style={menuSeparatorStyle()} />
 
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
@@ -778,16 +764,7 @@ export function ComputerSwitcher(props: {
         </Button>
       }
     >
-      <Text
-        style={{
-          ...sectionHeaderTextStyle(),
-          paddingHorizontal: 8,
-          paddingTop: 4,
-          paddingBottom: 4,
-        }}
-      >
-        {tr('Computers')}
-      </Text>
+      <Text style={menuLabelStyle()}>{tr('Computers')}</Text>
       <Each of={items()} key={(item) => item.key}>
         {(item) => {
           if (item().kind === 'wsl-standby') {

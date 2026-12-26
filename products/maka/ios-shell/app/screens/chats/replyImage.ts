@@ -21,16 +21,16 @@ import { OffscreenCanvas, token, type CanvasRenderingContext2D } from 'nsh';
 import { TextView, type TextViewBlock } from 'nsh/base';
 import type { HistoryRow } from '../../state/chat';
 import { projectInlines } from './bodyExport';
-import { withinPreviewBudget } from './replyShare';
 
 export class ImageTooLarge extends Error {}
 
 export const replyImageWidth = 432;
 const width = replyImageWidth;
 const inset = 20;
-const maxHeight = 4096;
-// Clipboard.writeImage needs both the encoded bytes and a base64 data URL.
-const maxPngBytes = 4 * 1024 * 1024;
+// NSH rounds scaled dimensions up after converting scale to f32. Leave one
+// pixel of headroom and target ~27 MiB of BGRA before ImageIO encoding.
+const maxSide = 16_384;
+const targetPixels = 7_000_000;
 // Dismissing the preview cannot cancel a submitted native bitmap render.
 let encoding: Promise<void> = Promise.resolve();
 const body = '16px system-ui';
@@ -39,40 +39,45 @@ const code = '14px monospace';
 const cell = '14px system-ui';
 const lineHeight = 24;
 
-function wrap(ctx: CanvasRenderingContext2D, text: string, available: number) {
+function* wrap(ctx: CanvasRenderingContext2D, text: string, available: number) {
   if (available <= 0) throw new ImageTooLarge();
   const lines: string[] = [];
   for (const line of text.replaceAll('\t', '    ').split('\n')) {
-    if (lines.length * lineHeight > maxHeight) throw new ImageTooLarge();
+    yield;
     if (line.length <= 128 && ctx.measureText(line).width <= available) {
       lines.push(line);
       continue;
     }
     // QuickJS lacks Intl.Segmenter. Keep marks, flags, modifiers and joined emoji together.
-    const clusters = line.match(
+    const matches = line.matchAll(
       /\p{Regional_Indicator}{2}|.[\p{M}\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200d.[\p{M}\p{Emoji_Modifier}]*)*/gsu,
-    )!;
-    let start = 0;
-    while (start < clusters.length) {
-      if (lines.length * lineHeight > maxHeight) throw new ImageTooLarge();
-      let end = start;
-      let high = Math.min(clusters.length, start + 128);
+    );
+    const clusters: string[] = [];
+    while (true) {
+      while (clusters.length < 128) {
+        const next = matches.next();
+        if (next.done) break;
+        clusters.push(next.value[0]);
+      }
+      if (!clusters.length) break;
+      yield;
+      let end = 0;
+      let high = clusters.length;
       while (end < high) {
         const mid = Math.ceil((end + high) / 2);
-        if (ctx.measureText(clusters.slice(start, mid).join('')).width <= available) end = mid;
+        if (ctx.measureText(clusters.slice(0, mid).join('')).width <= available) end = mid;
         else high = mid - 1;
       }
-      if (end === start) throw new ImageTooLarge();
+      if (!end) throw new ImageTooLarge();
       if (end < clusters.length && ctx.font !== code) {
-        for (let i = end; i > start + (end - start) / 2; i--) {
+        for (let i = end; i > end / 2; i--) {
           if (clusters[i - 1] === ' ') {
             end = i;
             break;
           }
         }
       }
-      lines.push(clusters.slice(start, end).join(''));
-      start = end;
+      lines.push(clusters.splice(0, end).join(''));
     }
   }
   return lines;
@@ -85,23 +90,18 @@ export async function renderReplyImage(rows: readonly HistoryRow[], alive: () =>
   await previous;
   try {
     if (!alive()) return null;
-    return await render(rows);
+    return await render(rows, alive);
   } finally {
     release();
   }
 }
 
-async function render(rows: readonly HistoryRow[]) {
-  if (!withinPreviewBudget(rows)) throw new ImageTooLarge();
+async function render(rows: readonly HistoryRow[], alive: () => boolean) {
   const measure = new OffscreenCanvas(1, 1).getContext('2d');
   const draw: ((ctx: CanvasRenderingContext2D) => void)[] = [];
   let y = inset;
   let hasText = false;
   const accessible: string[] = [];
-  const advance = (height: number) => {
-    y += height;
-    if (y + inset > maxHeight) throw new ImageTooLarge();
-  };
   const rect = (x: number, top: number, w: number, h: number, color: string) => {
     draw.push((ctx) => {
       ctx.fillStyle = color;
@@ -123,9 +123,10 @@ async function render(rows: readonly HistoryRow[]) {
       lines.forEach((line, i) => ctx.fillText(line, x, top + (i + 0.5) * lineHeight, w));
     });
   };
-  function layout(blocks: TextViewBlock[], x: number) {
+  function* layout(blocks: TextViewBlock[], x: number): Generator<void> {
     const w = width - inset - x;
     for (const block of blocks) {
+      yield;
       switch (block.type) {
         case 'paragraph':
         case 'heading':
@@ -148,11 +149,11 @@ async function render(rows: readonly HistoryRow[]) {
             block.type === 'heading' ? heading : block.type === 'codeBlock' ? code : body;
           const pad = font === code ? 10 : 0;
           measure.font = font;
-          const lines = wrap(measure, text, w - pad * 2);
+          const lines = yield* wrap(measure, text, w - pad * 2);
           const height = lines.length * lineHeight + pad * 2;
           if (pad) rect(x, y, w, height, token('inline-card'));
           write(lines, font, x + pad, y + pad, w - pad * 2);
-          advance(height + 10);
+          y += height + 10;
           break;
         }
         case 'blockquote': {
@@ -161,16 +162,16 @@ async function render(rows: readonly HistoryRow[]) {
             hasText = true;
             measure.font = body;
             const label = block.alert.toUpperCase();
-            const lines = wrap(measure, label, w - 14);
+            const lines = yield* wrap(measure, label, w - 14);
             write(lines, body, x + 14, y, w - 14);
-            advance(lines.length * lineHeight + 10);
+            y += lines.length * lineHeight + 10;
           }
-          layout(block.children, x + 14);
+          yield* layout(block.children, x + 14);
           if (y > top) rect(x, top, 3, y - top - 10, token('separator'));
           break;
         }
         case 'list':
-          block.items.forEach((item, index) => {
+          for (const [index, item] of block.items.entries()) {
             const marker =
               item.checked !== undefined
                 ? item.checked
@@ -184,12 +185,12 @@ async function render(rows: readonly HistoryRow[]) {
             const top = y;
             const slot = accessible.length;
             accessible.push('');
-            layout(item.children, x + indent);
+            yield* layout(item.children, x + indent);
             if (y > top) {
               accessible[slot] = marker;
               write([marker], body, x, top, indent, false);
             }
-          });
+          }
           break;
         case 'table': {
           const rows = [block.head, ...(block.rows ?? [])];
@@ -202,12 +203,13 @@ async function render(rows: readonly HistoryRow[]) {
             const header = row === block.head;
             const font = header ? '600 14px system-ui' : cell;
             measure.font = font;
-            const cells = row.map((c) => {
+            const cells = [];
+            for (const c of row) {
               const size = unit * (c.colspan ?? 1);
               const text = projectInlines(c.content, 'txt', true);
               if (text.trim()) hasText = true;
-              return { size, lines: wrap(measure, text, size - 16) };
-            });
+              cells.push({ size, lines: yield* wrap(measure, text, size - 16) });
+            }
             const height = Math.max(...cells.map((c) => c.lines.length)) * lineHeight + 12;
             if (header) rect(x, y, w, height, token('inline-card'));
             let left = x;
@@ -216,21 +218,30 @@ async function render(rows: readonly HistoryRow[]) {
               left += c.size;
             }
             rect(x, y + height - 1, w, 1, token('separator'));
-            advance(height);
+            y += height;
           }
-          advance(10);
+          y += 10;
           break;
         }
         case 'rule':
           rect(x, y, w, 1, token('separator'));
-          advance(11);
+          y += 11;
           break;
         case 'custom':
           break;
       }
     }
   }
-  for (const row of rows) layout(TextView.parse(row.text).blocks, inset);
+  // Yield between measured lines, including inside a single long code block.
+  let deadline = Date.now() + 8;
+  for (const row of rows) {
+    for (const _ of layout(TextView.parse(row.text).blocks, inset)) {
+      if (Date.now() < deadline) continue;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (!alive()) return null;
+      deadline = Date.now() + 8;
+    }
+  }
   if (!hasText) return null;
   const height = y + inset - 10;
   const canvas = new OffscreenCanvas(width, height);
@@ -239,7 +250,8 @@ async function render(rows: readonly HistoryRow[]) {
   ctx.fillRect(0, 0, width, height);
   ctx.textBaseline = 'middle';
   for (const paint of draw) paint(ctx);
-  const png = await canvas.convertToBlob({ type: 'image/png', scale: 2 });
-  if (png.size > maxPngBytes) throw new ImageTooLarge();
+  const scale = Math.min(2, (maxSide - 1) / height, Math.sqrt(targetPixels / (width * height)));
+  const png = await canvas.convertToBlob({ type: 'image/png', scale });
+  if (!alive()) return null;
   return { png, width, height, accessible: accessible.filter(Boolean).join('\n') };
 }

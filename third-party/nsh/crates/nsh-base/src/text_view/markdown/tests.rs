@@ -1042,6 +1042,22 @@ fn frontmatter() {
     assert_eq!(blocks(source)[0], Block::Rule);
 }
 
+/// Front matter that nothing closes is a rule and the Markdown after it, as
+/// without the option.
+#[test]
+fn frontmatter_that_nothing_closes() {
+    for source in ["---\n   1. item\n> # Head", "---\ntext\n- a\n- b"] {
+        let doc = Parser::new()
+            .options(MarkdownOptions {
+                frontmatter: true,
+                ..options()
+            })
+            .markdown(source);
+        assert_eq!(doc.blocks[0], Block::Rule, "{source:?}");
+        assert_eq!(doc.blocks, blocks(source), "{source:?}");
+    }
+}
+
 #[test]
 fn html_in_markdown() {
     let doc = md("Press <kbd>Ctrl</kbd> + <b>x</b>, E=mc<sup>2</sup><br>next");
@@ -2497,4 +2513,11 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
             a("After.", ColumnAlign::None),
         ]
     );
+}
+
+/// Text `markdown-rs` panics on is shown as it is.
+#[test]
+fn a_text_the_parser_fails_on_is_shown_as_its_source() {
+    let source = "- | a |\n  | --- |\n- <";
+    assert_eq!(blocks(source), [p(vec![t("- | a |   | --- | - <")])]);
 }

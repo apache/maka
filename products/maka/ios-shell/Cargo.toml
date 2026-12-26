@@ -73,7 +73,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIAccessibility", "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
-    "UIPopoverPresentationController", "UIResponder", "UIScene", "UIScrollView", "UITextView", "UIView", "UIViewController",
+    "UIPasteboard", "UIPopoverPresentationController", "UIResponder", "UIScene", "UIScrollView", "UITextView", "UIView", "UIViewController",
     "UIViewControllerTransitionCoordinator", "UIWindowScene", "block2", "objc2-quartz-core",
 ] }
 core-foundation = "0.10.1"

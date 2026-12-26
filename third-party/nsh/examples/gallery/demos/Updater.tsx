@@ -49,7 +49,7 @@ export function UpdaterDemo() {
       <Card icon="system" title="App update" subtitle="From GitHub Releases or a host of your own">
         <Text style={{ fontSize: 14, color: colors.text }}>{status()}</Text>
         <Button label="Check for Updates…" onPress={() => promptForUpdate()} />
-        <Button label="Check with a UI of your own" onPress={check} />
+        <Button variant="secondary" label="Check with a UI of your own" onPress={check} />
         {update() ? <Button label="Install" onPress={install} /> : null}
       </Card>
     );
