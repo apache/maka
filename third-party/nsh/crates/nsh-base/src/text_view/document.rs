@@ -405,17 +405,6 @@ pub enum Inline {
         /// Its content.
         content: Vec<Inline>,
     },
-    /// A compact clickable mark badge placed after a marked hyperlink when no
-    /// surrounding prose carries the mark press target.
-    #[serde(skip)]
-    MarkBadge {
-        /// App-owned mark identifier.
-        id: String,
-        /// Tooltip / accessibility hint.
-        title: Option<String>,
-        /// Active visual state.
-        active: bool,
-    },
     /// An image.
     Image(Image),
     /// A formula in the text (`$ … $`), in TeX.
@@ -478,7 +467,6 @@ pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
                 out.push(']');
             }
             Inline::Custom(node) => node.write_text(out),
-            Inline::MarkBadge { .. } => {}
         }
     }
 }

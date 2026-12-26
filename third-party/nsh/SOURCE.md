@@ -156,6 +156,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  Passage marks highlight continuously across `Inline::Link` (suppressing
+  the outer link underline and leaving link press intact, without reporting
+  link-only matches as prose hits) and mark `Inline::Code` pills atomically.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
   Custom Markdown image renderers expose their own accessible

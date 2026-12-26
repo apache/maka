@@ -348,6 +348,8 @@ import {
   positionOfTurn as positionOfTurnAt,
   quoteFromSession,
   sideQuotesForRow,
+  sideQuotesFromHistory,
+  sideQuotesNeedAnchoredTurn,
   type SideQuote,
   turnHasPosition as turnHasPositionAt,
   visibleSideNotes,
@@ -1490,9 +1492,7 @@ export function Conversation(props: ConversationProps) {
           position = { kind: 'before', cursor: page.before };
         }
         if (first) {
-          loaded = (first.quotes ?? []).map((quote) => ({
-            text: quote.truncated ? quote.text.replace(/(…|\.\.\.)$/, '') : quote.text,
-          }));
+          loaded = sideQuotesFromHistory(first.quotes ?? [], sessionId);
         }
       } catch (reason) {
         console.warn("A side question's quotes were not read:", reason);
@@ -1514,8 +1514,8 @@ export function Conversation(props: ConversationProps) {
   };
   const positionOfTurn = (turnId: string): HistoryRowAddress | null =>
     positionOfTurnAt(rows(), turnId, runTurn());
-  const turnHasPosition = (turnId: string, anchor: HistoryRowAddress): boolean =>
-    turnHasPositionAt(rows(), historyRows().byTurn, turnId, anchor);
+  const turnHasPosition = (turnId: string, anchor: HistoryRowAddress, turnKey?: string): boolean =>
+    turnHasPositionAt(historyRows().byTurn, turnId, anchor, turnKey);
   const isRunningQuote = (quote: QuoteRef): boolean =>
     isRunningQuoteAt(quote, sessionId, rows(), runTurn());
   const hasRunningDraftQuote = () => quotes().some(isRunningQuote);
@@ -1555,11 +1555,13 @@ export function Conversation(props: ConversationProps) {
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
-            sidePassages.map((quote) => ({
-              text: quote.text,
-              turnId: quote.sourceTurnId ?? undefined,
-              messageId: quote.sourceMessageId ?? undefined,
-            })),
+            sidePassages
+              .filter((quote) => quoteFromSession(quote, sessionId))
+              .map((quote) => ({
+                text: quote.text,
+                ...(quote.sourceTurnId ? { turnId: quote.sourceTurnId } : {}),
+                ...(quote.sourceMessageId ? { messageId: quote.sourceMessageId } : {}),
+              })),
           ),
         );
         sideQuestions.set([
@@ -1656,17 +1658,17 @@ export function Conversation(props: ConversationProps) {
             sideQuestions()
               .toReversed()
               .flatMap((item) => {
+                const itemQuotes = sideQuotes().get(item.id) ?? [];
                 const anchor = sideAnchor(item);
                 const beside =
                   anchor !== null && !!row.position && sameHistoryRow(anchor, row.position);
                 const inAnchoredTurn =
                   beside ||
-                  (anchor !== null && !!row.turnId && turnHasPosition(row.turnId, anchor));
-                const quotes = sideQuotesForRow(
-                  sideQuotes().get(item.id) ?? [],
-                  row,
-                  inAnchoredTurn,
-                );
+                  (anchor !== null &&
+                    !!row.turnId &&
+                    sideQuotesNeedAnchoredTurn(itemQuotes) &&
+                    turnHasPosition(row.turnId, anchor, historyTurnKey(row)));
+                const quotes = sideQuotesForRow(itemQuotes, row, inAnchoredTurn);
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
           marksForBotMessage: (turnId: string, messageId: string) =>

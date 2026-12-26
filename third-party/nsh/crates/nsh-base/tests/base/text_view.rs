@@ -3180,24 +3180,22 @@ fn MarkedLinksDoc() -> impl IntoElement {
 }
 
 #[test]
-fn marked_links_preserve_link_press_and_expose_badge_for_link_only_marks() {
+fn marked_links_preserve_link_press_and_exclude_link_only_from_prose_matches() {
     let mut config = EngineConfig::new(nsh_testing::windowed_root::<MarkedLinksDoc>());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
-    app.wait_for("Matched cross,link_only").unwrap();
+    app.wait_for("Matched cross").unwrap();
     // Cross-link mark: prose opens the mark, link still opens the URL.
     app.press("for details").unwrap();
     app.wait_for("Pressed mark:cross").unwrap();
     app.press("docs").unwrap();
     app.wait_for("Pressed link:https://example.test/docs")
         .unwrap();
-    // Link-only mark: link still opens the URL, trailing badge opens the mark.
+    // Link-only mark stays highlighted without claiming a prose match, keeping link press intact.
     app.press("API reference").unwrap();
     app.wait_for("Pressed link:https://example.test/api")
         .unwrap();
-    app.press("role:button[Why API?]").unwrap();
-    app.wait_for("Pressed mark:link_only").unwrap();
 }
 
 #[component]

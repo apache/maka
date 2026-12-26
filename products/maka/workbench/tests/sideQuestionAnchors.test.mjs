@@ -29,9 +29,12 @@ import {
   positionOfTurn,
   quoteFromSession,
   sideQuotesForRow,
+  sideQuotesFromHistory,
+  sideQuotesNeedAnchoredTurn,
   turnHasPosition,
   visibleSideNotes,
 } from '../app/sideQuestionAnchors.ts';
+import { historyTurnKey } from '../app/history.ts';
 
 const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
   kind: 'live',
@@ -43,6 +46,7 @@ const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
 const snapshot = (sequence, fact = `s${sequence}`, itemIndex = 0) => ({
   kind: 'snapshot',
   path: ['snap-1'],
+  snapshot: 's0',
   sequence,
   fact,
   itemIndex,
@@ -63,13 +67,23 @@ test('positionOfTurn prefers body row, falls back to tool/snapshot row, and guar
   assert.deepEqual(positionOfTurn(rows, 't0', 't1'), live(1));
 });
 
-test('turnHasPosition matches snapshot turns even when byTurn uses a snapshot-prefixed key', () => {
-  const rows = [
-    { position: snapshot(4), field: 'tool_result', turnId: 't-snap', messageId: 'ts1' },
-  ];
-  const byTurn = new Map([['snap-1:t-snap', rows]]);
-  assert.equal(turnHasPosition(rows, byTurn, 't-snap', snapshot(4)), true);
-  assert.equal(turnHasPosition(rows, byTurn, 't-snap', live(9)), false);
+test('turnHasPosition resolves live and snapshot turns via historyTurnKey without scanning rows', () => {
+  const snapRow = {
+    position: snapshot(4),
+    field: 'tool_result',
+    turnId: 't-snap',
+    messageId: 'ts1',
+  };
+  const liveRow = { position: live(9), field: 'body', turnId: 't-snap', messageId: 'l9' };
+  const byTurn = new Map([
+    [historyTurnKey(snapRow), [snapRow]],
+    [historyTurnKey(liveRow), [liveRow]],
+  ]);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4), historyTurnKey(snapRow)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', snapshot(4), historyTurnKey(liveRow)), false);
+  assert.equal(turnHasPosition(byTurn, 't-snap', live(9), historyTurnKey(liveRow)), true);
+  assert.equal(turnHasPosition(byTurn, 't-snap', live(99)), false);
 });
 
 test('positionOfQuote and quoteFromSession reject cross-session collisions', () => {
@@ -233,6 +247,45 @@ test('pendingSideQuotes helpers match active draft side-card quotes to the exact
   );
   assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 3), ['bot passage']);
   assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 2), []);
+});
+
+test('sideQuotesFromHistory preserves source provenance, filters foreign sessions, and handles truncation', () => {
+  const loaded = sideQuotesFromHistory(
+    [
+      {
+        text: 'cross-turn passage…',
+        truncated: true,
+        sourceMessageId: 'm-early',
+        sourceTurnId: 't1',
+        sourceSessionId: 'main-1',
+      },
+      {
+        text: 'foreign passage',
+        truncated: false,
+        sourceMessageId: 'm-other',
+        sourceTurnId: 't1',
+        sourceSessionId: 'other-session',
+      },
+      {
+        text: 'legacy passage...',
+        truncated: true,
+        sourceMessageId: null,
+        sourceTurnId: null,
+        sourceSessionId: null,
+      },
+    ],
+    'main-1',
+  );
+  assert.deepEqual(loaded, [
+    { text: 'cross-turn passage', turnId: 't1', messageId: 'm-early' },
+    { text: 'legacy passage' },
+  ]);
+  assert.equal(sideQuotesNeedAnchoredTurn([loaded[0]]), false);
+  assert.equal(sideQuotesNeedAnchoredTurn(loaded), true);
+  assert.deepEqual(sideQuotesForRow([loaded[0]], { messageId: 'm-early', turnId: 't1' }, false), [
+    'cross-turn passage',
+  ]);
+  assert.deepEqual(sideQuotesForRow([loaded[0]], { messageId: 'm-dup', turnId: 't1' }, true), []);
 });
 
 test('sideQuotesForRow matches exact message/turn in memory and falls back to anchored turn after reload', () => {
