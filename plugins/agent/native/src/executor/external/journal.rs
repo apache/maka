@@ -87,6 +87,30 @@ impl ProtocolSession {
             snapshot: owner.snapshot().cloned(),
         })
     }
+    #[cfg(test)]
+    pub(super) fn for_test(
+        storage: Storage,
+        binding: Arc<dyn TaskBinding>,
+        raw: CancellationToken,
+        native_session: Option<String>,
+        dir: PathBuf,
+    ) -> Self {
+        Self {
+            session: Session {
+                native_session,
+                instructions_digest: None,
+                last_delivered_run: None,
+            },
+            storage,
+            key: "native-session/test".into(),
+            revision: None,
+            run: RunId::new(),
+            observation: runtime::Observation::new(binding, raw),
+            command_basis: "test-basis".into(),
+            resource: Descriptor { resource_ref: dir },
+            snapshot: None,
+        }
+    }
     pub fn observation(&self) -> runtime::Observation {
         self.observation.clone()
     }
