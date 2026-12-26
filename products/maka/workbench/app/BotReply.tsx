@@ -60,8 +60,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
-import { repairContext } from './spec/repair.ts';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -108,8 +107,11 @@ import {
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
-  canRepairSpec?(): boolean;
-  originalRequest?(): string | undefined;
+  retrySpec?: {
+    canSend(): boolean;
+    busy?(): boolean;
+    send(prompt: string, message: BotTranscriptMessage): boolean | Promise<boolean>;
+  };
   bindToc?: BindTextViewToc;
   sessionId?: string;
   imageSession?(target: string): string;
@@ -263,6 +265,14 @@ export function BotReply(props: {
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
           const marks = () => props.sideMarks?.(message()) ?? [];
+          const specCount = () => segments().filter((seg) => seg.kind === 'spec').length;
+          const messageRetrySpec: SpecRetryControl | undefined = props.retrySpec
+            ? {
+                canSend: props.retrySpec.canSend,
+                busy: props.retrySpec.busy,
+                send: (prompt) => props.retrySpec!.send(prompt, message()),
+              }
+            : undefined;
           const itemBody = (
             <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
@@ -276,8 +286,6 @@ export function BotReply(props: {
                     {(seg) => {
                       const initialSeg = seg();
                       const segKey = initialSeg.key;
-                      const context = (source?: string) =>
-                        repairContext(segments(), segKey, props.originalRequest?.(), source);
                       const matchKey = `${message().sequence}:${segKey}`;
                       cleanup(() => {
                         if (segmentMatches.delete(matchKey)) reportMatches();
@@ -347,8 +355,7 @@ export function BotReply(props: {
                                         <ThemeCard source={() => node.text ?? ''} />
                                       ) : node.name === 'spec' ? (
                                         <SpecView
-                                          canRepairSpec={props.canRepairSpec}
-                                          repairContext={() => context(node.text)}
+                                          retrySpec={messageRetrySpec}
                                           source={() => node.text ?? ''}
                                           sessionId={props.sessionId}
                                           openLink={props.openLink}
@@ -510,8 +517,13 @@ export function BotReply(props: {
                             trigger={
                               <View>
                                 <SpecView
-                                  canRepairSpec={props.canRepairSpec}
-                                  repairContext={context}
+                                  retrySpec={messageRetrySpec}
+                                  card={() => {
+                                    const current = seg();
+                                    return current.kind === 'spec'
+                                      ? { index: current.slot + 1, count: specCount() }
+                                      : undefined;
+                                  }}
                                   source={() => {
                                     const current = seg();
                                     return current.kind === 'spec' ? current.source : '';

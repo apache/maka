@@ -18,19 +18,21 @@
  */
 
 import type { Spec } from '@json-render/core';
-import { cleanup, computed, effect, linkedSignal, signal, Text, View } from 'nsh';
+import { computed, signal, Text, View } from 'nsh';
 import { TextView } from 'nsh/base';
-import { useOptionalHost } from './host';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
-import { SpecSession } from './spec/session.ts';
+import {
+  createSpecRetryState,
+  SpecSession,
+  type SpecRetryControl,
+  type SpecRetryTarget,
+} from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
-import { repairSpec, validateRepair, type RepairContext } from './spec/repair.ts';
-import { errorMessage } from './text-value';
 import { ActionButton, Button, C, captionTextStyle, PILL, quietFocusStyle, radius } from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
@@ -70,97 +72,59 @@ function SpecSourceToggle(props: { source(): string }) {
   );
 }
 
-type Repair =
-  | { kind: 'idle' }
-  | { kind: 'running' | 'cancelling'; controller: AbortController }
-  | { kind: 'failed'; reason: string };
-
 function FailedSpec(props: {
-  source: string;
-  reason: string;
-  sessionId?: string;
-  repairContext?(): RepairContext;
-  apply(source: string): void;
+  source(): string;
+  reason(): string;
+  card?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
 }) {
-  const host = useOptionalHost();
-  const repair = linkedSignal<Repair>(() => {
-    props.source;
-    props.sessionId;
-    return { kind: 'idle' };
+  const submitting = signal(false);
+  const retry = createSpecRetryState({
+    reason: props.reason,
+    target: props.card,
+    retrySpec: props.retrySpec,
+    format: (summary, target) => {
+      if (target) {
+        return summary
+          ? tr(
+              'Interface #{index} of {count} failed to render ({reason}). Please regenerate interface #{index} as a valid `spec` block.',
+              { index: target.index, count: target.count, reason: summary },
+            )
+          : tr(
+              'Interface #{index} of {count} failed to render. Please regenerate interface #{index} as a valid `spec` block.',
+              { index: target.index, count: target.count },
+            );
+      }
+      return summary
+        ? tr(
+            'The previous interface failed to render ({reason}). Please regenerate it as a valid `spec` block.',
+            { reason: summary },
+          )
+        : tr(
+            'The previous interface failed to render. Please regenerate it as a valid `spec` block.',
+          );
+    },
+    onSubmittingChange: (next) => submitting.set(next),
   });
-  const active = computed(() => {
-    const current = repair();
-    return 'controller' in current ? current.controller : undefined;
-  });
-  const actionWidth = signal<number | undefined>(undefined);
-  effect(() => {
-    const controller = active();
-    if (controller) cleanup(() => controller.abort());
-  });
-
-  async function regenerate() {
-    const current = repair();
-    if (current.kind === 'cancelling') return;
-    if (current.kind === 'running') {
-      repair.set({ kind: 'cancelling', controller: current.controller });
-      current.controller.abort();
-      return;
-    }
-    if (!host || !props.sessionId) return;
-    const controller = new AbortController();
-    repair.set({ kind: 'running', controller });
-    try {
-      const result = await repairSpec(
-        host,
-        props.sessionId,
-        props.source,
-        props.reason,
-        props.repairContext?.(),
-        controller.signal,
-      );
-      if (active() !== controller) return;
-      if (result === null || controller.signal.aborted) repair.set({ kind: 'idle' });
-      else props.apply(result);
-    } catch (error) {
-      if (active() === controller) repair.set({ kind: 'failed', reason: errorMessage(error) });
-    }
-  }
-
-  const busy = () => !!active();
-  const details = () => {
-    const current = repair();
-    return current.kind === 'failed' && current.reason !== props.reason
-      ? `${props.reason}\n${current.reason}`
-      : props.reason;
-  };
+  const busy = () => submitting() || retry.busy();
 
   return (
     <SpecProblem
-      title={
-        busy()
-          ? tr('Regenerating interface…')
-          : repair().kind === 'failed'
-            ? tr('Could not regenerate the interface.')
-            : undefined
-      }
-      reason={details()}
-      source={() => <SpecSource source={() => props.source} />}
+      reason={props.reason()}
+      source={() => (
+        <If when={props.source().trim().length > 0}>
+          <SpecSource source={props.source} />
+        </If>
+      )}
       actions={
-        <If when={!!host && !!props.sessionId && !!props.source.trim()}>
-          <View
-            style={{ width: busy() ? actionWidth() : undefined }}
-            onLayout={({ bounds }) => {
-              if (!busy()) actionWidth.set(bounds.size.width);
-            }}
-          >
-            <ActionButton
-              label={busy() ? tr('Cancel') : tr('Regenerate interface')}
-              tone="default"
-              icon={busy() ? 'close' : 'refresh'}
-              disabled={repair().kind === 'cancelling'}
-              onPress={() => void regenerate()}
-            />
-          </View>
+        <If when={retry.canRetry()}>
+          <ActionButton
+            label={tr('Ask Agent to regenerate')}
+            tone="default"
+            icon="refresh"
+            disabled={busy()}
+            onPress={() => void retry.trigger()}
+          />
         </If>
       }
     />
@@ -170,25 +134,20 @@ function FailedSpec(props: {
 export function SpecView(props: {
   source(): string;
   streaming?(): boolean;
-  canRepairSpec?(): boolean;
   sessionId?: string;
-  repairContext?(): RepairContext;
+  card?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
-  let session = new SpecSession();
-  const source = computed(() => props.source());
-  const streaming = computed(() => props.streaming?.() ?? false);
-  const card = linkedSignal(() => {
-    const text = source();
-    return { text, sessionId: props.sessionId, frame: session.ingest(text, streaming()) };
-  });
+  const session = new SpecSession();
+  const frame = computed(() => session.ingest(props.source(), props.streaming?.() ?? false));
   const readySpec = (): Spec | null => {
-    const { frame } = card();
-    return frame.kind === 'ready' ? frame.spec : null;
+    const current = frame();
+    return current.kind === 'ready' ? current.spec : null;
   };
   const reason = () => {
-    const { frame } = card();
-    return frame.kind === 'error' ? frame.reason : '';
+    const current = frame();
+    return current.kind === 'error' ? current.reason : '';
   };
 
   return (
@@ -201,26 +160,17 @@ export function SpecView(props: {
           sessionId={props.sessionId}
           openLink={props.openLink}
         />
-        <SpecSourceToggle source={() => card().text} />
+        <SpecSourceToggle source={props.source} />
       </If>
-      <If when={card().frame.kind === 'loading'}>
+      <If when={frame().kind === 'loading'}>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
       </If>
-      <If when={card().frame.kind === 'error'}>
+      <If when={frame().kind === 'error'}>
         <FailedSpec
-          source={card().text}
-          reason={reason()}
-          sessionId={props.canRepairSpec?.() ? card().sessionId : undefined}
-          repairContext={props.repairContext}
-          apply={(text) => {
-            const candidate = new SpecSession();
-            const frame = candidate.ingest(text, false);
-            if (frame.kind === 'error') throw new Error(frame.reason);
-            if (frame.kind !== 'ready') throw new Error('Incomplete repair');
-            validateRepair(frame.spec);
-            session = candidate;
-            card.set({ text, sessionId: props.sessionId, frame });
-          }}
+          source={props.source}
+          reason={reason}
+          card={props.card}
+          retrySpec={props.retrySpec}
         />
       </If>
     </View>

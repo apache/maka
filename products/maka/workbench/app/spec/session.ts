@@ -63,11 +63,8 @@ function stripFenceIndent(body: string, indentLen: number): string {
  * stream into stable keyed segments so streaming chunks update SpecView in
  * place without remounting native inputs/signals or colliding sibling blocks.
  */
-export function splitSpecMarkdown(
-  markdown: string,
-  mode: 'reply' | 'repair' = 'reply',
-): readonly SpecMarkdownSegment[] {
-  if (mode === 'reply' && !/[`~]{3,}[ \t]*spec(?:[ \t\r\n]|$)/i.test(markdown)) {
+export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegment[] {
+  if (!/[`~]{3,}[ \t]*spec(?:[ \t\r\n]|$)/i.test(markdown)) {
     return [{ kind: 'markdown', key: 'm:0', start: 0, text: markdown }];
   }
 
@@ -107,7 +104,7 @@ export function splitSpecMarkdown(
         const info = open[4]!;
         if (!(markerChar === '`' && info.includes('`'))) {
           const lang = (info.trim().split(/[ \t]+/, 1)[0] ?? '').toLowerCase();
-          if (lang === 'spec' || (mode === 'repair' && ['', 'json', 'jsonl'].includes(lang))) {
+          if (lang === 'spec') {
             const before = markdown.slice(mdStart, pos);
             if (before.trim().length > 0) {
               segments.push({
@@ -598,4 +595,104 @@ export class SpecSession {
       this.setStateSnapshot(nextSnapshot);
     }
   }
+}
+
+export interface SpecRetryTarget {
+  index: number;
+  count: number;
+}
+
+export interface SpecRetryControl {
+  canSend(): boolean;
+  busy?(): boolean;
+  send(prompt: string): boolean | Promise<boolean>;
+}
+
+export interface SpecRetryState {
+  canRetry(): boolean;
+  busy(): boolean;
+  trigger(): Promise<boolean>;
+}
+
+const MAX_SPEC_RETRY_REASON_CHARS = 160;
+
+export function summarizeSpecErrorReason(reason: string): string {
+  const firstLine =
+    reason
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean) ?? '';
+  if (!firstLine) return '';
+  const withoutDump = firstLine.replace(/\s*[:=-]?\s*(?:\{\s*"|\[\s*\{).*$/, '');
+  const plain = withoutDump
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[`<>\[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[:;,-]+$/, '')
+    .trim();
+  if (plain.length <= MAX_SPEC_RETRY_REASON_CHARS) return plain;
+  return `${plain.slice(0, MAX_SPEC_RETRY_REASON_CHARS - 1).trimEnd()}…`;
+}
+
+export function specReplyExcerpt(markdown: string, fallback: string): string {
+  for (const segment of splitSpecMarkdown(markdown)) {
+    if (segment.kind !== 'markdown') continue;
+    const summary = summarizeSpecErrorReason(segment.text);
+    if (summary) return summary;
+  }
+  return fallback;
+}
+
+export function buildSpecRetryFollowUp(
+  reason: string,
+  options?: {
+    target?: SpecRetryTarget;
+    format?(summary: string, target?: SpecRetryTarget): string;
+  },
+): string {
+  const summary = summarizeSpecErrorReason(reason);
+  const target =
+    options?.target && options.target.count > 1 && options.target.index >= 1
+      ? options.target
+      : undefined;
+  if (options?.format) return options.format(summary, target);
+  if (target) {
+    return summary
+      ? `Interface #${target.index} of ${target.count} failed to render (${summary}). Please regenerate interface #${target.index} as a valid \`spec\` block.`
+      : `Interface #${target.index} of ${target.count} failed to render. Please regenerate interface #${target.index} as a valid \`spec\` block.`;
+  }
+  return summary
+    ? `The previous interface failed to render (${summary}). Please regenerate it as a valid \`spec\` block.`
+    : 'The previous interface failed to render. Please regenerate it as a valid `spec` block.';
+}
+
+export function createSpecRetryState(options: {
+  reason(): string;
+  target?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
+  format?(summary: string, target?: SpecRetryTarget): string;
+  onSubmittingChange?(submitting: boolean): void;
+}): SpecRetryState {
+  let submitting = false;
+  const canRetry = () => Boolean(options.retrySpec?.canSend());
+  const busy = () => submitting || Boolean(options.retrySpec?.busy?.());
+  const trigger = async (): Promise<boolean> => {
+    const retry = options.retrySpec;
+    if (!retry || !canRetry() || busy()) return false;
+    submitting = true;
+    options.onSubmittingChange?.(true);
+    try {
+      const prompt = buildSpecRetryFollowUp(options.reason(), {
+        target: options.target?.(),
+        format: options.format,
+      });
+      return await retry.send(prompt);
+    } finally {
+      submitting = false;
+      options.onSubmittingChange?.(false);
+    }
+  };
+  return { canRetry, busy, trigger };
 }

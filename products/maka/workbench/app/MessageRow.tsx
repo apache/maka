@@ -44,6 +44,7 @@ import {
 import type { MessageOrigin, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { InlineCitation } from './answerCitations';
 import { MarkdownBody } from './MarkdownBody';
+import type { SpecRetryControl } from './spec/session';
 import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -214,8 +215,7 @@ type MessageRowToggle = {
 
 export function MessageRow({
   item,
-  canRepairSpec,
-  originalRequest,
+  retrySpec,
   localQuickReply,
   compactChat,
   beside,
@@ -273,8 +273,7 @@ export function MessageRow({
   highlighted?: () => boolean;
   /** How many identical failures this row stands for. */
   repeats?: () => number;
-  canRepairSpec?(): boolean;
-  originalRequest?(): string | undefined;
+  retrySpec?: SpecRetryControl;
   sessionId: string;
   through: () => number;
   viewState?: MessageViewState;
@@ -869,8 +868,7 @@ export function MessageRow({
                             })()}
                           >
                             <MarkdownBody
-                              canRepairSpec={canRepairSpec}
-                              originalRequest={originalRequest}
+                              retrySpec={retrySpec}
                               citations={citations}
                               bindToc={bindToc}
                               sessionId={sessionId}
@@ -1112,8 +1110,7 @@ export function MessageRow({
                               when={sourceMode()}
                               else={
                                 <MarkdownBody
-                                  canRepairSpec={canRepairSpec}
-                                  originalRequest={originalRequest}
+                                  retrySpec={retrySpec}
                                   citations={citations}
                                   sessionId={sessionId}
                                   row={row}

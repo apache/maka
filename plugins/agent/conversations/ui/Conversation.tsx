@@ -196,7 +196,6 @@ import {
   mergeHistoryPage,
   type ConversationHistoryPage,
   openingUserMessage,
-  userAuthored,
   replayStartCursor,
   groupStepsFollowCursor,
   senderSession,
@@ -208,6 +207,10 @@ import {
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import {
+  specReplyExcerpt,
+  type SpecRetryControl,
+} from '../../../../products/maka/workbench/app/spec/session';
 import { dedupePromptHistory } from '../../../../products/maka/workbench/app/promptHistory';
 import {
   TranscriptOverlay,
@@ -772,10 +775,6 @@ export function Conversation(props: ConversationProps) {
         return openingUserMessage(turn, turnId, null);
     }
     return openingUserMessage(turn, turnId, historyWindow()?.before);
-  };
-  const originalRequest = (turnKey: string | undefined) => {
-    const request = loadedOpening(turnKey);
-    return request && userAuthored(request) && hasCompleteBody(request) ? request.text : undefined;
   };
   const reading = signal<'chat' | 'trajectory'>('chat');
   const overlay = new TranscriptOverlay();
@@ -6653,7 +6652,45 @@ export function Conversation(props: ConversationProps) {
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
-  const canRepairSpec = () => ready() && connected() && !archived();
+  const canRetrySpec = () => ready() && connected() && !archived();
+  const retrySpecBusy = () => sending() || activeSends().size > 0;
+  const sendSpecRetry = (prompt: string, quote?: QuoteRef): boolean => {
+    const result = sendExternalPrompt(quote ? { text: prompt, quotes: [quote] } : prompt);
+    if (result === 'sent') {
+      ownHandle.jumpLatest(null);
+      return true;
+    }
+    return false;
+  };
+  const rowRetrySpec = (getRow: () => Row): SpecRetryControl => ({
+    canSend: canRetrySpec,
+    busy: retrySpecBusy,
+    send: (prompt) => {
+      const current = getRow();
+      const quote: QuoteRef | undefined =
+        current.messageId || current.turnId
+          ? {
+              text: specReplyExcerpt(current.text, tr('Could not display this interface.')),
+              ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
+              ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
+            }
+          : undefined;
+      return sendSpecRetry(prompt, quote);
+    },
+  });
+  const botRetrySpec = (turnId: string) => ({
+    canSend: canRetrySpec,
+    busy: retrySpecBusy,
+    send: (prompt: string, message: BotTranscriptMessage) =>
+      sendSpecRetry(
+        prompt,
+        buildBotQuote(
+          turnId,
+          message,
+          specReplyExcerpt(message.text, tr('Could not display this interface.')),
+        ),
+      ),
+  });
   effect(() => {
     const check = connected() && !archived() && !!workspace();
     workspaceUnavailable.set(false);
@@ -9868,8 +9905,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
-                canRepairSpec={canRepairSpec}
-                originalRequest={() => originalRequest(initial.turnId)}
+                retrySpec={botRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
                 multiSelect={batchExport.selection}
@@ -10059,8 +10095,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
-              canRepairSpec={canRepairSpec}
-              originalRequest={() => originalRequest(historyTurnKey(row()))}
+              retrySpec={rowRetrySpec(row)}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}

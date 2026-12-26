@@ -20,8 +20,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { specComponentDefinitions } from '../app/spec/catalog.ts';
-import { repairContext, repairSpec, validateRepair } from '../app/spec/repair.ts';
-import { SpecSession, splitSpecMarkdown } from '../app/spec/session.ts';
+import {
+  buildSpecRetryFollowUp,
+  createSpecRetryState,
+  SpecSession,
+  specReplyExcerpt,
+  splitSpecMarkdown,
+  summarizeSpecErrorReason,
+} from '../app/spec/session.ts';
 
 const text = { type: 'Text', props: { text: 'done' }, children: [] };
 const json = JSON.stringify({ root: 'x', elements: { x: text } });
@@ -41,9 +47,11 @@ test('streaming defers errors until completion and tracks the first malformed pa
   const unknown = json.replace('Text', 'Unknown');
   assert.equal(session.ingest(unknown, true).kind, 'loading');
   assert.match(session.ingest(unknown, false).reason, /Unknown/);
+  assert.equal(session.ingest('   ', true).kind, 'loading');
+  assert.equal(session.ingest('   ', false).reason, 'Empty spec block');
 });
 
-test('completed frames require referenced children and slots but accept the entire catalog', () => {
+test('completed frames require referenced children and slots and accept the entire catalog', () => {
   const session = new SpecSession();
   for (const [type, { example }] of Object.entries(specComponentDefinitions)) {
     const frame = session.ingest(
@@ -51,7 +59,6 @@ test('completed frames require referenced children and slots but accept the enti
       false,
     );
     assert.equal(frame.kind, 'ready', type);
-    validateRepair(frame.spec);
   }
   for (const refs of [{ children: ['absent'] }, { slots: { footer: ['absent'] } }]) {
     const incomplete = JSON.stringify({
@@ -63,156 +70,127 @@ test('completed frames require referenced children and slots but accept the enti
   }
 });
 
-function list() {
-  return {
-    root: 'card',
-    state: { rows: [{ n: 1 }] },
-    elements: {
-      card: {
-        type: 'Card',
-        props: {},
-        children: ['row'],
-        repeat: { statePath: '/rows' },
-        slots: { header: ['title'] },
+test('buildSpecRetryFollowUp sanitizes diagnostics to plain text and disambiguates multi-card replies', () => {
+  const noisy =
+    'Invalid visible condition: {"path":"/x","eq":1,"schema":{"type":"object"}}\nSecond line with details';
+  assert.equal(summarizeSpecErrorReason(noisy), 'Invalid visible condition');
+
+  const markdownInjection =
+    'Unknown component "[click](https://evil.example) `Chart`" on element "x"\nSee https://docs.example';
+  assert.equal(
+    summarizeSpecErrorReason(markdownInjection),
+    'Unknown component "click Chart" on element "x"',
+  );
+  const prompt = buildSpecRetryFollowUp(markdownInjection);
+  assert.doesNotMatch(prompt, /https?:\/\//);
+  assert.doesNotMatch(prompt, /\[.*\]\(/);
+  assert.doesNotMatch(prompt, /```/);
+
+  const huge = 'invalid line: ' + 'x'.repeat(2000);
+  const capped = summarizeSpecErrorReason(huge);
+  assert.equal(capped.length <= 160, true);
+  assert.equal(capped.endsWith('…'), true);
+
+  assert.equal(
+    buildSpecRetryFollowUp('   '),
+    'The previous interface failed to render. Please regenerate it as a valid `spec` block.',
+  );
+  assert.equal(
+    buildSpecRetryFollowUp('Missing /root', { format: (summary) => `ERR:${summary}` }),
+    'ERR:Missing /root',
+  );
+
+  // Two broken spec cards in one reply produce distinct target prompts, and excerpt skips spec JSON.
+  const multiReply = [
+    'Q4 revenue summary [details](https://example.com)',
+    '```spec',
+    '{"broken": 1}',
+    '```',
+    '```spec',
+    '{"broken": 2}',
+    '```',
+  ].join('\n');
+  const specSegments = splitSpecMarkdown(multiReply).filter((s) => s.kind === 'spec');
+  assert.equal(specSegments.length, 2);
+  const firstPrompt = buildSpecRetryFollowUp('Malformed spec patch at line 1', {
+    target: { index: specSegments[0].slot + 1, count: specSegments.length },
+  });
+  const secondPrompt = buildSpecRetryFollowUp('Malformed spec patch at line 1', {
+    target: { index: specSegments[1].slot + 1, count: specSegments.length },
+  });
+  assert.notEqual(firstPrompt, secondPrompt);
+  assert.match(firstPrompt, /#1 of 2/);
+  assert.match(secondPrompt, /#2 of 2/);
+
+  assert.equal(specReplyExcerpt(multiReply, 'fallback'), 'Q4 revenue summary details');
+  assert.equal(specReplyExcerpt('```spec\n{"broken":1}\n```', 'fallback'), 'fallback');
+});
+
+test('createSpecRetryState hides retry when unavailable and blocks duplicate in-flight sends', async () => {
+  const readOnly = createSpecRetryState({ reason: () => 'Missing /root' });
+  assert.equal(readOnly.canRetry(), false);
+  assert.equal(await readOnly.trigger(), false);
+
+  let writable = false;
+  let externalBusy = false;
+  const sent = [];
+  const busyStates = [];
+  let pending = null;
+
+  const retry = createSpecRetryState({
+    reason: () => 'Malformed spec patch at line 2',
+    retrySpec: {
+      canSend: () => writable,
+      busy: () => externalBusy,
+      send(prompt) {
+        sent.push(prompt);
+        pending = Promise.withResolvers();
+        return pending.promise;
       },
-      title: {
-        type: 'Text',
-        props: {
-          text: {
-            $cond: { $state: '/formValidation/valid' },
-            $then: { $state: '/optional' },
-            $else: 'Enter a value',
-          },
-        },
-      },
-      row: { type: 'Card', props: {}, slots: { footer: ['slider'] } },
-      slider: { type: 'Slider', props: { value: { $bindItem: 'n' } } },
     },
-  };
-}
-
-test('repeat scope flows through descendants, including their slots, but excludes the container and its own slots', () => {
-  const spec = list();
-  const frame = new SpecSession().ingest(JSON.stringify(spec), false);
-  assert.equal(frame.kind, 'ready');
-  validateRepair(frame.spec);
-  spec.elements.card.slots.footer = ['slider'];
-  assert.throws(() => validateRepair(spec), /repeat/i);
-  const container = list();
-  container.elements.card.props.title = { $bindItem: 'n' };
-  assert.throws(() => validateRepair(container), /repeat/i);
-  const sibling = list();
-  sibling.root = 'stack';
-  sibling.elements.stack = { type: 'Stack', props: {}, children: ['card', 'slider'] };
-  assert.throws(() => validateRepair(sibling), /repeat/i);
-});
-
-test('literal examples are content, malformed expressions remain errors', () => {
-  const literal = 'echo ${HOME} {{name}}';
-  for (const [type, props] of Object.entries({
-    Markdown: { content: literal },
-    Text: { text: literal },
-    Callout: { content: literal },
-    Table: { columns: ['Example'], rows: [[literal]] },
-  })) {
-    validateRepair({ root: 'x', elements: { x: { type, props } } });
-  }
-  for (const value of [{ $bindState: 'n' }, { $math: 'multiply', a: 1 }, { $template: 123 }]) {
-    assert.throws(() =>
-      validateRepair({ root: 'x', elements: { x: { type: 'Metric', props: { value } } } }),
-    );
-  }
-});
-
-test('repair uses only the request and adjacent text, including a custom block inside Markdown', () => {
-  const before = 'a'.repeat(900) + 'near';
-  const after = 'then' + 'b'.repeat(900);
-  const segments = splitSpecMarkdown([before, '```spec', 'bad', '```', after].join('\n'));
-  const request = 'c'.repeat(2200);
-  assert.deepEqual(repairContext(segments, 's:0', request), {
-    request: request.slice(0, 2000),
-    before: (before + '\n').slice(-800).trim(),
-    after: after.slice(0, 800),
+    onSubmittingChange: (submitting) => busyStates.push(submitting),
   });
-  const nested = splitSpecMarkdown('Intro\n> ```spec\n> broken\n> ```\nAfter');
-  assert.deepEqual(repairContext(nested, 'm:0', 'Ask', 'broken\n'), {
-    request: 'Ask',
-    before: 'Intro',
-    after: 'After',
+
+  // Archived or disconnected session hides the action and ignores triggers.
+  assert.equal(retry.canRetry(), false);
+  assert.equal(await retry.trigger(), false);
+  assert.deepEqual(sent, []);
+
+  // Writable live session sends a single follow-up and blocks concurrent double-clicks.
+  writable = true;
+  assert.equal(retry.canRetry(), true);
+  const first = retry.trigger();
+  assert.equal(retry.busy(), true);
+  assert.equal(await retry.trigger(), false);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Malformed spec patch at line 2/);
+
+  pending.resolve(true);
+  assert.equal(await first, true);
+  assert.equal(retry.busy(), false);
+  assert.deepEqual(busyStates, [true, false]);
+
+  // External send-in-flight state also disables triggering until settled.
+  externalBusy = true;
+  assert.equal(retry.busy(), true);
+  assert.equal(await retry.trigger(), false);
+  assert.equal(sent.length, 1);
+});
+
+test('createSpecRetryState clears submitting state if send throws', async () => {
+  const busyStates = [];
+  const retry = createSpecRetryState({
+    reason: () => 'Missing /root',
+    retrySpec: {
+      canSend: () => true,
+      send: async () => {
+        throw new Error('send failed');
+      },
+    },
+    onSubmittingChange: (submitting) => busyStates.push(submitting),
   });
-});
 
-function finished(text, cleanupError = null) {
-  const result = { kind: 'success', value: { text, finishReason: 'stop' } };
-  const reply = { receipt: { kind: 'recorded', outcome: { kind: 'returned', result } } };
-  return { kind: 'finished', reply, cleanupError };
-}
-
-function sample(beginSample, signal = new AbortController().signal) {
-  return repairSpec({ beginSample }, 'session', 'broken', 'invalid', undefined, signal);
-}
-
-test('repair accepts one raw or fenced JSON/JSONL response with surrounding prose', async () => {
-  const read = (response) => sample(async () => ({ next: async () => finished(response) }));
-  assert.equal(await read(json), json);
-  assert.equal(await read('Here is the result:\n' + json + '\nDone.'), json);
-  assert.equal(await read(patches), patches);
-  assert.equal(await read('Here:\n' + patches + '\nDone.'), patches);
-  assert.equal(await read('~~~jsonl\r\n' + patches + '\r\n~~~'), patches);
-  const truncated = patches + '\n{"op":';
-  assert.equal(new SpecSession().ingest(await read(truncated), false).kind, 'error');
-  for (const lang of ['spec', 'JSON', 'jsonl', '']) {
-    const body = lang === 'jsonl' ? patches : json;
-    assert.equal(await read(['Here:', '```' + lang, body, '```', 'Done.'].join('\n')), body);
-  }
-  await assert.rejects(read(['```json', json, '```', '```spec', json, '```'].join('\n')));
-  await assert.rejects(read('```json\n' + json));
-});
-
-test('cancellation drains progress and discards even a successful terminal result', async () => {
-  const controller = new AbortController();
-  const cancelled = Promise.withResolvers();
-  const terminal = Promise.withResolvers();
-  const readingTerminal = Promise.withResolvers();
-  let progress = true;
-  const pending = sample(
-    async () => ({
-      cancel: cancelled.resolve,
-      async next() {
-        if (progress) {
-          progress = false;
-          await cancelled.promise;
-          return { kind: 'progress', value: null };
-        }
-        readingTerminal.resolve();
-        return terminal.promise;
-      },
-    }),
-    controller.signal,
-  );
-  await Promise.resolve();
-  controller.abort();
-  await Promise.race([
-    readingTerminal.promise,
-    pending.then(() => assert.fail('returned before terminal')),
-  ]);
-  terminal.resolve(finished(json));
-  assert.equal(await pending, null);
-});
-
-test('an abort while dispatch is pending still observes terminal cleanup failures', async () => {
-  const controller = new AbortController();
-  const cancelled = Promise.withResolvers();
-  const pending = sample(
-    async () => ({
-      cancel: cancelled.resolve,
-      async next() {
-        await cancelled.promise;
-        return finished(json, 'cleanup failed');
-      },
-    }),
-    controller.signal,
-  );
-  controller.abort();
-  await assert.rejects(pending, /cleanup failed/);
+  await assert.rejects(retry.trigger(), /send failed/);
+  assert.equal(retry.busy(), false);
+  assert.deepEqual(busyStates, [true, false]);
 });

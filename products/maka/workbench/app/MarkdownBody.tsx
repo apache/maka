@@ -33,8 +33,7 @@ import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
-import { repairContext } from './spec/repair.ts';
-import { splitSpecMarkdown } from './spec/session.ts';
+import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
 import { appearance } from './appearance';
@@ -178,8 +177,7 @@ export function chatMarkdownStyles(options: {
 
 export function MarkdownBody(props: {
   row: () => Row;
-  canRepairSpec?(): boolean;
-  originalRequest?(): string | undefined;
+  retrySpec?: SpecRetryControl;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
   sourceId: string;
@@ -376,8 +374,6 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
-              const context = (source?: string) =>
-                repairContext(segments(), segKey, props.originalRequest?.(), source);
               let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
@@ -445,8 +441,7 @@ export function MarkdownBody(props: {
                           return <ThemeCard source={() => node.text ?? ''} />;
                         return node.name === 'spec' ? (
                           <SpecView
-                            canRepairSpec={props.canRepairSpec}
-                            repairContext={() => context(node.text)}
+                            retrySpec={props.retrySpec}
                             source={() => node.text ?? ''}
                             streaming={isStreaming}
                             sessionId={props.sessionId}
@@ -515,8 +510,15 @@ export function MarkdownBody(props: {
                 >
                   <View>
                     <SpecView
-                      canRepairSpec={props.canRepairSpec}
-                      repairContext={context}
+                      retrySpec={props.retrySpec}
+                      card={() => {
+                        const current = seg();
+                        if (current.kind !== 'spec') return undefined;
+                        return {
+                          index: current.slot + 1,
+                          count: segments().filter((item) => item.kind === 'spec').length,
+                        };
+                      }}
                       source={() => {
                         const current = seg();
                         return current.kind === 'spec' ? current.source : '';

@@ -84,6 +84,8 @@ mod room_space_escape;
 mod session_inspector_changes;
 #[path = "workbench_ui/settings_scroll_persistence.rs"]
 mod settings_scroll_persistence;
+#[path = "workbench_ui/spec_recovery_ui.rs"]
+mod spec_recovery_ui;
 #[path = "workbench_ui/spec_statusline_layout.rs"]
 mod spec_statusline_layout;
 #[path = "workbench_ui/spreadsheet_viewer.rs"]
