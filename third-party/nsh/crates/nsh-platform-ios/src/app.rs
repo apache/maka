@@ -7,7 +7,8 @@ use nsh_core::Color;
 use nsh_engine::{Bundle, Root};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::Retained, runtime::AnyObject,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -15,9 +16,10 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIColor, UIInterfaceOrientationMask, UIResponder,
-    UIScene, UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
+    UIApplication, UIApplicationDelegate, UIApplicationShortcutItem, UIColor,
+    UIInterfaceOrientationMask, UIResponder, UIScene, UISceneConfiguration,
+    UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIUserInterfaceStyle, UIView,
+    UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     UIWindowSceneSessionRoleApplication,
 };
 
@@ -68,6 +70,8 @@ pub struct AppOptions {
     /// parameters, events to them and handlers of their calls and posts
     /// ([`SurfaceOptions::host`]). A new one by default.
     pub host: nsh_engine::HostChannel,
+    /// Home Screen quick action types accepted as links by this app.
+    pub shortcut_urls: &'static [&'static str],
     /// Runtime for app work. When omitted NSH owns the runtime.
     pub runtime: Option<tokio::runtime::Handle>,
     /// Per-surface UI sets override (`None` uses the process default).
@@ -94,6 +98,7 @@ static LAUNCH: Mutex<Option<(AppSource, AppOptions)>> = Mutex::new(None);
 struct AppState {
     _window: Retained<UIWindow>,
     view: AppView,
+    shortcut_urls: &'static [&'static str],
 }
 
 enum Scene {
@@ -166,6 +171,9 @@ define_class!(
                 return;
             };
             connect(self.mtm(), scene);
+            if let Some(item) = options.shortcutItem() {
+                perform_shortcut(&item);
+            }
             // The link that launched the app, if one did.
             // SAFETY: a documented property, a set of `UIOpenURLContext`;
             // nil when no link launched the app (iOS 27 returns nil, not an
@@ -201,8 +209,35 @@ define_class!(
         }
     }
 
-    unsafe impl UIWindowSceneDelegate for SceneDelegate {}
+    unsafe impl UIWindowSceneDelegate for SceneDelegate {
+        #[unsafe(method(windowScene:performActionForShortcutItem:completionHandler:))]
+        fn perform_action(
+            &self,
+            _scene: &UIWindowScene,
+            item: &UIApplicationShortcutItem,
+            completion: &block2::DynBlock<dyn Fn(Bool)>,
+        ) {
+            completion.call((Bool::new(perform_shortcut(item)),));
+        }
+    }
 );
+
+fn perform_shortcut(item: &UIApplicationShortcutItem) -> bool {
+    let url = item.r#type().to_string();
+    APP.with(|app| {
+        let app = app.borrow();
+        let Scene::Connected(app) = &*app else {
+            log::warn!("shortcut dropped: no app runs");
+            return false;
+        };
+        if !app.shortcut_urls.contains(&url.as_str()) {
+            log::warn!("unknown shortcut type: {url}");
+            return false;
+        }
+        app.view.url_scheme(url);
+        true
+    })
+}
 
 const WHITE_BACKDROP: Color = Color::rgba(255, 255, 255, 255);
 
@@ -397,6 +432,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
         }
         *scene = Scene::Connected(AppState {
             _window: window,
+            shortcut_urls: options.shortcut_urls,
             view,
         });
     });

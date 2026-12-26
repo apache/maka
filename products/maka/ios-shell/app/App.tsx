@@ -142,7 +142,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { followNewChatLink } from './state/pendingDeepLink';
+import { consumeUnpairedRootLink, followNewChatLink } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -220,8 +220,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
   effect(() => {
     const link = currentDeepLink();
-    if ((link?.target === 'chats' || link?.target === 'newChat') && !props.isModal) {
-      clearDeepLink();
+    if (!props.isModal && consumeUnpairedRootLink(link, clearDeepLink)) {
       showToast(tr('Open Maka Settings on your computer to show the pairing QR code.'));
     } else if (link?.target === 'roomInvite' && !props.isModal) {
       clearDeepLink();
@@ -243,10 +242,9 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
       }
     } else if (link?.target === 'scan') {
       clearDeepLink();
-      const routes = nav.routes();
-      if (routes[routes.length - 1]?.name !== 'scan') {
-        nav.push({ name: 'scan', purpose: 'pair' });
-      }
+      const current = nav.routes().at(-1);
+      if (current?.name !== 'scan') nav.push({ name: 'scan', purpose: 'pair' });
+      else if (current.purpose === 'server') nav.replace({ name: 'scan', purpose: 'pair' });
     }
   });
 
@@ -637,17 +635,23 @@ function MainTabShell() {
     });
   };
 
-  const openChatsLink = (compose: boolean) => {
+  const openRootLink = (target: 'activity' | 'chats' | 'newChat' | 'pending') => {
     openRequest++;
     untracked(() => {
       runningOpen.set(false);
-      if (isPairingModalOpen()) closeAddComputerFlow();
-      if (chatsNav.routes().length > 1) chatsNav.popToRoot();
-      selectTab(0);
+      if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
+        closeAddComputerFlow();
+      }
+      const pending = target === 'pending';
+      const nav = pending ? inboxNav : chatsNav;
+      if (nav.routes().length > 1) nav.popToRoot();
+      selectTab(pending ? 1 : 0);
       chatSelection.set(null);
+      if (pending) return;
+      const compose = target === 'newChat';
       const open = compose && canCompose();
       newChatOpen.set(open);
-      if (compose && !open) openAddComputerFlow();
+      if (compose && !open && !isPairingModalOpen()) openAddComputerFlow();
     });
   };
 
@@ -684,7 +688,7 @@ function MainTabShell() {
           open: () => {
             closeCodeBlock();
             clearDeepLink();
-            openChatsLink(true);
+            openRootLink('newChat');
           },
           effect,
           cleanup,
@@ -705,8 +709,8 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
-    } else if (link.target === 'activity' || link.target === 'chats') openChatsLink(false);
-    else if (link.target === 'pending') selectTab(1);
+    } else if (link.target === 'activity' || link.target === 'chats' || link.target === 'pending')
+      openRootLink(link.target);
     else if (link.target === 'settings') selectTab(2);
   });
 

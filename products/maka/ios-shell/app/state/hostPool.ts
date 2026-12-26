@@ -18,7 +18,7 @@
  */
 
 import { createUsageHosts } from './usageHosts';
-import { isPendingDeepLink } from './pendingDeepLink';
+import { followScanLink, isPendingDeepLink } from './pendingDeepLink';
 import {
   batch,
   computed,
@@ -459,7 +459,6 @@ export function handleIncomingUrl(url: string) {
     deepLinkRequest.set({ target: 'settings' });
   } else if (trimmed === 'maka://scan') {
     batch(() => {
-      if (hasPairedHosts()) pairingModalOpen.set(true);
       advancedSheetOpen.set(false);
       deepLinkRequest.set({ target: 'scan' });
     });
@@ -876,6 +875,12 @@ let started = false;
 export function startHostPool() {
   if (started) return;
   started = true;
+
+  effect(() =>
+    followScanLink(isBootstrapped, currentDeepLink, hasPairedHosts, () =>
+      pairingModalOpen.set(true),
+    ),
+  );
 
   onHostState((next) => {
     applySnapshot(next);

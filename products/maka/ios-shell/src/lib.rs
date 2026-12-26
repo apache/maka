@@ -164,6 +164,7 @@ pub fn run() {
     run_app(
         AppSource::Bundle(ios_bundle()),
         AppOptions {
+            shortcut_urls: &["maka://new-chat", "maka://scan", "maka://pending"],
             host,
             runtime: Some(runtime.handle().clone()),
             support_dir: Some(support_dir),
