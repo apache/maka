@@ -747,24 +747,22 @@ test('bakaAvatarMotion animates all 5 states with distinct physics and stops cle
     `idle wake burst should breathe gently (maxBreathDy=${maxBreathDy})`,
   );
 
-  // 2. thinking: continuous rhythmic head tilt, gaze scan, and advancing comet orbit
+  // 2. thinking: continuous rhythmic head bob/tilt and gaze scan (no orbiting ring)
   setBakaAvatarMotionState(engine, 'thinking', false);
   let maxTilt = 0;
+  let maxBobDy = 0;
   let maxEyeX = 0;
-  let maxOrbitAlpha = 0;
-  const startOrbitPhase = engine.orbitPhase;
   for (let i = 0; i < 60; i += 1) {
     now += 16;
     assert.equal(stepBakaAvatarMotion(engine, now, false), true, 'thinking runs continuously');
     const pose = sampleBakaAvatarPose(engine, false);
     maxTilt = Math.max(maxTilt, Math.abs(pose.tiltRad));
+    maxBobDy = Math.max(maxBobDy, Math.abs(pose.dy));
     maxEyeX = Math.max(maxEyeX, Math.abs(pose.eyeX));
-    maxOrbitAlpha = Math.max(maxOrbitAlpha, pose.orbitAlpha);
   }
   assert.ok(maxTilt > 0.1, 'thinking should tilt rhythmically');
+  assert.ok(maxBobDy > 0.5, 'thinking should bob gently');
   assert.ok(maxEyeX > 0.6, 'thinking eyes should scan side-to-side');
-  assert.ok(maxOrbitAlpha > 0.8, 'thinking should show orbiting comet arc');
-  assert.notEqual(engine.orbitPhase, startOrbitPhase, 'thinking comet should advance');
 
   // 3. waiting-for-you: playful upward hop + expanding ripple ping, then rests at 0Hz
   setBakaAvatarMotionState(engine, 'waiting-for-you', false);
