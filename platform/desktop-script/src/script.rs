@@ -24,29 +24,44 @@
 //! open "Calculator"            open or switch to an app; later lines act on its front window
 //! click "Save"                 press the control with that name
 //! click button "7" #2          optional role before the name, optional #n to pick among equals
+//! click "Enable" in "Sync"     the one in the row, box or section that shows that text
 //! type "12+34="                type into whatever has the keyboard in the target app
 //! type field "Name" "Ada"      replace the text of that field
 //! key cmd+s                    press a key or chord
+//! select "due on Friday"       select that text inside a field, for the command that follows
+//! select line 1                select a whole line of a field's text; `line last` is its last line
 //! menu "File > New"            choose a menu bar item
 //! menu "View > Ruler" on       bring a menu item with a check mark to on or off
 //! scroll down 3                scroll the window; `scroll "List" down 3` scrolls that element
 //! read "Display"               report the value of an element; it becomes {1}, {2}, ...
+//! read field "Memo" line 1     report one line of the text of an element
+//! type "{1+2}"                 `type` and `say` compute with read values: + - * / and brackets
 //! look                         report an outline of the window; a bare `read` does the same
+//! look "Total"                 report the parts of the window that say that text, also out of view
 //! wait "Saved" 3000            wait until that text is on the screen, at most so many ms
+//! rightclick "notes.md"         list the context menu of an element; the menu closes again
+//! rightclick "notes.md" "Tags > Green"   choose an item of the context menu
+//! window "Notes" move 40 60     put the top left corner of that window at a place of the screen
+//! window size 900 600          give the window that the script works in a size
 //! say "The result is {1}"      the answer for the person; ends the script
+//! stop "The file is not there"  the lines could not reach the goal, and why; ends the script
 //! ```
 //!
 //! Every command that names an element waits for it to appear, so scripts need no sleeps.
 
 use serde::{Deserialize, Serialize};
 
-/// Names an element by what a person would call it. `role` narrows by kind, `index` (from 1)
-/// picks among elements that match equally well.
+/// Names an element by what a person would call it. `role` narrows by kind, `within` by the
+/// row, box or section that the element stands in, and `index` (from 1) picks among elements
+/// that match equally well.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selector {
     pub role: Option<String>,
     pub name: String,
     pub index: Option<u32>,
+    /// A text of the part of the window that holds the element: `field "Qty" in "Folders"`.
+    #[serde(default)]
+    pub within: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,9 +99,12 @@ pub enum Command {
         direction: Direction,
         amount: u32,
     },
-    /// `target` is `None` for an outline of the whole window.
+    /// `target` is `None` for an outline of the whole window. `line` asks for one line of the
+    /// value of an element.
     Read {
         target: Option<Selector>,
+        #[serde(default)]
+        line: Option<Line>,
     },
     Wait {
         text: String,
@@ -95,6 +113,95 @@ pub enum Command {
     Say {
         text: String,
     },
+    /// The goal is not done, or done only in part, and this is why. Ends the script as `say`
+    /// does, and without a claim that the goal is reached.
+    Stop {
+        reason: String,
+    },
+    /// Opens the context menu of an element and chooses the item at the end of `path` in it.
+    /// With an empty path it lists the items and closes the menu again.
+    Context {
+        target: Selector,
+        path: Vec<String>,
+    },
+    /// Shows the parts of the window that say a text, wherever they are in it.
+    Find {
+        text: String,
+    },
+    /// Selects a part of the text of a field, so that a command of the menus or a key applies to
+    /// it. `field` is `None` for the one field of the window that holds the text, or for the
+    /// text with the keyboard when a line is asked for.
+    Select {
+        field: Option<Selector>,
+        span: Span,
+    },
+    /// Moves a window of the app or gives it a size. `title` is `None` for the window that the
+    /// script works in.
+    Window {
+        title: Option<String>,
+        frame: Frame,
+    },
+}
+
+/// One line of a text that has several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Line {
+    /// Counted from 1.
+    Nth(u32),
+    Last,
+}
+
+impl Line {
+    /// The line of `text` that is meant, without its line break. The last line is the last one
+    /// that holds text: a document may end with empty lines.
+    pub fn of<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let mut lines = text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line));
+        match *self {
+            Self::Nth(n) => lines.nth(n.checked_sub(1)? as usize).filter(|line| {
+                !line.is_empty()
+                    || n as usize <= text.trim_end_matches(['\n', '\r']).split('\n').count()
+            }),
+            Self::Last => lines.rev().find(|line| !line.trim().is_empty()),
+        }
+    }
+
+    /// Where the line starts in `text` and how long it is, in bytes.
+    pub fn range(&self, text: &str) -> Option<(usize, usize)> {
+        let line = self.of(text)?;
+        Some((line.as_ptr() as usize - text.as_ptr() as usize, line.len()))
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nth(n) => write!(f, "line {n}"),
+            Self::Last => f.write_str("the last line"),
+        }
+    }
+}
+
+/// The part of a text that a `select` line asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Span {
+    Text(String),
+    Line(Line),
+}
+
+/// What a `window` line asks of a window, in points of the screen from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Frame {
+    /// The place of the window's top left corner.
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Size {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl Command {
@@ -102,7 +209,11 @@ impl Command {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Command::Read { .. } | Command::Wait { .. } | Command::Say { .. }
+            Command::Read { .. }
+                | Command::Wait { .. }
+                | Command::Say { .. }
+                | Command::Stop { .. }
+                | Command::Find { .. }
         )
     }
 }
@@ -173,7 +284,7 @@ fn tokens(line: &str) -> Result<Vec<Token>, ParseError> {
     Ok(out)
 }
 
-/// Reads `[role] ["name"] [#n]` from the front of `rest` and returns what follows it.
+/// Reads `[role] ["name"] [#n] [in "part"]` from the front of `rest` and returns what follows it.
 fn selector(rest: &[Token]) -> Result<(Selector, &[Token]), ParseError> {
     let (role, rest) = match rest {
         [Token::Word(role), ..] if !role.starts_with('#') => {
@@ -191,18 +302,80 @@ fn selector(rest: &[Token]) -> Result<(Selector, &[Token]), ParseError> {
             ));
         }
     };
-    let (index, rest) = match rest {
-        [Token::Word(word), tail @ ..] if word.starts_with('#') => {
-            let n = word[1..]
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| ParseError(format!("{word} is not a position such as #2")))?;
-            (Some(n), tail)
+    let place = |rest: &'_ [Token]| -> Result<(Option<u32>, usize), ParseError> {
+        match rest {
+            [Token::Word(word), ..] if word.starts_with('#') => {
+                let n = word[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| ParseError(format!("{word} is not a position such as #2")))?;
+                Ok((Some(n), 1))
+            }
+            _ => Ok((None, 0)),
+        }
+    };
+    let (index, used) = place(rest)?;
+    let rest = &rest[used..];
+    // The part of the window that holds the element. A model also writes `of` and `inside`.
+    let (within, rest) = match rest {
+        [Token::Word(word), Token::Quoted(part), tail @ ..]
+            if matches!(
+                word.to_lowercase().as_str(),
+                "in" | "of" | "inside" | "within"
+            ) =>
+        {
+            (Some(part.clone()), tail)
+        }
+        // The kind of the part says nothing that its name does not: `in row "Folders"`.
+        [
+            Token::Word(word),
+            Token::Word(_),
+            Token::Quoted(part),
+            tail @ ..,
+        ] if matches!(
+            word.to_lowercase().as_str(),
+            "in" | "of" | "inside" | "within"
+        ) =>
+        {
+            (Some(part.clone()), tail)
         }
         _ => (None, rest),
     };
-    Ok((Selector { role, name, index }, rest))
+    let (index, rest) = match (index, place(rest)?) {
+        (None, (Some(n), used)) => (Some(n), &rest[used..]),
+        (index, _) => (index, rest),
+    };
+    Ok((
+        Selector {
+            role,
+            name,
+            index,
+            within,
+        },
+        rest,
+    ))
+}
+
+/// Reads `line N`, `line first` or `line last` from the end of a `read` or `select` line.
+fn line_pick(rest: &[Token]) -> Result<Option<Line>, ParseError> {
+    let [Token::Word(word), Token::Word(which)] = rest else {
+        return Ok(None);
+    };
+    if !word.eq_ignore_ascii_case("line") {
+        return Ok(None);
+    }
+    let which = which.to_lowercase();
+    match which.trim_start_matches('#') {
+        "last" | "-1" => Ok(Some(Line::Last)),
+        "first" => Ok(Some(Line::Nth(1))),
+        number => match number.parse::<u32>() {
+            Ok(n) if n > 0 => Ok(Some(Line::Nth(n))),
+            _ => Err(ParseError(format!(
+                "{which} is not the number of a line: write line 1, line 2 or line last"
+            ))),
+        },
+    }
 }
 
 fn nothing_left(rest: &[Token], verb: &str) -> Result<(), ParseError> {
@@ -213,11 +386,16 @@ fn nothing_left(rest: &[Token], verb: &str) -> Result<(), ParseError> {
     }
 }
 
-/// Parses one line. `Ok(None)` for a blank line, a comment (`#` or `//`) or a Markdown fence,
-/// which models add around scripts.
+/// Parses one line. `Ok(None)` for a blank line, a comment (`#` or `//`), a Markdown fence, which
+/// models add around scripts, or the markup of a tool call (`<...>`), which a model writes when it
+/// takes the commands for tools: no command starts with that sign.
 pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
     let line = line.trim();
-    if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with("```")
+    if line.is_empty()
+        || line.starts_with('#')
+        || line.starts_with("//")
+        || line.starts_with("```")
+        || line.starts_with('<')
     {
         return Ok(None);
     }
@@ -248,19 +426,29 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                     role: Some(role.to_lowercase()),
                     name: String::new(),
                     index: None,
+                    within: None,
                 }),
                 text: text.clone(),
             },
             _ => {
                 let (field, rest) = selector(rest)?;
-                let [Token::Quoted(text)] = rest else {
-                    return Err(ParseError(
-                        "type takes the text in quotes, after an optional field".into(),
-                    ));
+                let text = match rest {
+                    [Token::Quoted(text)] => text.clone(),
+                    // The state of a switch, as `menu` takes it.
+                    [Token::Word(state)]
+                        if matches!(state.to_lowercase().as_str(), "on" | "off") =>
+                    {
+                        state.to_lowercase()
+                    }
+                    _ => {
+                        return Err(ParseError(
+                            "type takes the text in quotes, after an optional field".into(),
+                        ));
+                    }
                 };
                 Command::Type {
                     field: Some(field),
-                    text: text.clone(),
+                    text,
                 }
             }
         },
@@ -291,6 +479,8 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                 }
                 _ => return Err(wrong()),
             };
+            // A model ends a path with > to ask what a submenu holds: the engine answers that.
+            let path = path.trim().trim_end_matches('>');
             let path: Vec<String> = path.split('>').map(|part| part.trim().to_owned()).collect();
             if path.iter().any(String::is_empty) {
                 return Err(wrong());
@@ -298,8 +488,28 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
             Command::Menu { path, to }
         }
         "scroll" => {
+            let is_direction = |word: &str| {
+                matches!(
+                    word.to_lowercase().as_str(),
+                    "up" | "down" | "left" | "right"
+                )
+            };
             let (target, rest) = match rest {
+                // Without an element the window scrolls, and a model may say so.
+                [Token::Word(kind), tail @ ..]
+                    if matches!(kind.to_lowercase().as_str(), "window" | "page")
+                        && matches!(tail, [Token::Word(_), ..]) =>
+                {
+                    (None, tail)
+                }
                 [Token::Quoted(_), ..] | [Token::Word(_), Token::Quoted(_), ..] => {
+                    let (target, rest) = selector(rest)?;
+                    (Some(target), rest)
+                }
+                // A kind without a name, as in `scroll webarea down`.
+                [Token::Word(kind), Token::Word(direction), ..]
+                    if !is_direction(kind) && is_direction(direction) =>
+                {
                     let (target, rest) = selector(rest)?;
                     (Some(target), rest)
                 }
@@ -335,18 +545,59 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                 amount,
             }
         }
-        "look" => {
-            nothing_left(rest, "look")?;
-            Command::Read { target: None }
+        "select" => {
+            if let [Token::Quoted(text)] = rest
+                && !text.is_empty()
+            {
+                Command::Select {
+                    field: None,
+                    span: Span::Text(text.clone()),
+                }
+            } else if let Some(line) = line_pick(rest)? {
+                Command::Select {
+                    field: None,
+                    span: Span::Line(line),
+                }
+            } else {
+                let (field, rest) = selector(rest)?;
+                let span = match (rest, line_pick(rest)?) {
+                    (_, Some(line)) => Span::Line(line),
+                    ([Token::Quoted(text)], None) => Span::Text(text.clone()),
+                    _ => return Err(ParseError("select takes the text to select in quotes, or line 1, after an optional field; click selects a row".into())),
+                };
+                Command::Select {
+                    field: Some(field),
+                    span,
+                }
+            }
         }
+        "look" | "find" => match rest {
+            [Token::Quoted(text)] if !text.trim().is_empty() => {
+                Command::Find { text: text.clone() }
+            }
+            _ => {
+                nothing_left(rest, "look")?;
+                Command::Read {
+                    target: None,
+                    line: None,
+                }
+            }
+        },
         "read" => {
             if rest.is_empty() {
-                Command::Read { target: None }
+                Command::Read {
+                    target: None,
+                    line: None,
+                }
             } else {
                 let (target, rest) = selector(rest)?;
-                nothing_left(rest, "read")?;
+                let line = line_pick(rest)?;
+                if line.is_none() {
+                    nothing_left(rest, "read")?;
+                }
                 Command::Read {
                     target: Some(target),
+                    line,
                 }
             }
         }
@@ -368,9 +619,64 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                 ));
             }
         },
+        "rightclick" | "right-click" | "contextmenu" => {
+            let (target, rest) = selector(rest)?;
+            let path = match rest {
+                [] => Vec::new(),
+                [Token::Quoted(path)] => path.trim().trim_end_matches('>').split('>').map(|part| part.trim().to_owned()).collect(),
+                _ => return Err(ParseError("rightclick takes an element, and after it an optional item of its menu in quotes".into())),
+            };
+            if path.iter().any(String::is_empty) {
+                return Err(ParseError(
+                    "rightclick takes an item such as \"Rename\" or \"Tags > Green\"".into(),
+                ));
+            }
+            Command::Context { target, path }
+        }
+        "window" => {
+            let wrong = || {
+                ParseError("window takes move X Y or size WIDTH HEIGHT, after an optional title in quotes: window \"Notes\" size 900 600".into())
+            };
+            let (title, rest) = match rest {
+                [Token::Quoted(title), tail @ ..] => (Some(title.clone()), tail),
+                _ => (None, rest),
+            };
+            let number = |token: &Token| match token {
+                Token::Word(word) => word
+                    .trim_matches(|c: char| matches!(c, ',' | '(' | ')' | 'x' | '×'))
+                    .parse::<i32>()
+                    .ok(),
+                Token::Quoted(_) => None,
+            };
+            let [Token::Word(what), a, b] = rest else {
+                return Err(wrong());
+            };
+            let (Some(a), Some(b)) = (number(a), number(b)) else {
+                return Err(wrong());
+            };
+            let frame = match what.to_lowercase().as_str() {
+                "move" | "at" | "to" | "position" => Frame::Move { x: a, y: b },
+                "size" | "resize" if a > 0 && b > 0 => Frame::Size {
+                    width: a as u32,
+                    height: b as u32,
+                },
+                _ => return Err(wrong()),
+            };
+            Command::Window { title, frame }
+        }
         "say" | "done" => match rest {
             [Token::Quoted(text)] => Command::Say { text: text.clone() },
             _ => return Err(ParseError("say takes one text in quotes".into())),
+        },
+        "stop" => match rest {
+            [Token::Quoted(reason)] => Command::Stop {
+                reason: reason.clone(),
+            },
+            _ => {
+                return Err(ParseError(
+                    "stop takes one text in quotes: why the goal is not done".into(),
+                ));
+            }
         },
         other => return Err(ParseError(format!("{other} is not a command"))),
     };
@@ -411,6 +717,7 @@ mod tests {
             role: None,
             name: name.into(),
             index: None,
+            within: None,
         }
     }
 
@@ -436,6 +743,7 @@ mod tests {
                         role: Some("button".into()),
                         name: "7".into(),
                         index: Some(2),
+                        within: None,
                     },
                 },
             ),
@@ -453,14 +761,178 @@ mod tests {
                         role: Some("field".into()),
                         name: "Name".into(),
                         index: None,
+                        within: None,
                     }),
                     text: "Ada \"L\"".into(),
+                },
+            ),
+            (
+                r#"click "Enable" in "Sync""#,
+                Command::Click {
+                    target: Selector {
+                        role: None,
+                        name: "Enable".into(),
+                        index: None,
+                        within: Some("Sync".into()),
+                    },
+                },
+            ),
+            (
+                r#"type field "Qty" in row "Folders" "52""#,
+                Command::Type {
+                    field: Some(Selector {
+                        role: Some("field".into()),
+                        name: "Qty".into(),
+                        index: None,
+                        within: Some("Folders".into()),
+                    }),
+                    text: "52".into(),
+                },
+            ),
+            (
+                r#"click button of "Sync" #2"#,
+                Command::Click {
+                    target: Selector {
+                        role: Some("button".into()),
+                        name: String::new(),
+                        index: Some(2),
+                        within: Some("Sync".into()),
+                    },
                 },
             ),
             (
                 "key Cmd+S",
                 Command::Key {
                     chord: "cmd+s".into(),
+                },
+            ),
+            (
+                r#"window "Payments" move 600 280"#,
+                Command::Window {
+                    title: Some("Payments".into()),
+                    frame: Frame::Move { x: 600, y: 280 },
+                },
+            ),
+            (
+                "window size 950, 600",
+                Command::Window {
+                    title: None,
+                    frame: Frame::Size {
+                        width: 950,
+                        height: 600,
+                    },
+                },
+            ),
+            (
+                r#"menu "Window > Move & Resize >""#,
+                Command::Menu {
+                    path: vec!["Window".into(), "Move & Resize".into()],
+                    to: None,
+                },
+            ),
+            (
+                "scroll window down 3",
+                Command::Scroll {
+                    target: None,
+                    direction: Direction::Down,
+                    amount: 3,
+                },
+            ),
+            (
+                r#"look "Total""#,
+                Command::Find {
+                    text: "Total".into(),
+                },
+            ),
+            (
+                r#"select "report""#,
+                Command::Select {
+                    field: None,
+                    span: Span::Text("report".into()),
+                },
+            ),
+            (
+                r#"select field "Draft" "due on Friday""#,
+                Command::Select {
+                    field: Some(Selector {
+                        role: Some("field".into()),
+                        ..name("Draft")
+                    }),
+                    span: Span::Text("due on Friday".into()),
+                },
+            ),
+            (
+                "select line 1",
+                Command::Select {
+                    field: None,
+                    span: Span::Line(Line::Nth(1)),
+                },
+            ),
+            (
+                r#"select field "Draft" line last"#,
+                Command::Select {
+                    field: Some(Selector {
+                        role: Some("field".into()),
+                        ..name("Draft")
+                    }),
+                    span: Span::Line(Line::Last),
+                },
+            ),
+            (
+                "select field line 2",
+                Command::Select {
+                    field: Some(Selector {
+                        role: Some("field".into()),
+                        ..name("")
+                    }),
+                    span: Span::Line(Line::Nth(2)),
+                },
+            ),
+            (
+                r#"read field "Memo" line 1"#,
+                Command::Read {
+                    target: Some(Selector {
+                        role: Some("field".into()),
+                        ..name("Memo")
+                    }),
+                    line: Some(Line::Nth(1)),
+                },
+            ),
+            (
+                "read field line last",
+                Command::Read {
+                    target: Some(Selector {
+                        role: Some("field".into()),
+                        ..name("")
+                    }),
+                    line: Some(Line::Last),
+                },
+            ),
+            (
+                r#"type switch "Airplane mode" on"#,
+                Command::Type {
+                    field: Some(Selector {
+                        role: Some("switch".into()),
+                        ..name("Airplane mode")
+                    }),
+                    text: "on".into(),
+                },
+            ),
+            (
+                r#"rightclick "notes.md""#,
+                Command::Context {
+                    target: name("notes.md"),
+                    path: Vec::new(),
+                },
+            ),
+            (
+                r#"rightclick row "notes.md" "Tags > Green""#,
+                Command::Context {
+                    target: Selector {
+                        role: Some("row".into()),
+                        ..name("notes.md")
+                    },
+                    path: vec!["Tags".into(), "Green".into()],
                 },
             ),
             (
@@ -477,11 +949,30 @@ mod tests {
                     to: Some(false),
                 },
             ),
-            ("look", Command::Read { target: None }),
+            (
+                "look",
+                Command::Read {
+                    target: None,
+                    line: None,
+                },
+            ),
             (
                 "scroll down",
                 Command::Scroll {
                     target: None,
+                    direction: Direction::Down,
+                    amount: 3,
+                },
+            ),
+            (
+                "scroll webarea down 3",
+                Command::Scroll {
+                    target: Some(Selector {
+                        role: Some("webarea".into()),
+                        name: String::new(),
+                        index: None,
+                        within: None,
+                    }),
                     direction: Direction::Down,
                     amount: 3,
                 },
@@ -494,11 +985,18 @@ mod tests {
                     amount: 5,
                 },
             ),
-            ("read", Command::Read { target: None }),
+            (
+                "read",
+                Command::Read {
+                    target: None,
+                    line: None,
+                },
+            ),
             (
                 r#"read "Display""#,
                 Command::Read {
                     target: Some(name("Display")),
+                    line: None,
                 },
             ),
             (
@@ -526,6 +1024,12 @@ mod tests {
                     text: "好了".into(),
                 },
             ),
+            (
+                r#"stop "The slider takes no value""#,
+                Command::Stop {
+                    reason: "The slider takes no value".into(),
+                },
+            ),
         ];
         for (line, expected) in cases {
             assert_eq!(parse_line(line).unwrap().as_ref(), Some(expected), "{line}");
@@ -533,8 +1037,33 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_a_text_is_counted_from_one_and_the_last_is_the_last_that_holds_text() {
+        let text = "first\r\nsecond 苹果\nthird\n";
+        assert_eq!(Line::Nth(1).of(text), Some("first"));
+        assert_eq!(Line::Nth(2).of(text), Some("second 苹果"));
+        assert_eq!(Line::Last.of(text), Some("third"));
+        assert_eq!(Line::Nth(4).of(text), None);
+        assert_eq!(Line::Nth(2).range(text), Some((7, "second 苹果".len())));
+        assert_eq!(Line::Last.of("only"), Some("only"));
+        assert_eq!(Line::Last.of("one\ntwo\n\n"), Some("two"));
+        assert_eq!(Line::Nth(2).of("one\n\nthree"), Some(""));
+        assert!(
+            parse_line("read field line 0").is_err() && parse_line("select line next").is_err()
+        );
+    }
+
+    #[test]
     fn skips_what_models_add_around_scripts() {
-        for line in ["", "   ", "# note", "// note", "```", "```text"] {
+        for line in [
+            "",
+            "   ",
+            "# note",
+            "// note",
+            "```",
+            "```text",
+            "<｜｜DSML｜｜ calls>",
+            "</invoke>",
+        ] {
             assert_eq!(parse_line(line).unwrap(), None, "{line:?}");
         }
     }

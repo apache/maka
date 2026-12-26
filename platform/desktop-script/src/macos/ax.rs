@@ -28,7 +28,8 @@ use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRange, CFRetained, CFString, CFType, CGRect,
+    CFArray, CFBoolean, CFDate, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect,
+    CGSize, kCFAbsoluteTimeIntervalSince1970,
 };
 
 /// One element of an app's Accessibility tree.
@@ -97,6 +98,14 @@ impl Raw {
         self.0.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64)
     }
 
+    /// A moment, in seconds since 1970.
+    pub fn date(&self) -> Option<f64> {
+        // SAFETY: a constant of Core Foundation.
+        self.0
+            .downcast_ref::<CFDate>()
+            .map(|date| date.absolute_time() + unsafe { kCFAbsoluteTimeIntervalSince1970 })
+    }
+
     pub fn rect(&self) -> Option<CGRect> {
         let value = self.0.downcast_ref::<AXValue>()?;
         let mut rect = CGRect::default();
@@ -142,6 +151,14 @@ impl Element {
 
     pub fn raw(&self) -> &AXUIElement {
         &self.0
+    }
+
+    /// The process that the element belongs to. The element itself says it, without a round trip.
+    pub fn pid(&self) -> Option<i32> {
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: writes the process id to a valid out pointer.
+        let error = unsafe { self.0.pid(NonNull::from(&mut pid)) };
+        (error == AXError::Success).then_some(pid)
     }
 
     /// Fetches several attributes in one round trip, in the order given.
@@ -213,6 +230,46 @@ impl Element {
             AXValue::new(
                 AXValueType::CFRange,
                 NonNull::from(&mut range).cast::<c_void>(),
+            )
+        }
+        .ok_or(AxFailure::Refused)?;
+        self.set(attribute, &value)
+    }
+
+    /// Sets a moment, given in seconds since 1970.
+    pub fn set_date(&self, attribute: &str, seconds: f64, _: &Permit) -> Result<(), AxFailure> {
+        // SAFETY: a constant of Core Foundation.
+        let date = CFDate::new(None, seconds - unsafe { kCFAbsoluteTimeIntervalSince1970 })
+            .ok_or(AxFailure::Refused)?;
+        self.set(attribute, &date)
+    }
+
+    pub fn set_point(&self, attribute: &str, x: f64, y: f64, _: &Permit) -> Result<(), AxFailure> {
+        let mut point = CGPoint { x, y };
+        // SAFETY: the pointer is a valid CGPoint, which is what the type says it is.
+        let value = unsafe {
+            AXValue::new(
+                AXValueType::CGPoint,
+                NonNull::from(&mut point).cast::<c_void>(),
+            )
+        }
+        .ok_or(AxFailure::Refused)?;
+        self.set(attribute, &value)
+    }
+
+    pub fn set_size(
+        &self,
+        attribute: &str,
+        width: f64,
+        height: f64,
+        _: &Permit,
+    ) -> Result<(), AxFailure> {
+        let mut size = CGSize { width, height };
+        // SAFETY: the pointer is a valid CGSize, which is what the type says it is.
+        let value = unsafe {
+            AXValue::new(
+                AXValueType::CGSize,
+                NonNull::from(&mut size).cast::<c_void>(),
             )
         }
         .ok_or(AxFailure::Refused)?;

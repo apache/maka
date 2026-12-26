@@ -21,6 +21,7 @@
 //! script, and each line runs as it arrives, names controls the way a person would, and waits
 //! for them by itself.
 
+pub mod compute;
 pub mod desktop;
 pub mod driver;
 #[cfg(test)]
