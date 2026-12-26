@@ -513,6 +513,56 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
 }
 
 #[cfg(test)]
+mod discovery_tests {
+    use super::MessageOrigin;
+    use crate::language::Language;
+    use serde_json::json;
+
+    #[test]
+    fn discovery_round_trips_as_a_single_localized_source_line() {
+        let origin = MessageOrigin::Discovery {
+            task_id: "task_1-a".into(),
+            title: "Check \"releases\"\n每日".into(),
+        };
+        let wire = json!({
+            "kind": "discovery", "taskId": "task_1-a", "title": "Check \"releases\"\n每日"
+        });
+        assert_eq!(origin.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(&origin).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<MessageOrigin>(wire).unwrap(),
+            origin
+        );
+
+        for language in Language::all() {
+            let header = origin.prompt_header(language);
+            let (line, body) = header.split_once('\n').unwrap();
+            assert_eq!(body, "");
+            let metadata = line
+                .strip_prefix(crate::i18n::session::message_source_prefix(language))
+                .unwrap()
+                .strip_suffix(']')
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<MessageOrigin>(metadata).unwrap(),
+                origin
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_requires_a_valid_task_id_and_nonblank_title() {
+        for (task_id, title) in [("", "Check"), ("task/1", "Check"), ("task_1", " \t\n")] {
+            let origin = MessageOrigin::Discovery {
+                task_id: task_id.into(),
+                title: title.into(),
+            };
+            assert!(origin.validate().is_err(), "{origin:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod turn_recommendations_tests {
     use super::*;
     use crate::input::{
