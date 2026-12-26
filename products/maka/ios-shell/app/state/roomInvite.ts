@@ -25,7 +25,7 @@ export function roomInviteAction(room: Preview | null | undefined, name: string)
   if (!room) return 'waiting';
   if (room.sessionId) {
     if (!room.membershipId) return 'waiting';
-    return room.needsRouteRefresh ? 'confirm' : 'open';
+    return room.needsRouteRefresh ? 'refresh' : 'open';
   }
   return name.trim() ? 'confirm' : 'name';
 }

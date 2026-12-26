@@ -1079,9 +1079,8 @@
   "Reading {detail}": "Lecture de {detail}",
   "Worker running": "En cours",
   "Expired": "Expiré",
-  "Open link": "Ouvrir le lien",
-  "Join Room…": "Rejoindre la salle…",
-  "Invite to Room…": "Inviter dans la salle…",
-  "Invite to Room": "Inviter dans la salle",
-  "Enter a valid Room invitation link.": "Saisissez un lien d’invitation à une salle valide."
+  "Join Room…": "Rejoindre le salon…",
+  "Invite to Room…": "Inviter dans le salon…",
+  "Invite to Room": "Inviter dans le salon",
+  "Enter a valid Room invitation link.": "Saisissez un lien d’invitation valide pour un salon."
 }

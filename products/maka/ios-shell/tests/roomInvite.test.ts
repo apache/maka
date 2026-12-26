@@ -37,7 +37,7 @@ test('Room invitations require confirmation before joining or refreshing a route
   assert.equal(roomInviteAction(preview, ' Guest '), 'confirm');
   const joined = { ...preview, sessionId: 'session', membershipId: 'member' };
   assert.equal(roomInviteAction(joined, ''), 'open');
-  assert.equal(roomInviteAction({ ...joined, needsRouteRefresh: true }, ''), 'confirm');
+  assert.equal(roomInviteAction({ ...joined, needsRouteRefresh: true }, ''), 'refresh');
   assert.equal(roomInviteAction({ ...joined, membershipId: null }, 'Guest'), 'waiting');
 });
 

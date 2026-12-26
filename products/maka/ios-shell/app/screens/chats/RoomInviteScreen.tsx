@@ -103,6 +103,7 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const preview = resource(() => rpc.query('agent', 'previewRoomInvite', { uri }));
   const action = () => roomInviteAction(preview(), name());
+  const canConfirm = () => action() === 'confirm' || action() === 'refresh';
   effect(() => {
     const room = preview();
     if (!room?.sessionId || !room.membershipId || !props.active() || action() !== 'open') return;
@@ -117,7 +118,7 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
   });
   const join = async () => {
     const room = preview();
-    if (!room || action() !== 'confirm' || work.busy()) return;
+    if (!room || !canConfirm() || work.busy()) return;
     props.busy(true);
     try {
       await work.run(async () => {
@@ -169,23 +170,25 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
                   .join(' · ')}
               />
             </InsetGroup>
-            <InsetGroup header={tr('Name')}>
-              <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
-                <Input
-                  accessibilityLabel={tr('Name')}
-                  value={name()}
-                  disabled={work.busy()}
-                  onChange={({ value }) => name.set(value)}
-                />
-              </View>
-            </InsetGroup>
+            <If when={!room().sessionId}>
+              <InsetGroup header={tr('Name')}>
+                <View style={{ paddingHorizontal: 16, paddingVertical: 10 }}>
+                  <Input
+                    accessibilityLabel={tr('Name')}
+                    value={name()}
+                    disabled={work.busy()}
+                    onChange={({ value }) => name.set(value)}
+                  />
+                </View>
+              </InsetGroup>
+            </If>
             <If when={work.error()}>
               <BannerNotice tone="destructive" title={work.error()} />
             </If>
             <View style={{ paddingHorizontal: spacing.pageX }}>
               <ActionButton
-                title={tr('Join Room')}
-                disabled={action() !== 'confirm' || work.busy()}
+                title={action() === 'refresh' ? tr('Reconnect') : tr('Join Room')}
+                disabled={!canConfirm() || work.busy()}
                 onPress={() => void join()}
               />
             </View>
