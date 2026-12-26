@@ -1284,4 +1284,157 @@ rl.on('line', (line) => {
         assert!(!outcome.cleanup_unconfirmed);
         assert!(outcome.error.is_none());
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detect_all_deduplicates_same_target_and_keeps_distinct_args() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let real = bin.join("cursor-agent");
+        write_executable(&real, "#!/bin/sh\nexit 0\n");
+        std::os::unix::fs::symlink(&real, bin.join("agent")).expect("alias");
+        let catalog = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            known("Cursor", "agent", &["acp"]),
+        ];
+        let cwd = dir.path().to_str().expect("cwd").to_owned();
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let detected = detect_all(&catalog, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("catalog");
+        assert_eq!(detected.len(), 1);
+        assert_eq!(
+            detected[0].canonical_target,
+            tokio::fs::canonicalize(&real).await.expect("canonical")
+        );
+
+        let differing = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            known("Cursor", "agent", &["acp", "--mcp"]),
+        ];
+        let detected = detect_all(&differing, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("catalog");
+        assert_eq!(detected.len(), 2);
+    }
+
+    #[cfg(windows)]
+    fn node_cmd_shim(script_rel: &str) -> String {
+        format!(
+            "@ECHO off\r\nSET \"_prog=%~dp0\\node.exe\"\r\n\"%_prog%\" \"%~dp0\\{script_rel}\" %*\r\n"
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_shim_origin_checks_unwrapped_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let cwd = dir.path().to_str().expect("cwd").to_owned();
+        let cursor_rule = KnownAgent {
+            name: "Cursor",
+            binary: "agent",
+            args: &["acp"],
+            confirm_origin: Some(is_cursor_origin),
+        };
+
+        let cursor_bin = dir.path().join("cursor-bin");
+        let cursor_js = cursor_bin.join(r"node_modules\@cursor\agent\dist\cli.js");
+        std::fs::create_dir_all(cursor_js.parent().expect("script dir")).expect("cursor dirs");
+        std::fs::write(cursor_bin.join("node.exe"), b"").expect("node.exe");
+        std::fs::write(&cursor_js, b"").expect("cli.js");
+        std::fs::write(
+            cursor_bin.join("agent.cmd"),
+            node_cmd_shim(r"node_modules\@cursor\agent\dist\cli.js"),
+        )
+        .expect("cursor shim");
+
+        let other_bin = dir.path().join("other-bin");
+        let other_js = other_bin.join(r"node_modules\other\cli.js");
+        std::fs::create_dir_all(other_js.parent().expect("script dir")).expect("other dirs");
+        std::fs::write(other_bin.join("node.exe"), b"").expect("node.exe");
+        std::fs::write(&other_js, b"").expect("cli.js");
+        std::fs::write(
+            other_bin.join("agent.cmd"),
+            node_cmd_shim(r"node_modules\other\cli.js"),
+        )
+        .expect("other shim");
+
+        let other_search = OsString::from(other_bin.to_string_lossy().into_owned());
+        assert!(detect(&cursor_rule, &cwd, &other_search).await.is_none());
+
+        let cursor_search = OsString::from(cursor_bin.to_string_lossy().into_owned());
+        let detected = detect(&cursor_rule, &cwd, &cursor_search)
+            .await
+            .expect("cursor shim detected");
+        assert_eq!(
+            detected.executable,
+            cursor_bin.join("agent.cmd").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            detected.canonical_target,
+            tokio::fs::canonicalize(&cursor_js)
+                .await
+                .expect("canonical")
+        );
+        assert_eq!(detected.logical_args, vec!["acp".to_owned()]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_shim_deduplicates_aliases_pointing_to_same_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        let cli_js = bin.join(r"node_modules\@cursor\agent\dist\cli.js");
+        std::fs::create_dir_all(cli_js.parent().expect("script dir")).expect("bin dirs");
+        std::fs::write(bin.join("node.exe"), b"").expect("node.exe");
+        std::fs::write(&cli_js, b"").expect("cli.js");
+        std::fs::write(
+            bin.join("cursor-agent.cmd"),
+            node_cmd_shim(r"node_modules\@cursor\agent\dist\cli.js"),
+        )
+        .expect("primary shim");
+        std::fs::write(
+            bin.join("agent.cmd"),
+            node_cmd_shim(r"node_modules\@cursor\agent\dist\cli.js"),
+        )
+        .expect("alias shim");
+        let catalog = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            KnownAgent {
+                name: "Cursor",
+                binary: "agent",
+                args: &["acp"],
+                confirm_origin: Some(is_cursor_origin),
+            },
+        ];
+        let cwd = dir.path().to_str().expect("cwd").to_owned();
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let detected = detect_all(&catalog, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("catalog");
+        assert_eq!(detected.len(), 1);
+        assert_eq!(
+            detected[0].executable,
+            bin.join("cursor-agent.cmd").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            detected[0].canonical_target,
+            tokio::fs::canonicalize(&cli_js).await.expect("canonical")
+        );
+
+        let differing = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            KnownAgent {
+                name: "Cursor",
+                binary: "agent",
+                args: &["acp", "--mcp"],
+                confirm_origin: Some(is_cursor_origin),
+            },
+        ];
+        let detected = detect_all(&differing, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("catalog");
+        assert_eq!(detected.len(), 2);
+    }
 }
