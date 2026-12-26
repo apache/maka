@@ -17,8 +17,12 @@
  * under the License.
  */
 
-import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameHistoryRow, type Row } from './history.ts';
+import type {
+  HistoryQuote,
+  HistoryRowAddress,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { historyTurnKey, sameHistoryRow, type Row } from './history.ts';
 
 export type SideAnchorRow = {
   position?: HistoryRowAddress;
@@ -51,18 +55,21 @@ export function positionOfTurn(
   return rows.findLast((row) => row.position && row.turnId === turnId)?.position ?? null;
 }
 
-/** Whether `anchor` points at any positioned row belonging to `turnId` (live or snapshot). */
+/**
+ * Whether `anchor` points at any positioned row belonging to `turnId` (live or snapshot).
+ * Uses `historyTurnKey` + `byTurn` directly so per-row matching stays O(turn size).
+ */
 export function turnHasPosition(
-  rows: readonly SideAnchorRow[],
   byTurn: ReadonlyMap<string, readonly SideAnchorRow[]>,
   turnId: string,
   anchor: HistoryRowAddress,
+  turnKey?: string,
 ): boolean {
-  const turn = byTurn.get(turnId);
-  if (turn?.some((row) => row.position && sameHistoryRow(row.position, anchor))) return true;
-  return rows.some(
-    (row) => row.position && row.turnId === turnId && sameHistoryRow(row.position, anchor),
-  );
+  const key = historyTurnKey({ position: anchor, turnId });
+  if (key === undefined) return false;
+  if (turnKey !== undefined && turnKey !== key) return false;
+  const turn = byTurn.get(key);
+  return turn?.some((row) => row.position && sameHistoryRow(row.position, anchor)) ?? false;
 }
 
 /** Whether a quote in this session originates from the currently active (unfinished) Turn. */
@@ -118,4 +125,116 @@ export function hasSettledSideAnswer(
     }
   }
   return false;
+}
+
+export type SideQuote = {
+  text: string;
+  turnId?: string;
+  messageId?: string;
+};
+
+/**
+ * Converts persisted side-question history quotes into `SideQuote` entries for `sessionId`,
+ * preserving source provenance (`sourceMessageId` / `sourceTurnId`) and filtering out quotes
+ * belonging to other sessions.
+ */
+export function sideQuotesFromHistory(
+  quotes: readonly Pick<
+    HistoryQuote,
+    'text' | 'truncated' | 'sourceMessageId' | 'sourceTurnId' | 'sourceSessionId'
+  >[],
+  sessionId: string,
+): SideQuote[] {
+  const result: SideQuote[] = [];
+  for (const quote of quotes) {
+    if (quote.sourceSessionId && quote.sourceSessionId !== sessionId) continue;
+    const text = quote.truncated ? quote.text.replace(/(…|\.\.\.)$/, '') : quote.text;
+    if (!text) continue;
+    result.push({
+      text,
+      ...(quote.sourceTurnId ? { turnId: quote.sourceTurnId } : {}),
+      ...(quote.sourceMessageId ? { messageId: quote.sourceMessageId } : {}),
+    });
+  }
+  return result;
+}
+
+/** Whether any quote lacks exact source identity and therefore needs anchored-turn fallback. */
+export function sideQuotesNeedAnchoredTurn(quotes: readonly SideQuote[]): boolean {
+  return quotes.some((quote) => !quote.messageId && !quote.turnId);
+}
+
+/**
+ * Merges quotes loaded from a side question's history without clobbering richer in-memory
+ * entries written at fork time or caching an empty array before the first user turn lands.
+ */
+export function mergeLoadedSideQuotes(
+  current: ReadonlyMap<string, readonly SideQuote[]>,
+  sessionId: string,
+  loaded: readonly SideQuote[] | null,
+): ReadonlyMap<string, readonly SideQuote[]> {
+  if (loaded === null || current.has(sessionId)) return current;
+  return new Map(current).set(sessionId, loaded);
+}
+
+/** Passages from a side question that apply to a row (exact message/turn, else anchored turn). */
+export function sideQuotesForRow(
+  quotes: readonly SideQuote[],
+  row: Pick<SideAnchorRow, 'messageId' | 'turnId'>,
+  inAnchoredTurn: boolean,
+): string[] {
+  return quotes
+    .filter((quote) =>
+      quote.messageId
+        ? quote.messageId === row.messageId
+        : quote.turnId
+          ? quote.turnId === row.turnId
+          : inAnchoredTurn,
+    )
+    .map((quote) => quote.text);
+}
+
+/** Passages quoted by an open unsent side-question card that belong to a row. */
+export function pendingSideQuotesForRow(
+  pending: readonly QuoteRef[],
+  sessionId: string,
+  row: Pick<SideAnchorRow, 'messageId' | 'turnId'>,
+): string[] {
+  return pending
+    .filter(
+      (quote) =>
+        quoteFromSession(quote, sessionId) &&
+        (quote.sourceMessageId
+          ? row.messageId === quote.sourceMessageId
+          : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId),
+    )
+    .map((quote) => quote.text);
+}
+
+/** Passages quoted by an open unsent side-question card that belong to a Bot message. */
+export function pendingSideQuotesForBotMessage(
+  pending: readonly QuoteRef[],
+  sessionId: string,
+  turnId: string,
+  messageSequence: number,
+): string[] {
+  return pendingSideQuotesForRow(pending, sessionId, {
+    messageId: `bot/${messageSequence}`,
+    turnId,
+  });
+}
+
+/**
+ * Filters side questions for the bottom SideNotes strip: always keeps questions without an
+ * inline mark, and keeps underlined ones that are working, waiting for the user, or unread only
+ * while their side card is closed (avoiding bottom-strip flicker while the card is open).
+ */
+export function visibleSideNotes<
+  T extends { readonly id: string; readonly activity: string; readonly hasUnread: boolean },
+>(questions: readonly T[], markedIds: ReadonlySet<string>, shownId: string | null): T[] {
+  return questions.filter(
+    (item) =>
+      !markedIds.has(item.id) ||
+      (shownId !== item.id && (item.activity !== 'idle' || item.hasUnread)),
+  );
 }

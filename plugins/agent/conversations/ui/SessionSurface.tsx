@@ -5062,6 +5062,7 @@ export function createConversationUi(
                     askBeside={shell()?.askBeside}
                     openSideQuestion={shell()?.openSideQuestion}
                     sideQuestionId={shell()?.sideQuestionId}
+                    pendingSideQuotes={shell()?.pendingSideQuotes}
                     client={host.session(id())}
                     connectionLost={connectionLost}
                     botSession={botSession}

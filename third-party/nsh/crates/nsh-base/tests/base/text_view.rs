@@ -3094,7 +3094,7 @@ fn MarkedPassages() -> impl IntoElement {
         },
         TextViewMark {
             id: "s2".into(),
-            quotes: vec!["not in prose".into()],
+            quotes: vec!["not in document".into()],
             title: None,
             active: Some(false),
         },
@@ -3137,6 +3137,65 @@ fn passage_marks_report_matches_and_fire_mark_press_without_disturbing_links() {
     app.press_key("tab").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("Pressed link:https://example.test").unwrap();
+}
+
+#[component]
+fn MarkedLinksDoc() -> impl IntoElement {
+    let matched = signal(String::new());
+    let pressed = signal(String::new());
+    let marks = vec![
+        TextViewMark {
+            id: "cross".into(),
+            quotes: vec!["See docs for details".into()],
+            title: Some("Cross link?".into()),
+            active: Some(false),
+        },
+        TextViewMark {
+            id: "link_only".into(),
+            quotes: vec!["API reference".into()],
+            title: Some("Why API?".into()),
+            active: Some(true),
+        },
+    ];
+    view()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown(
+                    "See [docs](https://example.test/docs) for details. Read [API reference](https://example.test/api).",
+                )
+                .marks(marks)
+                .on_marks_match(move |e: &TextViewMarksMatchEvent| {
+                    matched.set(e.ids.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","));
+                })
+                .on_mark_press(move |e: &TextViewMarkPressEvent| {
+                    pressed.set(format!("mark:{}", e.id));
+                })
+                .on_link_press(move |e: &TextViewLinkPressEvent| {
+                    pressed.set(format!("link:{}", e.url));
+                }),
+        )
+        .child(text(move || format!("Matched {}", matched.get())))
+        .child(text(move || format!("Pressed {}", pressed.get())))
+}
+
+#[test]
+fn marked_links_preserve_link_press_and_exclude_link_only_from_prose_matches() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<MarkedLinksDoc>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Matched cross").unwrap();
+    // Cross-link mark: prose opens the mark, link still opens the URL.
+    app.press("for details").unwrap();
+    app.wait_for("Pressed mark:cross").unwrap();
+    app.press("docs").unwrap();
+    app.wait_for("Pressed link:https://example.test/docs")
+        .unwrap();
+    // Link-only mark stays highlighted without claiming a prose match, keeping link press intact.
+    app.press("API reference").unwrap();
+    app.wait_for("Pressed link:https://example.test/api")
+        .unwrap();
 }
 
 #[component]
