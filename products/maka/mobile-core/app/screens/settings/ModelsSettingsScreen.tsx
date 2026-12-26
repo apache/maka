@@ -135,6 +135,12 @@ export function ModelsSettingsScreen(
       ...(snapshot?.models ?? []).map((row) => ({
         id: modelId(row.selection.connectionId, row.selection.modelId),
         label: modelLabel(row.label, row.selection.connectionId, labels),
+        source: {
+          key: row.selection.connectionId,
+          name: row.connectionName,
+          label: row.label,
+          modelId: row.selection.modelId,
+        },
       })),
     ];
   };
