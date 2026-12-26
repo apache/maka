@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  describeImportPreviewFailure,
   encodeImportSettingsPage,
   formatImportBytes,
   formatImportToolPreview,
@@ -638,4 +639,35 @@ test('probeDefaultImportSources discovers Windows MSIX Claude Desktop package pa
     msixPath,
   ]);
   assert.equal(inferImportProbeId(result.sources[1]), 'claude_desktop');
+});
+
+test('describeImportPreviewFailure distinguishes invalid, unavailable, and detail text', () => {
+  assert.deepEqual(
+    describeImportPreviewFailure({
+      kind: 'invalid',
+      detail: '  Invalid JSONL record at line 752  ',
+    }),
+    {
+      key: 'This conversation format is not supported or the file is damaged.',
+      detail: 'Invalid JSONL record at line 752',
+    },
+  );
+  assert.deepEqual(
+    describeImportPreviewFailure({
+      kind: 'unavailable',
+      detail: 'Source file was not found',
+    }),
+    {
+      key: 'This conversation source is currently unavailable.',
+      detail: 'Source file was not found',
+    },
+  );
+  assert.deepEqual(describeImportPreviewFailure({ kind: 'invalid' }), {
+    key: 'This conversation format is not supported or the file is damaged.',
+    detail: '',
+  });
+  assert.deepEqual(describeImportPreviewFailure({ kind: 'unexpected' }), {
+    key: 'Could not load conversation preview.',
+    detail: '',
+  });
 });

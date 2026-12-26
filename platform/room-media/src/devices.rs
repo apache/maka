@@ -139,6 +139,12 @@ mod macos {
         }
     }
 
+    impl Capture {
+        pub fn stop(self) {
+            drop(self);
+        }
+    }
+
     impl Drop for Capture {
         fn drop(&mut self) {
             // SAFETY: Consumes the sole retained handle returned by capture_start.
@@ -189,6 +195,10 @@ mod unsupported {
     pub enum Capture {}
 
     impl Capture {
+        pub fn stop(self) {
+            match self {}
+        }
+
         pub fn start(
             _kind: MediaKind,
             _device_id: Option<&str>,

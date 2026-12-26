@@ -105,7 +105,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
+import type { JSX, ListRef, ReadonlyListSource, Signal, ViewRef } from 'nsh';
 import { MenuItem, Presence, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
@@ -298,6 +298,7 @@ import {
   botTurnEnding,
   reportedWorker,
   botChatHidesRow,
+  resolveBotHiddenTailAnchorKey,
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
 import {
@@ -307,15 +308,19 @@ import {
 import {
   botChoiceEntryKey,
   botChoiceItemKey,
+  classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
   createBotChoiceDispatcher,
+  dismissAllBotChoices as dismissAllBotChoicesCore,
   isChoiceCardRectVisible,
+  type BotChoiceDismissAllResult,
   type BotChoiceDispatcher,
   type BotChoiceDismissInput,
   type BotChoiceDismissResultLike,
   type BotChoiceResolutionLike,
   type BotChoiceRespondInput,
   type BotChoiceRespondResultLike,
+  type BotChoiceViewportPlacement,
   type BotChoiceVisibilitySnapshot,
   type BotOpenChoiceLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
@@ -425,11 +430,19 @@ import {
 } from '../../../../products/maka/workbench/app/messagePrediction';
 import {
   groupWork,
+  QuietRunSummary,
+  QuietTurnRow,
   TurnPanel,
   canonicalCallForTool,
   liveActivityTitle,
   TurnSummary,
 } from '../../../../products/maka/workbench/app/TurnPanel';
+import {
+  groupBotChatTurns,
+  quietGroupKey,
+  type BotQuietTurnSlice,
+  type BotTurnBodyItem,
+} from '../../../../products/maka/workbench/app/botQuietRuns';
 import { turnImages } from '../../../../products/maka/workbench/app/ToolImage';
 import type {
   ActivityPage,
@@ -506,13 +519,17 @@ import {
 } from '../../../../products/maka/workbench/app/attachmentDraft';
 import {
   clearSessionReadingPosition,
+  isConversationReadingPositionKnown,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
   loadConversationReadingPosition,
+  needsPrefixFillForRestore,
+  peekConversationReadingPosition,
   resolveConversationRestoreTarget,
   saveSessionReadingPosition,
   type ConversationReadingPosition,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
+import type { SessionHistoryCache } from './sessionPoolCore';
 
 type HistoryNavigation =
   | { kind: 'start' | 'tail' }
@@ -526,6 +543,7 @@ type HistoryWindow = Pick<ConversationHistoryPage, 'before' | 'after'> & {
 type HistoryListView = 'chat' | 'conversation';
 
 export type Control = (method: string, input: any) => Promise<any>;
+export type CachedHistoryPage = Omit<ConversationHistoryPage, 'through'> & { through: number };
 export type ExternalPromptSendResult = 'sent' | 'blocked' | 'reported';
 export type ConversationHandle = Omit<
   ComposerSession,
@@ -580,6 +598,8 @@ export type ConversationHandle = Omit<
   lastFocusedBotChoiceKey?(): string | null;
   /** Smoothly scrolls (and loads older history if needed) to an open Bot choice card. */
   jumpToBotChoice?(choice: BotOpenChoiceLike): Promise<void>;
+  /** Dismisses every currently open Bot choice in this session without waking the Bot. */
+  dismissAllBotChoices?(): Promise<BotChoiceDismissAllResult>;
 };
 // What the user can do about each reason the Host declined to continue.
 const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
@@ -676,6 +696,12 @@ type ConversationProps = {
   compact?: boolean;
   /** Reports whether this transcript currently owns notEditing Alt+Up/Down turn navigation. */
   onTurnNavActive?(active: boolean): void;
+  /** Shared tail-page SWR cache and hover prefetch coordinator. */
+  historyCache?: SessionHistoryCache<CachedHistoryPage>;
+  /** True while this session is staging off-paint ahead of an atomic reveal. */
+  staging?(): boolean;
+  /** Fires once after initial rows and opening scroll settle so the host can reveal atomically. */
+  onVisualReady?(sessionId: string): void;
 };
 function indexRows(items: readonly Row[]) {
   const byId = new Map<string, Row>();
@@ -983,7 +1009,7 @@ export function Conversation(props: ConversationProps) {
     sequence: number,
     choiceId: string,
     resolution: BotChoiceResolutionLike,
-    turnId: string,
+    turnId: string | null,
   ) => {
     bot.applyChoiceResolution(
       sequence,
@@ -1026,6 +1052,7 @@ export function Conversation(props: ConversationProps) {
   const readerAtEnd = signal<string | null>(null);
   const metrics = signal<any>(null);
   const turnStates = new Map<string, TurnViewState>();
+  const quietGroupStates = new Map<string, Signal<boolean>>();
   const turnPages = new Map<
     string,
     { through: number; after: HistoryCursor | null; task?: Promise<void>; wanted?: number }
@@ -1053,6 +1080,14 @@ export function Conversation(props: ConversationProps) {
       turnStates.set(id, state);
     }
     return state;
+  };
+  const quietGroupState = (key: string) => {
+    let open = quietGroupStates.get(key);
+    if (!open) {
+      open = signal(false);
+      quietGroupStates.set(key, open);
+    }
+    return open;
   };
   const groupState = (key: string) => {
     let state = groupStates.get(key);
@@ -1918,8 +1953,24 @@ export function Conversation(props: ConversationProps) {
   type DisplayEntry =
     | TrajectoryEntry
     | { kind: 'summary'; key: string; turnKey: string }
+    | {
+        kind: 'quietSummary';
+        key: string;
+        turnKeys: readonly string[];
+        followedByBotTurnId?: string;
+        activePlaceholder?: boolean;
+      }
+    | {
+        kind: 'quietTurn';
+        key: string;
+        groupKey: string;
+        turnKey: string;
+        index: number;
+        total: number;
+        replied: boolean;
+      }
     | { kind: 'sources'; key: string; sources: AnswerSource[]; citationRowIds?: string[] }
-    | { kind: 'process'; key: string; group: ProcessGroup }
+    | { kind: 'process'; key: string; group: ProcessGroup; nested?: boolean }
     | {
         kind: 'row';
         key: string;
@@ -2030,6 +2081,12 @@ export function Conversation(props: ConversationProps) {
       if (item.kind === 'summary' && running !== null && item.turnKey === running) {
         return activity().kind !== 'waiting_for_user';
       }
+      if (
+        item.kind === 'quietSummary' &&
+        ((running !== null && item.turnKeys.includes(running)) || item.activePlaceholder)
+      ) {
+        return activity().kind !== 'waiting_for_user';
+      }
       return false;
     });
   });
@@ -2038,6 +2095,207 @@ export function Conversation(props: ConversationProps) {
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
     const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
+    if (botChat && showWork) {
+      type MutableSlice = {
+        turnKey: string;
+        leadingVisible: DisplayEntry[];
+        hasSummary: boolean;
+        foldable: boolean;
+        running: boolean;
+        bodyEntries: BotTurnBodyItem<DisplayEntry, DisplayEntry>[];
+        trailingVisible: DisplayEntry[];
+        hasBotReply: boolean;
+      };
+      const slices: MutableSlice[] = [];
+      const runningTurn = runTurn();
+      let current: MutableSlice | undefined;
+      let anonIndex = 0;
+
+      const finishCurrent = () => {
+        if (!current) return;
+        const turnId = current.turnKey;
+        const sent = bot.forTurn(turnId).length > 0;
+        const worker = sent ? reportedWorker(section.rowsById.values(), turnId) : undefined;
+        if (sent) {
+          current.hasBotReply = true;
+          current.trailingVisible.push({
+            kind: 'bot',
+            key: `bot/${turnId}`,
+            turnId,
+            ...(worker !== undefined ? { worker } : {}),
+          });
+        }
+        const turn = section.turns.get(turnId);
+        const finished = turn !== undefined && !turn.active && turnId !== runningTurn;
+        const slept = [...section.rowsById.values()].some(
+          (row) =>
+            (row.position === undefined || row.position.kind === 'live') &&
+            row.turnId === turnId &&
+            (row.tool?.call?.name === 'sleep' ||
+              row.work?.slept === true ||
+              row.foldedWork?.slept === true),
+        );
+        if (
+          turn &&
+          bot.outboxStatus() === 'ready' &&
+          botTurnEnding({
+            finished,
+            outcome: turnOutcome(turn),
+            sent,
+            slept,
+          }) === 'unanswered'
+        ) {
+          current.trailingVisible.push({
+            kind: 'botNote',
+            key: `bot/${turnId}/note`,
+            turnId,
+          });
+        }
+        slices.push(current);
+        current = undefined;
+      };
+
+      for (const entry of section.entries) {
+        const row = entry.kind === 'message' ? section.rowsById.get(entry.rowId) : undefined;
+        const turnId =
+          entry.kind === 'process'
+            ? entry.turnKey
+            : row === undefined
+              ? undefined
+              : historyTurnKey(row);
+        const turn = turnId ? section.turns.get(turnId) : undefined;
+        if (
+          turnId !== undefined &&
+          hiddenRoomTurns.has(turnId) &&
+          row?.role !== 'compaction' &&
+          bot.forTurn(turnId).length === 0
+        )
+          continue;
+
+        if (turnId === undefined) {
+          if (entry.kind === 'message' && row && !botChatHidesRow(row)) {
+            finishCurrent();
+            slices.push({
+              turnKey: `anon/${anonIndex++}`,
+              leadingVisible: [
+                { kind: 'row', key: entry.key, rowId: entry.rowId, repeats: entry.repeats },
+              ],
+              hasSummary: false,
+              foldable: false,
+              running: false,
+              bodyEntries: [],
+              trailingVisible: [],
+              hasBotReply: false,
+            });
+          }
+          continue;
+        }
+
+        if (current?.turnKey !== turnId) {
+          finishCurrent();
+          const fold = turn ? workFold(turn) : 'unavailable';
+          current = {
+            turnKey: turnId,
+            leadingVisible: [],
+            hasSummary: false,
+            foldable: fold !== 'unavailable',
+            running: turn ? turn.active && turnOutcome(turn) === null : turnId === runningTurn,
+            bodyEntries: [],
+            trailingVisible: [],
+            hasBotReply: false,
+          };
+        }
+
+        const outcome = turn && turnOutcome(turn);
+        const foldedWork = turn && workFold(turn) === 'closed';
+        if (
+          turn &&
+          (entry.kind === 'process' ||
+            (row?.role === 'compaction' && turn.foldedWork) ||
+            row?.role === 'assistant' ||
+            (row?.role === 'failure' && (outcome === 'completed' || foldedWork))) &&
+          showTurnSummary(turn, platform.idiom === 'terminal')
+        ) {
+          current.hasSummary = true;
+        }
+
+        if (entry.kind === 'process') {
+          current.bodyEntries.push({
+            kind: 'work',
+            item: { kind: 'process', key: entry.key, group: entry },
+          });
+        } else if (row) {
+          if (botChatHidesRow(row)) continue;
+          const rowEntry: DisplayEntry = {
+            kind: 'row',
+            key: entry.key,
+            rowId: entry.rowId,
+            turnKey: turnId,
+            repeats: entry.repeats,
+          };
+          if (entry.processTurnKey && turn && !turn.answerOutputIds.includes(entry.rowId)) {
+            current.bodyEntries.push({
+              kind: current.foldable ? 'work' : 'visible',
+              item: rowEntry,
+            });
+            continue;
+          }
+          if (row.role === 'failure' && turn) {
+            current.bodyEntries.push({
+              kind: current.foldable ? 'work' : 'visible',
+              item: rowEntry,
+            });
+            continue;
+          }
+          if (!current.hasSummary && current.bodyEntries.length === 0) {
+            current.leadingVisible.push(rowEntry);
+          } else {
+            current.bodyEntries.push({ kind: 'visible', item: rowEntry });
+          }
+        }
+      }
+      finishCurrent();
+
+      const headed =
+        runningTurn !== null &&
+        slices.some(
+          (slice) =>
+            slice.turnKey === runningTurn &&
+            (slice.hasSummary || slice.bodyEntries.some((item) => item.kind === 'work')),
+        );
+      const grouped = groupBotChatTurns<DisplayEntry, DisplayEntry>({
+        turns: slices as BotQuietTurnSlice<DisplayEntry, DisplayEntry>[],
+        trailingWorkingPlaceholder: atWork() && !headed,
+        isGroupExpanded: (groupKey) => quietGroupState(groupKey)(),
+        isSingleTurnExpanded: (turnKey) => {
+          const turn = section.turns.get(turnKey);
+          return turn ? turnExpanded(turn) : false;
+        },
+        isSubTurnExpanded: (turnKey) => turnState(turnKey).expanded() === true,
+      });
+
+      for (const item of grouped) {
+        switch (item.kind) {
+          case 'visible':
+            result.push(item.item);
+            break;
+          case 'work':
+            if (item.nested && item.item.kind === 'process') {
+              result.push({ ...item.item, nested: true });
+            } else {
+              result.push(item.item);
+            }
+            break;
+          case 'summary':
+          case 'quietSummary':
+          case 'quietTurn':
+          case 'botWorking':
+            result.push(item);
+            break;
+        }
+      }
+      return result;
+    }
     // Until the Host has said whether this is the Bot, assume it is: showing the model's
     // own text on the Bot's Chat would publish internal output, while a short blank on an
     // ordinary conversation only delays it. Reading a Bot never becomes visible by failing.
@@ -2394,6 +2652,9 @@ export function Conversation(props: ConversationProps) {
   });
   const turnOf = (entry: DisplayEntry) => {
     if (entry.kind === 'process') return entry.group.turnKey;
+    if (entry.kind === 'quietSummary')
+      return entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? null;
+    if (entry.kind === 'quietTurn') return entry.turnKey;
     if (entry.kind === 'bot') return entry.turnId;
     if ('turnKey' in entry) return entry.turnKey ?? null;
     return null;
@@ -2420,6 +2681,20 @@ export function Conversation(props: ConversationProps) {
     turn: turnOf,
     time: (entry: DisplayEntry) => {
       if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
+      if (entry.kind === 'quietSummary') {
+        for (const key of entry.turnKeys) {
+          const at =
+            projectedTurn(key)?.timing?.startedAt ?? historyRows().byTurn.get(key)?.[0]?.timestamp;
+          if (at !== undefined) return at;
+        }
+        return undefined;
+      }
+      if (entry.kind === 'quietTurn') {
+        return (
+          projectedTurn(entry.turnKey)?.timing?.startedAt ??
+          historyRows().byTurn.get(entry.turnKey)?.[0]?.timestamp
+        );
+      }
       for (const id of entryRowIds(entry)) {
         const at = currentRow(id)?.timestamp;
         if (at !== undefined) return at;
@@ -2632,6 +2907,45 @@ export function Conversation(props: ConversationProps) {
     list?.focus();
   };
   const jumpTrajectoryTurn = (turnKey: string) => jumpTrajectoryEntry(trajectoryTurnKey(turnKey));
+  const openTurnInTrajectory = (turnKey: string) => {
+    const targetKey = trajectoryTurnKey(turnKey);
+    const rowsAtTurn = historyRows().byTurn.get(turnKey);
+    const row =
+      rowsAtTurn?.find((item) => item.role === 'user' && !activityMessage(item.origin)) ??
+      rowsAtTurn?.find((item) => item.position !== undefined) ??
+      rowsAtTurn?.[0];
+    cancelPendingRestore();
+    cancelNavigation();
+    cancelPlacing();
+    batch(() => {
+      innerReader.set(null);
+      reading.set('trajectory');
+    });
+    if (!trajectorySideBySide()) pendingTrajectoryAnchor = targetKey;
+    const window = historyWindow();
+    if (window && window.view !== 'conversation') {
+      const position: HistoryPosition = row?.position
+        ? {
+            kind: 'row',
+            position: row.position,
+            field: row.field === 'thinking' ? 'thinking' : 'body',
+          }
+        : { kind: 'tail' };
+      const through =
+        position.kind === 'row' && row ? historyRowThrough(row, window.through) : window.through;
+      void resetHistory(
+        position,
+        through,
+        undefined,
+        () => reading() === 'trajectory',
+        'conversation',
+      )
+        .then((opened) => {
+          if (opened && reading() === 'trajectory') jumpTrajectoryTurn(turnKey);
+        })
+        .catch(report);
+    } else jumpTrajectoryTurn(turnKey);
+  };
   const inspectToolInTrajectory = (rowId: string) => {
     const key = trajectoryRecordKey(rowId);
     if (!currentRow(rowId)) return;
@@ -2657,6 +2971,9 @@ export function Conversation(props: ConversationProps) {
     } else jumpTrajectoryEntry(key);
   };
 
+  const readingPositionKnown = props.compact ? true : isConversationReadingPositionKnown(sessionId);
+  const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
+  const opensAwayFromTail = !readingPositionKnown || Boolean(peekedRestore);
   let pendingRestore: ConversationReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = props.side === true;
@@ -2666,6 +2983,121 @@ export function Conversation(props: ConversationProps) {
     initialScrollDone = true;
     initialScrolled.set(true);
   };
+  const visualReadySettled = signal(false);
+  let visualReadyFrame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const notifyVisualReady = () => {
+    if (untracked(visualReadySettled) || !alive) return;
+    visualReadySettled.set(true);
+    props.onVisualReady?.(sessionId);
+  };
+  const scheduleVisualReady = () => {
+    if (untracked(visualReadySettled) || visualReadyFrame !== undefined || !alive) return;
+    if (typeof requestAnimationFrame === 'function') {
+      visualReadyFrame = requestAnimationFrame(() => {
+        visualReadyFrame = undefined;
+        notifyVisualReady();
+      });
+    } else {
+      notifyVisualReady();
+    }
+  };
+  cleanup(() => {
+    if (visualReadyFrame !== undefined) {
+      cancelAnimationFrame(visualReadyFrame);
+      visualReadyFrame = undefined;
+    }
+  });
+  const hasMissingAssistantPrefix = () =>
+    historyRows().ordered.some(
+      (row) =>
+        row.role === 'assistant' &&
+        row.field === 'body' &&
+        !row.tool &&
+        !row.sourceCitation &&
+        !hasTextPrefix(row),
+    );
+  const prefixFillExhausted = signal(false);
+  const fillingAssistantPrefix = signal(false);
+  let prefixFillOwner: object | null = null;
+  let prefixFillTask: Promise<void> | null = null;
+  let prefixFillForce = false;
+  const PREFIX_FILL_MAX_PAGES = 8;
+  const isActiveOrStaging = () => props.visible() || Boolean(props.staging?.());
+  const pendingPrefixFill = () =>
+    fillingAssistantPrefix() ||
+    (!visualReadySettled() &&
+      isActiveOrStaging() &&
+      historyWindow()?.before != null &&
+      !prefixFillExhausted() &&
+      hasMissingAssistantPrefix());
+  const fillMissingAssistantPrefixes = (options?: { force?: boolean }): Promise<void> => {
+    const force = options?.force === true;
+    const owner = historyWindow();
+    if (
+      !alive ||
+      !owner ||
+      !owner.before ||
+      !ownsWindow(owner.identity) ||
+      (!force && !isActiveOrStaging()) ||
+      !hasMissingAssistantPrefix()
+    ) {
+      return Promise.resolve();
+    }
+    if (prefixFillOwner === owner.identity && prefixFillTask !== null) {
+      if (force) prefixFillForce = true;
+      return prefixFillTask;
+    }
+    prefixFillOwner = owner.identity;
+    prefixFillForce = force;
+    prefixFillExhausted.set(false);
+    fillingAssistantPrefix.set(true);
+    const task = (async () => {
+      try {
+        for (let pages = 0; pages < PREFIX_FILL_MAX_PAGES; pages++) {
+          const current = historyWindow();
+          if (
+            !alive ||
+            (!prefixFillForce && !untracked(isActiveOrStaging)) ||
+            !current ||
+            current.identity !== owner.identity ||
+            !ownsWindow(owner.identity) ||
+            !current.before ||
+            !hasMissingAssistantPrefix()
+          ) {
+            return;
+          }
+          const loaded = await loadOlder();
+          if (!loaded) break;
+        }
+        if (alive && ownsWindow(owner.identity) && hasMissingAssistantPrefix()) {
+          prefixFillExhausted.set(true);
+        }
+      } finally {
+        if (prefixFillOwner === owner.identity) {
+          prefixFillOwner = null;
+          prefixFillTask = null;
+          prefixFillForce = false;
+          fillingAssistantPrefix.set(false);
+        }
+      }
+    })();
+    prefixFillTask = task;
+    return task;
+  };
+  effect(() => {
+    if (visualReadySettled()) return;
+    if (!isActiveOrStaging()) return;
+    if (transcriptStatus() === 'failed') {
+      untracked(notifyVisualReady);
+      return;
+    }
+    if (!ready() || !initialScrolled()) return;
+    if (historyWindow()?.before != null && !prefixFillExhausted() && hasMissingAssistantPrefix()) {
+      untracked(fillMissingAssistantPrefixes);
+      return;
+    }
+    untracked(scheduleVisualReady);
+  });
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
@@ -2945,6 +3377,11 @@ export function Conversation(props: ConversationProps) {
       untracked(() => syncBotOutboxCoverage());
     }
   });
+  const historyPageChars = (page: CachedHistoryPage): number => {
+    let chars = 0;
+    for (const chunk of page.chunks) chars += chunk.text.length;
+    return chars;
+  };
   const history = async (
     through: number | null,
     position: HistoryPosition,
@@ -2952,6 +3389,19 @@ export function Conversation(props: ConversationProps) {
     thought?: HistoryCursor,
     workThrough?: number,
   ) => {
+    if (
+      through === null &&
+      position.kind === 'tail' &&
+      thought === undefined &&
+      workThrough === undefined &&
+      (view === 'chat' || view === 'conversation')
+    ) {
+      const inflight = props.historyCache?.getInFlight(sessionId, view);
+      if (inflight) {
+        const prefetched = await inflight;
+        if (prefetched !== null) return prefetched;
+      }
+    }
     const page = await host.query('agent', 'history', {
       sessionId,
       through,
@@ -3003,6 +3453,7 @@ export function Conversation(props: ConversationProps) {
     followTask = null;
     followAgain = false;
     refreshFrom = null;
+    const cacheGeneration = props.historyCache?.generation(sessionId);
     const task = (async () => {
       let location = position;
       let page: Awaited<ReturnType<typeof history>>;
@@ -3070,6 +3521,9 @@ export function Conversation(props: ConversationProps) {
           entriesByKey,
           projectedTurns,
         });
+        for (const key of quietGroupStates.keys()) {
+          if (!entriesByKey.has(key)) quietGroupStates.delete(key);
+        }
       });
       for (const [key, state] of turnStates) {
         if (
@@ -3081,6 +3535,19 @@ export function Conversation(props: ConversationProps) {
           loadTurnWork(key);
       }
       syncBotOutboxCoverage();
+      if (position.kind === 'tail' && page.after === null && cacheGeneration !== undefined) {
+        props.historyCache?.setIfGeneration(
+          sessionId,
+          view,
+          page,
+          historyPageChars(page),
+          cacheGeneration,
+        );
+      }
+      if (page.before !== null && hasMissingAssistantPrefix()) {
+        deferOlderUntilScroll = false;
+        fillMissingAssistantPrefixes();
+      }
       if (subscription && page.after === null && latestKnown > page.through)
         void follow().catch(report);
       return true;
@@ -3778,9 +4245,12 @@ export function Conversation(props: ConversationProps) {
         return null;
       }
       case 'summary':
+      case 'quietTurn':
       case 'trajectory-turn':
       case 'trajectory-request':
         return turnAnchor(entry.turnKey);
+      case 'quietSummary':
+        return turnAnchor(entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? entry.turnKeys[0]!);
       case 'trajectory-record':
         return (
           rowAnchor(currentRow(entry.rowId)) ?? (entry.turnKey ? turnAnchor(entry.turnKey) : null)
@@ -3805,6 +4275,7 @@ export function Conversation(props: ConversationProps) {
       case 'sources':
         return entry.citationRowIds?.some(matchesRowId) ?? false;
       case 'summary':
+      case 'quietTurn':
       case 'trajectory-turn':
       case 'trajectory-request':
         return (
@@ -3812,6 +4283,14 @@ export function Conversation(props: ConversationProps) {
             .byTurn.get(entry.turnKey)
             ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
           false
+        );
+      case 'quietSummary':
+        return entry.turnKeys.some(
+          (turnKey) =>
+            historyRows()
+              .byTurn.get(turnKey)
+              ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
+            false,
         );
       case 'trajectory-record':
         return matchesRowId(entry.rowId);
@@ -3892,10 +4371,14 @@ export function Conversation(props: ConversationProps) {
     }
     return 0;
   };
+  effect(() => {
+    if (!props.visible()) cancelScrollSave();
+  });
   const scheduleScrollSave = () => {
     if (
       props.compact ||
       !alive ||
+      !props.visible() ||
       !ready() ||
       !initialScrollDone ||
       pendingRestore !== null ||
@@ -3910,7 +4393,7 @@ export function Conversation(props: ConversationProps) {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
       scrollSaveTimer = undefined;
-      void captureScrollPosition();
+      if (untracked(props.visible)) void captureScrollPosition();
     }, 150);
   };
   const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
@@ -3960,6 +4443,28 @@ export function Conversation(props: ConversationProps) {
     await bot.whenIdentified;
     if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
       return;
+    if (hasMissingAssistantPrefix() && historyWindow()?.before != null) {
+      const keys = displayKeys();
+      if (
+        needsPrefixFillForRestore(
+          target,
+          {
+            indexOfEntryKey: (entryKey) => keys.indexOf(entryKey),
+            fragmentOffsetAt: (index) => entryFragmentOffset(displayEntry(keys[index]!)),
+          },
+          true,
+        )
+      ) {
+        await fillMissingAssistantPrefixes({ force: true });
+        if (
+          !alive ||
+          pendingRestore !== target ||
+          navigation() !== null ||
+          historyDestination.explicit
+        )
+          return;
+      }
+    }
     const onTailPage = historyDestination.position.kind === 'tail';
     const direct = resolveRestoredIndex(target, { allowTurnFallback: !onTailPage });
     if (direct) {
@@ -4043,7 +4548,63 @@ export function Conversation(props: ConversationProps) {
       requestMetadata(
         rows().find((row) => row.position?.kind === 'live' && row.turnId === previousTurn),
       );
+    const hydrateTailFromCache = (
+      view: HistoryListView,
+      finalizeTailScroll: boolean,
+    ): number | null => {
+      const cachedTail = props.historyCache?.get(sessionId, view) ?? null;
+      if (cachedTail === null) return null;
+      const identity = {};
+      historyIdentity = identity;
+      latestKnown = Math.max(latestKnown, cachedTail.through);
+      batch(() => {
+        deferOlderUntilScroll = false;
+        historyRows.set(new HistoryRows());
+        toolSettlements.clear();
+        reconcilePendingOnTail = false;
+        turnPages.clear();
+        stepWindows.clear();
+        historyWindow.set({
+          identity,
+          view,
+          through: cachedTail.through,
+          before: cachedTail.before,
+          after: cachedTail.after,
+        });
+        publishHistory(
+          cachedTail.chunks,
+          cachedTail.through,
+          false,
+          cachedTail.after === null && cachedTail.before === null ? 0 : undefined,
+        );
+        if (!liveMotion.isHydrated()) {
+          liveMotion.seed(historyRows().byId.keys());
+          liveMotion.seed(liveRows().byId.keys());
+          liveMotion.seed(shownPending().map(stableRowId));
+          liveMotion.markHydrated();
+        }
+        ready.set(true);
+        historyFollowPaused.set(false);
+        innerReader.set(null);
+      });
+      syncBotOutboxCoverage();
+      if (finalizeTailScroll) markInitialScrollDone();
+      if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
+        fillMissingAssistantPrefixes();
+      }
+      return cachedTail.through;
+    };
+    let swrThrough: number | null = null;
     let opening: Promise<void> | undefined;
+    if (
+      !ready() &&
+      !historyDestination.explicit &&
+      windowTask === null &&
+      readingPositionKnown &&
+      peekedRestore === null
+    ) {
+      swrThrough = hydrateTailFromCache(chatHistoryView(), true);
+    }
     if (!ready() && !historyDestination.explicit && windowTask === null) {
       if (!props.compact && !initialScrollDone && pendingRestore === null) {
         const saved = await loadConversationReadingPosition(sessionId);
@@ -4080,13 +4641,36 @@ export function Conversation(props: ConversationProps) {
         windowTask === null &&
         historyDestination.position.kind === 'tail'
       ) {
-        opening = resetHistory(historyDestination.position, null).then((opened) =>
-          finishInitialScroll(opened),
-        );
+        const hasPendingRestore = pendingRestore !== null;
+        swrThrough = hydrateTailFromCache(chatHistoryView(), !hasPendingRestore);
+        if (swrThrough !== null) {
+          if (hasPendingRestore) {
+            opening = finishInitialScroll(true);
+          } else {
+            list?.scrollToEnd({ animated: false });
+          }
+        } else {
+          opening = resetHistory(historyDestination.position, null).then((opened) =>
+            finishInitialScroll(opened),
+          );
+        }
       }
     }
     const [observed] = await Promise.all([observe(), opening]);
     if (!alive) return;
+    if (
+      swrThrough !== null &&
+      observed.through < swrThrough &&
+      !historyDestination.explicit &&
+      navigation() === null
+    ) {
+      props.historyCache?.invalidate(sessionId);
+      const reset = await resetHistory({ kind: 'tail' }, observed.through);
+      if (reset && alive) {
+        if (pendingRestore !== null) await finishInitialScroll(true, observed.through);
+        else list?.scrollToEnd({ animated: false });
+      }
+    }
     const tailThrough = atHistoryTail() ? historyWindow()?.through : undefined;
     const after = replayStartCursor(
       Math.min(tailThrough ?? observed.through, observed.through),
@@ -6451,7 +7035,7 @@ export function Conversation(props: ConversationProps) {
     clearStreamingFlushTimer();
     streamingFlushTimer = setTimeout(() => {
       streamingFlushTimer = undefined;
-      if (alive && inspectorOpen()) flushDeferredStreamingRows();
+      if (alive && inspectorOpen() && props.visible()) flushDeferredStreamingRows();
     }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
@@ -6607,7 +7191,9 @@ export function Conversation(props: ConversationProps) {
     }, fullReset);
   };
 
+  let completedOlderScanKey: string | null = null;
   const clearInspectorAssetIndex = () => {
+    completedOlderScanKey = null;
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
     indexedRowCoverage.clear();
@@ -6631,23 +7217,29 @@ export function Conversation(props: ConversationProps) {
       if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
+    if (!props.visible()) {
+      clearStreamingFlushTimer();
+      return;
+    }
     const known = historyRows();
     const view = stableBotView();
     const ws = workspace() || undefined;
     const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
       untracked(() => syncWindowIntoAssetIndex(modeChanged));
+    } else if (deferredStreamingRows.size > 0 && streamingFlushTimer === undefined) {
+      scheduleStreamingFlush();
     }
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen() || !props.visible()) return;
     const activeTurn = runTurn();
     untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
-    if (!inspectorOpen() || stableBotView() !== 'bot') return;
+    if (!inspectorOpen() || !props.visible() || stableBotView() !== 'bot') return;
     void stableBotTurns();
     void olderScanComplete();
     untracked(() => {
@@ -6658,16 +7250,23 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen()) {
+      completedOlderScanKey = null;
+      olderScanComplete.set(false);
+      return;
+    }
+    if (!props.visible()) return;
     const view = stableBotView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
+    const scanKey = `${view}\0${ws ?? ''}`;
+    if (completedOlderScanKey === scanKey) return;
     let current = true;
     olderScanComplete.set(false);
     assetsScanError.set('');
     cleanup(() => {
       current = false;
-      olderScanComplete.set(false);
+      if (completedOlderScanKey !== scanKey) olderScanComplete.set(false);
     });
     void (async () => {
       const botChat = view !== 'ordinary';
@@ -6758,6 +7357,7 @@ export function Conversation(props: ConversationProps) {
             { deferPublish: true },
           );
         }
+        completedOlderScanKey = scanKey;
         olderScanComplete.set(true);
         if (view === 'bot') {
           assetIndex.batch(
@@ -7010,7 +7610,9 @@ export function Conversation(props: ConversationProps) {
   const choiceCardNodes = new Map<string, ViewRef>();
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
-  const measuredChoiceVisibility = signal<ReadonlyMap<string, boolean>>(new Map());
+  const measuredChoicePlacement = signal<ReadonlyMap<string, BotChoiceViewportPlacement>>(
+    new Map(),
+  );
   let choiceMeasureSeq = 0;
   let choiceMeasureTimer: ReturnType<typeof setTimeout> | undefined;
   let lastChoiceMeasureAt = 0;
@@ -7112,15 +7714,15 @@ export function Conversation(props: ConversationProps) {
   const runChoiceVisibilityMeasure = () => {
     if (!alive || !list || platform.idiom === 'terminal') return;
     if (untracked(reading) !== 'chat') {
-      if (untracked(measuredChoiceVisibility).size > 0) {
-        measuredChoiceVisibility.set(new Map());
+      if (untracked(measuredChoicePlacement).size > 0) {
+        measuredChoicePlacement.set(new Map());
       }
       return;
     }
     const open = untracked(botOpenChoices).filter((item) => !item.choices.resolution);
     if (open.length === 0) {
-      if (untracked(measuredChoiceVisibility).size > 0) {
-        measuredChoiceVisibility.set(new Map());
+      if (untracked(measuredChoicePlacement).size > 0) {
+        measuredChoicePlacement.set(new Map());
       }
       return;
     }
@@ -7134,8 +7736,8 @@ export function Conversation(props: ConversationProps) {
       if (node) targets.push({ key, node });
     }
     if (targets.length === 0) {
-      if (untracked(measuredChoiceVisibility).size > 0) {
-        measuredChoiceVisibility.set(new Map());
+      if (untracked(measuredChoicePlacement).size > 0) {
+        measuredChoicePlacement.set(new Map());
       }
       return;
     }
@@ -7150,19 +7752,19 @@ export function Conversation(props: ConversationProps) {
         top: viewportBounds.pagePosition.y,
         height: viewportBounds.bounds.size.height,
       };
-      const next = new Map<string, boolean>();
+      const next = new Map<string, BotChoiceViewportPlacement>();
       for (let i = 0; i < targets.length; i += 1) {
         const bounds = cardBounds[i];
         if (!bounds) continue;
         next.set(
           targets[i]!.key,
-          isChoiceCardRectVisible(
+          classifyChoiceCardViewportPlacement(
             { top: bounds.pagePosition.y, height: bounds.bounds.size.height },
             viewportRect,
           ),
         );
       }
-      const prev = untracked(measuredChoiceVisibility);
+      const prev = untracked(measuredChoicePlacement);
       let changed = prev.size !== next.size;
       if (!changed) {
         for (const [k, v] of next) {
@@ -7172,7 +7774,7 @@ export function Conversation(props: ConversationProps) {
           }
         }
       }
-      if (changed) measuredChoiceVisibility.set(next);
+      if (changed) measuredChoicePlacement.set(next);
     });
   };
 
@@ -7199,13 +7801,95 @@ export function Conversation(props: ConversationProps) {
     scheduleChoiceVisibilityMeasure();
   });
 
-  const loadedEntryKeySet = computed<ReadonlySet<string>>(() => new Set(displayKeys()));
-  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => ({
-    inChatView: reading() === 'chat',
-    loadedEntryKeys: loadedEntryKeySet(),
-    visibleRowKeys: visibleRows(),
-    measuredCardVisibility: platform.idiom === 'terminal' ? undefined : measuredChoiceVisibility(),
-  }));
+  const orderedDisplayKeys = computed<readonly string[]>(() => displayKeys());
+  const loadedEntryKeySet = computed<ReadonlySet<string>>(() => new Set(orderedDisplayKeys()));
+  const orderedChoiceTurnKeys = computed<readonly string[] | undefined>(() => {
+    const win = historyWindow();
+    if (!win || win.after === null) return undefined;
+    return navigationItems().map((item) => item.turnKey);
+  });
+  const loadedChoiceWindowBounds = computed<{
+    readonly loadedTurnKeys: ReadonlySet<string>;
+    readonly sequenceRange: readonly [number, number] | null;
+    readonly timeRange: readonly [number, number] | null;
+  } | null>(() => {
+    const win = historyWindow();
+    if (!win || win.after === null) return null;
+    const keys = orderedDisplayKeys();
+    const loadedTurnKeys = new Set<string>();
+    let minSeq = Infinity;
+    let maxSeq = -Infinity;
+    let minAt = Infinity;
+    let maxAt = -Infinity;
+    for (const key of keys) {
+      const entry = displayEntry(key);
+      if (!entry) continue;
+      const turn = turnOf(entry);
+      if (turn) loadedTurnKeys.add(turn);
+      if (entry.kind === 'bot') {
+        for (const msg of bot.forTurn(entry.turnId)) {
+          if (msg.sequence < minSeq) minSeq = msg.sequence;
+          if (msg.sequence > maxSeq) maxSeq = msg.sequence;
+          if (msg.at < minAt) minAt = msg.at;
+          if (msg.at > maxAt) maxAt = msg.at;
+        }
+      } else {
+        const at = entryAccess.time(entry);
+        if (at !== undefined) {
+          if (at < minAt) minAt = at;
+          if (at > maxAt) maxAt = at;
+        }
+      }
+    }
+    return {
+      loadedTurnKeys,
+      sequenceRange: Number.isFinite(minSeq) ? [minSeq, maxSeq] : null,
+      timeRange: Number.isFinite(minAt) ? [minAt, maxAt] : null,
+    };
+  });
+  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => {
+    const win = historyWindow();
+    const hasNewerHistory = win !== null && win.after !== null;
+    const bounds = hasNewerHistory ? loadedChoiceWindowBounds() : null;
+    return {
+      inChatView: reading() === 'chat',
+      loadedEntryKeys: loadedEntryKeySet(),
+      visibleRowKeys: visibleRows(),
+      orderedEntryKeys: orderedDisplayKeys(),
+      hasNewerHistory,
+      hasOlderHistory: win === null ? true : win.before !== null,
+      orderedTurnKeys: hasNewerHistory ? orderedChoiceTurnKeys() : undefined,
+      loadedTurnKeys: bounds?.loadedTurnKeys,
+      loadedSequenceRange: bounds?.sequenceRange ?? null,
+      loadedTimeRange: bounds?.timeRange ?? null,
+      measuredCardPlacement: platform.idiom === 'terminal' ? undefined : measuredChoicePlacement(),
+    };
+  });
+
+  const dismissAllBotChoices = async (): Promise<BotChoiceDismissAllResult> => {
+    if (!alive || formerBot()) {
+      return {
+        total: 0,
+        dismissed: 0,
+        alreadyResolved: 0,
+        failed: 0,
+        firstError: null,
+      };
+    }
+    const result = await dismissAllBotChoicesCore({
+      sessionId,
+      openChoices: untracked(botOpenChoices),
+      dispatcher: botChoiceActions,
+      onSettled: (item, resolution) => {
+        if (!alive) return;
+        patchBotChoiceSettlement(item.sequence, item.choices.id, resolution, item.turnId ?? null);
+      },
+    });
+    if (alive && result.failed > 0) {
+      report(result.firstError, 'Could not submit your decision. Try again.');
+    }
+    return result;
+  };
 
   const scrollToLoadedChoice = (entryKey: string, cardKey: string, seq: number): boolean => {
     const index = displayKeys().indexOf(entryKey);
@@ -7595,6 +8279,7 @@ export function Conversation(props: ConversationProps) {
     botChoiceVisibility,
     lastFocusedBotChoiceKey: lastFocusedChoiceKey,
     jumpToBotChoice,
+    dismissAllBotChoices,
     inspectorInset: () =>
       inspectorSideBySide() && ((inspectorOpen() && !ownHandle.empty()) || annotationsVisible())
         ? inspectorWidth
@@ -7939,12 +8624,33 @@ export function Conversation(props: ConversationProps) {
       };
     }
     const id = stableRowId(tail);
-    const entry = display().find((item) =>
+    const entries = display();
+    const entry = entries.find((item) =>
       item.kind === 'row'
         ? item.rowId === id
         : item.kind === 'process' && item.group.rowIds.includes(id),
     );
-    if (!entry || !visibleRows().has(entry.key)) return null;
+    if (!entry) {
+      if (
+        botView() !== 'bot' ||
+        reading() !== 'chat' ||
+        !botChatHidesRow(tail) ||
+        innerReader() !== null ||
+        historyBelow() ||
+        bot.outboxStatus() !== 'ready'
+      )
+        return null;
+      const anchorKey = resolveBotHiddenTailAnchorKey(tail, entries);
+      if (anchorKey !== null && !visibleRows().has(anchorKey)) return null;
+      return {
+        kind: 'row' as const,
+        observed,
+        exposure,
+        messageId: observed.tailMessageId,
+        identity: historyIdentity,
+      };
+    }
+    if (!visibleRows().has(entry.key)) return null;
     if (entry.kind === 'process') {
       const state = groupState(entry.key);
       if (!state.open()) {
@@ -8330,12 +9036,24 @@ export function Conversation(props: ConversationProps) {
       } else turnToc.jumpTo(id, key);
     },
   };
-  const inlineSections = (rowId: string) => {
+  const turnHasInlineSections = (key: string) => {
     if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
+    if (railShown() && navigationItems().some((item) => item.turnKey === key)) return false;
+    return sections.items(key).length > 0;
+  };
+  const turnHasSummaryRow = (key: string) => {
+    if (displayEntry(`turn/${key}`)?.kind === 'summary') return true;
+    if (displayEntry(quietGroupKey(key))?.kind === 'quietSummary') return true;
+    for (const entry of entriesByKey.values()) {
+      if (entry.kind === 'quietSummary' && entry.turnKeys.includes(key)) return true;
+    }
+    return false;
+  };
+  const inlineSections = (rowId: string) => {
     const key = entryTurn(rowId);
-    if (!key || (railShown() && navigationItems().some((item) => item.turnKey === key)))
-      return false;
-    return sections.items(key)[0]?.rowKey === rowId;
+    if (!key || !turnHasInlineSections(key)) return false;
+    if (sections.items(key)[0]?.rowKey !== rowId) return false;
+    return !turnHasSummaryRow(key);
   };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
   const entryRow = (key: () => string, index: () => number) => (
@@ -8472,6 +9190,203 @@ export function Conversation(props: ConversationProps) {
               </View>
             );
           }
+          const liveDoingFor = (
+            targetTurnKey: string | null,
+            activeGroups: () => readonly ProcessGroup[],
+            allowPlaceholder = false,
+          ) => {
+            const running = runTurn();
+            const isTargetRunning =
+              (targetTurnKey !== null && targetTurnKey === running) ||
+              (allowPlaceholder && atWork());
+            if (!isTargetRunning) return null;
+            const live = activity();
+            const activeTools = toolActivity().filter(
+              (item) =>
+                (!runId() || item.runId === runId()) && (!running || item.turnId === running),
+            );
+            if (
+              live.kind !== 'waiting_for_user' &&
+              live.kind !== 'retrying' &&
+              activeTools.length > 1
+            ) {
+              return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
+            }
+            const tool = latestToolActivity(toolActivity(), runId(), running);
+            if (live.kind === 'working' && !tool) {
+              const open = activeGroups().findLast((group) => !group.closed);
+              if (open && groupLatestIsThought(open, currentRow))
+                return tr('Analyzing the request');
+            }
+            return liveActivityTitle(
+              live,
+              tool,
+              tool ? canonicalCallForTool(tool, activeGroups(), currentRow) : undefined,
+              plugins,
+            );
+          };
+          const liveLoaderStateFor = (
+            targetTurnKey: string | null,
+            activeGroups: () => readonly ProcessGroup[],
+            allowPlaceholder = false,
+          ) => {
+            const running = runTurn();
+            const isTargetRunning =
+              (targetTurnKey !== null && targetTurnKey === running) ||
+              (allowPlaceholder && atWork());
+            if (!isTargetRunning) return 'thinking' as const;
+            const live = activity();
+            if (live.kind === 'waiting_for_user' || live.kind === 'retrying')
+              return 'waiting' as const;
+            const tool = latestToolActivity(toolActivity(), runId(), running);
+            if (tool) return 'working' as const;
+            if (live.kind === 'thinking') return 'thinking' as const;
+            const open = activeGroups().findLast((group) => !group.closed);
+            if (open && groupLatestIsThought(open, currentRow)) return 'thinking' as const;
+            return 'working' as const;
+          };
+          if (initial.kind === 'quietSummary') {
+            const currentGroup = () => {
+              const latest = entry();
+              return latest.kind === 'quietSummary' ? latest : initial;
+            };
+            const groupTurns = computed(() =>
+              currentGroup()
+                .turnKeys.map((key) => projectedTurn(key))
+                .filter((turn): turn is TurnPresentation => turn !== undefined),
+            );
+            const groupsForTurn = (turnKey: string) =>
+              (projectedSection(turnKey)?.entries ?? []).filter(
+                (item): item is ProcessGroup => item.kind === 'process' && item.turnKey === turnKey,
+              );
+            const activeTurnKey = computed(() => {
+              const running = runTurn();
+              const keys = currentGroup().turnKeys;
+              if (running !== null && keys.includes(running)) return running;
+              return (
+                groupTurns().findLast((turn) => turn.active && turnOutcome(turn) === null)
+                  ?.turnKey ?? null
+              );
+            });
+            const activeGroups = () => {
+              const key = activeTurnKey();
+              return key ? groupsForTurn(key) : [];
+            };
+            const joinsNext = computed(() => {
+              const list = historyList();
+              const nextIndex = index() + 1;
+              if (nextIndex >= list.length) return false;
+              const next = displayEntry(list.at(nextIndex));
+              if (next?.kind === 'bot') {
+                return (
+                  next.turnId === currentGroup().followedByBotTurnId ||
+                  currentGroup().turnKeys.includes(next.turnId)
+                );
+              }
+              return false;
+            });
+            return (
+              <QuietRunSummary
+                groupKey={initial.key}
+                joinsNext={joinsNext()}
+                turns={groupTurns}
+                groupsForTurn={groupsForTurn}
+                row={currentRow}
+                activePlaceholder={() => Boolean(currentGroup().activePlaceholder)}
+                expanded={() => quietGroupState(initial.key)()}
+                doing={() =>
+                  liveDoingFor(
+                    activeTurnKey(),
+                    activeGroups,
+                    Boolean(currentGroup().activePlaceholder),
+                  )
+                }
+                waiting={() =>
+                  (activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)) &&
+                  activity().kind === 'waiting_for_user'
+                }
+                recovery={() =>
+                  activeTurnKey() !== null || Boolean(currentGroup().activePlaceholder)
+                    ? liveRecoveryLabel()
+                    : null
+                }
+                loaderState={() =>
+                  liveLoaderStateFor(
+                    activeTurnKey(),
+                    activeGroups,
+                    Boolean(currentGroup().activePlaceholder),
+                  )
+                }
+                toggle={(open) => {
+                  if (open) {
+                    historyFollowPaused.set(true);
+                    list?.scrollToOffset({ offset: historyOffset, animated: false });
+                  } else {
+                    for (const key of currentGroup().turnKeys) {
+                      if (turnStates.get(key)?.expanded() === true) {
+                        turnStates.get(key)?.expanded.set(false);
+                      }
+                      for (const group of groupsForTurn(key)) {
+                        groupStates.get(group.key)?.open.set(false);
+                      }
+                    }
+                  }
+                  animateDisclosure();
+                  quietGroupState(initial.key).set(open);
+                }}
+                onOpenTrajectory={() => {
+                  const target =
+                    currentGroup().turnKeys[0] ??
+                    currentGroup().followedByBotTurnId ??
+                    currentGroup().turnKeys.at(-1);
+                  if (target) openTurnInTrajectory(target);
+                }}
+              />
+            );
+          }
+          if (initial.kind === 'quietTurn') {
+            const first = projectedTurn(initial.turnKey);
+            if (!first) return <View />;
+            const turn = () => projectedTurn(initial.turnKey) ?? first;
+            const currentItem = () => {
+              const latest = entry();
+              return latest.kind === 'quietTurn' ? latest : initial;
+            };
+            const groups = computed(() =>
+              (projectedSection(initial.turnKey)?.entries ?? []).filter(
+                (item): item is ProcessGroup =>
+                  item.kind === 'process' && item.turnKey === initial.turnKey,
+              ),
+            );
+            const isTurnRunning = () => {
+              const currentTurn = turn();
+              return currentTurn.active && turnOutcome(currentTurn) === null;
+            };
+            return (
+              <QuietTurnRow
+                turn={turn}
+                groups={groups}
+                row={currentRow}
+                index={() => currentItem().index}
+                total={() => currentItem().total}
+                replied={() => currentItem().replied}
+                running={isTurnRunning}
+                doing={() => liveDoingFor(initial.turnKey, groups)}
+                expanded={() => turnState(initial.turnKey).expanded() === true}
+                canFold={() => workFold(turn()) !== 'unavailable'}
+                toggle={(open) => {
+                  if (open) {
+                    for (const group of groups()) groupStates.get(group.key)?.open.set(false);
+                    historyFollowPaused.set(true);
+                    if (turn().foldedWork) loadTurnWork(initial.turnKey);
+                    list?.scrollToOffset({ offset: historyOffset, animated: false });
+                  }
+                  animateDisclosure();
+                  turnState(initial.turnKey).expanded.set(open);
+                }}
+              />
+            );
+          }
           if (initial.kind === 'summary') {
             const first = projectedTurn(initial.turnKey);
             if (!first) return <View />;
@@ -8482,6 +9397,7 @@ export function Conversation(props: ConversationProps) {
               if (nextIndex >= list.length) return false;
               const next = displayEntry(list.at(nextIndex));
               if (next?.kind === 'bot') return next.turnId === initial.turnKey;
+              if (next?.kind === 'quietSummary') return !quietGroupState(next.key)();
               if (next?.kind !== 'summary') return false;
               const nextTurn = projectedTurn(next.turnKey);
               return nextTurn !== undefined && !turnExpanded(nextTurn);
@@ -8513,6 +9429,7 @@ export function Conversation(props: ConversationProps) {
                     initial.turnKey,
                   );
             });
+            const isBotChat = () => reading() === 'chat' && botView() !== 'ordinary';
             return (
               <TurnSummary
                 turn={turn}
@@ -8522,50 +9439,16 @@ export function Conversation(props: ConversationProps) {
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
                 canFold={() => workFold(turn()) !== 'unavailable'}
-                doing={() => {
-                  if (initial.turnKey !== runTurn()) return null;
-                  const live = activity();
-                  const activeTools = toolActivity().filter(
-                    (item) =>
-                      (!runId() || item.runId === runId()) &&
-                      (!runTurn() || item.turnId === runTurn()),
-                  );
-                  if (
-                    live.kind !== 'waiting_for_user' &&
-                    live.kind !== 'retrying' &&
-                    activeTools.length > 1
-                  ) {
-                    return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
-                  }
-                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  if (live.kind === 'working' && !tool) {
-                    const open = groups().findLast((group) => !group.closed);
-                    if (open && groupLatestIsThought(open, currentRow))
-                      return tr('Analyzing the request');
-                  }
-                  return liveActivityTitle(
-                    live,
-                    tool,
-                    tool ? canonicalCallForTool(tool, groups(), currentRow) : undefined,
-                    plugins,
-                  );
-                }}
+                hideCollapsedUsage={isBotChat()}
+                onOpenTrajectory={
+                  isBotChat() ? () => openTurnInTrajectory(initial.turnKey) : undefined
+                }
+                doing={() => liveDoingFor(initial.turnKey, groups)}
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
                 recovery={() => (initial.turnKey === runTurn() ? liveRecoveryLabel() : null)}
-                loaderState={() => {
-                  if (initial.turnKey !== runTurn()) return 'thinking';
-                  const live = activity();
-                  if (live.kind === 'waiting_for_user' || live.kind === 'retrying')
-                    return 'waiting';
-                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  if (tool) return 'working';
-                  if (live.kind === 'thinking') return 'thinking';
-                  const open = groups().findLast((group) => !group.closed);
-                  if (open && groupLatestIsThought(open, currentRow)) return 'thinking';
-                  return 'working';
-                }}
+                loaderState={() => liveLoaderStateFor(initial.turnKey, groups)}
                 images={{
                   sessionId,
                   through: () => latestKnown,
@@ -8589,6 +9472,16 @@ export function Conversation(props: ConversationProps) {
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
                 }}
+                toc={({ iconOnly }) => (
+                  <If when={turnHasInlineSections(initial.turnKey)}>
+                    <InlineSections
+                      turnKey={() => initial.turnKey}
+                      sections={sections}
+                      align="end"
+                      iconOnly={iconOnly}
+                    />
+                  </If>
+                )}
               />
             );
           }
@@ -8625,6 +9518,7 @@ export function Conversation(props: ConversationProps) {
             );
             return (
               <TurnPanel
+                nested={initial.nested}
                 group={group}
                 turn={turn}
                 toolActivity={tool}
@@ -8903,6 +9797,7 @@ export function Conversation(props: ConversationProps) {
             <MessageRow
               item={row}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
+              fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={selectionId}
@@ -9130,7 +10025,13 @@ export function Conversation(props: ConversationProps) {
               <NewDivider />
             </If>
             <If when={inlineSections(rowId)}>
-              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} />
+              <View
+                style={
+                  platform.idiom === 'terminal' ? undefined : { marginRight: -8, marginBottom: 4 }
+                }
+              >
+                <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} align="end" />
+              </View>
             </If>
             {body}
           </View>
@@ -9574,6 +10475,7 @@ export function Conversation(props: ConversationProps) {
                 turnToc.onViewportChange();
               }}
               each={historyList()}
+              initialScrollAtEnd={!opensAwayFromTail}
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
@@ -9950,6 +10852,7 @@ export function Conversation(props: ConversationProps) {
               <SessionInspector
                 sessionId={sessionId}
                 workspacePath={isBotHeader() ? undefined : workspace() || undefined}
+                visible={props.visible}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
                 activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
@@ -10010,7 +10913,7 @@ export function Conversation(props: ConversationProps) {
     </View>
   );
 }
-const historyEdgeFadeHeight = 16;
+const historyEdgeFadeHeight = 14;
 
 /** Softens where the history list is cut off by the header or the composer. */
 function HistoryEdgeFade(props: { inset: () => number; bottom?: boolean }) {
@@ -10029,7 +10932,9 @@ function HistoryEdgeFade(props: { inset: () => number; bottom?: boolean }) {
       draw={(cx, size) => {
         const fade = cx.createLinearGradient(0, 0, 0, size.height);
         const clear = `${C.panel}00`;
+        const mid = `${C.panel}73`;
         fade.addColorStop(0, props.bottom ? clear : C.panel);
+        fade.addColorStop(props.bottom ? 0.55 : 0.45, mid);
         fade.addColorStop(1, props.bottom ? C.panel : clear);
         cx.fillStyle = fade;
         cx.fillRect(0, 0, size.width, size.height);

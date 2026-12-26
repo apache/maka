@@ -25,7 +25,10 @@ mod markdown;
 mod message;
 mod model;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use nsh_base::rich_editor::{
     commands::split_block,
@@ -54,16 +57,13 @@ pub(crate) struct ComposerInputProps {
     #[prop(default)]
     pub read_only: Prop<bool>,
     #[prop(default)]
-    pub open_session_references: Prop<bool>,
-    #[prop(default)]
     pub paste_files: Prop<bool>,
     #[prop(default)]
     pub placeholder: Prop<String>,
     #[prop(default)]
     pub accessibility_label: Prop<String>,
-    pub token_color: Prop<Color>,
-    pub token_background_color: Prop<Color>,
-    pub token_icon: Prop<String>,
+    pub link_color: Prop<Color>,
+    pub render_reference: Prop<Option<Renderer<ComposerReference>>>,
     #[prop(default)]
     pub capture_keys: Prop<Vec<ComposerKeyCapture>>,
     #[prop(default)]
@@ -221,6 +221,12 @@ pub(crate) struct ComposerKey {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
+pub(crate) struct ComposerReference {
+    pub name: String,
+    pub session: Option<ComposerSessionReference>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, JsObject)]
 pub(crate) struct ComposerSessionReference {
     pub session_id: String,
     pub root_id: Option<String>,
@@ -241,8 +247,6 @@ pub(crate) enum ComposerInputEvent {
     Submit(ComposerSubmit),
     #[args(event)]
     Key(ComposerKey),
-    #[args(event)]
-    OpenSessionReference(ComposerSessionReference),
     Focus,
     Blur,
     #[args(event)]
@@ -311,68 +315,34 @@ impl ComposerInputApi {
 
 const TOKEN_LINE_HEIGHT: Points = px(16.0);
 
-struct ReferenceView(ComposerInputProps, Scope<ComposerInputEvent>);
+struct ReferenceView {
+    render: Prop<Option<Renderer<ComposerReference>>>,
+    next: AtomicUsize,
+}
 
 impl NodeView for ReferenceView {
-    fn create(&self, _cx: &NodeViewCx, node: &Node) -> AnyElement {
-        let props = self.0;
+    fn create(&self, _: &NodeViewCx, node: &Node) -> AnyElement {
+        let Some(renderer) = self.render.get() else {
+            return message::attachment(node, text(model::node_source(node)).into_element());
+        };
         let name = node.attrs()["name"]
             .as_str()
             .expect("a composer token's name is text");
-        let is_session = node.ty().name() == "session";
-        let label = name.to_owned();
-        let icon_size = 13.0;
-        let icon = if nsh_base::terminal::is_terminal() {
-            text("📖").into_element()
-        } else {
-            canvas(move || {
-                Painter::new()
-                    .scale(icon_size / 960.0, icon_size / 960.0)
-                    .translate(0.0, 960.0)
-                    .fill_color(Hsla::from(props.token_color.get()))
-                    .fill_svg(&props.token_icon.get())
-            })
-            .w(px(icon_size))
-            .h(px(icon_size))
-            .into_element()
-        };
-        let chip = view()
-            .flex_row()
-            .items_center()
-            .align_text_bottom()
-            .gap(px(4.0))
-            .px(move || px(if props.read_only.get() { 0.0 } else { 4.0 }))
-            .rounded(px(4.0))
-            .bg(move || {
-                if props.read_only.get() {
-                    AdaptiveColor::TRANSPARENT
-                } else {
-                    AdaptiveColor::from(Hsla::from(props.token_background_color.get()))
-                }
-            })
-            .text_color(move || AdaptiveColor::from(Hsla::from(props.token_color.get())))
-            .when(!is_session, |chip| chip.child(icon))
-            .child(text(label.clone()).line_height(TOKEN_LINE_HEIGHT));
-        let chip = if is_session && props.read_only.get() && props.open_session_references.get() {
-            let (_, root_id, id) =
-                model::session_reference(node.attrs()["source"].as_str().unwrap());
-            let session_id = id.to_owned();
-            let root_id = root_id.map(str::to_owned);
-            let cx = self.1;
-            chip.cursor(Cursor::Pointer)
-                .role(AccessibilityRole::Link)
-                .label(label)
-                .on_press(move |_: &()| {
-                    cx.emit(ComposerInputEvent::OpenSessionReference(
-                        ComposerSessionReference {
-                            session_id: session_id.clone(),
-                            root_id: root_id.clone(),
-                        },
-                    ));
-                })
-        } else {
-            chip.pointer_events(PointerEvents::None)
-        };
+        let session = (node.ty().name() == "session").then(|| {
+            let (_, root, id) = model::session_reference(node.attrs()["source"].as_str().unwrap());
+            ComposerSessionReference {
+                session_id: id.to_owned(),
+                root_id: root.map(str::to_owned),
+            }
+        });
+        let key = self.next.fetch_add(1, Ordering::Relaxed).to_string();
+        let chip = renderer.render(
+            key,
+            ComposerReference {
+                name: name.to_owned(),
+                session,
+            },
+        );
         message::attachment(node, chip.into_element())
     }
 }
@@ -597,17 +567,18 @@ pub(crate) fn ComposerInput(
             events: events.clone(),
             terminal_paste_paths,
         }),
-        Arc::new(markdown::Formatting::new(
-            props.read_only,
-            props.token_color,
-        )),
+        Arc::new(markdown::Formatting::new(props.read_only, props.link_color)),
         history(Default::default()),
     ];
+    let references = Arc::new(ReferenceView {
+        render: props.render_reference,
+        next: AtomicUsize::new(0),
+    });
     let session = EditorSession::new(
         state(&schema, &initial, plugins.clone(), &source(props)),
         NodeViews::new()
-            .with("skill", Arc::new(ReferenceView(props, cx)))
-            .with("session", Arc::new(ReferenceView(props, cx))),
+            .with("skill", references.clone())
+            .with("session", references),
     );
     cx.methods(ComposerInputApi {
         session: session.clone(),

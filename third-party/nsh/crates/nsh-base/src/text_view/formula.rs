@@ -90,7 +90,7 @@ pub(super) async fn ensure_ready() -> bool {
         {
             let _ = FONTS.set(std::sync::Arc::clone(&fonts));
         }
-        return SVG_ENGINE.get().is_some() && !fonts().is_empty();
+        SVG_ENGINE.get().is_some() && !fonts().is_empty()
     }
     #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
     {
@@ -109,7 +109,7 @@ pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> 
         if fonts().is_empty() {
             return None;
         }
-        return SVG_ENGINE.get()?(tex, display, size);
+        SVG_ENGINE.get()?(tex, display, size)
     }
     #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
     return super::math::render_svg(tex, display, size);

@@ -1753,7 +1753,7 @@ async fn background_refresh_hands_off_one_paired_head_and_respects_disconnect() 
         let page = &page;
         async move {
             let (result, ()) = tokio::join!(bridge.refresh_all(&token), async {
-                let (method, mut query) = open_rpc(&listener, session).await;
+                let (method, mut query) = open_rpc(listener, session).await;
                 assert_eq!(method, "list");
                 send_frame(
                     &mut query,

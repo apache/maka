@@ -568,10 +568,10 @@ impl SpaceInstance {
     fn push_reliable_to_sub(&self, sub_id: u64, msg: Value) {
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|s| {
-            if s.id == sub_id {
-                if let Some(ref tx) = s.reliable {
-                    return tx.send(msg.clone()).is_ok();
-                }
+            if s.id == sub_id
+                && let Some(ref tx) = s.reliable
+            {
+                return tx.send(msg.clone()).is_ok();
             }
             !s.is_dead()
         });
@@ -1294,10 +1294,10 @@ impl RoomSpaceHub {
         {
             let overrides = self.override_packages.read().unwrap();
             for (idx, pkg) in overrides.iter().enumerate() {
-                if pkg.manifest().id == package_id {
-                    if pinned_revision.is_none_or(|rev| pkg.digest() == rev) {
-                        candidates.push((idx, pkg.clone()));
-                    }
+                if pkg.manifest().id == package_id
+                    && pinned_revision.is_none_or(|rev| pkg.digest() == rev)
+                {
+                    candidates.push((idx, pkg.clone()));
                 }
             }
         }
@@ -1844,7 +1844,7 @@ pub enum NetworkSeat {
 }
 
 enum AgentRoute {
-    Hosted(AgentSeat<HubSeatSession, ScopedSeatLease>),
+    Hosted(Box<AgentSeat<HubSeatSession, ScopedSeatLease>>),
     Network(NetworkSeat),
 }
 
@@ -1922,7 +1922,7 @@ impl Owner {
             &mut authority,
         )
         .await
-        .map(AgentRoute::Hosted)
+        .map(|seat| AgentRoute::Hosted(Box::new(seat)))
     }
 
     pub(crate) async fn room_space_observe(
@@ -1940,7 +1940,7 @@ impl Owner {
             .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller, context)
             .await?
         {
-            AgentRoute::Hosted(seat) => seat,
+            AgentRoute::Hosted(seat) => *seat,
             AgentRoute::Network(target) => {
                 let mut out = self.network()?.space_observe(target, caller).await?;
                 out.room_id = input.room_id;
@@ -2004,7 +2004,7 @@ impl Owner {
             .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller, context)
             .await?
         {
-            AgentRoute::Hosted(seat) => seat,
+            AgentRoute::Hosted(seat) => *seat,
             AgentRoute::Network(target) => {
                 let mut out = self
                     .network()?

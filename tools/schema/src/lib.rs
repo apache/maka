@@ -128,6 +128,7 @@ pub fn catalog() -> Value {
         root::<maka_workspace_api::computer::ComputerStageSnapshot>(&mut g),
         root::<maka_agent_api::contract::HostCapabilities>(&mut g),
         root::<maka_agent_facts::configuration::policy::DecisionPolicy>(&mut g),
+        root::<maka_agent_facts::configuration::policy::BotChoiceAutoExpire>(&mut g),
         root::<maka_workspace_api::computer::StageSnapshot>(&mut g),
         root::<maka_workspace_api::computer::WatchFrames>(&mut g),
         root::<maka_workspace_api::computer::FrameNotice>(&mut g),

@@ -23,6 +23,7 @@
 import { cleanup, computed, effect, host, platform, safeArea, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
+import { buildRestartMenuItem, canRestartFromParams } from './desktopMenuCore';
 import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
@@ -45,6 +46,13 @@ export const sidebarIconSize = () =>
       ? 18
       : 15;
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
+export const canRestartDesktop = () => canRestartFromParams(host.params);
+export function restartDesktop(): void {
+  if (!canRestartDesktop()) return;
+  void host
+    .call('desktop.restart')
+    .catch((reason) => console.warn('Could not restart Maka:', reason));
+}
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
 /**
@@ -299,6 +307,12 @@ export function applicationMenu(actions: MenuActions) {
       }
     };
     const update = updateItem();
+    const restart: MenuItem | false = buildRestartMenuItem({
+      canRestart: canRestartDesktop(),
+      installing: updateMenuState() === 'installing',
+      label: tr('Restart Maka'),
+      onRestart: restartDesktop,
+    });
     Menu.setApplicationMenu([
       mac && {
         label: 'Maka',
@@ -312,6 +326,7 @@ export function applicationMenu(actions: MenuActions) {
           { role: 'hideOthers' },
           { role: 'showAll' },
           { type: 'separator' },
+          restart,
           { role: 'quit' },
         ],
       },
@@ -332,6 +347,7 @@ export function applicationMenu(actions: MenuActions) {
           !mac && settings,
           !mac && update,
           !mac && { type: 'separator' },
+          !mac && restart,
           !mac && quit,
         ],
       },

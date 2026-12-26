@@ -1047,3 +1047,214 @@ test('Accepted inbound wakes idle outbox poll immediately without truncating act
     await h.coordinator.cleanup();
   }
 });
+
+test('ack reaction PUTs 👀 on Accepted, DELETEs on Completed, and tolerates 403 Missing Permissions without blocking delivery', async () => {
+  const reactionReqs = [];
+  const postedMessages = [];
+  const outboxQueue = [];
+  const feedbackQueue = [];
+
+  const h = createHarness({
+    outboxQueue,
+    feedbackQueue,
+    onHttp(req) {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/users/@me')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ id: 'bot-1', username: 'maka', discriminator: '0' }),
+        };
+      }
+      if (req.url.includes('/reactions/%F0%9F%91%80/@me')) {
+        reactionReqs.push({ method: req.method, url: req.url });
+        if (req.url.includes('/messages/m-ack-2/')) {
+          return {
+            status: 403,
+            ok: false,
+            headers: {},
+            body: JSON.stringify({ code: 50013, message: 'Missing Permissions' }),
+          };
+        }
+        return { status: 204, ok: true, headers: {}, body: '' };
+      }
+      if (req.method === 'POST' && req.url.endsWith('/messages')) {
+        postedMessages.push(JSON.parse(req.body ?? '{}'));
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ id: 'out-1' }) };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  try {
+    h.coordinator.start();
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      s: null,
+      t: null,
+      d: { heartbeat_interval: 60_000 },
+    });
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { session_id: 'sess-1', user: { id: 'bot-1', username: 'maka' } },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-ack-1', channel_id: 'dm-1', content: 'hello', author: { id: 'u-1' } },
+    });
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 3,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-ack-2', channel_id: 'dm-2', content: 'no perms', author: { id: 'u-2' } },
+    });
+    await waitFor(() => reactionReqs.length >= 2);
+
+    outboxQueue.push({
+      id: 501,
+      accountId: ACCOUNT_ID,
+      generation: 1,
+      inboxSequence: 2,
+      botOutboxSequence: 1,
+      chunkIndex: 0,
+      conversationId: 'dm-2',
+      senderId: 'u-2',
+      replyTarget: { channelId: 'dm-2', guildId: null, messageId: 'm-ack-2' },
+      text: 'Reply delivered despite 403 reaction',
+      attempts: 0,
+      updatedAt: 2,
+    });
+    feedbackQueue.push(
+      {
+        sequence: 1,
+        conversationId: 'dm-1',
+        senderId: 'u-1',
+        replyTarget: { channelId: 'dm-1', guildId: null, messageId: 'm-ack-1' },
+        stage: 'completed',
+        updatedAt: 2,
+      },
+      {
+        sequence: 2,
+        conversationId: 'dm-2',
+        senderId: 'u-2',
+        replyTarget: { channelId: 'dm-2', guildId: null, messageId: 'm-ack-2' },
+        stage: 'completed',
+        updatedAt: 3,
+      },
+    );
+    await waitFor(() => h.outboxAcks.length >= 1 && reactionReqs.length >= 3);
+
+    assert.equal(reactionReqs[0].method, 'PUT');
+    assert.ok(reactionReqs[0].url.includes('/messages/m-ack-1/reactions/%F0%9F%91%80/@me'));
+    assert.equal(reactionReqs[1].method, 'PUT');
+    assert.ok(reactionReqs[1].url.includes('/messages/m-ack-2/reactions/%F0%9F%91%80/@me'));
+    assert.equal(reactionReqs[2].method, 'DELETE');
+    assert.ok(reactionReqs[2].url.includes('/messages/m-ack-1/reactions/%F0%9F%91%80/@me'));
+    assert.equal(postedMessages.length, 1);
+    assert.equal(postedMessages[0].content, 'Reply delivered despite 403 reaction');
+    assert.equal(
+      h.statuses.some((s) => s.status === 'error'),
+      false,
+    );
+  } finally {
+    await h.coordinator.cleanup();
+  }
+});
+
+test('ack reaction skips PUT 👀 when Completed feedback arrives before submitInbound resolves', async () => {
+  const reactionReqs = [];
+  const feedbackQueue = [];
+  let resolveInbound;
+
+  const h = createHarness({
+    feedbackQueue,
+    onInbound() {
+      return new Promise((resolve) => {
+        resolveInbound = () =>
+          resolve({ outcome: 'accepted', sequence: 88, feedbackStage: 'accepted' });
+      });
+    },
+    onHttp(req) {
+      if (req.url.endsWith('/gateway/bot')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ url: 'wss://gateway.discord.gg' }),
+        };
+      }
+      if (req.url.endsWith('/users/@me')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ id: 'bot-1', username: 'maka', discriminator: '0' }),
+        };
+      }
+      if (req.url.includes('/reactions/%F0%9F%91%80/@me')) {
+        reactionReqs.push(req);
+        return { status: 204, ok: true, headers: {}, body: '' };
+      }
+      return { status: 200, ok: true, headers: {}, body: '{}' };
+    },
+  });
+
+  try {
+    h.coordinator.start();
+    await waitFor(() => h.wsServer.connections.length === 1);
+    const sock = h.wsServer.connections[0];
+    h.wsServer.pushJson(sock.socketId, {
+      op: 10,
+      s: null,
+      t: null,
+      d: { heartbeat_interval: 60_000 },
+    });
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 1,
+      t: 'READY',
+      d: { session_id: 'sess-race', user: { id: 'bot-1', username: 'maka' } },
+    });
+    await waitFor(() => h.statuses.some((s) => s.status === 'connected'));
+
+    h.wsServer.pushJson(sock.socketId, {
+      op: 0,
+      s: 2,
+      t: 'MESSAGE_CREATE',
+      d: { id: 'm-race-1', channel_id: 'dm-1', content: '/baka', author: { id: 'u-1' } },
+    });
+    await waitFor(() => Boolean(resolveInbound));
+
+    feedbackQueue.push({
+      sequence: 88,
+      conversationId: 'dm-1',
+      senderId: 'u-1',
+      replyTarget: { channelId: 'dm-1', guildId: null, messageId: 'm-race-1' },
+      stage: 'completed',
+      updatedAt: 2,
+    });
+    await waitFor(() => h.feedbackAcks.some((a) => a.throughSequence >= 88));
+
+    resolveInbound();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reactionReqs.length, 0);
+  } finally {
+    await h.coordinator.cleanup();
+  }
+});

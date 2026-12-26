@@ -350,6 +350,7 @@ impl Owner {
             self.start_goals();
             self.start_schedules();
             self.start_bot_wake();
+            self.start_bot_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
             self.start_automatic_memory();

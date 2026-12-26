@@ -68,18 +68,6 @@ fn shows_text(v: &View, want: &TextMatch) -> bool {
         })
 }
 
-/// The characters of `text` from UTF-16 offset `start` to `end`.
-fn utf16_slice(text: &str, start: u32, end: u32) -> String {
-    let mut at = 0;
-    text.chars()
-        .filter(|c| {
-            let here = at;
-            at += c.len_utf16() as u32;
-            here >= start && at <= end
-        })
-        .collect()
-}
-
 /// A dialog presented as an iOS sheet with detents: what the platform
 /// shows of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -1341,7 +1329,7 @@ impl Screen {
                     focusable: Some(link.focus_stop),
                     span: Some(Span {
                         view: id,
-                        text: utf16_slice(&text.text, link.start, link.end),
+                        text: text.text_without_attachments(link.start..link.end),
                         start: link.start,
                         end: link.end,
                     }),
@@ -6468,6 +6456,55 @@ mod tests {
         screen.apply(&batch(vec![linked(Vec::new())]));
         assert_eq!(pick(&screen, "Privacy"), Pick::None);
         assert_eq!(screen.span(102), None);
+    }
+
+    #[test]
+    fn link_spans_ignore_padding_spacers_glue_and_hidden_runs() {
+        let mut screen = Screen::default();
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        let style = nsh_core::ResolvedTextStyle::default();
+        let mut text = nsh_core::AttributedText::default();
+        text.push("Visit ", style);
+        let link_start = text.len_utf16();
+        text.push("bold and ", style);
+        // Synthetic horizontal-padding spacers + word-joiner glue emitted by
+        // `Core::collect_text` for an inline padded span (e.g. inline code pill).
+        let spacer = nsh_core::Size::new(Points(5.0), Points(0.0));
+        let mut hidden = style;
+        hidden.hidden = true;
+        text.push_attachment(spacer, style);
+        text.push("\u{2060}code\u{2060}", style);
+        text.push_attachment(spacer, style);
+        text.push(" docs", style);
+        text.push("secret", hidden);
+        let link_end = text.len_utf16();
+        text.push(" today.", style);
+        text.links.push(nsh_core::TextLink {
+            start: link_start,
+            end: link_end,
+            node: 100,
+            events,
+            focus_stop: true,
+        });
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::Text),
+            frame(2, 0.0, 0.0, 400.0, 800.0),
+            frame(4, 0.0, 0.0, 300.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            MountItem::Text {
+                id: 4,
+                text: Arc::new(text),
+                layout: nsh_core::TextLayout(Arc::new(())),
+                content: Bounds::default(),
+            },
+        ]));
+        let pick = |s: &str| screen.pressable(&Selector::parse(s).unwrap());
+        assert_eq!(pick("bold and code docs"), Pick::One(100));
+        assert_eq!(screen.span(100), Some((4, link_start, link_end)));
+        assert_eq!(screen.texts(), ["Visit bold and code docs today."]);
     }
 
     #[test]

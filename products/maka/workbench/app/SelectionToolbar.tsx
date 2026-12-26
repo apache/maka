@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { Overlay, platform, Text, View, type Bounds } from 'nsh';
+import { Overlay, platform, Text, type Bounds } from 'nsh';
+import { Presence } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { AnnotationAction, MessageSelection, SelectionLocation } from './messageSelection';
@@ -26,6 +27,7 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
+  overlayMotionProps,
   PILL,
   quietFocusStyle,
   quietHoverStyle,
@@ -82,6 +84,7 @@ export function SelectionToolbar(props: {
   if (platform.idiom === 'terminal') return null;
   const hasActions = () => !!(props.onQuote || props.onAnnotate || props.onAsk);
   const target = () => (hasActions() ? props.selection.floating() : null);
+  const anim = () => overlayMotionProps('top', 'center');
   return (
     <If when={target() !== null}>
       <Overlay
@@ -91,9 +94,12 @@ export function SelectionToolbar(props: {
         offset={8}
         margin={8}
         onCancel={() => props.selection.clear()}
+        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
       >
-        <View
-          focusable={false}
+        <Presence
+          when
+          class={anim().class}
+          startingClass={anim().startingClass}
           style={{
             ...floatingStyle(),
             flexDirection: 'row',
@@ -140,7 +146,7 @@ export function SelectionToolbar(props: {
               onRun={(passage, pageBounds) => props.onAsk?.(passage, pageBounds?.origin.y)}
             />
           </If>
-        </View>
+        </Presence>
       </Overlay>
     </If>
   );

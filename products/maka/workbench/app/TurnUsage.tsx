@@ -326,11 +326,7 @@ export function TurnUsage(props: {
       size="form"
       dismissOnBackdrop
       onCancel={props.close}
-      style={{
-        padding: platform.idiom === 'terminal' ? 8 : 16,
-        gap: platform.idiom === 'terminal' ? 8 : 10,
-        borderRadius: radius(16),
-      }}
+      style={platform.idiom === 'terminal' ? { padding: 8, gap: 8 } : undefined}
     >
       <DialogHeader
         title={props.reported ? tr('Turn usage') : tr('Main model usage')}

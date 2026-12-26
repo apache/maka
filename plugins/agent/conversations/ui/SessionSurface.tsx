@@ -20,6 +20,8 @@
 import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
 import {
   clearSessionReadingPosition,
+  loadConversationReadingPosition,
+  peekConversationReadingPosition,
   whenSessionScrollIdle,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
@@ -166,7 +168,31 @@ import {
   type BrowserHeader,
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
-import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import {
+  Conversation,
+  type CachedHistoryPage,
+  type Control,
+  type ConversationHandle,
+} from './Conversation';
+import {
+  createSessionHistoryCache,
+  createStableProjectionCache,
+  EMPTY_HOT_POOL,
+  evictHotSession,
+  evictRevealSession,
+  expireRevealGrace,
+  heldPreviousSession,
+  hotSessionPoolLimit,
+  INITIAL_REVEAL_STATE,
+  markRevealReady,
+  REVEAL_GRACE_MS,
+  resolvePresentedHandle,
+  selectRevealSession,
+  sessionSlotPresentation,
+  touchHotSession,
+  type HotSessionPool,
+  type SessionRevealState,
+} from './sessionPoolCore';
 import {
   clipAccessByRole,
   draftCreation,
@@ -257,6 +283,7 @@ import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
+import { needsStandaloneBotSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBotWorkers } from '../../../../products/maka/workbench/app/botWorkers';
 import {
   activeWorkers,
@@ -513,21 +540,171 @@ export function createConversationUi(
     source: string;
     title: string;
   } | null>(null);
-  const handle = signal<ConversationHandle | null>(null);
+  const handles = signal<ReadonlyMap<string, ConversationHandle>>(new Map());
+  const handle = computed<ConversationHandle | null>(() => {
+    const id = selected();
+    return id === null ? null : (handles().get(id) ?? null);
+  });
+  const historyCache = createSessionHistoryCache<CachedHistoryPage>();
+  const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
+  const readySessions = new Set<string>();
+  const revealState = signal<SessionRevealState>(INITIAL_REVEAL_STATE);
+  const poolLimit = signal(hotSessionPoolLimit(platform.idiom, side !== undefined));
+  const seenCatalogRevisions = new Map<string, number>();
+  let revealGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearRevealGrace = () => {
+    if (revealGraceTimer !== undefined) {
+      clearTimeout(revealGraceTimer);
+      revealGraceTimer = undefined;
+    }
+  };
+  const evictMountedSession = (sessionId: string) => {
+    readySessions.delete(sessionId);
+    seenCatalogRevisions.delete(sessionId);
+    historyCache.invalidate(sessionId);
+    hotPool.set(evictHotSession(untracked(hotPool), sessionId));
+    const prevReveal = untracked(revealState);
+    const nextReveal = evictRevealSession(prevReveal, sessionId);
+    if (nextReveal !== prevReveal) {
+      clearRevealGrace();
+      revealState.set(nextReveal);
+    }
+  };
+  const markSessionVisualReady = (sessionId: string) => {
+    if (!alive) return;
+    readySessions.add(sessionId);
+    const prev = untracked(revealState);
+    const next = markRevealReady(prev, sessionId);
+    if (next !== prev) {
+      clearRevealGrace();
+      revealState.set(next);
+    }
+  };
+  effect(() => {
+    const nextId = selected();
+    const limit = poolLimit();
+    const prevReveal = untracked(revealState);
+    const currentHandles = untracked(handles);
+    const prevPresentedEmpty =
+      prevReveal.presented !== null
+        ? (currentHandles.get(prevReveal.presented)?.empty() ?? true)
+        : true;
+    const canHoldPrevious =
+      limit > 1 &&
+      nextId !== null &&
+      !prefills.has(nextId) &&
+      pendingReveal?.sessionId !== nextId &&
+      prevReveal.presented !== null &&
+      !prevPresentedEmpty &&
+      untracked(hotPool).mounted.includes(prevReveal.presented);
+    const nextReady = nextId !== null && readySessions.has(nextId);
+    const nextReveal = selectRevealSession(prevReveal, nextId, nextReady, canHoldPrevious);
+    revealState.set(nextReveal);
+    const pinnedIds = new Set<string>();
+    if (nextId !== null) pinnedIds.add(nextId);
+    if (nextReveal.presented !== null) pinnedIds.add(nextReveal.presented);
+    const protectedIds = new Set<string>();
+    for (const [id, owner] of currentHandles) {
+      if (untracked(owner.run) !== null) protectedIds.add(id);
+    }
+    const { pool: nextPool, evicted } = touchHotSession(
+      untracked(hotPool),
+      nextId,
+      limit,
+      protectedIds,
+      pinnedIds,
+    );
+    for (const dropped of evicted) readySessions.delete(dropped);
+    hotPool.set(nextPool);
+    clearRevealGrace();
+    if (nextId !== null && nextReveal.presented !== nextId) {
+      revealGraceTimer = setTimeout(() => {
+        revealGraceTimer = undefined;
+        if (!alive) return;
+        const current = untracked(revealState);
+        const expired = expireRevealGrace(current, nextId);
+        if (expired !== current) revealState.set(expired);
+      }, REVEAL_GRACE_MS);
+    }
+  });
+  effect(() => {
+    if (connectionLost()) historyCache.clear();
+  });
+  effect(() => {
+    const catalog = browsing.sessions();
+    if (catalog.length === 0) return;
+    const live = new Map(catalog.map((session) => [session.id, session]));
+    for (const id of seenCatalogRevisions.keys()) {
+      if (!live.has(id)) seenCatalogRevisions.delete(id);
+    }
+    for (const session of catalog) {
+      const prevRevision = seenCatalogRevisions.get(session.id);
+      if (prevRevision !== undefined && session.revision > prevRevision) {
+        historyCache.invalidate(session.id);
+      }
+      seenCatalogRevisions.set(session.id, session.revision);
+    }
+    const activeId = untracked(selected);
+    const mounted = untracked(hotPool).mounted;
+    if (mounted.length === 0) return;
+    for (const id of mounted) {
+      if (id === activeId) continue;
+      const session = live.get(id);
+      if (session?.archived) evictMountedSession(id);
+    }
+  });
+  cleanup(() => {
+    clearRevealGrace();
+    readySessions.clear();
+    seenCatalogRevisions.clear();
+    historyCache.clear();
+  });
+  const prefetchSession = (sessionId: string) => {
+    if (!alive || connectionLost() || reloading()) return;
+    if (sessionId === untracked(selected)) return;
+    if (untracked(hotPool).mounted.includes(sessionId)) return;
+    void loadConversationReadingPosition(sessionId).catch(() => {});
+    const peeked = peekConversationReadingPosition(sessionId);
+    const view =
+      platform.idiom === 'terminal' || peeked?.reading === 'trajectory' ? 'conversation' : 'chat';
+    void historyCache.prefetch(
+      sessionId,
+      view,
+      async () => {
+        const page = await host.query('agent', 'history', {
+          sessionId,
+          through: null,
+          position: { kind: 'tail' },
+          includeThinking: true,
+          view,
+        });
+        if (page.kind !== 'ready' || page.through === null) return null;
+        return { ...page, through: page.through };
+      },
+      (page) => {
+        let chars = 0;
+        for (const chunk of page.chunks) chars += chunk.text.length;
+        return chars;
+      },
+    );
+  };
   const selectedCatalogRevision = computed(
     () => browsing.sessions().find((session) => session.id === selected())?.revision,
   );
   effect(() => {
     const owner = handle();
     const revision = selectedCatalogRevision();
+    const activeId = selected();
     if (
       owner &&
-      owner.sessionId === selected() &&
+      owner.sessionId === activeId &&
       revision !== undefined &&
       owner.sessionRevision() > 0 &&
       revision > owner.sessionRevision()
-    )
+    ) {
+      if (activeId !== null) historyCache.invalidate(activeId);
       untracked(() => void owner.refresh().catch(report));
+    }
   });
   const pending = signal<PendingDraft | null>(null);
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
@@ -802,17 +979,62 @@ export function createConversationUi(
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   const composerEditor = signal<ComposerFocusHandle | null>(null);
+  const composerEditorOwner = signal<string | null>(null);
   let focusStageDraft: (() => void) | null = null;
-  const composerSession = computed(() => {
-    const owner = handle();
-    return owner && owner.sessionId === selected()
-      ? projectComposerSession(
-          owner,
-          host,
-          () => shell()?.roomDirectory,
-          () => botSession() ?? null,
-        )
-      : null;
+  const cachedComposerSession = createStableProjectionCache((owner: ConversationHandle) =>
+    projectComposerSession(
+      owner,
+      host,
+      () => shell()?.roomDirectory,
+      () => botSession() ?? null,
+    ),
+  );
+  const composerSession = computed(() => cachedComposerSession(handle()));
+  const presentedComposerSession = computed(() =>
+    cachedComposerSession(
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles()),
+    ),
+  );
+  const pendingFocusSessionId = signal<string | null>(null);
+  const focusSelectedSession = (id: string) => {
+    if (
+      (poolLimit() > 1 && untracked(revealState).presented !== id) ||
+      (compactInput === undefined && untracked(composerEditorOwner) !== id)
+    ) {
+      pendingFocusSessionId.set(id);
+      return;
+    }
+    const owner = untracked(handles).get(id);
+    if (owner) {
+      pendingFocusSessionId.set(null);
+      owner.focus();
+    } else {
+      pendingFocusSessionId.set(id);
+    }
+  };
+  effect(() => {
+    const target = pendingFocusSessionId();
+    if (target === null) return;
+    if (selected() !== target || overlay() !== null || automationsOpen() || !paneVisible()) {
+      pendingFocusSessionId.set(null);
+      return;
+    }
+    if (poolLimit() > 1 && revealState().presented !== target) return;
+    const owner = handles().get(target);
+    if (!owner) return;
+    if (compactInput === undefined && composerEditorOwner() !== target) return;
+    pendingFocusSessionId.set(null);
+    untracked(() => owner.focus());
+  });
+  const holdingPrevious = () =>
+    heldPreviousSession(revealState(), selected(), poolLimit()) !== null;
+  // A held editor stays mounted and keeps native keyboard focus after selection moves on.
+  effect(() => {
+    const heldId = heldPreviousSession(revealState(), selected(), poolLimit());
+    if (heldId === null) return;
+    untracked(() => {
+      if (composerEditorOwner() === heldId) composerEditor()?.blur?.();
+    });
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -1581,11 +1803,13 @@ export function createConversationUi(
         throw new UiError(
           'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
         );
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
     const owner = handle();
     if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) {
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
@@ -1593,6 +1817,7 @@ export function createConversationUi(
       throw new UiError(
         'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
       );
+    evictMountedSession(sessionId);
     clearSessionReadingPosition(sessionId);
   };
   const prefills = new Map<
@@ -2190,7 +2415,8 @@ export function createConversationUi(
   const insertPinnedPrompt = (content: string) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
     const editor = composerEditor();
     if (editor?.insertText) {
       void editor
@@ -2249,6 +2475,7 @@ export function createConversationUi(
     },
     highlight: (label) => draggedReferenceLabel.set(label),
     insert(path) {
+      if (holdingPrevious()) return;
       const name = decodeFilePath(path);
       if (name === null) {
         error.set(tr('This file name cannot be inserted as text.'));
@@ -2262,6 +2489,7 @@ export function createConversationUi(
     !hasOpenModalSurface() &&
     !reloading() &&
     !automationsOpen() &&
+    !holdingPrevious() &&
     composerSession()?.editable() &&
     composerEditor()?.insertReference &&
     measureComposerCard()
@@ -2278,7 +2506,8 @@ export function createConversationUi(
   const referenceBotWorker = (worker: ActiveWorker) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
     if (hasWorkerReferenceInDraft(owner.draft(), worker.id)) {
       owner.focus();
       return;
@@ -2333,7 +2562,9 @@ export function createConversationUi(
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
+  const botSelfCatalogRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
+  const botSelfCatalogSource = () => botSelfCatalogRef()?.() ?? null;
   const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
   const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
   const resolvedBotHead = () =>
@@ -2894,7 +3125,19 @@ export function createConversationUi(
     }
   };
   const paneFocused = signal(false);
-  const transcriptNavActive = signal(false);
+  const turnNavActiveSessions = signal<ReadonlySet<string>>(new Set());
+  const transcriptNavActive = computed(() => {
+    const activeId = selected();
+    return activeId !== null && turnNavActiveSessions().has(activeId);
+  });
+  const setTurnNavActive = (sessionId: string, active: boolean) => {
+    const current = untracked(turnNavActiveSessions);
+    if (current.has(sessionId) === active) return;
+    const next = new Set(current);
+    if (active) next.add(sessionId);
+    else next.delete(sessionId);
+    turnNavActiveSessions.set(next);
+  };
   const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
@@ -2949,6 +3192,26 @@ export function createConversationUi(
         if (alive && head) botSession.set(head.sessionId ?? null);
       });
       notificationBotHeadRef.set(() => botHead());
+      // Independent active_or_unread root subscription whenever this local root is not
+      // already covered by ownTitleBar's activeOrUnread or by rootCatalog (e.g. Terminal
+      // fleets exclude localRootId), so switching to Archived or Needs you preserves Bot state.
+      const botSelfCatalog = createScopedCatalog(
+        host,
+        () => {
+          const fleet = effectiveFleet();
+          return needsStandaloneBotSelfCatalog({
+            hasAppActiveOrUnread: false,
+            hasBotSession: Boolean(botSession()),
+            hasFleet: Boolean(fleet),
+            fleetLocalRootId: fleet?.localRootId ?? null,
+            hostRootId: host.rootId,
+          })
+            ? { kind: 'all' }
+            : null;
+        },
+        { kind: 'agent', filter: 'active_or_unread', rootsOnly: true },
+      );
+      botSelfCatalogRef.set(() => (botSelfCatalog.ready() ? botSelfCatalog() : null));
     }
   }
   const recoverControls = async () => {
@@ -3360,7 +3623,7 @@ export function createConversationUi(
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
     if (isCompactViewport()) sidebarExpanded.set(false);
-    else if (side === null || side === 'opened-standalone') handle()?.focus();
+    else if (side === null || side === 'opened-standalone') focusSelectedSession(id);
     return true;
   };
   const selectBrowsed = async (
@@ -3577,6 +3840,7 @@ export function createConversationUi(
       return shell()?.sidebarHover;
     },
     selectSession: selectBrowsed,
+    prefetchSession,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
         let deferred: Promise<boolean> | null = null;
@@ -3634,7 +3898,22 @@ export function createConversationUi(
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
+    botSelfSession: () => {
+      const botId = botSession();
+      if (!botId) return null;
+      const activeOrUnread = notificationSessionsSource() ?? botSelfCatalogSource();
+      if (activeOrUnread) {
+        return activeOrUnread.find((session) => session.id === botId) ?? null;
+      }
+      const fromFleet = effectiveFleet()?.catalog.botStates().get(host.rootId)?.session ?? null;
+      if (fromFleet) return fromFleet;
+      return browsing.filter() === 'all'
+        ? (browsing.sessions().find((session) => session.id === botId) ?? null)
+        : null;
+    },
     botWorkers: botWorkers.sessions,
+    botActiveWorkers: botWorkers.activeSessions,
+    botWorkerReceipts: botWorkers.receipts,
     botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
@@ -3737,9 +4016,12 @@ export function createConversationUi(
   });
   const composerTarget = context.configuration.composer as UiTarget;
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
+    const presentedHandle = () =>
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles());
+    const composerEmpty = () => presentedHandle()?.empty() ?? true;
     let container: ViewRef | undefined;
     let lastInset = untracked(() => {
-      const current = handle();
+      const current = presentedHandle();
       return {
         handle: current,
         inset: current?.inspectorInset() ?? 0,
@@ -3747,7 +4029,7 @@ export function createConversationUi(
       };
     });
     effect(() => {
-      const current = handle();
+      const current = presentedHandle();
       const next = {
         handle: current,
         inset: current?.inspectorInset() ?? 0,
@@ -3773,10 +4055,10 @@ export function createConversationUi(
           container = node;
         }}
         style={{
-          flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+          flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
           minHeight: 0,
-          paddingRight: handle()?.inspectorInset() ?? 0,
+          paddingRight: presentedHandle()?.inspectorInset() ?? 0,
         }}
       >
         {runtime.renderView(composerTarget, composerViewContract, input)}
@@ -4255,6 +4537,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          botSession: () => botSession() ?? null,
           hideWorkspaceTools: (id) => Boolean(botSession()) && id === botSession(),
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
@@ -4282,6 +4565,8 @@ export function createConversationUi(
       return workspaceView;
     },
     session(input: ConversationSessionInput) {
+      const nextLimit = hotSessionPoolLimit(platform.idiom, input.compact !== undefined);
+      if (untracked(poolLimit) !== nextLimit) poolLimit.set(nextLimit);
       if (input.firstMessage !== undefined)
         prefills.set(input.shell.sessionId()!, {
           text: input.firstMessage,
@@ -4698,8 +4983,10 @@ export function createConversationUi(
                   />
                 </View>
               </If>
-              <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
-                {(id) => (
+              {(() => {
+                const usePool =
+                  hotSessionPoolLimit(platform.idiom, input.compact !== undefined) > 1;
+                const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
@@ -4784,7 +5071,7 @@ export function createConversationUi(
                     }
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
-                    onTurnNavActive={(active) => transcriptNavActive.set(active)}
+                    onTurnNavActive={(active) => setTurnNavActive(id(), active)}
                     askBeside={shell()?.askBeside}
                     openSideQuestion={shell()?.openSideQuestion}
                     sideQuestionId={shell()?.sideQuestionId}
@@ -4796,7 +5083,18 @@ export function createConversationUi(
                     onBotChoiceSettled={(sequence, choiceId) =>
                       markBotChoiceSettled(id(), sequence, choiceId)
                     }
-                    visible={() => selected() === id() && paneVisible() && !automationsOpen()}
+                    historyCache={historyCache}
+                    staging={() =>
+                      usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
+                    }
+                    onVisualReady={markSessionVisualReady}
+                    visible={() =>
+                      (usePool
+                        ? revealState().presented === id() && selected() === id()
+                        : selected() === id()) &&
+                      paneVisible() &&
+                      !automationsOpen()
+                    }
                     foreground={foreground}
                     control={control}
                     continuationPending={() =>
@@ -4947,7 +5245,9 @@ export function createConversationUi(
                     stopAction={stopAction}
                     restartBot={restartBot}
                     attach={(next) => {
-                      handle.set(next);
+                      const updated = new Map(untracked(handles));
+                      updated.set(next.sessionId, next);
+                      handles.set(updated);
                       const request = pendingReveal;
                       if (request !== null && request.sessionId === next.sessionId) {
                         pendingReveal = null;
@@ -4957,13 +5257,77 @@ export function createConversationUi(
                       }
                     }}
                     detach={(previous) => {
-                      if (handle() === previous) {
-                        handle.set(null);
+                      const current = untracked(handles);
+                      if (current.get(previous.sessionId) === previous) {
+                        const updated = new Map(current);
+                        updated.delete(previous.sessionId);
+                        handles.set(updated);
                       }
                     }}
                   />
-                )}
-              </Each>
+                );
+                if (!usePool) {
+                  return (
+                    <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
+                      {(id) => renderConversation(id)}
+                    </Each>
+                  );
+                }
+                const presentedEmpty = () => {
+                  const presented = revealState().presented;
+                  if (presented === null) return true;
+                  return handles().get(presented)?.empty() ?? false;
+                };
+                return (
+                  <View
+                    style={{
+                      position: 'relative',
+                      flex: selected() !== null && !presentedEmpty() ? 1 : 0,
+                      flexBasis: 'auto',
+                      flexShrink: 0,
+                      minHeight: 0,
+                      display: selected() !== null ? 'flex' : 'none',
+                      flexDirection: 'column',
+                    }}
+                  >
+                    <Each of={hotPool().mounted} key={(id: string) => id}>
+                      {(id) => {
+                        const slot = () => sessionSlotPresentation(revealState(), id());
+                        return (
+                          <View
+                            style={
+                              slot() === 'visible'
+                                ? {
+                                    flex: presentedEmpty() ? 0 : 1,
+                                    flexBasis: 'auto',
+                                    flexShrink: 0,
+                                    minHeight: 0,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                  }
+                                : slot() === 'staging'
+                                  ? {
+                                      position: 'absolute',
+                                      top: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      left: 0,
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      opacity: 0,
+                                      pointerEvents: 'none',
+                                    }
+                                  : { display: 'none' }
+                            }
+                          >
+                            {renderConversation(id)}
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                );
+              })()}
               <If when={input.compact !== undefined}>{request}</If>
               <If when={input.compact?.side !== undefined}>
                 <If when={sideSettled()}>
@@ -5035,6 +5399,8 @@ export function createConversationUi(
                         onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
                         },
+                        onDismissAll: () =>
+                          isBotSession() ? handle()?.dismissAllBotChoices?.() : undefined,
                       }}
                     />
                   }
@@ -5043,9 +5409,10 @@ export function createConversationUi(
                     !automationsOpen() &&
                     overlay() === null &&
                     !reloading() &&
+                    !holdingPrevious() &&
                     (shell()?.visible() ?? false)
                   }
-                  session={composerSession}
+                  session={presentedComposerSession}
                   pending={() =>
                     selected() === null && pendingWorkspace() ? pendingComposer() : null
                   }
@@ -5056,10 +5423,12 @@ export function createConversationUi(
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
                     composerEditor.set(node);
+                    composerEditorOwner.set(untracked(presentedComposerSession)?.sessionId ?? null);
                     bindKeys(node);
                     cleanup(() => {
                       if (composerEditor() !== node) return;
                       composerEditor.set(null);
+                      composerEditorOwner.set(null);
                       for (const unbind of unbindEditorKeys.splice(0)) unbind();
                     });
                   }}
@@ -5473,6 +5842,11 @@ export function createConversationUi(
                       }}
                       close={() => closeOverlay(current.instance)}
                       removed={async ({ archivedSessions, archivedProject }) => {
+                        const activeId = selected();
+                        for (const archivedId of archivedSessions) {
+                          if (archivedId === activeId) historyCache.invalidate(archivedId);
+                          else evictMountedSession(archivedId);
+                        }
                         const owner = handle();
                         if (owner && archivedSessions.includes(owner.sessionId))
                           await owner.refresh();

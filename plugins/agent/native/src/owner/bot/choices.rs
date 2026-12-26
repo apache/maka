@@ -28,6 +28,7 @@ use crate::contract::{
     BotChoiceRespondResult, BotMessage, BotOpenChoice, Send, SendDelivery, SendResult,
 };
 use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
+use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
 use maka_agent_facts::input::QuoteRef;
 use maka_agent_state::queue::QueueEdit;
 use maka_event_log::{
@@ -549,7 +550,7 @@ fn match_explicit_option_token<'a>(
 }
 
 fn is_numeric_selector_token(token: &str) -> bool {
-    let normalized = token.replace('、', ",").replace('，', ",");
+    let normalized = token.replace(['、', '，'], ",");
     let parts: Vec<&str> = normalized.split(',').collect();
     !parts.is_empty()
         && parts.iter().all(|part| {
@@ -559,7 +560,7 @@ fn is_numeric_selector_token(token: &str) -> bool {
 }
 
 fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<String>> {
-    let normalized = token.replace('、', ",").replace('，', ",");
+    let normalized = token.replace(['、', '，'], ",");
     let parts: Vec<&str> = normalized.split(',').collect();
     if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
         return None;
@@ -612,7 +613,7 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
     }
 
     // 2. Full comma-separated list of explicit option numbers/ids (allowing spaces like "1, 2").
-    let comma_compact = trimmed.replace('、', ",").replace('，', ",");
+    let comma_compact = trimmed.replace(['、', '，'], ",");
     if comma_compact.contains(',') {
         if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
             if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
@@ -775,9 +776,11 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
 
 /// Per-(session, sequence) weak mutex map serializing concurrent choice submissions
 /// without retaining entries once in-flight calls finish.
+type BotChoiceGuardMap = HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 pub(super) struct BotChoiceLocks {
-    guards: StdMutex<HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>>,
+    guards: StdMutex<BotChoiceGuardMap>,
 }
 
 impl BotChoiceLocks {
@@ -799,6 +802,38 @@ impl BotChoiceLocks {
             }
         };
         mutex.lock_owned().await
+    }
+
+    pub(super) async fn lock_many(
+        &self,
+        session: &str,
+        sequences: &[u64],
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut sorted: Vec<u64> = sequences.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
+            let mut map = self.guards.lock().expect("bot choice locks");
+            map.retain(|_, weak| weak.strong_count() > 0);
+            sorted
+                .into_iter()
+                .map(|sequence| {
+                    let key = (session.to_owned(), sequence);
+                    if let Some(existing) = map.get(&key).and_then(StdWeak::upgrade) {
+                        existing
+                    } else {
+                        let created = Arc::new(tokio::sync::Mutex::new(()));
+                        map.insert(key, Arc::downgrade(&created));
+                        created
+                    }
+                })
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(mutexes.len());
+        for mutex in mutexes {
+            guards.push(mutex.lock_owned().await);
+        }
+        guards
     }
 }
 
@@ -888,6 +923,7 @@ struct CommitBotChoice {
     selected_labels: Vec<String>,
     note: Option<String>,
     resolved_at: i64,
+    expire_policy: BotChoiceAutoExpire,
     message_id: String,
     send: Box<PreparedAgentSend>,
     guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -1020,6 +1056,58 @@ impl Statement for CommitBotChoice {
             &self.session,
             head.through,
         )?;
+        if let Some(expired_reason) =
+            is_bot_choice_expired(message.at, self.resolved_at, self.expire_policy)
+                .then(|| format_bot_choice_expired_reason(self.expire_policy))
+                .flatten()
+        {
+            let resolution = BotChoiceResolution {
+                selected_option_ids: Vec::new(),
+                selected_labels: Vec::new(),
+                note: Some(expired_reason),
+                resolved_at: self.resolved_at,
+                message_id: None,
+                turn_id: None,
+                dismissed_by: Some(BotChoiceDismissActor::System),
+            };
+            choices.resolution = Some(resolution.clone());
+            let next_revision = head.push_choice_resolution(
+                self.sequence,
+                message.turn_id.clone(),
+                self.choice_id.clone(),
+                resolution.clone(),
+            );
+            open_index
+                .items
+                .retain(|entry| entry.sequence != self.sequence);
+            let outbox = write_choice_outbox_in_tx(
+                &self.bot.storage,
+                db,
+                &self.writer,
+                &self.session,
+                msg_key,
+                msg_revision,
+                &message,
+                head_k,
+                head_revision,
+                &head,
+                open_rev,
+                &open_index,
+            )?;
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: BotChoiceRespondResult::AlreadyResolved {
+                        sequence: self.sequence,
+                        choice_id: self.choice_id.clone(),
+                        resolution,
+                        choice_resolution_revision: Some(next_revision),
+                    },
+                    changed: Some(self.bot.changed.clone()),
+                },
+                changed: outbox.changed,
+                notification: outbox.notification,
+            });
+        }
         // Execute the user send inside the same transaction first, refreshing queue revision
         // and active Run head (falling back to Followup if the target Run stopped/completed).
         // If send fails (e.g. workspace changed), the transaction rolls back and the card stays open.
@@ -1149,6 +1237,41 @@ impl Owner {
             ));
         }
 
+        let expire_policy = self.bot_choice_auto_expire_policy().await?;
+        let now_ms = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
+        if let Some(expired_reason) = is_bot_choice_expired(message.at, now_ms, expire_policy)
+            .then(|| format_bot_choice_expired_reason(expire_policy))
+            .flatten()
+        {
+            self.bot
+                .open_choices(&input.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let bot = self.bot.clone();
+            let session = input.session_id;
+            let sequence = input.sequence;
+            let choice_id = prompt.id.clone();
+            let change = self
+                .message_writer(parent)?
+                .prepare_result(move |writer| {
+                    Ok(RespondExpiredBotChoice {
+                        inner: DismissBotChoice {
+                            bot,
+                            writer,
+                            session,
+                            sequence,
+                            choice_id,
+                            actor: BotChoiceDismissActor::System,
+                            reason: Some(expired_reason),
+                            resolved_at: now_ms,
+                            guard,
+                        },
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            return Ok(NativeMutation::Computed { change });
+        }
+
         self.bot
             .open_choices(&input.session_id)
             .await
@@ -1228,6 +1351,7 @@ impl Owner {
                             selected_labels: validated.selected_labels,
                             note: validated.note,
                             resolved_at,
+                            expire_policy,
                             message_id,
                             send: statement,
                             guard,
@@ -1290,6 +1414,69 @@ impl Owner {
 
 /// Single-transaction dismiss statement shared by User RPC (`dismissBotChoice`) and Bot tool
 /// (`DismissChoice`), returning `BotChoiceDismissResult` directly.
+struct RespondExpiredBotChoice {
+    inner: DismissBotChoice,
+}
+
+impl Statement for RespondExpiredBotChoice {
+    type Value = ChoiceMutationValue<BotChoiceRespondResult>;
+    type Output = ();
+
+    fn allows_optimistic_batch(&self) -> bool {
+        self.inner.allows_optimistic_batch()
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        self.inner.retain()
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+        let prepared = self.inner.execute(db)?;
+        let result = match prepared.value.result {
+            BotChoiceDismissResult::Dismissed {
+                sequence,
+                choice_id,
+                resolution,
+                choice_resolution_revision,
+            } => BotChoiceRespondResult::AlreadyResolved {
+                sequence,
+                choice_id,
+                resolution,
+                choice_resolution_revision: Some(choice_resolution_revision),
+            },
+            BotChoiceDismissResult::AlreadyResolved {
+                sequence,
+                choice_id,
+                resolution,
+                choice_resolution_revision,
+            } => BotChoiceRespondResult::AlreadyResolved {
+                sequence,
+                choice_id,
+                resolution,
+                choice_resolution_revision,
+            },
+        };
+        Ok(Prepared {
+            value: ChoiceMutationValue {
+                result,
+                changed: prepared.value.changed,
+            },
+            changed: prepared.changed,
+            notification: prepared.notification,
+        })
+    }
+
+    fn committed(value: Self::Value) {
+        if let Some(tx) = value.changed {
+            tx.send_replace(());
+        }
+    }
+
+    fn isolated_rejection(error: &RootError) -> bool {
+        DismissBotChoice::isolated_rejection(error)
+    }
+}
+
 struct DismissBotChoice {
     bot: Arc<Bot>,
     writer: DataWriter,
@@ -1471,6 +1658,409 @@ impl Bot {
             .await
             .map_err(|error| append_root_error(&error))?;
         Ok(Some(result))
+    }
+
+    pub(in crate::owner) async fn sweep_expired_choices_for_session(
+        self: &Arc<Self>,
+        writer: DataWriter,
+        session: &str,
+        policy: BotChoiceAutoExpire,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let Some(reason) = format_bot_choice_expired_reason(policy) else {
+            return Ok(0);
+        };
+        let open = self.open_choices(session).await?;
+        let mut expired: Vec<(u64, String)> = open
+            .into_iter()
+            .filter(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+            .map(|item| (item.sequence, item.choices.id))
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        expired.sort_unstable_by_key(|(seq, _)| *seq);
+        let mut dismissed = 0usize;
+        for (chunk_idx, chunk) in expired.chunks(BOT_CHOICE_EXPIRY_BATCH_SIZE).enumerate() {
+            if chunk_idx > 0 {
+                tokio::task::yield_now().await;
+            }
+            let sequences: Vec<u64> = chunk.iter().map(|(seq, _)| *seq).collect();
+            for attempt in 0..BOT_CHOICE_EXPIRY_RETRY_LIMIT {
+                let guards = Arc::new(self.choice_locks.lock_many(session, &sequences).await);
+                match writer
+                    .write(DismissExpiredBotChoicesBatch {
+                        bot: self.clone(),
+                        writer: writer.clone(),
+                        session: session.to_owned(),
+                        targets: chunk.to_vec(),
+                        policy,
+                        reason: reason.clone(),
+                        resolved_at: now_ms,
+                        guards,
+                    })
+                    .await
+                {
+                    Ok(count) => {
+                        dismissed += count;
+                        break;
+                    }
+                    Err(error)
+                        if matches!(error.underlying(), RootError::RevisionConflict { .. })
+                            && attempt + 1 < BOT_CHOICE_EXPIRY_RETRY_LIMIT =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(StoreError::Unavailable(error.to_string())),
+                }
+            }
+        }
+        Ok(dismissed)
+    }
+}
+
+struct DismissExpiredBotChoicesBatch {
+    bot: Arc<Bot>,
+    writer: DataWriter,
+    session: String,
+    targets: Vec<(u64, String)>,
+    policy: BotChoiceAutoExpire,
+    reason: String,
+    resolved_at: i64,
+    guards: Arc<Vec<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
+impl Statement for DismissExpiredBotChoicesBatch {
+    type Value = ChoiceMutationValue<usize>;
+    type Output = usize;
+
+    fn allows_optimistic_batch(&self) -> bool {
+        false
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        vec![self.guards.clone()]
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
+        let head_k = head_key(&self.session);
+        let Some(head_entry) = self
+            .bot
+            .storage
+            .read_in_transaction(db, &head_k, &self.writer)?
+        else {
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: 0,
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        };
+        let Some(head_value) = head_entry.data.value() else {
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: 0,
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        };
+        let head_revision = head_entry.revision;
+        let mut head: Head = serde_json::from_value(head_value.clone())?;
+        let (open_rev, mut open_index) = read_open_choices_in_tx(
+            &self.bot.storage,
+            db,
+            &self.writer,
+            &self.session,
+            head.through,
+        )?;
+
+        let mut writes = Vec::with_capacity(self.targets.len() + 2);
+        let mut settled_sequences = HashSet::with_capacity(self.targets.len());
+
+        for (sequence, choice_id) in &self.targets {
+            let msg_key = message_key(&self.session, *sequence);
+            let Some(msg_entry) =
+                self.bot
+                    .storage
+                    .read_in_transaction(db, &msg_key, &self.writer)?
+            else {
+                continue;
+            };
+            let Some(msg_value) = msg_entry.data.value() else {
+                continue;
+            };
+            let mut message: BotMessage = serde_json::from_value(msg_value.clone())?;
+            let Some(choices) = message.choices.as_mut() else {
+                continue;
+            };
+            if choices.id != *choice_id || choices.resolution.is_some() {
+                continue;
+            }
+            if !is_bot_choice_expired(message.at, self.resolved_at, self.policy) {
+                continue;
+            }
+            let resolution = BotChoiceResolution {
+                selected_option_ids: Vec::new(),
+                selected_labels: Vec::new(),
+                note: Some(self.reason.clone()),
+                resolved_at: self.resolved_at,
+                message_id: None,
+                turn_id: None,
+                dismissed_by: Some(BotChoiceDismissActor::System),
+            };
+            choices.resolution = Some(resolution.clone());
+            head.push_choice_resolution(
+                *sequence,
+                message.turn_id.clone(),
+                choice_id.clone(),
+                resolution,
+            );
+            settled_sequences.insert(*sequence);
+            writes.push(Mutation {
+                key: msg_key,
+                expected_revision: Some(msg_entry.revision),
+                data: Data::Present(serde_json::to_value(&message)?),
+            });
+        }
+
+        if settled_sequences.is_empty() {
+            return Ok(Prepared {
+                value: ChoiceMutationValue {
+                    result: 0,
+                    changed: None,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+
+        open_index
+            .items
+            .retain(|entry| !settled_sequences.contains(&entry.sequence));
+        writes.push(Mutation {
+            key: head_k,
+            expected_revision: Some(head_revision),
+            data: Data::Present(serde_json::to_value(&head)?),
+        });
+        writes.push(Mutation {
+            key: open_choices_key(&self.session),
+            expected_revision: open_rev,
+            data: Data::Present(serde_json::to_value(&open_index)?),
+        });
+        let outbox = self
+            .bot
+            .storage
+            .prepare_statement(writes, &self.writer)?
+            .execute(db)?;
+        Ok(Prepared {
+            value: ChoiceMutationValue {
+                result: settled_sequences.len(),
+                changed: Some(self.bot.changed.clone()),
+            },
+            changed: outbox.changed,
+            notification: outbox.notification,
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        if let Some(tx) = value.changed {
+            tx.send_replace(());
+        }
+        value.result
+    }
+
+    fn isolated_rejection(error: &RootError) -> bool {
+        matches!(
+            error.underlying(),
+            RootError::InvalidTransition(_) | RootError::RevisionConflict { .. }
+        )
+    }
+}
+
+pub(super) const BOT_CHOICE_EXPIRY_BATCH_SIZE: usize = 64;
+const BOT_CHOICE_EXPIRY_MIN_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
+const BOT_CHOICE_EXPIRY_MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const BOT_CHOICE_EXPIRY_ERROR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+const BOT_CHOICE_EXPIRY_RETRY_LIMIT: usize = 3;
+
+pub(in crate::owner) fn is_bot_choice_expired(
+    created_at_ms: i64,
+    now_ms: i64,
+    policy: BotChoiceAutoExpire,
+) -> bool {
+    let Some(ttl_ms) = policy.ttl_ms() else {
+        return false;
+    };
+    now_ms.saturating_sub(created_at_ms) >= ttl_ms
+}
+
+pub(in crate::owner) fn format_bot_choice_expired_reason(
+    policy: BotChoiceAutoExpire,
+) -> Option<String> {
+    policy.ttl_ms()?;
+    Some(format!("Expired after {}", policy.label()))
+}
+
+pub(in crate::owner) fn next_bot_choice_expiry_delay(
+    open_choices: &[BotOpenChoice],
+    now_ms: i64,
+    policy: BotChoiceAutoExpire,
+) -> Option<std::time::Duration> {
+    let ttl_ms = policy.ttl_ms()?;
+    let earliest_remaining_ms = open_choices
+        .iter()
+        .filter(|item| item.choices.is_open())
+        .map(|item| item.at.saturating_add(ttl_ms).saturating_sub(now_ms))
+        .min()?;
+    let clamped_ms = earliest_remaining_ms.max(0) as u64;
+    Some(
+        std::time::Duration::from_millis(clamped_ms)
+            .clamp(BOT_CHOICE_EXPIRY_MIN_SLEEP, BOT_CHOICE_EXPIRY_MAX_SLEEP),
+    )
+}
+
+impl Owner {
+    pub(in crate::owner) async fn bot_choice_auto_expire_policy(
+        &self,
+    ) -> Result<BotChoiceAutoExpire, String> {
+        self.configuration
+            .runtime_policy()
+            .await
+            .map(|snapshot| snapshot.policy.bot_choice_auto_expire)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) async fn sweep_expired_bot_choices_for_session(
+        &self,
+        session: &str,
+    ) -> Result<usize, String> {
+        let now_ms = i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
+        self.sweep_expired_bot_choices_at(session, now_ms).await
+    }
+
+    pub(in crate::owner) async fn sweep_expired_bot_choices_at(
+        &self,
+        session: &str,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        if !self.settings.bot || self.store.checkpoint_execution().is_some() {
+            return Ok(0);
+        }
+        let policy = self.bot_choice_auto_expire_policy().await?;
+        if policy.ttl_ms().is_none() {
+            return Ok(0);
+        }
+        let open = self
+            .bot
+            .open_choices(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !open
+            .iter()
+            .any(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+        {
+            return Ok(0);
+        }
+        let writer = self
+            .store
+            .data_writer()
+            .map_err(|error| error.to_string())?;
+        self.bot
+            .sweep_expired_choices_for_session(writer, session, policy, now_ms)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) async fn open_bot_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, String> {
+        let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        self.bot
+            .open_choices(session)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) fn start_bot_choice_expiry(self: &Arc<Self>) {
+        if !self.settings.bot {
+            return;
+        }
+        let owner = self.clone();
+        self.background(move |stop| async move {
+            let mut policy_changes = owner.configuration.subscribe_runtime_policy();
+            let mut bot_changes = owner.bot_changes();
+            let mut previous_error: Option<String> = None;
+            loop {
+                policy_changes.borrow_and_update();
+                bot_changes.borrow_and_update();
+                if stop.is_cancelled() {
+                    return;
+                }
+                let Some(producer) = owner.producer().await else {
+                    return;
+                };
+                let pass = async {
+                    let policy = owner.bot_choice_auto_expire_policy().await?;
+                    if policy.ttl_ms().is_none() {
+                        return Ok::<Option<std::time::Duration>, String>(None);
+                    }
+                    owner.bot.load().await.map_err(|error| error.to_string())?;
+                    let Some(session) = owner.bot.session() else {
+                        return Ok(None);
+                    };
+                    let now_ms =
+                        i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
+                    let _ = owner.sweep_expired_bot_choices_at(&session, now_ms).await?;
+                    let remaining = owner
+                        .bot
+                        .open_choices(&session)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(next_bot_choice_expiry_delay(&remaining, now_ms, policy))
+                }
+                .await;
+                drop(producer);
+                let next_sleep = match pass {
+                    Ok(delay) => {
+                        previous_error = None;
+                        delay
+                    }
+                    Err(error) => {
+                        if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
+                            tracing::warn!(
+                                stage = "bot_choice_expiry",
+                                cause = %error,
+                                "Bot choice auto-expiry sweep failed"
+                            );
+                        }
+                        previous_error = Some(error);
+                        Some(BOT_CHOICE_EXPIRY_ERROR_RETRY)
+                    }
+                };
+                match next_sleep {
+                    Some(delay) => {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep(delay) => {},
+                            result = policy_changes.changed() => if result.is_err() { return; },
+                            result = bot_changes.changed() => if result.is_err() { return; },
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            result = policy_changes.changed() => if result.is_err() { return; },
+                            result = bot_changes.changed() => if result.is_err() { return; },
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1991,5 +2581,85 @@ mod tests {
             turn_id: Some("turn-1".into()),
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");
+    }
+
+    #[test]
+    fn bot_choice_expiry_boundary_clock_and_next_delay() {
+        let ttl_24h = BotChoiceAutoExpire::After24h.ttl_ms().unwrap();
+        let ttl_3d = BotChoiceAutoExpire::After3d.ttl_ms().unwrap();
+        let ttl_7d = BotChoiceAutoExpire::After7d.ttl_ms().unwrap();
+        assert_eq!(ttl_24h, 24 * 60 * 60 * 1_000);
+        assert_eq!(ttl_3d, 3 * 24 * 60 * 60 * 1_000);
+        assert_eq!(ttl_7d, 7 * 24 * 60 * 60 * 1_000);
+        assert_eq!(BotChoiceAutoExpire::Off.ttl_ms(), None);
+
+        let created = 1_700_000_000_000i64;
+        assert!(!is_bot_choice_expired(
+            created,
+            created + ttl_7d * 10,
+            BotChoiceAutoExpire::Off
+        ));
+        assert!(!is_bot_choice_expired(
+            created,
+            created - 60_000,
+            BotChoiceAutoExpire::After24h
+        ));
+        assert!(!is_bot_choice_expired(
+            created,
+            created + ttl_24h - 1,
+            BotChoiceAutoExpire::After24h
+        ));
+        assert!(is_bot_choice_expired(
+            created,
+            created + ttl_24h,
+            BotChoiceAutoExpire::After24h
+        ));
+
+        let prompt = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(1);
+        let open = vec![
+            BotOpenChoice {
+                sequence: 1,
+                turn_id: Some("t1".into()),
+                at: created,
+                choices: prompt.clone(),
+            },
+            BotOpenChoice {
+                sequence: 2,
+                turn_id: Some("t2".into()),
+                at: created + 3_600_000,
+                choices: prompt,
+            },
+        ];
+
+        assert_eq!(
+            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::Off),
+            None
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(&[], created, BotChoiceAutoExpire::After24h),
+            None
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::After24h),
+            Some(BOT_CHOICE_EXPIRY_MAX_SLEEP)
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(
+                &open,
+                created + ttl_24h - 300_000,
+                BotChoiceAutoExpire::After24h
+            ),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(
+                &open,
+                created + ttl_24h + 10_000,
+                BotChoiceAutoExpire::After24h
+            ),
+            Some(BOT_CHOICE_EXPIRY_MIN_SLEEP)
+        );
     }
 }

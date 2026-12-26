@@ -129,8 +129,7 @@ pub(crate) fn draw(
     buffer: &mut Buffer,
     area: Rect,
     look: Look,
-    hits: &mut Vec<Hit>,
-    geometry: &mut Vec<Geometry>,
+    (hits, geometry): (&mut Vec<Hit>, &mut Vec<Geometry>),
 ) {
     let Look { cells, page, bands } = look;
     hits.clear();

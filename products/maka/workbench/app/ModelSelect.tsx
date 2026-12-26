@@ -35,7 +35,8 @@ import {
   type JSX,
   type ListRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentModelsPage } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ConversationHandle } from '../../../../plugins/agent/conversations/ui/Conversation';
 import { delayed } from './delayed';

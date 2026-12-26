@@ -24,7 +24,8 @@ import {
   settingsControlSurfaceStyle,
   SettingsRow,
 } from './SettingsPage';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';

@@ -37,9 +37,12 @@ impl<M: TextEngine> Core<M> {
         }
         let committed = !flush;
         let mut seats = Vec::new();
+        let mut omitted = Vec::new();
         for &text_key in &self.source_texts {
             if let Some(seat) = self.seat_in_reader(reader, text_key, None, committed) {
                 seats.push(seat);
+            } else {
+                omitted.push(text_key);
             }
         }
         if seats.is_empty() {
@@ -52,8 +55,124 @@ impl<M: TextEngine> Core<M> {
         {
             self.source_geometry_walks += 1;
         }
-        self.source_geometry(seats, None, flush)
-            .first_visible(start, end)
+        let (geometry, contributed, skipped) = self.build_source_geometry(seats, None, flush);
+        omitted.extend(skipped);
+        geometry.first_visible_matching(start, end, |point, default_y| {
+            let (target, target_cell, resolved_y) = if let Some(provider) =
+                self.source_provider(reader, point)
+            {
+                let list = self.nodes[provider as usize]
+                    .list
+                    .as_ref()
+                    .expect("source provider");
+                if let Some(source) = list.source_rows.as_ref() {
+                    // Align with `reading_position`: require the provider's target row
+                    // to be mounted and to contribute geometry resolving `point`.
+                    let SourceRow::Row(index) = source.row(point.byte) else {
+                        return None;
+                    };
+                    let cell = list
+                        .slots
+                        .iter()
+                        .find_map(|slot| (slot.ready() == Some(index)).then_some(slot.cell))?;
+                    let mut target_geom = SourceGeometry::default();
+                    for seat in &contributed {
+                        if !self.is_descendant(seat.key, cell) {
+                            continue;
+                        }
+                        let Some(layout) = self.nodes[seat.key as usize].layout else {
+                            continue;
+                        };
+                        let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
+                        else {
+                            continue;
+                        };
+                        if !cx.sources.has_document(&point.id) {
+                            continue;
+                        }
+                        if let (Some(lines), Some(laid)) = (&cx.source_geometry, &cx.laid_out) {
+                            target_geom.append(lines, seat.y + laid.content.origin.y.0, seat.clip);
+                        }
+                    }
+                    target_geom.finish();
+                    let target_y = target_geom.position(point)?;
+                    (Some((provider, index)), Some(cell), target_y)
+                } else {
+                    (None, None, default_y)
+                }
+            } else {
+                (None, None, default_y)
+            };
+
+            // Reject only when an omitted (e.g. culled/unflushed) leaf covering
+            // `point` sits before `resolved_y` (or earlier in reader tree order
+            // on equal Y), so `reading_position` unculling it cannot bounce upward
+            // while a culled later tail never invalidates a visible header anchor.
+            let mut resolved_key: Option<Option<Key>> = None;
+            let has_earlier_omitted = omitted.iter().any(|&text_key| {
+                let Some(node) = self.nodes.get(text_key as usize) else {
+                    return false;
+                };
+                let covers = node
+                    .layout
+                    .and_then(|layout| self.layout.get_node_context(layout))
+                    .is_some_and(
+                        |cx| matches!(cx, LeafContext::Text(cx) if cx.sources.covers(point)),
+                    );
+                if !covers {
+                    return false;
+                }
+                let Some(omitted_seat) = self.seat_in_reader(reader, text_key, target, false)
+                else {
+                    return false;
+                };
+                if omitted_seat.y < resolved_y {
+                    return true;
+                }
+                if omitted_seat.y == resolved_y {
+                    let rk = *resolved_key.get_or_insert_with(|| {
+                        contributed.iter().find_map(|seat| {
+                            if let Some(cell) = target_cell
+                                && !self.is_descendant(seat.key, cell)
+                            {
+                                return None;
+                            }
+                            let layout = self.nodes[seat.key as usize].layout?;
+                            let LeafContext::Text(cx) = self.layout.get_node_context(layout)?
+                            else {
+                                return None;
+                            };
+                            if !cx.sources.covers(point) {
+                                return None;
+                            }
+                            let (Some(lines), Some(laid)) = (&cx.source_geometry, &cx.laid_out)
+                            else {
+                                return None;
+                            };
+                            let mut single = SourceGeometry::default();
+                            single.append(lines, seat.y + laid.content.origin.y.0, seat.clip);
+                            single.finish();
+                            (single.position(point) == Some(resolved_y)).then_some(seat.key)
+                        })
+                    });
+                    return rk.is_some_and(|rk| {
+                        self.reader_tree_order_cmp(reader, text_key, rk) == Ordering::Less
+                    });
+                }
+                false
+            });
+            (!has_earlier_omitted).then_some(resolved_y)
+        })
+    }
+
+    fn is_descendant(&self, mut key: Key, ancestor: Key) -> bool {
+        while key != NO_KEY {
+            if key == ancestor {
+                return true;
+            }
+            key = self.nodes[key as usize].parent;
+        }
+        false
     }
 
     fn source_geometry(
@@ -62,6 +181,15 @@ impl<M: TextEngine> Core<M> {
         point: Option<&SourcePoint>,
         flush: bool,
     ) -> SourceGeometry {
+        self.build_source_geometry(seats, point, flush).0
+    }
+
+    fn build_source_geometry(
+        &mut self,
+        seats: Vec<Seat>,
+        point: Option<&SourcePoint>,
+        flush: bool,
+    ) -> (SourceGeometry, Vec<Seat>, Vec<Key>) {
         if flush {
             let keys: Vec<_> = seats.iter().map(|seat| seat.key).collect();
             if let Some(point) = point {
@@ -87,19 +215,32 @@ impl<M: TextEngine> Core<M> {
             self.flush_texts(&keys, false);
         }
         let mut geometry = SourceGeometry::default();
+        let mut contributed = Vec::new();
+        let mut skipped = Vec::new();
         for seat in seats {
-            let Some(layout) = self.nodes[seat.key as usize].layout else {
+            let node = &self.nodes[seat.key as usize];
+            let Some(layout) = node.layout else {
+                skipped.push(seat.key);
                 continue;
             };
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) else {
+                skipped.push(seat.key);
                 continue;
             };
+            if (!node.created && node.text_queued)
+                || cx.source_geometry.is_none()
+                || cx.laid_out.is_none()
+            {
+                skipped.push(seat.key);
+                continue;
+            }
             if let (Some(lines), Some(laid)) = (&cx.source_geometry, &cx.laid_out) {
                 geometry.append(lines, seat.y + laid.content.origin.y.0, seat.clip);
+                contributed.push(seat);
             }
         }
         geometry.finish();
-        geometry
+        (geometry, contributed, skipped)
     }
 
     /// A provider exists independently of its virtual rows' materialization.

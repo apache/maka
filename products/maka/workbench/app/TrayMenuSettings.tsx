@@ -21,6 +21,7 @@ import { computed, keymap, platform, View } from 'nsh';
 import { quickToolsSettings } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
+import { canRestartDesktop } from './chrome';
 import { tr } from './locale';
 import {
   SettingsBody,
@@ -61,6 +62,8 @@ function systemActionLabel(id: TraySystemActionId): string {
       return platform.os === 'macos' ? tr('Customize menu bar') : tr('Customize tray menu');
     case 'check-updates':
       return tr('Check for updates');
+    case 'restart':
+      return tr('Restart Maka');
     case 'quit':
       return tr('Quit Maka');
   }
@@ -118,7 +121,10 @@ export function TrayMenuSettings() {
   });
   const unaddedSystem = computed(() =>
     ALL_TRAY_SYSTEM_ACTIONS.filter(
-      (id) => !hasTraySystemAction(items(), id) && (id !== 'check-updates' || updatesAvailable()),
+      (id) =>
+        !hasTraySystemAction(items(), id) &&
+        (id !== 'check-updates' || updatesAvailable()) &&
+        (id !== 'restart' || canRestartDesktop()),
     ),
   );
   const unaddedTools = computed(() =>
@@ -281,11 +287,13 @@ export function TrayMenuSettings() {
               const id = () => (current() as Extract<TrayMenuEntry, { kind: 'system' }>).id;
               const hiddenByQuickTools = () => id() === 'quick-launcher' && !quickToolsEnabled();
               const hiddenByUpdates = () => id() === 'check-updates' && !updatesAvailable();
-              const hidden = () => hiddenByQuickTools() || hiddenByUpdates();
+              const hiddenByRestart = () => id() === 'restart' && !canRestartDesktop();
+              const hidden = () => hiddenByQuickTools() || hiddenByUpdates() || hiddenByRestart();
               const description = () => {
                 if (id() === 'quit') return tr('Always kept in the menu');
                 if (hiddenByQuickTools()) return tr('Hidden while quick tools are off');
                 if (hiddenByUpdates()) return tr('Hidden while updates are unavailable');
+                if (hiddenByRestart()) return tr('Hidden while restart is unavailable');
                 const shortcut = systemShortcut(id());
                 return shortcut ? `${tr('System')} · ${shortcut}` : tr('System');
               };

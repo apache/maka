@@ -18,13 +18,14 @@
  */
 
 import { Text, View, platform, signal } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { HeroMark } from './QuickBar';
 import { tr } from './locale';
-import { SettingsConsentCheck } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
+import { SettingsButton, SettingsConsentCheck } from './SettingsPage';
 import {
   defaultConnectionMethod,
   prepareComputerConnection,
@@ -47,9 +48,6 @@ import {
   controlStyle,
   fontSizes,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
@@ -341,17 +339,7 @@ export function ConnectComputer(props: {
     method.set(next);
   };
 
-  const fieldStyle = () => ({
-    height: 32,
-    paddingHorizontal: 12,
-    borderRadius: inputBorderRadius(),
-    backgroundColor: C.background,
-    borderWidth: lineWidth(),
-    borderColor: C.line,
-    color: C.text,
-    placeholderColor: C.muted,
-    ...inputTextStyle,
-  });
+  const fieldStyle = () => modalInputStyle(busy());
 
   const labelStyle = () => ({
     fontSize: fontSizes.small,
@@ -502,10 +490,10 @@ export function ConnectComputer(props: {
         </Text>
       </If>
       <DialogFooter>
-        <InteractionAction label={tr('Cancel')} disabled={busy()} onPress={props.close} />
-        <InteractionAction
+        <SettingsButton label={tr('Cancel')} tone="quiet" disabled={busy()} onPress={props.close} />
+        <SettingsButton
           label={busy() ? tr('Connecting…') : tr('Connect computer')}
-          primary
+          tone="primary"
           disabled={request() === null || busy()}
           onPress={() => void connect()}
         />

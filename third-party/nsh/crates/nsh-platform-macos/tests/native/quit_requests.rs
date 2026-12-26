@@ -529,10 +529,12 @@ fn run_main_window_lifecycle_case(phase: &str) {
     let mut config =
         nsh_engine::EngineConfig::new(platform::App::Rust(platform::Root::of::<MainWindowProbe>()));
     config.data_dir = Some(dir);
-    let mut options = platform::AppOptions::default();
-    options.title = "MainWindowLifecycleHost".into();
-    options.size = (1280, 820);
-    options.background = true;
+    let options = platform::AppOptions {
+        title: "MainWindowLifecycleHost".into(),
+        size: (1280, 820),
+        background: true,
+        ..platform::AppOptions::default()
+    };
     assert_eq!(
         platform::run_app_with_config(config, options, move |active| {
             observed.lock().unwrap().push(active);

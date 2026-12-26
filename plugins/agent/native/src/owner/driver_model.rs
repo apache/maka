@@ -1133,10 +1133,9 @@ impl DriverModel {
             box_future(|| async {
                 let open_choices = driver
                     .owner
-                    .bot
-                    .open_choices(&view.spec.session_id)
+                    .open_bot_choices(&view.spec.session_id)
                     .await
-                    .map_err(|error| RunError::InvalidInput(error.to_string()))?;
+                    .map_err(RunError::InvalidInput)?;
                 if open_choices.is_empty() {
                     Ok::<_, RunError>(None)
                 } else {

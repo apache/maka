@@ -1072,7 +1072,11 @@ export function ModelSettings(props: {
           </View>
         </If>
         <SettingsPageTransition
-          routeKey={() => `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`}
+          routeKey={() =>
+            page()?.nested()
+              ? `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`
+              : (contributed()?.key ?? '')
+          }
           nested={() => Boolean(page()?.nested())}
         >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>
@@ -1081,7 +1085,12 @@ export function ModelSettings(props: {
                 <SettingsAnchorProvider value={() => anchor()}>
                   <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
                     <SettingsDraftFocusProvider value={{}}>
-                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                      {(() => {
+                        const current = item();
+                        return untracked(() =>
+                          runtime.render(current, { sessionId: null, input: input(current) }),
+                        );
+                      })()}
                     </SettingsDraftFocusProvider>
                   </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>

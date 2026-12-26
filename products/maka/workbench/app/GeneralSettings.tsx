@@ -25,6 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
+  BotChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -288,6 +289,28 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                   owner.sandboxMode({
                     request: owner.action(),
                     mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
+                  })
+                }
+              />
+            </SettingsAnchor>
+            <SettingsAnchor id="auto-dismiss-pending-choices">
+              <SettingsSelect
+                label={tr('Auto-dismiss pending choices')}
+                description={tr(
+                  'Automatically close unanswered Baka choice cards after this period without waking Baka.',
+                )}
+                value={facts()?.botChoiceAutoExpire ?? 'off'}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  { value: '24h', title: tr('24 hours') },
+                  { value: '3d', title: tr('3 days') },
+                  { value: '7d', title: tr('7 days') },
+                ]}
+                change={(value) =>
+                  owner.botChoiceAutoExpire({
+                    request: owner.action(),
+                    value: value as BotChoiceAutoExpire,
                   })
                 }
               />

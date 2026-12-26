@@ -1463,8 +1463,7 @@ mod tests {
             let err = peer
                 .open_bi_with_timeout(Duration::from_millis(150))
                 .await
-                .err()
-                .expect("3rd stream must fail when budget is 2");
+                .expect_err("3rd stream must fail when budget is 2");
             assert!(
                 err.downcast_ref::<StreamBudgetExhausted>().is_some(),
                 "expected StreamBudgetExhausted, got: {err}"
@@ -1573,8 +1572,7 @@ mod tests {
         )
         .await
         .expect("connect_routes_alpn must terminate within bounded timeout")
-        .err()
-        .expect("unreachable direct and relay routes must fail");
+        .expect_err("unreachable direct and relay routes must fail");
 
         let io_err = err
             .downcast_ref::<std::io::Error>()
@@ -1606,8 +1604,7 @@ mod tests {
         )
         .await
         .expect("relay-only route must report auth rejection before full budget")
-        .err()
-        .expect("401 relay-only route must fail");
+        .expect_err("401 relay-only route must fail");
         assert!(
             relay_err.is::<RelayAuthRejected>(),
             "expected RelayAuthRejected for relay-only route, got: {relay_err:#}"
@@ -1634,8 +1631,7 @@ mod tests {
         )
         .await
         .expect("hybrid route must terminate at connect budget")
-        .err()
-        .expect("stale direct + 401 relay must fail");
+        .expect_err("stale direct + 401 relay must fail");
         assert!(
             hybrid_err.is::<RelayAuthRejected>(),
             "expected RelayAuthRejected at hybrid budget expiry, got: {hybrid_err:#}"

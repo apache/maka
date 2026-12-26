@@ -31,7 +31,7 @@ import {
   type ViewRef,
 } from 'nsh';
 import { ContextMenu, MenuItem } from 'nsh/base';
-import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
+import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
@@ -52,6 +52,7 @@ import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { MessageTextView } from './LinkContextMenu';
+import { chatMarkdownBlockGap, chatMarkdownStyles } from './MarkdownBody';
 import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import { isValidMessageTimestamp } from './messageTimeCore';
@@ -103,6 +104,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  secondaryTextStyle,
   singleLineText,
   textTooltip,
 } from './ui';
@@ -378,7 +380,9 @@ export function BotReply(props: {
                                         ? `bot/${message().sequence}`
                                         : undefined;
                                     })()}
-                                    contentStyle={{ rowGap: 16 }}
+                                    contentStyle={{
+                                      rowGap: chatMarkdownBlockGap(Boolean(props.metrics)),
+                                    }}
                                     options={{ preserveLineBreaks: true }}
                                     labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                                     sessionId={props.sessionId}
@@ -418,21 +422,13 @@ export function BotReply(props: {
                                     renderCodeBlockAction={(action) => (
                                       <CodeBlockAction action={action} />
                                     )}
-                                    styles={{
-                                      searchMatch: {
-                                        backgroundColor: C.accent + '28',
-                                        textDecorationLine: 'underline',
-                                        textDecorationColor: C.accentText,
-                                      },
-                                      ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
-                                      root: { ...chatBodyTextStyle(), color: C.text },
-                                      paragraph: chatBodyTextStyle(),
-                                      link: {
-                                        color: C.accentText,
-                                        textDecorationColor: C.accentText,
-                                      },
-                                      code: { color: C.accentHover, backgroundColor: C.card },
-                                    }}
+                                    styles={chatMarkdownStyles({
+                                      reading: props.metrics
+                                        ? secondaryTextStyle
+                                        : chatBodyTextStyle(),
+                                      color: C.text,
+                                      compact: Boolean(props.metrics),
+                                    })}
                                   />
                                 </View>
                               }
