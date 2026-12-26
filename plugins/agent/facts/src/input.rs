@@ -36,9 +36,7 @@ pub use sources::{
     SelectionSource, SelectionSources, has_unbound_selections, validate_selection_session,
     validate_selection_sources,
 };
-pub use transcript::{
-    ForwardedAnnotation, ForwardedMessage, ForwardedRole, ForwardedTranscript, validate_quotes,
-};
+pub use transcript::{ForwardedMessage, ForwardedRole, ForwardedTranscript, validate_quotes};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -122,7 +122,7 @@ function DraftQuoteItem(props: {
     >
       <View
         style={{
-          ...(transcript() && !expanded() ? { flexShrink: 1 } : { flex: 1 }),
+          ...(transcript() ? { flexShrink: 1 } : { flex: 1 }),
           minWidth: 0,
           gap: 3,
         }}
@@ -158,7 +158,7 @@ function DraftQuoteItem(props: {
             </Text>
           </Button>
         </If>
-        <If when={expanded()}>
+        <If when={!transcript() && expanded()}>
           <Input
             ref={(node) => {
               inputRef = node;
@@ -222,7 +222,7 @@ function DraftQuoteItem(props: {
           paddingTop: transcript() ? 4 : 0,
         }}
       >
-        <If when={!expanded()}>
+        <If when={!transcript() && !expanded()}>
           <IconButton
             compact
             label={tr('Comment')}

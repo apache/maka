@@ -24,12 +24,6 @@ use uuid::Uuid;
 
 fn transcript() -> QuoteRef {
     let body = "甲🌱甲🌱";
-    let annotations = [3, 10, 3].map(|start| {
-        json!({
-            "id": Uuid::new_v4(), "start": start, "end": start+4,
-            "excerpt": "🌱", "comment": format!("{start} </item> & <user_comment>")
-        })
-    });
     serde_json::from_value(json!({
         "text": "summary only",
         "note": "review </user_comment>",
@@ -39,8 +33,7 @@ fn transcript() -> QuoteRef {
                 "capturedAt":123,"truncated":false},
             "items": [{
                 "role":"assistant","text":body, "totalBytes":body.len(),"through":17,
-                "position":{"kind":"live", "sequence":12,"itemIndex":0,"fact":Uuid::new_v4()},
-                "annotations":annotations
+                "position":{"kind":"live", "sequence":12,"itemIndex":0,"fact":Uuid::new_v4()}
             }]
         }
     }))
@@ -48,7 +41,7 @@ fn transcript() -> QuoteRef {
 }
 
 #[test]
-fn only_incomplete_bodies_offer_source_reads_and_annotations_survive_every_utf8_prefix() {
+fn only_incomplete_bodies_offer_source_reads_across_utf8_prefixes() {
     let quote = transcript();
     let item = &quote.transcript.as_ref().unwrap().items[0];
     for end in (1..=item.text.len()).filter(|&end| item.text.is_char_boundary(end)) {
@@ -70,7 +63,6 @@ fn only_incomplete_bodies_offer_source_reads_and_annotations_survive_every_utf8_
         let (_, rest) = output.split_once("<item>").unwrap();
         let rendered: Value = serde_json::from_str(rest.split_once("</item>").unwrap().0).unwrap();
         assert_eq!(rendered["text"], &item.text[..end]);
-        assert_eq!(rendered["annotations"], json!(item.annotations));
         if truncated {
             assert_eq!(
                 rendered["SessionRead"],
@@ -86,14 +78,13 @@ fn only_incomplete_bodies_offer_source_reads_and_annotations_survive_every_utf8_
 }
 
 #[test]
-fn transcript_identity_ranges_and_limits_are_checked_across_the_whole_draft() {
+fn transcript_identity_and_limits_are_checked_across_the_whole_draft() {
     let quote = transcript();
     assert!(validate_quotes(&[quote.clone(), quote.clone()]).is_err());
     assert!(validate_quotes(&[quote, transcript()]).is_ok());
     let mut invalid = transcript();
     let item = &mut invalid.transcript.as_mut().unwrap().items[0];
-    item.annotations[0].start += 1;
-    item.annotations[0].end += 1;
+    item.total_bytes -= 1;
     assert!(validate_quotes(&[invalid]).is_err());
 
     let mut card = transcript();
@@ -106,5 +97,7 @@ fn transcript_identity_ranges_and_limits_are_checked_across_the_whole_draft() {
     item.text.push_str(&"a".repeat(65536 - item.text.len()));
     item.total_bytes = item.text.len() as u64;
     validate_quotes(std::slice::from_ref(&large)).unwrap();
-    assert!(validate_quotes(&[large, transcript()]).is_err());
+    assert!(validate_quotes(&[large.clone(), transcript()]).is_err());
+    large.label = Some("文".repeat(22000));
+    assert!(validate_quotes(&[large]).is_err());
 }

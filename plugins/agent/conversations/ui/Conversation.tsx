@@ -546,6 +546,7 @@ export type ConversationHandle = Omit<
     input: string | { text?: string; quotes?: QuoteRef[] },
   ): ExternalPromptSendResult;
   selectionAskMode(): SelectionAskMode;
+  selectingMessages(): boolean;
   canReceiveForward(): boolean;
   forwardDraftQuotes: ForwardTarget['forwardDraftQuotes'];
   addDraftQuotes(quotes: readonly QuoteRef[]): boolean;
@@ -6128,7 +6129,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError(
           limit === 'full'
             ? 'Too many quotes'
-            : 'Selected text exceeds 64 KiB. Select fewer messages.',
+            : 'Forwarded messages exceed the draft limit. Remove a card or select fewer messages.',
         );
       restoringQuotes = sourceDraft.quotes ?? [];
       holding = true;
@@ -6210,7 +6211,7 @@ export function Conversation(props: ConversationProps) {
           throw new UiError(
             limit === 'full'
               ? 'Too many quotes'
-              : 'Selected text exceeds 64 KiB. Select fewer messages.',
+              : 'Forwarded messages exceed the draft limit. Remove a card or select fewer messages.',
           );
         holding = false;
         heldDraft = null;
@@ -8155,7 +8156,6 @@ export function Conversation(props: ConversationProps) {
   const canReceiveForward = () =>
     alive &&
     canForward() &&
-    props.visible() &&
     reading() === 'chat' &&
     !batchExport.active() &&
     !recovering() &&
@@ -8356,6 +8356,7 @@ export function Conversation(props: ConversationProps) {
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
     selectionAskMode,
+    selectingMessages: exportSelectionActive,
     canReceiveForward,
     forwardDraftQuotes,
     addDraftQuotes,
@@ -8924,6 +8925,7 @@ export function Conversation(props: ConversationProps) {
     )
       return;
     const generation = ++draftReload;
+    const previousQuotes = quotes();
     draftReloading.set(true);
     const task = (async () => {
       try {
@@ -8933,6 +8935,16 @@ export function Conversation(props: ConversationProps) {
         if (decision === 'ignore') return;
         if (decision === 'advance') {
           draftRevision = stored.revision;
+          const saved = stored.quotes ?? [];
+          const incoming = saved.filter(
+            (q) =>
+              q.transcript &&
+              !previousQuotes.some((old) => old.transcript?.id === q.transcript?.id),
+          );
+          const next =
+            quotes() === previousQuotes ? saved : restoredDraftQuotes(quotes(), incoming);
+          quotes.set(next);
+          changeDraft(draft());
           return;
         }
         batch(() => {

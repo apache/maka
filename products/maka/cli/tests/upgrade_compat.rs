@@ -1232,6 +1232,8 @@ struct CapsuleManifest {
     annotated_quote_note: Option<String>,
     #[serde(default)]
     forwarded_transcript: Option<Value>,
+    #[serde(default)]
+    forwarded_draft: Option<Value>,
     room_id: String,
     room_pre_message: String,
     #[serde(default)]
@@ -3588,6 +3590,109 @@ async fn install_outdated_baseline(root: &Path, source: &DeploymentRef) -> Deplo
     outdated
 }
 
+async fn draft_client(client: &Client, address: &Path, dir: &Path) -> maka_app_client::Client {
+    maka_app_client::Client::new(
+        Client::connect(address, Some(client.epoch()))
+            .await
+            .unwrap(),
+        maka_app_client::Journal::open(&dir.join("forwarded-draft.sqlite"))
+            .await
+            .unwrap(),
+        "receipts".into(),
+    )
+    .unwrap()
+}
+
+async fn seed_forwarded_draft(
+    client: &Client,
+    address: &Path,
+    dir: &Path,
+    session: &str,
+    transcript: &Value,
+) -> Value {
+    let app = draft_client(client, address, dir).await;
+    let edit = json!({"text":"unsent instructions","quotes":[
+        {"text":"before","note":"keep"},
+        {"text":"forwarded conversation","transcript":transcript},
+        {"text":"after"}
+    ]});
+    let saved = app
+        .save_draft(
+            "agent",
+            session,
+            "composer",
+            None,
+            serde_json::from_value(edit.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(&saved.quotes).unwrap(), edit["quotes"]);
+    app.close().await.unwrap();
+    serde_json::to_value(saved).unwrap()
+}
+
+async fn verify_forwarded_draft(
+    client: &Client,
+    address: &Path,
+    dir: &Path,
+    session: &str,
+    expected: &Value,
+) {
+    let app = draft_client(client, address, dir).await;
+    let loaded = app
+        .load_draft("agent", session, "composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), *expected);
+    let saved = app
+        .save_draft(
+            "agent",
+            session,
+            "composer",
+            Some(loaded.revision),
+            "updated instructions".to_string().into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.quotes, loaded.quotes);
+    let path = dir.join("forwarded-draft.sqlite");
+    tokio::task::spawn_blocking(move || {
+        let db = Connection::open(path).unwrap();
+        let (text, quotes): (String, String) = db
+            .query_row("SELECT text,quotes FROM drafts", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(text, "updated instructions");
+        assert_eq!(
+            serde_json::from_str::<Value>(&quotes).unwrap(),
+            json!([{"text":"before","note":"keep"},{"text":"after"}])
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE drafts SET text='older client edit', revision=revision+1",
+                []
+            )
+            .unwrap(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+    let edited = app
+        .load_draft("agent", session, "composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.text, "older client edit");
+    assert_eq!(
+        edited.quotes,
+        [loaded.quotes[0].clone(), loaded.quotes[2].clone()]
+    );
+    app.close().await.unwrap();
+}
+
 async fn produce_capsule(
     bin: &Path,
     capsule_dir: &Path,
@@ -3619,7 +3724,7 @@ async fn produce_capsule(
     let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
-        let (mut client, _) = host.ready().await.expect("Host ready");
+        let (mut client, address) = host.ready().await.expect("Host ready");
 
         // 1. Settings: provider connection, persisted vault credential, preferences.
         let catalog = call(
@@ -3886,11 +3991,10 @@ async fn produce_capsule(
                 "capturedAt": 1, "truncated": false},
             "items": [{
                 "role": "assistant", "position": row["position"], "through": source_history["through"],
-                "text": body, "totalBytes": body.len(),
-                "annotations": [{"id": Uuid::new_v4(), "start": 0, "end": 11,
-                    "excerpt": "Pre-upgrade", "comment": format!("forwarded note {nonce}")}]
+                "text": body, "totalBytes": body.len()
             }]
         });
+        let forwarded_draft = seed_forwarded_draft(&client, &address, capsule_dir, &side_session_id, &forwarded_transcript).await;
         let annotated_send = call(
             &client,
             "agent",
@@ -4242,6 +4346,7 @@ async fn produce_capsule(
             side_session_id: Some(side_session_id),
             annotated_quote_note: Some(annotated_quote_note),
             forwarded_transcript: Some(forwarded_transcript),
+            forwarded_draft: Some(forwarded_draft),
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
@@ -4797,16 +4902,37 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
     let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
-    let outcome = AssertUnwindSafe(async {
-        let (mut client, mut address) = host.ready().await.expect("Host ready");
+    let ready = AssertUnwindSafe(async {
+        let (client, address) = host.ready().await.expect("Host ready");
+        if let Some(expected) = &manifest.forwarded_draft {
+            verify_forwarded_draft(
+                &client,
+                &address,
+                capsule_dir,
+                manifest.side_session_id.as_deref().unwrap(),
+                expected,
+            )
+            .await;
+        }
         if let Some(previous_revision) = manifest.legacy_pairing_revision {
-            assert_eq!(client.publication().await.unwrap().source.revision, previous_revision + 1,
-                "cold startup did not replace the outdated bundled application");
+            assert_eq!(
+                client.publication().await.unwrap().source.revision,
+                previous_revision + 1,
+                "cold startup did not replace the outdated bundled application"
+            );
         }
         if let Some(peer) = &manifest.legacy_paired_peer_id {
-            let devices = Client::list_peer_access(&address, client.epoch()).await.unwrap();
-            assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
-                "cold upgrade did not preserve exactly the valid legacy pairing");
+            let devices = Client::list_peer_access(&address, client.epoch())
+                .await
+                .unwrap();
+            assert_eq!(
+                devices
+                    .iter()
+                    .map(|device| &device.peer_id)
+                    .collect::<Vec<_>>(),
+                vec![peer],
+                "cold upgrade did not preserve exactly the valid legacy pairing"
+            );
         }
         if let Some((_, directory, fixture, config_revision)) = &maka_server {
             maka_server_compat::verify_live(directory, fixture, &manifest, &dirs).await;
@@ -4824,12 +4950,29 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-            }).await.expect("reopened Host did not adopt a new configuration revision");
-            let preferences = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
-            assert_eq!(preferences["displayName"], maka_server_compat::CONTINUATION_NAME);
+            })
+            .await
+            .expect("reopened Host did not adopt a new configuration revision");
+            let preferences = call(
+                &client,
+                "settings",
+                "assistantPreferences",
+                json!({}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(
+                preferences["displayName"],
+                maka_server_compat::CONTINUATION_NAME
+            );
         }
+        (client, address)
+    })
+    .catch_unwind()
+    .await;
 
-
+    let outcome = AssertUnwindSafe(Box::pin(async {
+        let (mut client, mut address) = ready?;
         let notes = call(&client, "notes", "list", json!({}), Attachments::new()).await;
         assert!(
             notes["notes"].is_array(),
@@ -6635,7 +6778,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
             assert!(
                 manifest.forwarded_transcript.is_none() || saw_forwarded_transcript,
-                "pre-upgrade transcript, source coordinates or annotations changed"
+                "pre-upgrade transcript or source coordinates changed"
             );
             assert!(
                 saw_continuation_source,
@@ -7316,9 +7459,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 .unwrap();
             assert_eq!(integrity, "ok");
         }
-    })
+        Ok(())
+    }))
     .catch_unwind()
-    .await;
+    .await
+    .flatten();
 
     let cleanup = host.cleanup().await;
     if cleanup.is_ok() {
@@ -7354,7 +7499,7 @@ async fn upgrade_compat_capsule_roundtrip() {
         return;
     }
     if let Some(in_dir) = std::env::var_os(VERIFY_ENV) {
-        verify_capsule(&bin, Path::new(&in_dir)).await;
+        Box::pin(verify_capsule(&bin, Path::new(&in_dir))).await;
         eprintln!(
             "Verified compat capsule at {} with {}",
             Path::new(&in_dir).display(),
@@ -7366,7 +7511,7 @@ async fn upgrade_compat_capsule_roundtrip() {
     // Default self-check mode: produce a capsule and verify upgrading a copy of it.
     let capsule_tmp = tempfile::tempdir().unwrap();
     let _manifest = produce_capsule(&bin, capsule_tmp.path(), true).await;
-    verify_capsule(&bin, capsule_tmp.path()).await;
+    Box::pin(verify_capsule(&bin, capsule_tmp.path())).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4091,6 +4091,7 @@ export function createConversationUi(
           container = node;
         }}
         style={{
+          display: presentedHandle()?.selectingMessages() ? 'none' : 'flex',
           flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
           minHeight: 0,
@@ -4535,9 +4536,17 @@ export function createConversationUi(
   };
   return {
     sessionId: selected,
-    forwardTarget(): ForwardTarget | null {
-      const owner = handle();
-      return owner && owner.sessionId === selected() && owner.canReceiveForward() ? owner : null;
+    forwardTarget(id: string): ForwardTarget | 'busy' | null {
+      const owner = handles().get(id);
+      if (!owner) return selected() === id || hotPool().mounted.includes(id) ? 'busy' : null;
+      if (!owner.canReceiveForward()) return 'busy';
+      return {
+        forwardDraftQuotes: owner.forwardDraftQuotes,
+        focus: () => {
+          if (selected() === id) owner.focus();
+          else void switchSession(id);
+        },
+      };
     },
     viewing,
     fileDropTarget,

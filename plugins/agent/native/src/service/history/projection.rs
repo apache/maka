@@ -523,6 +523,82 @@ pub(super) struct RunProjection<'a> {
 
 type RunViews = std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>;
 
+pub(super) async fn forwarded_row(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Row, String> {
+    let run = item.recorded.run;
+    let mut views = RunViews::new();
+    let executor = match &item.recorded.fact {
+        Fact::ModelObserved {
+            attempt,
+            part:
+                ModelPart::Text {
+                    text_kind: TextKind::Text,
+                    text: body,
+                    provider_options,
+                },
+            ..
+        } => {
+            if input_ordinal(address)? != 0
+                || provider_options
+                    .as_deref()
+                    .and_then(maka_agent_facts::model::responses_message_phase)
+                    == Some("commentary")
+                || reader.final_attempt(run).await.map_err(|e| e.to_string())? != Some(*attempt)
+            {
+                return Err("agent_history_field_invalid".into());
+            }
+            let source = reader.run_source(run).await.map_err(|e| e.to_string())?;
+            let mut row = base(
+                item,
+                source.spec.turn_id.as_str(),
+                0,
+                Role::Assistant,
+                address,
+            )?;
+            row.chunk.final_output = true;
+            text(&mut row, SourceField::Body, body.clone());
+            return Ok(row);
+        }
+        Fact::RunAdmitted { .. }
+        | Fact::StepPrepared { .. }
+        | Fact::ExternalTaskPrepared { .. } => None,
+        Fact::ExternalTaskObserved {
+            output: maka_agent_facts::executor::Output::OutputDelta { .. },
+            ..
+        } => {
+            let (view, transcript) = reader
+                .executor_view(run, &mut Default::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            views.insert(run, view);
+            Some(transcript)
+        }
+        _ => return Err("agent_history_field_invalid".into()),
+    };
+    let source = reader.run_source(run).await.map_err(|e| e.to_string())?;
+    project(
+        reader,
+        item,
+        address,
+        &mut views,
+        RunProjection {
+            source: &source,
+            executor: executor.as_deref(),
+            final_attempt: None,
+            terminated: false,
+        },
+        stop,
+    )
+    .await?
+    .into_iter()
+    .find(|row| row.chunk.position == *address)
+    .ok_or_else(|| "agent_history_source_missing".into())
+}
+
 pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,

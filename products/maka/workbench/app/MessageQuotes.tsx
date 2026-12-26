@@ -81,7 +81,7 @@ export function MessageQuotes(props: {
                     {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
                   </Text>
                 </If>
-                <If when={note() !== null}>
+                <If when={!card() && note() !== null}>
                   <Text style={[{ ...chatBodyTextStyle(), color: C.text }, { userSelect: 'text' }]}>
                     {note()!.text}
                     {note()!.truncated ? '…' : ''}

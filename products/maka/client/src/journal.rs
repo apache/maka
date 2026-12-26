@@ -19,6 +19,7 @@
 
 //! Client-owned correlation and original receipts, independent of UI nodes.
 use crate::{CONTROL_KIND, CONTROL_METHODS, Result, SETTINGS_KIND, SETTINGS_METHODS, ServiceOwner};
+use maka_agent_facts::input::QuoteRef;
 use maka_plugin_core::operation::OperationResult;
 use maka_plugin_core::{
     composition::InstanceId,
@@ -127,6 +128,53 @@ pub struct Draft {
     #[serde(default)]
     pub mentions: Vec<String>,
     pub reply_to: Option<String>,
+}
+
+// Older clients reject unknown fields in drafts.quotes and can update the row without
+// touching forwarded. Bind the extra cards to the revision so those edits stay authoritative.
+fn encode_quotes(quotes: &[QuoteRef], expected: Option<u64>) -> Result<(String, Option<String>)> {
+    if !quotes.iter().any(|q| q.transcript.is_some()) {
+        return Ok((serde_json::to_string(quotes).map_err(error)?, None));
+    }
+    let revision = expected
+        .unwrap_or(0)
+        .checked_add(1)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or("invalid draft revision")?;
+    let mut ordinary = Vec::new();
+    let mut cards = Vec::new();
+    for (index, quote) in quotes.iter().enumerate() {
+        if quote.transcript.is_some() {
+            cards.push((index, quote));
+        } else {
+            ordinary.push(quote);
+        }
+    }
+    Ok((
+        serde_json::to_string(&ordinary).map_err(error)?,
+        Some(serde_json::to_string(&(revision, cards)).map_err(error)?),
+    ))
+}
+
+fn decode_quotes(row: &SqliteRow) -> Result<Vec<QuoteRef>> {
+    let mut quotes: Vec<QuoteRef> =
+        serde_json::from_str(row.try_get("quotes").map_err(error)?).map_err(error)?;
+    if let Some(json) = row.try_get::<Option<&str>, _>("forwarded").map_err(error)? {
+        let (revision, cards): (i64, Vec<(usize, QuoteRef)>) =
+            serde_json::from_str(json).map_err(error)?;
+        if revision == row.try_get::<i64, _>("revision").map_err(error)? {
+            let mut next = 0;
+            for (index, card) in cards {
+                if index < next || index > quotes.len() || card.transcript.is_none() {
+                    return Err("invalid forwarded draft position".into());
+                }
+                quotes.insert(index, card);
+                next = index + 1;
+            }
+            maka_agent_facts::input::validate_quotes(&quotes)?;
+        }
+    }
+    Ok(quotes)
 }
 
 /// A send owns this frozen content after the editor moves to its next draft.
@@ -467,6 +515,7 @@ impl Journal {
                 ("mentions", "ALTER TABLE drafts ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'"),
                 ("reply_to", "ALTER TABLE drafts ADD COLUMN reply_to TEXT"),
                 ("quotes", "ALTER TABLE drafts ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'"),
+                ("forwarded", "ALTER TABLE drafts ADD COLUMN forwarded TEXT"),
             ] {
                 let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('drafts') WHERE name=?)")
                     .bind(column).fetch_one(&mut *transaction).await.map_err(error)?;
@@ -505,15 +554,14 @@ impl Journal {
         })
     }
     pub(crate) async fn load_draft(&self, key: &DraftKey) -> Result<Option<Draft>> {
-        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes FROM drafts d WHERE d.owner=?")
+        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes,CASE WHEN d.consumed=0 THEN d.forwarded END AS forwarded FROM drafts d WHERE d.owner=?")
             .bind(serde_json::to_string(key).map_err(error)?)
             .fetch_optional(&self.pool)
             .await
             .map_err(error)?;
         row.map(|row| {
             Ok(Draft {
-                quotes: serde_json::from_str(row.try_get("quotes").map_err(error)?)
-                    .map_err(error)?,
+                quotes: decode_quotes(&row)?,
                 revision: row.try_get::<i64, _>("revision").map_err(error)? as u64,
                 text: row.try_get("text").map_err(error)?,
                 attachments: serde_json::from_str(row.try_get("attachments").map_err(error)?)

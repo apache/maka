@@ -1926,7 +1926,11 @@ async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
             nsh_terminal::DevicePixels(1600),
             nsh_terminal::DevicePixels(960),
         ),
-        nsh_core::platform::Appearance::Dark,
+        if split {
+            nsh_core::platform::Appearance::Dark
+        } else {
+            nsh_core::platform::Appearance::Light
+        },
     )
     .await;
     desktop.type_text("KEEP_EXISTING_DRAFT").await;
@@ -1964,6 +1968,10 @@ async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
             (desktop.controls("Deselect message").len() == 2).then_some(())
         })
         .await;
+    assert_eq!(
+        desktop.controls("Focus message composer").len(),
+        usize::from(split)
+    );
     if !split {
         desktop.press_at(row.center());
         desktop.control("Select message").await;
@@ -2188,6 +2196,36 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
     fixture.finish().await;
 }
 
+async fn desktop_forwards_to_a_hot_conversation_while_typing() {
+    let mut fixture = Fixture::open().await;
+    let desktop = open_forward_preview(&mut fixture, false).await;
+    desktop.press("Add to draft · NSH real Agent").await;
+    desktop.control("Focus message composer").await;
+    let edited = "KEEP_EXISTING_DRAFT with instructions";
+    desktop.type_text(edited).await;
+    desktop
+        .wait(
+            "editing the hot destination did not persist",
+            super::support::wait_draft(&desktop.client, &fixture.session, edited),
+        )
+        .await;
+    let saved = desktop
+        .client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.quotes.len(), 1);
+    let card = saved.quotes[0].transcript.as_ref().unwrap();
+    assert_eq!(card.items.len(), 2);
+    assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
+    desktop.control("Expand 2 messages").await;
+    assert_eq!(fixture.request_count(), 1);
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_retries_forward_after_a_draft_conflict() {
     let mut fixture = Fixture::open().await;
     let desktop = open_forward_preview(&mut fixture, true).await;
@@ -2215,9 +2253,9 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
         .unwrap();
     desktop.press("Add to draft · NSH real Agent").await;
     desktop.control("Close").await;
-    desktop.key("escape", false);
-    desktop.control("Forward to conversation").await;
-    desktop.control("Remove quote").await;
+    desktop.control("Preview 2 messages").await;
+    desktop.control("Add to draft · NSH real Agent").await;
+    forward_dialog_artifact(&desktop, "forward-messages-conflict").await;
     let saved = desktop
         .client
         .load_draft("agent", &fixture.session, editor)
@@ -2227,7 +2265,6 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
     assert_eq!(saved.revision, newer.revision);
     assert_eq!(saved.quotes.len(), 1);
     assert_eq!(saved.quotes[0].text, "EXISTING_QUOTE");
-    desktop.press("Forward to conversation").await;
     desktop.press("Add to draft · NSH real Agent").await;
     desktop
         .until("retry did not append the selection", || {
@@ -2327,15 +2364,13 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
     assert!(!card.source.truncated);
     assert_eq!(fixture.request_count(), 1);
     let chip = desktop.control("Expand 2 messages").await;
-    let comment = desktop.control("Comment").await;
+    assert!(desktop.controls("Comment").is_empty());
     let remove = desktop.control("Remove quote").await;
-    assert!(chip.center().x < comment.center().x && comment.center().x < remove.center().x);
+    assert!(chip.center().x < remove.center().x);
     assert!((chip.center().y - remove.center().y).abs() < px(6.));
     desktop.artifact("forward-messages-draft");
-    let editor = desktop.platform.text_input_target();
-    desktop.press("Comment").await;
-    desktop.target_after(editor).await;
-    desktop.type_text("Verify cancellation first.").await;
+    let instructions = "KEEP_EXISTING_DRAFT Verify cancellation first.";
+    desktop.type_text(instructions).await;
     desktop.press("Expand 2 messages").await;
     desktop.control("Close").await;
     assert!(desktop.controls("Show message source").is_empty());
@@ -2345,8 +2380,8 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
     desktop.press("Send message").await;
     let mut request = desktop.request(&mut fixture).await;
     let content = forwarded_prompt(&request);
-    assert!(content.contains("KEEP_EXISTING_DRAFT"));
-    assert!(content.contains("<user_comment>Verify cancellation first.</user_comment>"));
+    assert!(content.contains(instructions));
+    assert!(!content.contains("<user_comment>"));
     request.delta("Acknowledged").await;
     desktop.finish_turn(request).await;
     desktop.control("Expand 2 messages").await;
@@ -2375,7 +2410,7 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["text"] == "KEEP_EXISTING_DRAFT")
+        .find(|row| row["text"] == instructions)
         .unwrap();
     let summary = &row["quotes"][0];
     assert_eq!(summary["forwarded"], json!({"id":card.id, "count":2}));
@@ -2391,7 +2426,7 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
         .unwrap();
     let detail: Value = serde_json::from_str(page["text"].as_str().unwrap()).unwrap();
     assert_eq!(detail["transcript"], json!(card));
-    assert_eq!(detail["note"], "Verify cancellation first.");
+    assert!(detail["note"].is_null());
     for (pointer, value) in [
         ("/transcriptId", json!(uuid::Uuid::new_v4())),
         ("/position/itemIndex", json!(1)),
@@ -2430,10 +2465,10 @@ async fn desktop_pages_a_forwarded_original_without_rewriting_the_draft() {
     )
     .await;
     let mut reply = fixture.next_request().await;
-    let preview = "Roll out to the test group first.";
+    let preview = "**Roll out** to the `test group` first.\n\n| Phase | Progress |\n| --- | --- |\n| Pilot | Ready |";
     let body = format!(
         "{preview}\n\n{}🌱\nFinal rollout decision",
-        "验".repeat(2718)
+        "验".repeat(2698)
     );
     assert!(!body.is_char_boundary(8192));
     reply.delta(&body).await;
@@ -2482,6 +2517,8 @@ async fn desktop_pages_a_forwarded_original_without_rewriting_the_draft() {
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.press("Expand 1 message").await;
     desktop.press("Show message source").await;
+    desktop.control("Next page").await;
+    forward_dialog_artifact(&desktop, "forward-messages-first-page").await;
     desktop.press("Next page").await;
     desktop.control("Previous page").await;
     assert!(desktop.controls("Next page").is_empty());
@@ -2555,8 +2592,7 @@ async fn desktop_reads_forwarded_steering_from_live_and_forked_history() {
                 "id":uuid::Uuid::new_v4(),
                 "source":{"sessionId":"archived","sessionName":"Plan","capturedAt":1,"truncated":false},
                 "items":[{"role":"assistant","text":body,"totalBytes":body.len(),"through":1,
-                    "position":{"kind":"live","fact":uuid::Uuid::new_v4(),"sequence":1,"itemIndex":0},
-                    "annotations":[{"id":uuid::Uuid::new_v4(),"start":0,"end":6,"excerpt":"Review","comment":"Confirm"}]
+                    "position":{"kind":"live","fact":uuid::Uuid::new_v4(),"sequence":1,"itemIndex":0}
                 }]
             }
         })
@@ -5169,6 +5205,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_forwards_selected_messages_to_an_open_draft",
     "desktop_pages_a_forwarded_original_without_rewriting_the_draft",
     "desktop_reads_forwarded_steering_from_live_and_forked_history",
+    "desktop_forwards_to_a_hot_conversation_while_typing",
     "desktop_retries_forward_after_a_draft_conflict",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
@@ -5257,6 +5294,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_reads_forwarded_steering_from_live_and_forked_history" => {
             runtime.block_on(desktop_reads_forwarded_steering_from_live_and_forked_history())
+        }
+        "desktop_forwards_to_a_hot_conversation_while_typing" => {
+            runtime.block_on(desktop_forwards_to_a_hot_conversation_while_typing())
         }
         "desktop_retries_forward_after_a_draft_conflict" => {
             runtime.block_on(desktop_retries_forward_after_a_draft_conflict())

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, openUrl, Scroll, signal, Text, View } from 'nsh';
 import type {
   ForwardedMessage,
   ForwardedTranscript,
@@ -29,6 +29,7 @@ import { historyRowKey, messageBytes } from './history';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { MarkdownBody } from './MarkdownBody';
 import { readOriginalPage, type OriginalPagePosition } from './MessageCopy';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { errorMessage, errorText, message, renderText, UiError, type UiText } from './text';
@@ -38,6 +39,7 @@ import {
   C,
   captionTextStyle,
   chatBodyTextStyle,
+  lineWidth,
   radius,
   textTooltip,
 } from './ui';
@@ -101,7 +103,7 @@ export function ForwardedMessagesButton(props: {
           paddingHorizontal: props.preview ? 12 : 9,
           paddingVertical: props.preview ? 11 : 6,
           backgroundColor: props.preview ? C.panel : C.card,
-          borderRadius: radius(props.preview ? 11 : 8),
+          borderRadius: radius(props.preview ? 9 : 8),
           borderWidth: 1,
           borderColor: C.lineSoft,
         }}
@@ -119,7 +121,9 @@ export function ForwardedMessagesButton(props: {
         >
           {nameOf(props.card)}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{countLabel(props.card)}</Text>
+        <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+          · {countLabel(props.card)}
+        </Text>
         <If when={props.preview}>
           <View style={{ flex: 1 }} />
           <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Preview')}</Text>
@@ -172,6 +176,47 @@ type ReadState =
   | { kind: 'idle' }
   | { kind: 'loading'; index: number; direction: OriginalPagePosition['kind'] }
   | { kind: 'failed'; index: number; reason: UiText };
+
+function TranscriptBody(props: {
+  card: ForwardedTranscript;
+  index: number;
+  text: string;
+  offset: number;
+}) {
+  const item = props.card.items[props.index];
+  const key = `${props.card.id}/${props.index}/${props.offset}`;
+  if (item.role === 'user') {
+    return (
+      <Text
+        accessibilityDescription={speaker(item, props.index)}
+        style={{ ...chatBodyTextStyle(), color: C.text, userSelect: 'text' }}
+      >
+        {props.text}
+      </Text>
+    );
+  }
+  return (
+    <MarkdownBody
+      row={() => ({
+        key,
+        role: item.role,
+        field: 'body',
+        text: props.text,
+        position: item.position,
+        messageId: item.sourceMessageId ?? undefined,
+        totalBytes: item.totalBytes,
+      })}
+      text={() => props.text}
+      sourceId={key}
+      sessionId={props.card.source.sessionId}
+      interactiveBlocks={false}
+      openLink={async (target) => {
+        if (/^https?:\/\//i.test(target)) await openUrl(target);
+      }}
+      userScroll={() => {}}
+    />
+  );
+}
 
 function ForwardedMessagesDialog(props: { card: Card; note?: string | null; close(): void }) {
   const host = useHost();
@@ -243,7 +288,7 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
   };
   return (
     <ModalDialog
-      size={page() ? 'editor' : 'form'}
+      size="editor"
       dismissOnBackdrop
       onCancel={props.close}
       accessibilityLabel={nameOf(detail()?.card ?? initial)}
@@ -255,6 +300,7 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
         }
         trailing={<DialogClose onPress={props.close} />}
       />
+      <View style={{ height: lineWidth(), backgroundColor: C.lineSoft, flexShrink: 0 }} />
       <If when={!detail()}>
         <If when={!unavailable()}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading…')}</Text>
@@ -269,7 +315,7 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
       </If>
       <If when={detail() && page() === null}>
         <Scroll style={{ maxHeight: 480, minHeight: 0, flexShrink: 1 }}>
-          <View style={{ gap: 18 }}>
+          <View style={{ gap: 18, paddingVertical: 12, paddingRight: 14 }}>
             <Each of={detail()!.card.items}>
               {(entry, index) => {
                 const item = entry();
@@ -291,27 +337,27 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                     </If>
                     <View
                       style={{
-                        maxWidth: user ? '88%' : '92%',
-                        flexShrink: 1,
                         minWidth: 0,
                         gap: 6,
                         ...(user
                           ? {
+                              maxWidth: '88%',
+                              flexShrink: 1,
                               paddingHorizontal: 12,
                               paddingVertical: 8,
                               backgroundColor: C.card,
                               borderRadius: radius(12),
                               borderBottomRightRadius: radius(4),
                             }
-                          : {}),
+                          : { flex: 1 }),
                       }}
                     >
-                      <Text
-                        accessibilityDescription={speaker(item, index())}
-                        style={{ ...chatBodyTextStyle(), color: C.text, userSelect: 'text' }}
-                      >
-                        {item.text}
-                      </Text>
+                      <TranscriptBody
+                        card={detail()!.card}
+                        index={index()}
+                        text={item.text}
+                        offset={0}
+                      />
                       <If when={preview}>
                         <View
                           style={{
@@ -335,33 +381,6 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
                           />
                         </View>
                       </If>
-                      <Each of={item.annotations ?? []} key={(note) => note.id}>
-                        {(note) => (
-                          <View
-                            style={{
-                              borderLeftWidth: 2,
-                              borderColor: C.accent,
-                              paddingLeft: 10,
-                              gap: 2,
-                            }}
-                          >
-                            <Text
-                              style={{
-                                ...captionTextStyle,
-                                color: C.secondary,
-                                userSelect: 'text',
-                              }}
-                            >
-                              {note().excerpt}
-                            </Text>
-                            <Text
-                              style={{ ...chatBodyTextStyle(), color: C.text, userSelect: 'text' }}
-                            >
-                              {note().comment}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
                     </View>
                   </View>
                 );
@@ -392,9 +411,14 @@ function ForwardedMessagesDialog(props: { card: Card; note?: string | null; clos
         {(part) => (
           <>
             <Scroll style={{ maxHeight: 480, minHeight: 0, flexShrink: 1 }}>
-              <Text style={{ ...chatBodyTextStyle(), color: C.text, userSelect: 'text' }}>
-                {part().text}
-              </Text>
+              <View style={{ paddingVertical: 12, paddingRight: 14 }}>
+                <TranscriptBody
+                  card={detail()!.card}
+                  index={part().index}
+                  text={part().text}
+                  offset={part().offset}
+                />
+              </View>
             </Scroll>
             <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <ActionButton

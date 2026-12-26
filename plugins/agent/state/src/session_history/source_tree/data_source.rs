@@ -125,12 +125,7 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(source) => {
-                let view = source.view_at(run).await?;
-                Ok(view
-                    .current_attempt
-                    .filter(|_| view.terminal == Some(Terminal::Completed)))
-            }
+            Self::Snapshot(source) => source.final_attempt(run).await,
         }
     }
     pub async fn completed_work(

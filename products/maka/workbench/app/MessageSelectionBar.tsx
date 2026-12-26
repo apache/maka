@@ -361,18 +361,11 @@ export function MessageSelectionBar(props: {
               gap: 6,
             }}
           >
-            <If when={props.onForward}>
-              <ActionButton
-                label={tr('Forward to conversation')}
-                icon="arrow"
-                disabled={disabled()}
-                onPress={() => props.onForward?.()}
-              />
-            </If>
             <ActionButton
               label={tr('Markdown')}
               accessibilityLabel={tr('Export as Markdown')}
               icon="markdown"
+              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('markdown')}
             />
@@ -380,6 +373,7 @@ export function MessageSelectionBar(props: {
               label={tr('Plain text')}
               accessibilityLabel={tr('Export as plain text')}
               icon="text"
+              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('text')}
             />
@@ -387,6 +381,7 @@ export function MessageSelectionBar(props: {
               label={tr('Copy image')}
               accessibilityLabel={tr('Copy as image')}
               icon="copy"
+              tone="quiet"
               disabled={disabled()}
               onPress={() => void props.controller.run('copy_image')}
             />
@@ -394,10 +389,19 @@ export function MessageSelectionBar(props: {
               label={tr('Save image')}
               accessibilityLabel={tr('Save as image')}
               icon="download"
-              tone="primary"
+              tone={props.onForward ? 'quiet' : 'primary'}
               disabled={disabled()}
               onPress={() => void props.controller.run('save_image')}
             />
+            <If when={props.onForward}>
+              <ActionButton
+                label={tr('Forward to conversation')}
+                icon="arrow"
+                tone="primary"
+                disabled={disabled()}
+                onPress={() => props.onForward?.()}
+              />
+            </If>
           </View>
         </View>
       </View>

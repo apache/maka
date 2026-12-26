@@ -131,12 +131,24 @@ export function draftQuoteLimit(quotes: readonly QuoteRef[]) {
   if (quotes.length > DRAFT_QUOTE_LIMIT) return 'full';
   let items = 0;
   let bytes = 0;
-  for (const { transcript } of quotes) {
+  let retained = 0;
+  for (const { transcript, text, label, note } of quotes) {
     if (!transcript) continue;
     items += transcript.items.length;
     if (items > DRAFT_QUOTE_LIMIT) return 'full';
-    for (const item of transcript.items) bytes += messageBytes(item.text);
-    if (bytes > FORWARD_BYTES) return 'oversize';
+    retained +=
+      36 +
+      messageBytes(transcript.source.sessionId) +
+      messageBytes(transcript.source.sessionName) +
+      messageBytes(text) +
+      messageBytes(label ?? '') +
+      messageBytes(note ?? '');
+    for (const item of transcript.items) {
+      bytes += messageBytes(item.text);
+      retained += messageBytes(item.sourceMessageId ?? '') + messageBytes(item.sourceTurnId ?? '');
+      if (item.position.kind !== 'live') retained += item.position.path.length * 36;
+    }
+    if (bytes > FORWARD_BYTES || bytes + retained > 2 * FORWARD_BYTES) return 'oversize';
   }
   return null;
 }

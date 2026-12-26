@@ -5936,14 +5936,6 @@ export interface ForwardedMessage {
   sourceTurnId?: string | null;
   totalBytes: number;
   text: string;
-  annotations?: ForwardedAnnotation[];
-}
-export interface ForwardedAnnotation {
-  id: string;
-  start: number;
-  end: number;
-  excerpt: string;
-  comment: QuoteNote;
 }
 /**
  * One complete editor revision, including the upload receipts it has handled.

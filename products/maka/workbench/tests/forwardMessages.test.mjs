@@ -136,6 +136,8 @@ test('the whole selection fits in 64 KiB by previewing only the largest bodies a
   const exact = item('a', '🧩'.repeat(16384));
   const full = await prepareForward([exact], 1, source, assert.fail, current);
   assert.equal(full.quote.transcript.items[0].text, exact.row.text);
+  assert.equal(draftQuoteLimit([full.quote]), null);
+  assert.equal(draftQuoteLimit([{ ...full.quote, label: '文'.repeat(22000) }]), 'oversize');
   const next = item('b', 'b');
   const limited = await prepareForward([next, exact], 2, source, assert.fail, current);
   assert.equal(limited.kind, 'ready');

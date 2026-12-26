@@ -214,7 +214,7 @@ function ForwardMessagesDialog(props: {
           message(
             result === 'full'
               ? 'Too many quotes'
-              : 'Selected text exceeds 64 KiB. Select fewer messages.',
+              : 'Forwarded messages exceed the draft limit. Remove a card or select fewer messages.',
           ),
         );
         saving.set(null);
@@ -230,7 +230,6 @@ function ForwardMessagesDialog(props: {
       const fallback = target ? 'Could not save the draft.' : 'Could not open the conversation.';
       error.set(errorText(reason, fallback) || message(fallback));
       if (destination.kind === 'new' && target) retrySession.set(target);
-      else if (!retrySession()) card.set(null);
       saving.set(null);
     }
   };
@@ -293,7 +292,7 @@ function ForwardSessionPicker(props: {
   const query = signal('');
   const projects = computed(() => props.destinations.projects().filter((item) => !item.archived));
   const choices = computed(() => [
-    { value: 'all', title: tr('All conversations') },
+    { value: 'all', title: tr('All projects') },
     { value: 'workspace', title: tr('Current workspace') },
     ...projects().map((item) => ({
       value: item.reference.id,
@@ -422,7 +421,13 @@ function ForwardSessionPicker(props: {
           }}
           trigger={
             <View
-              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised, minHeight: 34 }}
+              style={{
+                ...menuRowStyle(),
+                ...fieldBoxStyle(),
+                height: 34,
+                borderRadius: radius(9),
+                paddingHorizontal: 10,
+              }}
               hoverStyle={controlHoverStyle()}
               focusVisibleStyle={quietFocusStyle()}
             >
@@ -501,7 +506,6 @@ function ForwardSessionPicker(props: {
             accessibilityLabel={createLabel()}
             disabled={!!props.saving() || unavailable()}
             disabledStyle={controlDisabledStyle}
-            tooltip={textTooltip(createLabel)}
             busy={creating()}
             onPress={start}
             style={{ ...menuRowStyle(), gap: 10, paddingVertical: 9 }}
@@ -534,6 +538,16 @@ function ForwardSessionPicker(props: {
               <LoadingIndicator />
             </If>
           </Button>
+          <If when={targets().length > 0}>
+            <View
+              style={{
+                height: 1,
+                backgroundColor: C.lineSoft,
+                marginVertical: 6,
+                marginHorizontal: 8,
+              }}
+            />
+          </If>
           <If when={unavailable()}>
             <Text style={{ ...captionTextStyle, color: C.secondary, padding: 10 }}>
               {tr('The selected workspace is unavailable. Choose another folder.')}
@@ -549,60 +563,70 @@ function ForwardSessionPicker(props: {
             </Text>
           </If>
           <Each of={targets()} key={(target) => target.id}>
-            {(target) => (
-              <Button
-                accessibilityLabel={`${tr('Add to draft')} · ${label(target())}`}
-                tooltip={textTooltip(() => label(target()))}
-                disabled={!!props.saving()}
-                busy={savingTo(target().id)}
-                onPress={() => props.submit(target())}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 10,
-                  paddingHorizontal: 8,
-                  paddingVertical: 9,
-                  borderRadius: radius(10),
-                }}
-              >
-                <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
-                  <Icon name="conversation" size={17} color={C.secondary} />
-                </View>
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text
-                    style={{
-                      ...bodyTextStyle,
-                      color: C.text,
-                      numberOfLines: 2,
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {label(target())}
-                  </Text>
-                  <If when={detail(target())}>
+            {(target) => {
+              const clipped = signal(false);
+              return (
+                <Button
+                  accessibilityLabel={`${tr('Add to draft')} · ${label(target())}`}
+                  tooltip={textTooltip(() => (clipped() ? label(target()) : undefined))}
+                  disabled={!!props.saving()}
+                  busy={savingTo(target().id)}
+                  onPress={() => props.submit(target())}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 10,
+                    paddingHorizontal: 8,
+                    paddingVertical: 9,
+                    borderRadius: radius(10),
+                  }}
+                >
+                  <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
+                    <Icon name="conversation" size={17} color={C.secondary} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text
+                      onTextLayout={({ lines }) => {
+                        const shown = lines
+                          .map((line) => line.text)
+                          .join('')
+                          .replace(/\s/g, '');
+                        clipped.set(
+                          lines.length > 2 ||
+                            shown.length < label(target()).replace(/\s/g, '').length,
+                        );
+                      }}
                       style={{
-                        ...captionTextStyle,
-                        color: C.muted,
-                        numberOfLines: 1,
+                        ...bodyTextStyle,
+                        color: C.text,
+                        numberOfLines: 2,
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      {detail(target())}
+                      {label(target())}
                     </Text>
+                    <If when={detail(target())}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.muted,
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {detail(target())}
+                      </Text>
+                    </If>
+                  </View>
+                  <If when={savingTo(target().id)}>
+                    <LoadingIndicator />
                   </If>
-                </View>
-                <If when={savingTo(target().id)}>
-                  <LoadingIndicator />
-                </If>
-                <If when={!savingTo(target().id)}>
-                  <Text style={{ ...captionTextStyle, color: C.secondary, maxWidth: '34%' }}>
-                    {tr('Add to draft')}
-                  </Text>
-                  <Icon name="right" size={14} color={C.muted} />
-                </If>
-              </Button>
-            )}
+                  <If when={!savingTo(target().id)}>
+                    <Icon name="right" size={14} color={C.muted} />
+                  </If>
+                </Button>
+              );
+            }}
           </Each>
           <If when={loading()}>
             <LoadingIndicator label={tr('Loading…')} />

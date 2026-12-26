@@ -17,11 +17,14 @@
  * under the License.
  */
 
-use super::{Owner, Scope, check_cancelled, cut, encoded_bytes, open, source, stream, wire};
+use super::{
+    Owner, Scope, check_cancelled, cut, data, encoded_bytes, imported, open, projection, source,
+    stream, wire,
+};
 use crate::contract::{SessionReadInput, SessionSourceNext, SessionSourcePage, SessionSourceRole};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use maka_agent_facts::read::{MAX_PAGE_CHARS, json_char_utf16_len};
-use maka_agent_state::session_history::source_tree::SourceTree;
+use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -86,15 +89,39 @@ pub(crate) async fn session_source(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let selected = source::unpaired_without_media(
-        &tree,
-        &input.position,
-        None,
-        &mut source::Cache::default(),
-        &scope.cancellation,
-    )
-    .await?;
-    let row = &selected.row;
+    check_cancelled(scope)?;
+    let (item, order) = tree
+        .item_with_order(&input.position)
+        .await
+        .map_err(|e| e.to_string())?;
+    let data = tree
+        .source_for_path(input.position.path(), source::snapshot_id(&input.position))
+        .await
+        .map_err(|e| e.to_string())?;
+    let row = match &item {
+        SourceItem::Canonical(fact) => {
+            projection::forwarded_row(&data, fact, &input.position, &scope.cancellation).await?
+        }
+        SourceItem::Imported {
+            message,
+            message_ordinal,
+            part_ordinal,
+        } => {
+            let data::DataSource::Snapshot(snapshot) = &data else {
+                return Err("agent_history_import_scope_invalid".into());
+            };
+            imported::row(
+                snapshot,
+                message,
+                *message_ordinal,
+                *part_ordinal,
+                input.position.clone(),
+                order,
+                &scope.cancellation,
+            )
+            .await?
+        }
+    };
     let chunk = &row.chunk;
     if !row.visible
         || chunk.field != wire::HistoryField::Body
@@ -121,8 +148,8 @@ pub(crate) async fn session_source(
         .find(|(field, _)| *field == wire::SourceField::Body)
         .ok_or("agent_history_field_invalid")?;
     let excerpt = stream::field_excerpt(
-        &selected.data,
-        &selected.item,
+        &data,
+        &item,
         body,
         None,
         wire::SourcePosition::After {

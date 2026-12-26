@@ -55,18 +55,6 @@ pub struct ForwardedMessage {
     pub source_turn_id: Option<String>,
     pub total_bytes: u64,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub annotations: Vec<ForwardedAnnotation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ForwardedAnnotation {
-    pub id: Uuid,
-    pub start: u64,
-    pub end: u64,
-    pub excerpt: String,
-    pub comment: QuoteNote,
 }
 
 pub fn validate_quotes(quotes: &[QuoteRef]) -> Result<(), &'static str> {
@@ -117,26 +105,6 @@ pub fn validate_quotes(quotes: &[QuoteRef]) -> Result<(), &'static str> {
             }
             item.position.validate()?;
             truncated |= item.text.len() as u64 != item.total_bytes;
-            let mut ids = std::collections::BTreeSet::new();
-            for note in &item.annotations {
-                if note.id.is_nil()
-                    || !ids.insert(note.id)
-                    || note.start >= note.end
-                    || note.end > item.total_bytes
-                    || note.end - note.start != note.excerpt.len() as u64
-                {
-                    return Err("invalid forwarded annotation");
-                }
-                if note.start < item.text.len() as u64 {
-                    let end = note.end.min(item.text.len() as u64) as usize;
-                    let Some(prefix) = item.text.get(note.start as usize..end) else {
-                        return Err("invalid annotation boundary");
-                    };
-                    if !note.excerpt.starts_with(prefix) {
-                        return Err("annotation does not match the forwarded message");
-                    }
-                }
-            }
         }
         if truncated != card.source.truncated {
             return Err("invalid transcript truncation");
@@ -153,9 +121,6 @@ impl ForwardedTranscript {
                 + item.source_message_id.as_ref().map_or(0, String::len)
                 + item.source_turn_id.as_ref().map_or(0, String::len)
                 + item.position.path().len() * 36;
-            for note in &item.annotations {
-                bytes += 36 + note.excerpt.len() + note.comment.as_str().len();
-            }
         }
         bytes
     }
@@ -173,8 +138,6 @@ impl ForwardedTranscript {
             total_bytes: u64,
             #[serde(rename = "SessionRead", skip_serializing_if = "Option::is_none")]
             session_read: Option<serde_json::Value>,
-            #[serde(skip_serializing_if = "<[ForwardedAnnotation]>::is_empty")]
-            annotations: &'a [ForwardedAnnotation],
         }
         output.push_str("<forwarded_transcript>\n");
         let header = serde_json::to_string(&self.source).map_err(|e| e.to_string())?;
@@ -192,7 +155,6 @@ impl ForwardedTranscript {
                 text: &item.text,
                 total_bytes: item.total_bytes,
                 session_read,
-                annotations: &item.annotations,
             })
             .map_err(|e| e.to_string())?;
             output.push_str("\n<item>");

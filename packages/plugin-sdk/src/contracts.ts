@@ -44647,12 +44647,6 @@ export const contracts: {
                   text: {
                     type: 'string',
                   },
-                  annotations: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/ForwardedAnnotation',
-                    },
-                  },
                 },
                 additionalProperties: false,
                 required: ['role', 'through', 'position', 'totalBytes', 'text'],
@@ -44763,33 +44757,6 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
-              },
-              ForwardedAnnotation: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  start: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  excerpt: {
-                    type: 'string',
-                  },
-                  comment: {
-                    $ref: '#/$defs/QuoteNote',
-                  },
-                },
-                additionalProperties: false,
-                required: ['id', 'start', 'end', 'excerpt', 'comment'],
               },
               AgentQueueMessageMissingReason: {
                 type: 'string',
@@ -61689,12 +61656,6 @@ export const contracts: {
                   text: {
                     type: 'string',
                   },
-                  annotations: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/ForwardedAnnotation',
-                    },
-                  },
                 },
                 additionalProperties: false,
                 required: ['role', 'through', 'position', 'totalBytes', 'text'],
@@ -61805,33 +61766,6 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
-              },
-              ForwardedAnnotation: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  start: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  end: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  excerpt: {
-                    type: 'string',
-                  },
-                  comment: {
-                    $ref: '#/$defs/QuoteNote',
-                  },
-                },
-                additionalProperties: false,
-                required: ['id', 'start', 'end', 'excerpt', 'comment'],
               },
               StageContextRef: {
                 description:

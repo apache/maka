@@ -515,6 +515,15 @@ impl Snapshot {
     > {
         self.data.query(read::ExecutorView(self.clone(), run)).await
     }
+    pub(super) async fn final_attempt(
+        &self,
+        run: RunId,
+    ) -> Result<Option<ModelAttemptId>, StoreError> {
+        run_with_snapshot_rebuild(None, || {
+            self.data.query(read::FinalAttempt(self.clone(), run))
+        })
+        .await
+    }
     pub async fn terminated(
         &self,
         run: RunId,
