@@ -19,7 +19,9 @@
 
 import { keyboardFrame, effect, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, Sheet, type SheetDetent } from 'nsh/base';
+import type { ServerInvite } from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
+import { classifyConnectLink } from '../../state/connectLink';
 import {
   closeAdvancedConnectSheet,
   connectManualWebSocket,
@@ -31,13 +33,19 @@ import {
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
+import { ActionButton, BannerNotice, GroupDivider, GroupRow, Icon, InsetGroup } from '../../ui';
 import { LinkPaste } from '../../ui/LinkPaste';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
-export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?: () => boolean }) {
+export function AdvancedConnectSheet(props: {
+  onTicketReady: () => void;
+  onServerInvite?: (invitation: ServerInvite) => void;
+  onManualServer?: () => void;
+  ready?: () => boolean;
+}) {
   const layout = sheetInsets();
   const uri = signal('');
+  const localError = signal<string | null>(null);
   const relayUrl = signal('');
   const relayToken = signal('');
   const showAdvanced = signal(false);
@@ -53,11 +61,35 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
     const incoming = currentIncomingPairUri();
     if (incoming) {
       uri.set(incoming);
+      localError.set(null);
     }
   });
 
-  const handleBeginPairing = async () => {
-    const ticket = await startPairingFromUri(uri(), relayUrl(), relayToken());
+  const handleConnectLink = async () => {
+    localError.set(null);
+    const route = classifyConnectLink(uri());
+    if (route.kind === 'empty') {
+      localError.set(tr('Paste the link copied from your computer.'));
+      return;
+    }
+    if (route.kind === 'server') {
+      if (props.onServerInvite) {
+        close();
+        props.onServerInvite(route.invitation);
+        return;
+      }
+      localError.set(tr('This link is not a valid Maka Server invitation.'));
+      return;
+    }
+    if (route.kind === 'invalid_server') {
+      localError.set(tr('This link is not a valid Maka Server invitation.'));
+      return;
+    }
+    if (route.kind === 'invalid') {
+      localError.set(tr('This link is not a valid Maka invitation or pairing link.'));
+      return;
+    }
+    const ticket = await startPairingFromUri(route.uri, relayUrl(), relayToken());
     if (ticket) {
       props.onTicketReady();
     }
@@ -81,6 +113,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
   const close = () => {
     showAdvanced.set(false);
     detent.set('medium');
+    localError.set(null);
     closeAdvancedConnectSheet();
     uri.set(currentIncomingPairUri() ?? '');
     relayUrl.set('');
@@ -90,7 +123,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
     wsBearer.set('');
     wsClientInstance.set('');
   };
-  const done = async () => {
+  const cancel = async () => {
     if (isPairingBusy() || (dirty() && !(await confirmDiscard()))) return;
     close();
   };
@@ -99,7 +132,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
     // Wait until a parent full-screen modal finishes presenting so UIKit does not race nested modal order.
     <Sheet
       open={isAdvancedSheetOpen() && (props.ready?.() ?? true)}
-      accessibilityLabel={tr('Pair with Link')}
+      accessibilityLabel={tr('Connect with Link')}
       detents={['medium', 'large']}
       detent={detent()}
       onDetentChange={(e) => detent.set(e.detent)}
@@ -123,7 +156,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
       }}
       grabberStyle={{
         width: spacing.rowMinHeight,
-        height: spacing.rowMinHeight,
+        height: 28,
         alignSelf: 'center',
         alignItems: 'center',
         justifyContent: 'center',
@@ -142,42 +175,39 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
       }
     >
       <SheetHeader
-        title={tr('Pair with Link')}
-        action={tr('Done')}
+        title={tr('Connect with Link')}
+        action={tr('Cancel')}
         disabled={isPairingBusy()}
-        onPress={() => void done()}
+        onPress={() => void cancel()}
       />
 
       <Scroll
         testID="advanced-connect-form"
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        contentStyle={{ paddingBottom: Math.max(layout.bottomPadding(), 28) }}
         keyboardShouldPersistTaps="handled"
       >
-        <If when={currentPairingError()}>
-          <BannerNotice tone="destructive" title={currentPairingError()!} />
+        <If when={localError() || currentPairingError()}>
+          <BannerNotice tone="destructive" title={(localError() || currentPairingError())!} />
         </If>
 
-        {/* Primary Pairing Link Section */}
-        <InsetGroup
-          elevated
-          header={tr('Pairing link')}
-          footer={tr(
-            'Copy a pairing link from Maka Settings on your computer, then paste it here.',
-          )}
-        >
-          <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
+        {/* Unified Invitation or Pairing Link Section */}
+        <InsetGroup elevated header={tr('Invitation or pairing link')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
             <Input
-              accessibilityLabel={tr('Pairing URI input')}
+              accessibilityLabel={tr('Invitation or pairing link')}
               autoCapitalize="none"
               autoCorrect={false}
               autoComplete="off"
               value={uri()}
-              placeholder="maka://pair/v1?payload=…"
-              onChange={({ value }) => uri.set(value)}
+              placeholder={tr('Paste the link copied from your computer')}
+              onChange={({ value }) => {
+                uri.set(value);
+                if (localError()) localError.set(null);
+              }}
               style={{
                 minHeight: spacing.rowMinHeight,
-                ...type.mono,
+                ...type.body,
                 color: token('foreground'),
                 placeholderColor: token('muted-foreground'),
                 backgroundColor: 'transparent',
@@ -189,21 +219,21 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
           </View>
         </InsetGroup>
 
-        <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 24 }}>
+        <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 16 }}>
           <ActionButton
             variant="glassPrimary"
-            title={isPairingBusy() ? tr('Connecting…') : tr('Connect and compare')}
-            accessibilityLabel={tr('Connect and compare')}
+            title={isPairingBusy() ? tr('Connecting…') : tr('Connect')}
+            accessibilityLabel={tr('Connect')}
             disabled={isPairingBusy() || !uri().trim()}
-            onPress={() => void handleBeginPairing()}
+            onPress={() => void handleConnectLink()}
           />
         </View>
 
-        {/* Collapsible Advanced Options (Custom Relay + Direct WebSocket) */}
-        <InsetGroup elevated header={tr('Advanced options')}>
+        {/* Collapsible Advanced Connection Toggle */}
+        <InsetGroup elevated>
           <View
             role="button"
-            accessibilityLabel={tr('Custom relay or WebSocket')}
+            accessibilityLabel={tr('Advanced connection')}
             onPress={() => {
               hapticSelection();
               const next = !showAdvanced();
@@ -220,7 +250,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
             }}
           >
             <Text style={{ ...type.body, color: token('foreground') }}>
-              {tr('Custom relay or WebSocket')}
+              {tr('Advanced connection')}
             </Text>
             <Icon
               name={showAdvanced() ? 'chevronDown' : 'chevronRight'}
@@ -228,9 +258,25 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
               size={16}
             />
           </View>
+        </InsetGroup>
 
-          <If when={showAdvanced()}>
-            <GroupDivider inset={16} />
+        <If when={showAdvanced()}>
+          <If when={props.onManualServer}>
+            <InsetGroup elevated header={tr('Maka Server')}>
+              <GroupRow
+                title={tr('Join Maka Server manually')}
+                subtitle={tr('Enter server URL, invite code, and optional certificate pin')}
+                chevron
+                onPress={() => {
+                  hapticSelection();
+                  close();
+                  props.onManualServer?.();
+                }}
+              />
+            </InsetGroup>
+          </If>
+
+          <InsetGroup elevated header={tr('Custom relay')}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                 {tr('Relay URL')}
@@ -267,10 +313,19 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
                 }}
               />
             </View>
-          </If>
-        </InsetGroup>
+          </InsetGroup>
 
-        <If when={showAdvanced()}>
+          <If when={relayUrl().trim() || relayToken().trim()}>
+            <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 16 }}>
+              <ActionButton
+                title={isPairingBusy() ? tr('Connecting…') : tr('Connect with custom relay')}
+                variant="glassSecondary"
+                disabled={isPairingBusy() || !uri().trim()}
+                onPress={() => void handleConnectLink()}
+              />
+            </View>
+          </If>
+
           <InsetGroup elevated header={tr('Direct WebSocket')}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>

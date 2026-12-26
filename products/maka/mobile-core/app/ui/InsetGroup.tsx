@@ -70,13 +70,14 @@ export function GroupFooter(props: { text: string; variant?: 'glass' }) {
 
 export function GroupDivider(props: { inset?: number }) {
   return (
-    <View
-      style={{
-        height: spacing.hairline,
-        marginLeft: props.inset ?? 16,
-        backgroundColor: token('separator'),
-      }}
-    />
+    <View style={{ paddingLeft: props.inset ?? 16 }}>
+      <View
+        style={{
+          height: spacing.hairline,
+          backgroundColor: token('separator'),
+        }}
+      />
+    </View>
   );
 }
 
