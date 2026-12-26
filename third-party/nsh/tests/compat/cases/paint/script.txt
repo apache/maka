@@ -228,6 +228,7 @@ style id:cursor-n-resize cursor n-resize
 style id:cursor-e-resize cursor e-resize
 style id:cursor-s-resize cursor s-resize
 style id:cursor-w-resize cursor w-resize
+style id:cursor-vertical-text cursor vertical-text
 style id:cursor-class-nwse cursor nwse-resize
 style id:cursor-class-nesw cursor nesw-resize
 style id:cursor-dynamic cursor crosshair

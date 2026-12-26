@@ -968,13 +968,6 @@ opt-level = \"s\"
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
             false
         };
-        let mut cmd = cargo_command();
-        // The C code of the dependencies (zstd) needs an `ar` that knows
-        // WebAssembly objects.
-        let ar = format!("AR_{}", WASM.replace('-', "_"));
-        if env::var_os(&ar).is_none() && env::var_os("AR").is_none() {
-            cmd.env(&ar, "llvm-ar");
-        }
         // A Rust app's runtime is one: it has no JS, so no hot updates.
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
@@ -1015,7 +1008,7 @@ opt-level = \"s\"
             artifact: &artifact,
             what: &format!("the web runtime of {}", self.packages()),
         };
-        let built = self.build_with(cmd, &build)?;
+        let built = self.build_with(cargo_command(), &build)?;
         fs::create_dir_all(&out)?;
         // Each kind has its own file (`web_runtime_file`). The development
         // one goes through wasm-bindgen when the app's crates call JS

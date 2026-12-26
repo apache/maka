@@ -8,6 +8,8 @@ use nsh_core::{
 };
 use serde_json::{Map, Value};
 
+use crate::rich_editor::model::Slice;
+
 /// Declares the JSON interfaces the editor's API shares, once each.
 fn declare_all(types: &mut TsTypes) {
     types.declare("RichMarkJSON", |_| {
@@ -118,6 +120,18 @@ json_type!(
     /// TS: `RichSliceJSON`.
     SliceJson => "RichSliceJSON"
 );
+
+impl SliceJson {
+    /// `slice` for a hook: the empty one without `content`, as the interface
+    /// has it, where [`Slice::to_json`] is ProseMirror's `null`.
+    pub(crate) fn of(slice: &Slice) -> Self {
+        Self(match slice.to_json() {
+            Value::Null => Value::Object(Map::new()),
+            json => json,
+        })
+    }
+}
+
 json_type!(
     /// TS: `RichSelectionJSON`.
     SelectionJson => "RichSelectionJSON"

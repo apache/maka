@@ -861,14 +861,20 @@ pub(crate) fn decode_header_items(
     if !unsafe { qjs::JS_IsArray(list) } {
         return Err(throw(cx, &format!("nsh: ios.{prop} is an array of items")));
     }
-    let mut len: i64 = 0;
-    // SAFETY: the length of a live array.
-    unsafe { qjs::JS_GetLength(cx, list, &mut len) };
-    let mut items = Vec::with_capacity(len.max(0) as usize);
+    let len = dom::checked_len(cx, list).ok_or(qjs::JS_EXCEPTION)?;
+    // Not sized by `len`: the app sets an array's length, holes and all.
+    let mut items = Vec::new();
     let mut bindings: Vec<HeaderBinding> = Vec::new();
-    for i in 0..len.max(0) {
+    for i in 0..len {
         // SAFETY: an element of a live array (owned).
-        let v = unsafe { qjs::JS_GetPropertyInt64(cx, list, i) };
+        let v = unsafe { qjs::JS_GetPropertyUint32(cx, list, i) };
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsException(v) } {
+            for (_, f) in bindings.into_iter().flat_map(|b| b.functions) {
+                free(cx, f);
+            }
+            return Err(v);
+        }
         let mut functions = Vec::new();
         let item = decode_header_item(cx, v, &mut functions);
         free(cx, v);
@@ -1998,6 +2004,33 @@ mod tests {
         names.sort();
         roles.sort();
         assert_eq!(names, roles);
+    }
+
+    /// A sparse array is as long as it says and an element may be a getter:
+    /// both throw, and nothing is allocated by the length.
+    #[test]
+    fn header_items_refuse_long_arrays_and_pass_on_what_an_element_throws() {
+        let host = crate::Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const page = element("screen");
+            const attempt = (name, items) => {
+                try { prop(page, name, items); return "set"; } catch (e) { return `${e.name} ${e.message}`; }
+            };
+            for (const name of ["headerLeftItems", "headerRightItems"]) {
+                const long = attempt(name, new Array((1 << 20) + 1));
+                if (!long.startsWith("RangeError")) throw new Error(long);
+                const items = [{ label: "Done", onPress() {} }];
+                Object.defineProperty(items, 1, { get() { throw new TypeError("mine"); } });
+                const thrown = attempt(name, items);
+                if (thrown !== "TypeError mine") throw new Error(thrown);
+                const set = attempt(name, [null, items[0]]);
+                if (set !== "set") throw new Error(set);
+            }
+            "#,
+        )
+        .unwrap();
     }
 
     #[test]

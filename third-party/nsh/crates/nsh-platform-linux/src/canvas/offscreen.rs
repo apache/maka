@@ -206,15 +206,9 @@ fn encode(pixels: Pixels, format: ImageFormat) -> Result<Vec<u8>, RenderFailure>
         height,
         stride,
     } = pixels;
-    // Cairo's ARGB32 is premultiplied, native-endian: BGRA in memory on
-    // little-endian machines. GDK unpremultiplies as it writes.
-    let memory = if cfg!(target_endian = "little") {
-        gdk::MemoryFormat::B8g8r8a8Premultiplied
-    } else {
-        gdk::MemoryFormat::A8r8g8b8Premultiplied
-    };
     let bytes = glib::Bytes::from_owned(data);
-    let texture = gdk::MemoryTexture::new(width, height, memory, &bytes, stride);
+    // GDK unpremultiplies as it writes.
+    let texture = gdk::MemoryTexture::new(width, height, super::pixels::FORMAT, &bytes, stride);
     match format {
         ImageFormat::Png => Ok(texture.save_to_png_bytes().to_vec()),
         _ => Err(format!("{} images are not encoded here", format.mime()).into()),

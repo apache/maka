@@ -328,8 +328,6 @@ export function StageLaunchpad(props: {
     id: string;
     icon: Parameters<typeof Icon>[0]['name'];
     label: string;
-    detail?: string;
-    tooltip?: string;
     action: () => void;
   };
 
@@ -342,8 +340,6 @@ export function StageLaunchpad(props: {
               id: 'root-quick-terminal',
               icon: 'terminal',
               label: tr('Quick terminal'),
-              detail: tr('Local only'),
-              tooltip: tr('Only visible to you on this device'),
               action: props.openTerminals,
             },
           ]
@@ -701,10 +697,7 @@ export function StageLaunchpad(props: {
             <Each of={newCards()} key={(card) => card.id}>
               {(card) => (
                 <Button
-                  accessibilityLabel={
-                    card().detail ? `${card().label} · ${card().detail}` : card().label
-                  }
-                  tooltip={card().tooltip ? textTooltip(() => card().tooltip!) : undefined}
+                  accessibilityLabel={card().label}
                   onPress={card().action}
                   style={{
                     width: wide() ? '23.5%' : '48.5%',
@@ -720,23 +713,11 @@ export function StageLaunchpad(props: {
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name={card().icon} size={16} color={C.secondary} />
-                  <View style={{ gap: 2, width: '100%', minWidth: 0 }}>
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {card().label}
-                    </Text>
-                    <If when={Boolean(card().detail)}>
-                      <Text
-                        style={[{ ...menuDetailTextStyle, color: C.muted }, { numberOfLines: 1 }]}
-                      >
-                        {card().detail!}
-                      </Text>
-                    </If>
-                  </View>
+                  <Text
+                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  >
+                    {card().label}
+                  </Text>
                 </Button>
               )}
             </Each>

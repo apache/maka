@@ -5815,3 +5815,377 @@ fn styled_math_part_boxes_do_not_stretch_or_distort_formulas() {
         (80.0 - base_size.width.0) * 0.5
     );
 }
+
+#[cfg(feature = "math")]
+#[test]
+fn typeset_formula_blocks_copy_as_tex_and_match_markdown_and_html() {
+    use nsh_base::{
+        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewSelectionEvent,
+    };
+
+    #[component]
+    fn FormulaCopy() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let out = signal(String::new());
+        let md = concat!(
+            "# Intro\n\n",
+            "Given $a^2 + b^2 = c^2$, we have:\n\n",
+            "$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\n",
+            "Hence the Gaussian integral converges.\n\n",
+            "$$\n\\unknowncmd\n$$"
+        );
+        view()
+            .w(px(600.0))
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown(md)
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (plain, markdown, html) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|api| {
+                                (
+                                    api.selected_text(None),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Markdown,
+                                    ))),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Html,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        out.set(format!(
+                            "SEL:{}\nEVENT:{}\nMD:{}\nHTML:{}",
+                            plain, e.text, markdown, html
+                        ));
+                    }),
+            )
+            .child(text(move || out.get()))
+    }
+
+    let read = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("SEL:"))
+            .expect("selection output")
+            .to_owned()
+    };
+    let field = |blob: &str, name: &str| {
+        let marker = format!("{name}:");
+        let start = blob.find(&marker).unwrap() + marker.len();
+        let next = ["\nEVENT:", "\nMD:", "\nHTML:"]
+            .into_iter()
+            .filter_map(|m| blob[start..].find(m).map(|i| start + i))
+            .min()
+            .unwrap_or(blob.len());
+        blob[start..next].to_owned()
+    };
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<FormulaCopy>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let block_tex = "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}";
+    let block_sel = format!("label:{block_tex}");
+    app.wait_for(&block_sel).unwrap();
+
+    // 1. Selecting the typeset display formula block alone: `app.drag`
+    // starts at the block's center (offset 1 in `ApproxTextEngine`), so
+    // drag left past its start to select offset `0..1`.
+    let block_bounds = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.id == app.screen().id(&block_sel).unwrap())
+        .unwrap()
+        .bounds;
+    app.drag(
+        &block_sel,
+        point(px(-block_bounds.size.width.0 - 40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let alone = read(&app);
+    assert_eq!(field(&alone, "EVENT"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "SEL"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "MD"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(
+        field(&alone, "HTML"),
+        format!("<div class=\"math\">$${block_tex}$$</div>")
+    );
+
+    // 2. Selecting across inline formula, typeset formula block, and prose.
+    let para_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.contains("converges."))
+        })
+        .unwrap()
+        .bounds;
+    let intro_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == "Intro"))
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(para_box.size.width.0),
+            px(para_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let mixed = read(&app);
+    let expected_suffix = format!(
+        "Given $a^2 + b^2 = c^2$, we have:\n\n$$\n{block_tex}\n$$\n\nHence the Gaussian integral converges."
+    );
+    assert!(
+        field(&mixed, "EVENT").ends_with(&expected_suffix),
+        "unexpected EVENT: {mixed}"
+    );
+    assert_eq!(field(&mixed, "SEL"), field(&mixed, "EVENT"));
+    assert!(
+        field(&mixed, "MD").ends_with(&expected_suffix),
+        "unexpected MD: {mixed}"
+    );
+    assert!(
+        field(&mixed, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>")
+            && field(&mixed, "HTML")
+                .contains(&format!("<div class=\"math\">$${block_tex}$$</div>")),
+        "unexpected html: {mixed}"
+    );
+
+    // 3. Including the un-typesettable display formula block (`\unknowncmd`).
+    let bad_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text == "\\unknowncmd")
+        })
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(bad_box.size.width.0 + 40.0),
+            px(bad_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let with_bad = read(&app);
+    assert!(
+        field(&with_bad, "EVENT").ends_with("converges.\n\n\\unknowncmd"),
+        "un-typesettable formula should copy without $$: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "MD").contains("$$\n\\unknowncmd\n$$")
+            && field(&with_bad, "MD").contains(&format!("$$\n{block_tex}\n$$"))
+            && field(&with_bad, "MD").contains("$a^2 + b^2 = c^2$"),
+        "unexpected markdown with un-typesettable formula: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "HTML").contains("<div class=\"math\">$$\\unknowncmd$$</div>")
+            && field(&with_bad, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>"),
+        "unexpected html with un-typesettable formula: {with_bad}"
+    );
+}
+
+#[component]
+fn AlignedTable() -> impl IntoElement {
+    text_view().markdown(
+        "| Wide Left Heading | Wide Center Heading | Wide Right Heading |\n|:---|:---:|---:|\n| L | C | R |",
+    )
+}
+
+#[test]
+fn aligned_table_cell_text_uses_auto_margins_instead_of_stretching() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedTable>(),
+    ))
+    .unwrap();
+    app.wait_for("text:R").unwrap();
+    let bounds = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .bounds
+    };
+    let hdr_c = bounds("text:Wide Center Heading");
+    let cell_c = bounds("text:C");
+    assert!(
+        cell_c.size.width < hdr_c.size.width,
+        "center-aligned cell text should stay at its own width ({:?}) rather than stretch ({:?})",
+        cell_c.size.width,
+        hdr_c.size.width,
+    );
+    assert!(cell_c.origin.x > hdr_c.origin.x);
+    let hdr_r = bounds("text:Wide Right Heading");
+    let cell_r = bounds("text:R");
+    assert!(
+        cell_r.size.width < hdr_r.size.width,
+        "right-aligned cell text should stay at its own width ({:?}) rather than stretch ({:?})",
+        cell_r.size.width,
+        hdr_r.size.width,
+    );
+    assert!(cell_r.origin.x > hdr_r.origin.x);
+}
+
+const ALIGNED_SELECTION_TABLE: &str = "| Name (left) | Centered heading | Right amount |
+|:---|:---:|---:|
+| a | C | 1 |
+| long wrap | This centered cell holds a long sentence that has to wrap onto several lines when the window is narrow | This right cell holds a long sentence that also wraps onto several lines, ending 42 |
+| [link](https://nsh.dev) | [centered link](https://nsh.dev) | [right link](https://nsh.dev) |";
+
+static ALIGNED_PROBE_TARGET: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+
+#[component]
+fn AlignedSelectableTable() -> impl IntoElement {
+    let selected = signal(String::new());
+    let probe = signal((0.0_f32, 0.0_f32));
+    view()
+        .flex_col()
+        .w(px(960.0))
+        .child(
+            view()
+                .w(px(960.0))
+                .selectable(true)
+                .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                    selected.set(e.text.to_string());
+                })
+                .child(
+                    text_view()
+                        .markdown(ALIGNED_SELECTION_TABLE)
+                        .selectable(true),
+                )
+                .child(
+                    view()
+                        .test_id("aligned-probe")
+                        .absolute()
+                        .left(move || px(probe.get().0))
+                        .top(move || px(probe.get().1))
+                        .size(px(1.0)),
+                ),
+        )
+        .child(
+            view()
+                .test_id("place-probe")
+                .size(px(20.0))
+                .on_press(move || {
+                    let pos = *ALIGNED_PROBE_TARGET.lock().unwrap();
+                    probe.set(pos);
+                }),
+        )
+        .child(text(move || format!("Selected: {}", selected.get())))
+}
+
+#[test]
+fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AlignedSelectableTable>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport = Size::new(px(960.0), px(640.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("right link").unwrap();
+
+    let bounds_of = |app: &Headless, label: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| {
+                n.kind == nsh_core::ViewKind::Text
+                    && n.text.as_ref().is_some_and(|t| t.text.text == label)
+            })
+            .unwrap_or_else(|| panic!("missing text node {label:?}"))
+            .bounds
+    };
+    let selected_text = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Selected: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let place_probe = |app: &mut Headless, x: f32, y: f32| {
+        *ALIGNED_PROBE_TARGET.lock().unwrap() = (x, y);
+        app.press("place-probe").unwrap();
+    };
+
+    let wrapped_center = bounds_of(
+        &app,
+        "This centered cell holds a long sentence that has to wrap onto several lines when the window is narrow",
+    );
+    let wrapped_right = bounds_of(
+        &app,
+        "This right cell holds a long sentence that also wraps onto several lines, ending 42",
+    );
+    let link = bounds_of(&app, "link");
+    let centered_link = bounds_of(&app, "centered link");
+    let right_link = bounds_of(&app, "right link");
+
+    // Confirm the aligned texts stay narrower than their columns (auto-margin layout).
+    let empty_center_x = wrapped_center.origin.x.0 + 12.0;
+    let empty_right_x = wrapped_right.origin.x.0 + 12.0;
+    assert!(
+        empty_center_x + 20.0 < centered_link.origin.x.0,
+        "expected empty auto-margin space left of centered link ({empty_center_x} vs {})",
+        centered_link.origin.x.0,
+    );
+    assert!(
+        empty_right_x + 20.0 < right_link.origin.x.0,
+        "expected empty auto-margin space left of right link ({empty_right_x} vs {})",
+        right_link.origin.x.0,
+    );
+
+    // 1. Drag from the empty left part of the centered cell across "centered link".
+    let row_y = centered_link.center().y.0;
+    place_probe(&mut app, empty_center_x, row_y);
+    app.drag(
+        "aligned-probe",
+        point(px(centered_link.right().0 + 10.0 - empty_center_x), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selected_text(&app), "centered link");
+
+    // 2. Drag from inside "link" into the empty left part of the centered cell.
+    place_probe(&mut app, link.origin.x.0 + 8.0, link.center().y.0);
+    app.drag(
+        "aligned-probe",
+        point(px(empty_center_x - (link.origin.x.0 + 8.0)), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let cross = selected_text(&app);
+    assert!(
+        !cross.is_empty() && "link".ends_with(&cross),
+        "dragging from link into the centered cell's empty left space must not pick up other cells: {cross:?}",
+    );
+
+    // 3. Drag from the empty left part of the right-aligned cell across "right link".
+    place_probe(&mut app, empty_right_x, right_link.center().y.0);
+    app.drag(
+        "aligned-probe",
+        point(px(right_link.right().0 + 10.0 - empty_right_x), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selected_text(&app), "right link");
+}

@@ -287,6 +287,12 @@ pub(crate) struct AppConfig {
     /// The app's nshm, resolved and linked by `nshm/`.
     #[serde(default, rename = "dependencies")]
     _dependencies: Option<serde_json::Value>,
+    /// An nshm's TSX entry points (`nshm/manifest.rs`).
+    #[serde(default, rename = "exports")]
+    _exports: Option<serde_json::Value>,
+    /// A platform nshm's target name (`nshm/manifest.rs`).
+    #[serde(default, rename = "platform")]
+    _platform: Option<serde_json::Value>,
     /// A Rust app's root component in its crate (`rust_app::RootConfig`).
     #[serde(default, rename = "root")]
     _root: Option<serde_json::Value>,
@@ -598,6 +604,12 @@ pub(crate) struct AndroidConfig {
     /// and AAR libraries.
     #[serde(skip)]
     pub(crate) crate_permission_owners: std::collections::BTreeMap<String, String>,
+    /// Hardware and software features the manifest declares
+    /// (`<uses-feature>`): each entry is either a feature's full name, which
+    /// the app then requires, or an object `{ name, required? }`. The app's
+    /// crates add theirs after the app's ([`crate::module_meta`]).
+    #[serde(default)]
+    pub(crate) features: Vec<AndroidFeature>,
     /// Elements of the manifest's `<queries>`: `<intent>`, `<package>` and
     /// `<provider>`, one balanced element each. The app's crates add theirs
     /// after the app's ([`crate::module_meta`]).
@@ -650,6 +662,16 @@ impl AndroidConfig {
             } else {
                 out.push(perm);
             }
+        }
+        Ok(out)
+    }
+
+    /// `features`, checked, each name once: required when any entry of it is.
+    pub(crate) fn features(&self) -> anyhow::Result<Vec<AndroidFeature>> {
+        let mut out = Vec::with_capacity(self.features.len());
+        for entry in &self.features {
+            entry.check("nsh.json android.features")?;
+            merge_android_feature(&mut out, entry.clone());
         }
         Ok(out)
     }
@@ -920,6 +942,120 @@ impl<'de> Deserialize<'de> for AndroidPermission {
                     name,
                     max_sdk_version: max_sdk_version.flatten(),
                     uses_permission_flags: uses_permission_flags.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// One `<uses-feature>` entry of `android.features` (`nsh.json` or
+/// `[package.metadata.nsh.android]`): a plain name
+/// (`"android.hardware.camera.any"`), which is required, or
+/// `{ "name": "android.hardware.camera.any", "required": false }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AndroidFeature {
+    /// The full name.
+    pub(crate) name: String,
+    /// `android:required`: stores offer the app only to devices with the
+    /// feature. `true` when the entry leaves it out, as in a manifest.
+    pub(crate) required: bool,
+    /// The crate that declared it; `None` for the app's own `nsh.json`,
+    /// whose word on a feature is final.
+    pub(crate) owner: Option<String>,
+}
+
+impl AndroidFeature {
+    /// Refuses a name that is not a feature's full one. Unlike a
+    /// permission's, a bare name has no one meaning: Android's features are
+    /// under `android.hardware` and `android.software` both.
+    pub(crate) fn check(&self, at: &str) -> anyhow::Result<()> {
+        let part = |part: &str| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if !self.name.contains('.') || !self.name.split('.').all(part) {
+            bail!(
+                "{at}: `{}` is not a feature's full name (`android.hardware.camera.any`)",
+                self.name
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Adds `incoming` to `list`: a feature that is there already becomes
+/// required when `incoming` requires it, as Android's manifest merger has it.
+pub(crate) fn merge_android_feature(list: &mut Vec<AndroidFeature>, incoming: AndroidFeature) {
+    match list.iter_mut().find(|have| have.name == incoming.name) {
+        Some(have) if incoming.required && !have.required => *have = incoming,
+        Some(_) => {}
+        None => list.push(incoming),
+    }
+}
+
+impl<'de> Deserialize<'de> for AndroidFeature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// The fields as they are written: one of a wrong type fails the
+        /// entry, not the field alone, which would turn an optional feature
+        /// into a required one.
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(default)]
+            name: serde_json::Value,
+            #[serde(default)]
+            required: serde_json::Value,
+        }
+
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AndroidFeature;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a feature name string or an object with `name`")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AndroidFeature {
+                    name: name.to_owned(),
+                    required: true,
+                    owner: None,
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error;
+                let entry = Entry::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let name = entry
+                    .name
+                    .as_str()
+                    .ok_or_else(|| A::Error::custom("a feature has a string `name`"))?;
+                let required = match entry.required {
+                    serde_json::Value::Null => true,
+                    serde_json::Value::Bool(required) => required,
+                    _ => {
+                        return Err(A::Error::custom(format!(
+                            "`{name}`: `required` is `true` or `false`"
+                        )));
+                    }
+                };
+                Ok(AndroidFeature {
+                    name: name.to_owned(),
+                    required,
+                    owner: None,
                 })
             }
         }
@@ -1565,7 +1701,7 @@ impl AppConfig {
             let result = (|| {
                 let resources = out.join("Resources");
                 fs::create_dir(&resources)?;
-                compile_host_icon(icon, &resources, "macosx", MACOS_MINIMUM)?;
+                compile_host_icon(Some(icon), None, &resources, "macosx", MACOS_MINIMUM)?;
                 fs::rename(resources.join("AppIcon.icns"), &image)
                     .context("install the host's icon")
             })();
@@ -1670,6 +1806,11 @@ fn nsh_version_error(required: &serde_json::Value, version: &str) -> Option<Stri
     (!req.matches(&this)).then(|| format!("this app requires nsh {text}; this is nsh {version}"))
 }
 
+/// The app's own iOS asset catalog, beside the `nsh.json` in `dir`.
+fn ios_asset_catalog(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("ios").join("Assets.xcassets")).filter(|catalog| catalog.is_dir())
+}
+
 /// Reads the `nsh.json` of `entry`, if any: beside it, or the one above
 /// that names it (`"entry"`, `nsh_bundler::app_dir::config_dir_of`);
 /// relative paths become absolute, from its directory.
@@ -1681,10 +1822,12 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         Ok(Some(text)) => text,
         // An app without an `nsh.json` has the defaults.
         Ok(None) => {
-            return Ok(AppConfig {
+            let mut config = AppConfig {
                 localizations: app_localizations(dir, None),
                 ..AppConfig::default()
-            });
+            };
+            config.ios.asset_catalog = ios_asset_catalog(dir);
+            return Ok(config);
         }
         // One that exists but does not read (not UTF-8, no permission) is
         // not an absent one: its id, name and signing would silently be
@@ -1777,6 +1920,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     for library in &mut config.android.libraries {
         library.path = dir.join(&library.path);
     }
+    config.ios.asset_catalog = ios_asset_catalog(dir);
     config.ios.extensions = crate::app_extensions::read(
         std::mem::take(&mut config.ios.extensions),
         dir,
@@ -2776,8 +2920,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     document_types(&mut info, &config.file_types());
     let icon = config.icon(PackageTarget::Ios);
     let launch_screen = config.ios.launch_screen.as_ref();
-    if icon.is_some() || launch_screen.is_some() {
-        let partial = compile_assets(icon, launch_screen, &app, sdk, minimum_os(&info))?;
+    let app_catalog = config.ios.asset_catalog.as_deref();
+    if icon.is_some() || launch_screen.is_some() || app_catalog.is_some() {
+        let partial = compile_assets(
+            icon,
+            launch_screen,
+            app_catalog,
+            &app,
+            sdk,
+            minimum_os(&info),
+        )?;
         for (key, value) in partial {
             info.insert(key, value);
         }
@@ -3011,6 +3163,7 @@ fn package_android(
     let min_sdk = config.android.min_sdk()?;
     let screen_orientation = config.android.screen_orientation()?;
     let permissions = config.android.permissions()?;
+    let features = config.android.features()?;
     let apk_path = android_output_path(options.out, name, options.format.extension());
     let version = config.version.as_deref().unwrap_or("1.0.0");
     // `android/res/` next to `nsh.json`: the app's own resources.
@@ -3050,6 +3203,7 @@ fn package_android(
             manifest_placeholders: Some(&config.android.manifest_placeholders),
             permissions: &permissions,
             permission_owners: Some(&config.android.crate_permission_owners),
+            features: &features,
             queries: &config.android.queries,
             application: &config.android.application,
             schemes: &config.schemes,
@@ -3582,7 +3736,7 @@ fn package_macos(
             let minimum = plist["LSMinimumSystemVersion"]
                 .as_string()
                 .unwrap_or(MACOS_MINIMUM);
-            let keys = compile_assets(Some(icon), None, &resources, "macosx", minimum)?;
+            let keys = compile_assets(Some(icon), None, None, &resources, "macosx", minimum)?;
             plist.extend(keys);
         } else {
             macos_icns(icon, &resources.join("AppIcon.icns"))?;
@@ -4685,28 +4839,95 @@ fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<
 /// Give every host the same output names, so switching apps or removing an
 /// icon leaves no document-specific fallback PNGs in the signed iOS bundle.
 pub(crate) fn compile_host_icon(
-    icon: &Path,
+    icon: Option<&Path>,
+    app_catalog: Option<&Path>,
     app: &Path,
     sdk: &str,
     minimum: &str,
 ) -> anyhow::Result<plist::Dictionary> {
-    if !is_composer_icon(icon) {
-        return compile_assets(Some(icon), None, app, sdk, minimum);
+    let Some(composer) = icon.filter(|icon| is_composer_icon(icon)) else {
+        return compile_assets(icon, None, app_catalog, app, sdk, minimum);
+    };
+    if let Some(catalog) = app_catalog {
+        // Under the document's own name, which a package gives the icon.
+        app_catalog_icons(catalog, icon)?;
     }
     let work = app.with_extension("xcassets-work");
-    let staged = stage_composer_icon(icon, &work, Path::new("AppIcon.icon"))?;
-    compile_assets(Some(&staged), None, app, sdk, minimum)
+    let staged = stage_composer_icon(composer, &work, Path::new("AppIcon.icon"))?;
+    compile_assets(Some(&staged), None, app_catalog, app, sdk, minimum)
 }
 
-/// Compiles the app's icon and iOS launch screen together into `Assets.car`
-/// for its deployment target, returning the Info.plist keys `actool` produces.
+/// The icon sets of the app's own asset catalog (`ios/Assets.xcassets`), in
+/// its groups too: the app's alternate icons, by name. Refuses the sets NSH
+/// writes itself, whichever of them this app has, and alternates of no
+/// `icon`.
+fn app_catalog_icons(catalog: &Path, icon: Option<&Path>) -> anyhow::Result<Vec<String>> {
+    let mut reserved = vec![
+        ("AppIcon.appiconset".to_owned(), "icon"),
+        (
+            format!("{LAUNCH_BACKGROUND}.colorset"),
+            "ios.launchScreen.background",
+        ),
+        (format!("{LAUNCH_IMAGE}.imageset"), "ios.launchScreen.image"),
+    ];
+    if let Some(name) = icon
+        .filter(|icon| is_composer_icon(icon))
+        .and_then(Path::file_stem)
+    {
+        reserved.push((format!("{}.appiconset", name.to_string_lossy()), "icon"));
+    }
+    let mut icons = Vec::new();
+    let mut dirs = vec![catalog.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let path = entry?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some((_, key)) = reserved
+                .iter()
+                .find(|(own, _)| own.to_lowercase() == name.to_lowercase())
+            {
+                bail!(
+                    "{} has the name of a set NSH writes: set nsh.json `{key}` instead, or rename it",
+                    path.display()
+                );
+            }
+            if let Some(name) = name.strip_suffix(".appiconset") {
+                icons.push(name.to_owned());
+            } else {
+                dirs.push(path);
+            }
+        }
+    }
+    icons.sort();
+    if icon.is_none()
+        && let Some(name) = icons.first()
+    {
+        bail!(
+            "{}: `{name}` is an alternate of the app's own icon: set nsh.json `icon` for iOS too",
+            catalog.display()
+        );
+    }
+    Ok(icons)
+}
+
+/// Compiles the app's icon, iOS launch screen and own iOS asset catalog
+/// (`app_catalog`, only read) together into `Assets.car` for its deployment
+/// target, returning the Info.plist keys `actool` produces.
 fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
+    app_catalog: Option<&Path>,
     app: &Path,
     sdk: &str,
     minimum: &str,
 ) -> anyhow::Result<plist::Dictionary> {
+    let alternates = match app_catalog {
+        Some(catalog) => app_catalog_icons(catalog, icon)?,
+        None => Vec::new(),
+    };
     let work = app.with_extension("xcassets-work");
     let catalog = work.join("Assets.xcassets");
     fs::create_dir_all(&catalog)?;
@@ -4774,11 +4995,21 @@ fn compile_assets(
     } else {
         command.args(["--target-device", "iphone", "--target-device", "ipad"]);
     }
-    let output = command
+    command
         .arg("--output-partial-info-plist")
         .arg(&partial)
         .args(["--output-format", "human-readable-text"])
-        .arg(&catalog)
+        .arg(&catalog);
+    if let Some(catalog) = app_catalog {
+        if !alternates.is_empty() {
+            command.arg("--include-all-app-icons");
+        }
+        // actool passes over a symlinked catalog without a word.
+        let catalog =
+            dunce::canonicalize(catalog).with_context(|| format!("read {}", catalog.display()))?;
+        command.arg("--warnings").arg(catalog);
+    }
+    let output = command
         .output()
         .context("run xcrun actool (is Xcode installed?)")?;
     if !output.status.success() || !partial.exists() {
@@ -4792,6 +5023,27 @@ fn compile_assets(
         .into_dictionary()
         .unwrap_or_default();
     fs::remove_dir_all(&work)?;
+    if let Some(catalog) = app_catalog {
+        // actool succeeds all the same: a set in a group with a namespace is
+        // an error it prints, one without its images a warning.
+        let printed = String::from_utf8_lossy(&output.stdout);
+        if printed.contains("/* com.apple.actool.document.errors */") {
+            bail!("actool did not compile {}: {printed}", catalog.display());
+        }
+        let compiled = keys
+            .get("CFBundleIcons")
+            .and_then(|icons| icons.as_dictionary()?.get("CFBundleAlternateIcons"))
+            .and_then(plist::Value::as_dictionary);
+        if let Some(name) = alternates
+            .iter()
+            .find(|name| !compiled.is_some_and(|icons| icons.contains_key(name)))
+        {
+            bail!(
+                "actool left the icon `{name}` out of {}: {printed}",
+                catalog.display()
+            );
+        }
+    }
     // A successful catalog build alone does not guarantee an icon.
     let icon_key = if sdk == "macosx" {
         "CFBundleIconName"
@@ -4946,7 +5198,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// `nsh run --window-size` opens the window at its size, not at
     /// `nsh.json` `window.defaultSize`, which the host would otherwise
     /// resize the window to once the app loads (#3670).
@@ -6507,6 +6759,68 @@ mod tests {
     }
 
     #[test]
+    fn android_features_are_required_unless_an_entry_says_otherwise() {
+        let feature = |name: &str, required| AndroidFeature {
+            name: name.into(),
+            required,
+            owner: None,
+        };
+        // A malformed entry goes whole: without its `required`, an optional
+        // feature would become a required one.
+        let (config, ignored) = parse_config(
+            r#"{ "android": { "features": [
+                "android.hardware.nfc",
+                { "name": "android.hardware.camera.any", "required": false, "version": 3 },
+                { "name": "android.hardware.camera", "required": "false" },
+                { "name": "android.hardware.bluetooth_le", "required": null },
+                { "required": false },
+                7,
+                { "name": "android.hardware.location", "required": false },
+                "android.hardware.location"
+            ] } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.android.features().unwrap(),
+            [
+                feature("android.hardware.nfc", true),
+                feature("android.hardware.camera.any", false),
+                feature("android.hardware.bluetooth_le", true),
+                // Declared twice: required by one of them.
+                feature("android.hardware.location", true),
+            ]
+        );
+        for part in [
+            "unknown key `android.features.1.version`",
+            "`android.hardware.camera`: `required` is `true` or `false`",
+            "a feature has a string `name`",
+            "expected a feature name string or an object with `name`",
+        ] {
+            assert!(
+                ignored.iter().any(|w| w.contains(part)),
+                "{part}: {ignored:?}"
+            );
+        }
+        assert_eq!(ignored.len(), 4, "{ignored:?}");
+
+        // Only a full name reaches the manifest.
+        for bad in [
+            "",
+            "camera",
+            "android..camera",
+            "android.hardware.camera ",
+            "android.hardware.camera\"/><application",
+        ] {
+            let config = crate::package::AndroidConfig {
+                features: vec![feature(bad, true)],
+                ..Default::default()
+            };
+            let err = config.features().unwrap_err().to_string();
+            assert!(err.contains("nsh.json android.features"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
     fn the_speech_capability_adds_no_usage_description() {
         // Recognizing speech is `nsh-extra`'s `speech`, whose crate
         // declares its usage descriptions: the capability alone (or no
@@ -7472,6 +7786,27 @@ mod tests {
     }
 
     #[test]
+    fn nsh_json_accepts_nshm_exports_and_platform_keys() {
+        for manifest in [
+            r#"{
+                "name": "acme-ui",
+                "version": "1.4.0",
+                "nsh": "^0.11",
+                "exports": { "acme-ui": "src/index.tsx" },
+                "dependencies": { "acme-icons": { "github": "acme/icons", "version": "^2" } }
+            }"#,
+            r#"{
+                "name": "nsh-harmony",
+                "version": "0.1.0",
+                "platform": "harmony"
+            }"#,
+        ] {
+            let (_, unknown) = parse_config(manifest).unwrap();
+            assert!(unknown.is_empty(), "{manifest}: {unknown:?}");
+        }
+    }
+
+    #[test]
     fn nsh_json_leaves_out_values_of_a_form_it_does_not_know() {
         let (config, ignored) = parse_config(
             r#"{
@@ -7831,6 +8166,132 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Writes the icon set `name` into the asset catalog or group `dir`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn write_icon_set(dir: &Path, name: &str, color: [u8; 3]) {
+        let set = dir.join(format!("{name}.appiconset"));
+        fs::create_dir_all(&set).unwrap();
+        image::RgbImage::from_pixel(1024, 1024, image::Rgb(color))
+            .save(set.join("icon.png"))
+            .unwrap();
+        fs::write(
+            set.join("Contents.json"),
+            r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ios_asset_catalog_keeps_to_its_own_names() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalog-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let catalog = dir.join("ios/Assets.xcassets");
+        fs::create_dir_all(catalog.join("Icons/Sunset.appiconset")).unwrap();
+        fs::create_dir_all(catalog.join("Berry.appiconset")).unwrap();
+        fs::create_dir_all(catalog.join("Brand.colorset")).unwrap();
+        fs::write(dir.join("App.tsx"), "").unwrap();
+        for json in [None, Some("{}")] {
+            if let Some(json) = json {
+                fs::write(dir.join("nsh.json"), json).unwrap();
+            }
+            let config = read_config(&dir.join("App.tsx")).unwrap();
+            assert_eq!(config.ios.asset_catalog.as_deref(), Some(&*catalog));
+        }
+
+        let png = Some(Path::new("icon.png"));
+        assert_eq!(
+            app_catalog_icons(&catalog, png).unwrap(),
+            ["Berry", "Sunset"]
+        );
+        let err = app_catalog_icons(&catalog, None).unwrap_err().to_string();
+        assert!(err.contains("`Berry`") && err.contains("`icon`"), "{err}");
+        let composer = Some(Path::new("art/berry.icon"));
+        let err = app_catalog_icons(&catalog, composer)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Berry.appiconset"), "{err}");
+        for (set, key) in [
+            ("appicon.appiconset", "`icon`"),
+            ("LaunchBackground.colorset", "`ios.launchScreen.background`"),
+            ("launchimage.imageset", "`ios.launchScreen.image`"),
+        ] {
+            let path = catalog.join("Icons").join(set);
+            fs::create_dir(&path).unwrap();
+            let err = app_catalog_icons(&catalog, png).unwrap_err().to_string();
+            assert!(err.contains(set) && err.contains(key), "{err}");
+            fs::remove_dir(&path).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn packages_the_apps_ios_asset_catalog() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Notes.app");
+        fs::create_dir_all(&app).unwrap();
+        let real = dir.join("shared.xcassets");
+        write_icon_set(&real, "Sunset", [240, 110, 20]);
+        write_icon_set(&real.join("Group"), "paper-dark", [30, 30, 30]);
+        let icon = real.join("Sunset.appiconset/icon.png");
+        // As a checkout may share one.
+        let catalog = dir.join("Assets.xcassets");
+        std::os::unix::fs::symlink(&real, &catalog).unwrap();
+        let compile = |icon: Option<&Path>| {
+            compile_assets(
+                icon,
+                None,
+                Some(&catalog),
+                &app,
+                "iphonesimulator",
+                IOS_MINIMUM,
+            )
+        };
+        let keys = compile(Some(&icon)).unwrap();
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            let icons = keys[key].as_dictionary().unwrap();
+            let primary = icons["CFBundlePrimaryIcon"].as_dictionary().unwrap();
+            assert_eq!(primary["CFBundleIconName"].as_string(), Some("AppIcon"));
+            let alternates = icons["CFBundleAlternateIcons"].as_dictionary().unwrap();
+            let mut names: Vec<_> = alternates.keys().collect();
+            names.sort();
+            assert_eq!(names, ["Sunset", "paper-dark"]);
+        }
+
+        // actool succeeds for both, without a usable icon.
+        let png = real.join("Group/paper-dark.appiconset/icon.png");
+        fs::remove_file(&png).unwrap();
+        let err = compile(Some(&icon)).unwrap_err().to_string();
+        assert!(
+            err.contains("`paper-dark`") && err.contains("icon.png"),
+            "{err}"
+        );
+        fs::copy(&icon, &png).unwrap();
+        fs::write(
+            real.join("Group/Contents.json"),
+            r#"{"info":{"author":"xcode","version":1},"properties":{"provides-namespace":true}}"#,
+        )
+        .unwrap();
+        let err = compile(Some(&icon)).unwrap_err().to_string();
+        assert!(err.contains("Group/paper-dark"), "{err}");
+
+        // Colors alone need no `icon`.
+        fs::remove_dir_all(&real).unwrap();
+        let color = real.join("Brand.colorset");
+        fs::create_dir_all(&color).unwrap();
+        fs::write(
+            color.join("Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"1","green":"0","blue":"0","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        fs::remove_file(app.join("Assets.car")).unwrap();
+        assert!(compile(None).unwrap().is_empty());
+        assert!(app.join("Assets.car").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires Xcode 26 or later"]
@@ -7845,7 +8306,7 @@ mod tests {
         .unwrap();
         let mac = dir.join("Resources");
         fs::create_dir_all(&mac).unwrap();
-        let keys = compile_assets(Some(&icon), None, &mac, "macosx", MACOS_MINIMUM).unwrap();
+        let keys = compile_assets(Some(&icon), None, None, &mac, "macosx", MACOS_MINIMUM).unwrap();
         assert!(icon.join("icon.json").is_file());
         assert_eq!(keys["CFBundleIconName"].as_string(), Some("Notes"));
         assert_eq!(keys["CFBundleIconFile"].as_string(), Some("Notes"));
@@ -7877,6 +8338,7 @@ mod tests {
         let keys = compile_assets(
             Some(&lowercase),
             Some(launch),
+            None,
             &ios,
             "iphonesimulator",
             IOS_MINIMUM,

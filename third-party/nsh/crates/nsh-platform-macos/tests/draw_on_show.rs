@@ -9,7 +9,15 @@
 //! `nested`, `canvas`, `shared`, `shader_effect`, `grown`, `momentum_stop`); none runs all.
 
 #[cfg(target_os = "macos")]
+#[path = "support/display.rs"]
+mod display;
+
+#[cfg(target_os = "macos")]
 fn main() {
+    if display::asleep() {
+        println!("draw_on_show: skipped, the display is asleep");
+        return;
+    }
     macos::run();
 }
 

@@ -2040,6 +2040,11 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   backdrops went back to render nodes, and each walked the ~230 views behind it: 260 ms a frame, 115 ms of it in
   `prepareTree`. Weighing the picture against that walk (`Backdrop.costly`): 40 ms, `prepareTree` 5 ms (the UI thread 7.2
   → 9.5 ms). The canvas under the blurs (47.8 → 47.3 ms) and the plain rows (11.4 → 11.6 ms) keep their paths.
+- Android, a page scrolling under blurs (Pixel 10 Pro, Android 17, 120 Hz, packaged release, two alternating runs of
+  each build, `gfxinfo framestats` medians): the 30 cards with shadows of the entry above 50.4 → 14.7 ms a frame
+  (RenderThread 22.4 → 10.2 ms, before drawing on the UI thread 5.9 → 3.6 ms), janky frames 40 % → 0.5 %; a fling of a
+  three-column grid of image cards under one blurred bar (#8020), before drawing 1.42 → 0.80 ms, a frame 7.5 → 6.9 ms.
+  Cards are drawn into the backdrop from pictures kept of them (`Backdrop.drawKept`), shadows from bitmaps.
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

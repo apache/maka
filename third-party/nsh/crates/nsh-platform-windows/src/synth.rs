@@ -130,6 +130,10 @@ pub(crate) fn type_text(surface: &Rc<Surface>, text: &str) {
         UI::WindowsAndMessaging::{PostMessageW, WM_CHAR},
     };
     let Some(hwnd) = focused_child(surface) else {
+        if crate::system::dialog_shown(surface) {
+            crate::system::char_input(surface, text);
+            return;
+        }
         if crate::text_input::focused_in(surface, surface.input_root().id()).is_none()
             && text.chars().any(|c| !c.is_control() && c != ' ')
         {

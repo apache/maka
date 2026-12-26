@@ -158,7 +158,7 @@ test('a zoomable view hands the touch drag it cannot take to the pager around it
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -210,7 +210,7 @@ test('a one-axis scroll view leaves swipes across it to the scroll view around i
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -276,7 +276,7 @@ test('a scroll view with nothing to scroll leaves the swipe to the scroll view a
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -398,7 +398,7 @@ test('a press on a text field or around it reaches its input after the focus a t
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -479,7 +479,7 @@ test('quick taps of a finger count up in its presses, and a pen counts as a mous
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=20000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -541,7 +541,7 @@ test('a tap on selectable text keeps the focus its press gave a field', { skip: 
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -611,7 +611,7 @@ test('a view takes presses in its hit slop, outside its parent and under the vie
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -732,7 +732,7 @@ test('a panning view yields touch drags to an inner scroll view that can scroll 
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

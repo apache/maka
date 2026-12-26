@@ -352,6 +352,64 @@ test('merging shared repo preserves parent and bubbled child adjacency', () => {
   assert.ok(merged.groups[0].nested.has('c1'));
 });
 
+test('multi-computer Pinned group preserves local pinned parent and nested waiting child across sort modes', () => {
+  const pinnedParent = makeSession('p-local', { pinned: true, updatedAt: 100 });
+  const waitingChild = makeSession('c-wait', {
+    parentSessionId: 'p-local',
+    activity: 'waiting',
+    updatedAt: 300,
+  });
+  const remotePinned = makeSession('p-remote', {
+    pinned: true,
+    updatedAt: 200,
+    workspace: { path: '/home/dev/maka', projectId: null },
+  });
+  const localGroups = [
+    {
+      key: 'pinned',
+      name: 'Pinned',
+      path: null,
+      project: null,
+      customGroup: null,
+      pinned: true,
+      nested: new Set(['c-wait']),
+      sessions: ['p-local', 'c-wait'],
+    },
+  ];
+  const remoteRow = {
+    ref: { rootId: 'root-wsl', sessionId: 'p-remote', kind: 'agent' },
+    session: remotePinned,
+    mirrored: false,
+  };
+
+  for (const sortMode of ['time', 'project', 'group']) {
+    const merged = mergeMultiComputerSidebar({
+      localRootId: 'root-local',
+      roots: [localRoot, wslRoot],
+      localGroups,
+      localSessionsById: new Map([
+        ['p-local', pinnedParent],
+        ['c-wait', waitingChild],
+      ]),
+      localWorkspaceLabel: () => 'maka',
+      remoteRows: [remoteRow],
+      remoteProjectGroups: [],
+      repoIdentity: () => null,
+      computerFilter: null,
+      sortMode,
+      filter: 'all',
+    });
+    const pinnedGroup = merged.groups.find((group) => group.pinned);
+    assert.ok(pinnedGroup, `expected pinned group in ${sortMode} mode`);
+    assert.deepEqual(
+      pinnedGroup.sessions,
+      [remoteRowKey(remoteRow.ref), 'p-local', 'c-wait'],
+      `expected child glued under pinned parent in ${sortMode} mode`,
+    );
+    assert.equal(pinnedGroup.nested.has('c-wait'), true);
+  }
+});
+
 test('Web Groups sort mode preserves active Host custom groups', () => {
   const s1 = makeSession('s1', { updatedAt: 200, groupId: 'g1' });
   const s2 = makeSession('s2', { updatedAt: 100 });

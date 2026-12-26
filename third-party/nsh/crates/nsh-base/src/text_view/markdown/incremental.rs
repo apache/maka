@@ -64,8 +64,8 @@
 //!   declared `:::` containers (cut out of the whole source before
 //!   parsing) and MDX;
 //! - front matter still open (`---` first, its closing line not arrived);
-//! - a line held back by the repair at the start of the tail (the repair
-//!   then reaches the block before the boundary);
+//! - a line held back by the repair at the start of the tail (nothing of
+//!   the tail is left to read);
 //! - a text that does not start with the last one, or another parser.
 //!
 //! A heading's anchor depends on the headings before it, so the state keeps

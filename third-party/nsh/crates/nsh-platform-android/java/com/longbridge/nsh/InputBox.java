@@ -13,6 +13,7 @@ import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -150,6 +151,23 @@ final class InputBox extends FrameLayout implements Node {
         return handled;
     }
 
+    /**
+     * A finger that explores the padding for a screen reader finds the field, as a touch there does: the box is no
+     * element of its own ({@link A11y#element}).
+     */
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent e) {
+        boolean explores = e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+        if (!explores || pointerEvents == 1 || pointerEvents == 2) return super.dispatchHoverEvent(e);
+        MotionEvent inside = MotionEvent.obtain(e);
+        inside.offsetLocation(clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX(),
+                clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY());
+        boolean handled = super.dispatchHoverEvent(inside);
+        inside.recycle();
+        return handled;
+    }
+
     /** Whether ({@code x}, {@code y}) is on the field, not on the padding around it. */
     private boolean onField(float x, float y) {
         return x >= edit.getLeft() && x < edit.getRight() && y >= edit.getTop() && y < edit.getBottom();
@@ -174,6 +192,15 @@ final class InputBox extends FrameLayout implements Node {
                 // next measure refreshes the controllers under the attached window,
                 // without replacing editable text or changing textIsSelectable.
                 if (getLayout() != null) setBreakStrategy(getBreakStrategy());
+            }
+
+            /**
+             * A disabled field refuses the focus of a tap too: the core would take it off again, but the app would
+             * hear both.
+             */
+            @Override
+            public boolean requestFocus(int direction, android.graphics.Rect from) {
+                return !mounter.disabled(InputBox.this) && super.requestFocus(direction, from);
             }
 
             @Override
@@ -573,7 +600,7 @@ final class InputBox extends FrameLayout implements Node {
             setInputType(type);
         }
         // After the input type: password types reset the typeface to monospace.
-        edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+        setTypeface(family, weight, italic, fontAxes);
         edit.setFontFeatureSettings(fontFeatures);
         edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
@@ -617,7 +644,7 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(false);
                     setInputType(type);
                     // As above: a password type set again resets the typeface.
-                    edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+                    setTypeface(family, weight, italic, fontAxes);
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
                     edit.setFocusableInTouchMode(true);
                     edit.setClickable(true);
@@ -1073,6 +1100,18 @@ final class InputBox extends FrameLayout implements Node {
         if (selectOnFocus && length > 0 && edit.getSelectionStart() == 0 && edit.getSelectionEnd() == length) return;
         int offset = edit.getOffsetForPosition(x - edit.getLeft(), y - edit.getTop());
         if (offset >= 0) edit.setSelection(Math.min(offset, length));
+    }
+
+    /**
+     * Sets the font, after what resets it. As a `TextView` it is given the plain typeface and makes it heavier itself
+     * for the user's bold text, by thickening the glyphs of a registered font: its paint takes the family's own heavier
+     * face, which the engine measured the field with.
+     */
+    private void setTypeface(String family, int weight, boolean italic, String fontAxes) {
+        edit.setTypeface(TextLayouts.plainTypeface(family, weight, italic, fontAxes));
+        if (TextLayouts.weightAdjustment != 0) {
+            edit.getPaint().setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+        }
     }
 
     /** Autofill: a hint ("" for none, null for the default). */

@@ -389,7 +389,7 @@ export interface PlotAxisProps extends ComponentHostProps {
   ticks?: number | null;
   /** The values of its ticks, in place of `ticks` (d3's `axis.tickValues`): values of the scale (row indices on a `point` or `band` scale, every third row as `[0, 3, 6]`); those outside the scale's domain have no place and no tick. */
   tickValues?: (number)[] | null;
-  /** The text of each tick (d3's `axis.tickFormat`): the app's function of the tick's value and index. Without one, the category of a band on a band scale of categories (its `domain`, or its cells'), else d3's default: the value with the decimals the step between ticks needs, thousands grouped (`1,500`, `0.25`, `−2`). */
+  /** The text of each tick (d3's `axis.tickFormat`): the app's function of the tick's value and index. Without one, the category of a band on a band scale of categories (its `domain`, or its cells'), else d3's default: the value with the decimals the step between ticks needs, thousands grouped (`1,500`, `0.25`, `−2`). For explicit ticks on a linear scale, try up to six decimal places to distinguish different values. Keep the step's precision if that fails or if the step already needs more places. */
   format?: (value: number, index: number) => string | null;
   /** The Tailwind classes of its labels, the `label` part: a text per tick, centered on it along the edge (along the x scale's edge the first and last moved inward to stay within the plot's ends), its font, color and padding (its distance from the edge) the app's. */
   labelClass?: string | null;

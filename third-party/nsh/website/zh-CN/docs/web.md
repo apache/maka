@@ -88,7 +88,7 @@ crate；站点里没有 `app.js`；运行时和字体加载完后，页面直接
 
 构建需要 Rust 的目标和能编译到 WebAssembly 的 clang，与运行时本身的构建相同：`rustup target add wasm32-unknown-unknown`，
 以及 `clang` 和 `llvm-ar`（macOS 上使用 LLVM 工具链，例如 Homebrew 的 `llvm`，通过 `CC_wasm32_unknown_unknown` 和
-`AR_wasm32_unknown_unknown` 指定）。
+`AR_wasm32_unknown_unknown` 指定）。在 Windows 上，安装在 `C:\Program Files\LLVM\` 的 LLVM 无需加入 `PATH` 即可找到。
 
 ### 在 Rust 中使用浏览器 API
 

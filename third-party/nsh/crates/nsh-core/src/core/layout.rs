@@ -1216,9 +1216,11 @@ impl<M: TextEngine> Core<M> {
             // The box Taffy measured its lines in, before it was rounded to
             // device pixels (none on a grid, whose Cells hold whole
             // characters).
-            let unrounded = (!hidden && self.layout.grid().is_none())
+            let ratio = self.frame_ratio().width;
+            let on_grid = self.layout.grid().is_some();
+            let unrounded = (!hidden && !on_grid)
                 .then(|| content_box(self.layout.unrounded_layout(layout)).size);
-            let measured_width = unrounded.map(|size| size.width);
+            let measured_width = unrounded.map(|size| snap_to_pixel(size.width, ratio));
             // Attachments that take another size in this box's width build
             // the text again: it is laid out with them in another round.
             if !hidden
@@ -1227,7 +1229,6 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            let ratio = self.frame_ratio().width;
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
@@ -1244,9 +1245,16 @@ impl<M: TextEngine> Core<M> {
                 .map(|l| l.content.size.width);
             'text: {
                 let no_wrap = cx.text.no_wrap;
-                let typeset = |rounded: Points| match measured_width {
-                    Some(measured) if !no_wrap => typeset_width(rounded, measured, ratio),
-                    _ => rounded,
+                let typeset = |rounded: Points| {
+                    let rounded = if on_grid {
+                        rounded
+                    } else {
+                        snap_to_pixel(rounded, ratio)
+                    };
+                    match measured_width {
+                        Some(measured) if !no_wrap => typeset_width(rounded, measured, ratio),
+                        _ => rounded,
+                    }
                 };
                 if hidden {
                     // Out of the layout (`display: none`). Its glyphs typeset
@@ -1341,19 +1349,27 @@ impl<M: TextEngine> Core<M> {
                         refresh_source_geometry(engine, cx);
                         break 'text;
                     }
+                    let fit_size = Size::new(
+                        if on_grid {
+                            size.width
+                        } else {
+                            snap_to_pixel(size.width, ratio)
+                        },
+                        size.height,
+                    );
                     let trials = std::cell::Cell::new(0);
                     let text = Arc::new(fitted(
                         engine,
                         &cx.text,
                         &cx.alignments,
                         &cx.options,
-                        size,
+                        fit_size,
                         min,
                         &trials,
                     ));
                     cache.prepares += trials.get() + 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                    let text_layout = engine.layout(&prepared, size);
+                    let text_layout = engine.layout(&prepared, fit_size);
                     commit_text(
                         engine,
                         &self.geometry_engine,

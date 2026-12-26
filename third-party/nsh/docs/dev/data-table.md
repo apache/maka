@@ -41,11 +41,14 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
   `sticky`). The cells a scroll needs come with the next commit, which moves the body with them;
 - the *hit layer* over it is a vertical scroll view of a horizontal one of an empty box of the content's size (no
   shorter than the viewport, so the columns scroll from below the last row, and from the body of a table with no rows; over what the app put in the `empty` slot, which lies above the layer, a wheel
-  moves the columns from the slot's box, and over what it put in `loadingView` the rows and the columns). The
-  platforms scroll it as they scroll any scroll view (inertia, scroll bars, wheel, touch), and its box takes presses,
+  moves the columns from the slot's box, and over what it put in `loadingView` the rows and the columns; along rows that all show, it is the page's). The
+  platforms scroll it as they scroll any scroll view (inertia, scroll bars, wheel, touch; diagonal touchpad scrolls
+  move both, and what the table cannot take scrolls the page around it), and its box takes presses,
   hovers and the context menu. It draws nothing but its scroll bars (the platform's indicator, or the built-in
   `Scrollbar` of the app's theme, both the scroll view's own), which lie over the rows' backgrounds this way: with
-  the body above, a striped, hovered or selected row would cover the bar;
+  the body above, a striped, hovered or selected row would cover the bar.
+  On Android the body is a row group and the box no element, so that TalkBack reads the rows as the scroll view's
+  content (`rows_read_in_scroll`; [pitfalls](pitfalls.md));
 - the *header* above them is interactive: group labels, titles, resize handles and the drop line of a column being moved.
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
@@ -92,6 +95,8 @@ and offsets the table scrolls to (`scrollToRow`, revealing the selection) land o
 way on the horizontal axis. On touch devices drags move the content one to one. Web desktop wheels and keys also
 follow a local anchor, so a small input is independent of the table's size. Explicit web desktop drags span the
 full content from the point where they start; releasing the drag restores local following without moving the rows.
+Native desktop wheels would move a scaled table several times as far as the fingers, so there, and only there, the
+table takes the wheel itself (`Dt::pan_by_wheel`); the page around such a table does not scroll from over it.
 At rest the invisible hit layer recenters to where its scrollbar represents the content, keeping one-to-one scroll
 room near the top and bottom edges so a reverse gesture does not accelerate into the end. On the desktops dragging
 the bar reaches the whole content.
@@ -248,7 +253,7 @@ methods the ref's. Deliberate differences:
 - The sort cycle is unsorted, ascending, descending (gpui-component's starts descending): the order users expect.
 - `onColumnResize` reports the column's key and width at every step of a drag (gpui-component sends every width,
   keyless, once at the end).
-- `onLoadMore` fires once per number of rows and waits while `loading` (gpui-component's `load_more` comes again on
+- `onLoadMore` fires once until the number of rows changes, as `List`'s, and waits while `loading` (gpui-component's `load_more` comes again on
   every range change, for the delegate to guard).
 - One `onSelectionChange` with `{ selection }`, a `{ row?, column? }` or `null`, replaces `SelectRow` / `SelectColumn` / `SelectCell` /
   `ClearSelection`; the arrow keys skip columns that do not select (gpui-component's land on them).

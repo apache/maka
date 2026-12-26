@@ -352,6 +352,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
+    'plugins/agent/native/src/executor/external/candidates.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
     'platform/sandbox/src/lib.rs',
   ]) {
@@ -375,6 +376,11 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
+        '(package(=maka-agent-native) & kind(lib) & test(executor::external::candidates::tests::))',
+      ),
+    );
+    assert.ok(
+      plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
@@ -389,6 +395,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     for (const pkg of [
       'maka-process',
       'maka-cli',
+      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
@@ -1495,23 +1502,41 @@ function parseYamlScalar(raw, lineNumber) {
   return unquoted;
 }
 
-function parseYamlAnchoredList(source, anchorName) {
+function parseYamlEventPaths(source, eventName) {
   const lines = source.split(/\r?\n/);
-  const headerPattern = new RegExp(`^(\\s*)paths:\\s*&${anchorName}(?:\\s+#.*)?\\s*$`);
-  const headerIndex = lines.findIndex((line) => headerPattern.test(line));
-  assert.notEqual(headerIndex, -1, `Could not find paths: &${anchorName}`);
-  const baseIndent = headerPattern.exec(lines[headerIndex])[1].length;
-  const items = [];
-  for (let i = headerIndex + 1; i < lines.length; i += 1) {
+  const eventPattern = new RegExp(`^(\\s*)${eventName}:(?:\\s+#.*)?\\s*$`);
+  const eventIndex = lines.findIndex((line) => eventPattern.test(line));
+  assert.notEqual(eventIndex, -1, `Could not find event ${eventName}:`);
+  const eventIndent = eventPattern.exec(lines[eventIndex])[1].length;
+  let pathsIndex = -1;
+  let pathsIndent = -1;
+  for (let i = eventIndex + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (!line.trim() || /^\s*#/.test(line)) continue;
     const indent = /^(\s*)/.exec(line)[1].length;
-    if (indent <= baseIndent) break;
+    if (indent <= eventIndent) break;
+    const match = /^(\s*)paths:(?:\s+&\S+)?(?:\s+#.*)?\s*$/.exec(line);
+    if (match) {
+      pathsIndex = i;
+      pathsIndent = match[1].length;
+      break;
+    }
+  }
+  assert.notEqual(pathsIndex, -1, `Could not find paths: under ${eventName}:`);
+  const items = [];
+  for (let i = pathsIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = /^(\s*)/.exec(line)[1].length;
+    if (indent <= pathsIndent) break;
     const match = /^\s*-\s+(.*)$/.exec(line);
-    assert.ok(match, `Unrecognized YAML list entry in &${anchorName} at line ${i + 1}: ${line}`);
+    assert.ok(
+      match,
+      `Unrecognized YAML list entry in ${eventName}.paths at line ${i + 1}: ${line}`,
+    );
     items.push(parseYamlScalar(match[1], i + 1));
   }
-  assert.ok(items.length > 0, `YAML list &${anchorName} must not be empty`);
+  assert.ok(items.length > 0, `YAML list ${eventName}.paths must not be empty`);
   return items;
 }
 
@@ -1536,16 +1561,16 @@ test('shared history and Room changes select iOS without selecting it for unrela
   assert.ok(selectsIos('streamPacing.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);
   assert.deepEqual(
-    parseYamlAnchoredList(
+    parseYamlEventPaths(
       [
         '  push:',
-        '    paths: &ios_paths # comment',
+        '    paths: # comment',
         '      - "products/maka/workbench/app/a.ts" # inline',
         "      - 'products/maka/workbench/app/b.ts' # single",
         '      - products/maka/workbench/app/c.ts # bare',
         '  pull_request:',
       ].join('\n'),
-      'ios_paths',
+      'push',
     ),
     [
       'products/maka/workbench/app/a.ts',
@@ -1554,26 +1579,28 @@ test('shared history and Room changes select iOS without selecting it for unrela
     ],
   );
   assert.throws(() =>
-    parseYamlAnchoredList(
-      ['  push:', '    paths: &ios_paths', '      not-a-list-item', '  pull_request:'].join('\n'),
-      'ios_paths',
+    parseYamlEventPaths(
+      ['  push:', '    paths:', '      not-a-list-item', '  pull_request:'].join('\n'),
+      'push',
     ),
   );
   const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
-  const iosPaths = parseYamlAnchoredList(workflow, 'ios_paths');
-  const sharedTsPaths = iosPaths.filter(
-    (entry) =>
-      entry.endsWith('.ts') &&
-      (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
-  );
-  assert.ok(sharedTsPaths.length > 0);
-  for (const sharedPath of sharedTsPaths) {
-    assert.equal(
-      sharedPath.includes('*'),
-      false,
-      `Unexpected wildcard shared TS entry in ios_paths: ${sharedPath}`,
+  for (const eventName of ['push', 'pull_request']) {
+    const iosPaths = parseYamlEventPaths(workflow, eventName);
+    const sharedTsPaths = iosPaths.filter(
+      (entry) =>
+        entry.endsWith('.ts') &&
+        (entry.startsWith('products/maka/workbench/') || entry.startsWith('plugins/')),
     );
-    assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+    assert.ok(sharedTsPaths.length > 0, eventName);
+    for (const sharedPath of sharedTsPaths) {
+      assert.equal(
+        sharedPath.includes('*'),
+        false,
+        `Unexpected wildcard shared TS entry in ${eventName}.paths: ${sharedPath}`,
+      );
+      assert.ok(selectsIosPath(sharedPath), `missing iOS root route for ${sharedPath}`);
+    }
   }
 });
 
@@ -1644,11 +1671,14 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
   const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
   const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
   const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
-  assert.match(push, /^    branches: \[main\]\n    paths: &ios_paths\n/);
-  assert.equal(pr.trim(), 'paths: *ios_paths');
-  const prInputs = [...push.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
-  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g))
-    assert.ok(prInputs.includes(`${action}/action.yml`), action);
+  assert.match(push, /^    branches: \[main\]\n    paths:\n/);
+  assert.match(pr, /^    branches: \[main\]\n    paths:\n/);
+  const pushInputs = parseYamlEventPaths(workflow, 'push');
+  const prInputs = parseYamlEventPaths(workflow, 'pull_request');
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g)) {
+    assert.ok(pushInputs.includes(`${action}/action.yml`), `push: ${action}`);
+    assert.ok(prInputs.includes(`${action}/action.yml`), `pull_request: ${action}`);
+  }
   for (const input of [
     'scripts/rust/package-ios-live-activity.mjs',
     'products/maka/workbench/app/roomMessage.ts',
@@ -1656,9 +1686,32 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
     'products/maka/workbench/app/messageExportSelectionCore.ts',
     'products/maka/workbench/app/agentLoader.ts',
     'products/maka/workbench/app/streamPacing.ts',
+    '.github/workflows/ios-ipa.yml',
+  ]) {
+    assert.ok(pushInputs.includes(input), `push: ${input}`);
+    assert.ok(prInputs.includes(input), `pull_request: ${input}`);
+  }
+  for (const iosNsh of [
+    'third-party/nsh/crates/nsh-core/**',
+    'third-party/nsh/crates/nsh-macros/**',
+    'third-party/nsh/crates/nsh-platform-apple/**',
+    'third-party/nsh/crates/nsh-platform-ios/**',
+  ]) {
+    assert.ok(prInputs.includes(iosNsh), `pull_request should keep ${iosNsh}`);
+  }
+  for (const mainOnly of [
+    'Cargo.toml',
+    'Cargo.lock',
+    'package.json',
     'package-lock.json',
-  ])
-    assert.ok(prInputs.includes(input), input);
+    'scripts/ci.mjs',
+    'scripts/ci/**',
+    'packages/plugin-sdk/**',
+    'third-party/nsh/**',
+  ]) {
+    assert.ok(pushInputs.includes(mainOnly), `push should keep ${mainOnly}`);
+    assert.equal(prInputs.includes(mainOnly), false, `pull_request should omit ${mainOnly}`);
+  }
   assert.match(
     workflow,
     /- name: Validate iOS shell and packaging\n\s+run: node scripts\/ci\.mjs check ios/,
@@ -1673,7 +1726,7 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  const app = 'products/maka/mobile-core/tests/chat.test.ts';
   for (const file of [app, iosValidation.scriptTest]) {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
     writeFileSync(join(dir, file), '');
@@ -1701,8 +1754,8 @@ test('an iOS app-only change runs the TypeScript contracts suite', () => {
     manifest_path: join(root, 'products/maka/ios-shell/Cargo.toml'),
   };
   for (const input of [
-    'products/maka/ios-shell/app/Entry.tsx',
-    'products/maka/ios-shell/locales/en.json',
+    'products/maka/mobile-core/app/Entry.tsx',
+    'products/maka/mobile-core/locales/en.json',
   ]) {
     const plan = createPlan({
       root,

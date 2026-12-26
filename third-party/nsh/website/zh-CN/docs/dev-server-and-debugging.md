@@ -232,7 +232,8 @@ Mac 应用还会把日志写到它的标准错误所指向的地方：启动它�
 运行时 Xcode 控制台也会显示，scheme 中设了 `OS_ACTIVITY_MODE=disable` 时也一样。
 
 Android 应用写入 logcat（`adb logcat -s nsh`），Windows 应用写入调试器输出（`OutputDebugString`，DebugView 和 Visual
-Studio 会显示），Linux 应用写入标准错误。
+Studio 会显示），Linux 应用写入标准错误。在 Android 上，Rust 代码 panic 时也会记录一条以 `panic:` 开头的错误，包含线程、位置和
+消息，应用装了自己的日志器时也一样。
 
 应用也可以自己收集这些日志：应用自己的 crate 在 `#[native_module]` 入口中安装的 `log` 日志器（`log::set_logger`）会取代 NSH 的日志器，
 并沿用它设置的级别，未捕获的异常和未处理的 Promise 拒绝也会交给它。macOS、iOS、Windows、Linux 和 Android 都支持。

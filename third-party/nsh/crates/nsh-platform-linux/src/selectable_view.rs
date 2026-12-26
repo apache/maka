@@ -51,8 +51,8 @@ use nsh_core::{
     AttributedText, EventKind, EventPayload, NodeId, PayloadValue, TextLayout,
     geometry::{Bounds, Point, Points},
     selection::{
-        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step, marker_of,
-        reading_order, reorder,
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step,
+        expand_hit_frame, marker_of, reading_order, reorder,
     },
 };
 use rustc_hash::FxHashMap;
@@ -137,6 +137,8 @@ struct Item {
     layout: TextLayout,
     /// The content box, in the area's coordinates.
     frame: Bounds<Points>,
+    /// The selection hit box, in the area's coordinates.
+    hit_frame: Bounds<Points>,
     /// Whether it continues the text before it (`ViewProps::continues_text`).
     continues: bool,
     /// The list marker beside it (`selection::marker_of`).
@@ -162,6 +164,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.items[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.items[i].hit_frame
     }
 
     fn key(&self, i: usize) -> u64 {
@@ -216,11 +222,13 @@ fn collect(area: &NshView) -> Texts {
                 if drawn.text.selectable == Some(false) {
                     *chrome = Some((drawn.text.text.to_string(), frame));
                 } else {
+                    let hit_frame = expand_hit_frame(frame, s.props.selection_margins);
                     out.push(Item {
                         view: view.clone(),
                         text: drawn.text.clone(),
                         layout: drawn.layout.clone(),
                         frame,
+                        hit_frame,
                         continues: s.props.continues_text,
                         marker: marker_of(chrome.take().as_ref(), frame),
                     });

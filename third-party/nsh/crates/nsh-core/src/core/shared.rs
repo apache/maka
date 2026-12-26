@@ -1985,8 +1985,9 @@ impl<M: TextEngine> Core<M> {
         keyed
             .filter(|&k| self.shared_scope(k).map(|s| &**s) == scope)
             .filter_map(|k| {
-                // Laid out (a view scrolled away still counts: the page
-                // zooms back into it once the system scrolls it in).
+                // Laid out; visibility and clipping are checked at transition
+                // time by the backend so a view scrolled back in before pop
+                // still zooms, while one out of sight falls back to center.
                 self.window_frame_unclipped(k)?;
                 Some((below(k)?, std::cmp::Reverse(k), k))
             })

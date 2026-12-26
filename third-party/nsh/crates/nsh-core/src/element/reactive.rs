@@ -511,6 +511,14 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
 pub(crate) struct Node(Handle);
 
 impl Node {
+    /// Settles this memo before queued computations under the current owner
+    /// run. Used by a list cell before it builds its row's bindings.
+    pub(crate) fn before_children(self) {
+        if self.is_live() {
+            graph().prerequisite(self.0.id);
+        }
+    }
+
     /// Whether its owner is still live (it was not disposed).
     pub(crate) fn is_live(self) -> bool {
         self.0.live()

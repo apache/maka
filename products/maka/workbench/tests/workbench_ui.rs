@@ -22,6 +22,8 @@ mod pdf_bridge;
 #[path = "fixtures/table_pointer.rs"]
 mod table_pointer;
 
+#[path = "workbench_ui/baka_root_quick_terminal.rs"]
+mod baka_root_quick_terminal;
 #[path = "workbench_ui/bot_choice_pill.rs"]
 mod bot_choice_pill;
 #[path = "workbench_ui/channel_settings_hub.rs"]
@@ -90,6 +92,8 @@ mod spreadsheet_viewer;
 mod stage_session_isolation;
 #[path = "workbench_ui/storage_search_anchors.rs"]
 mod storage_search_anchors;
+#[path = "workbench_ui/storage_system_and_nav.rs"]
+mod storage_system_and_nav;
 #[path = "workbench_ui/stream_reveal.rs"]
 mod stream_reveal;
 #[path = "workbench_ui/terminal_sidebar.rs"]

@@ -68,6 +68,8 @@ group: platforms
    }
    ```
 
+   要在应用无法继续运行时回退，设置 `onAppError` 并检查 `error.isFatal`：未捕获的异常不会让应用停止，此时它为 false（[iOS](./ios.md#nshappview)）。
+
 约束决定显示区域：把视图固定在屏幕的一部分，NSH 应用就只占这一部分。完整示例见 `examples/embed-ios`；视图的全部成员见 [iOS](./ios.md#nshappview)。
 
 ### iOS（Rust）
@@ -132,7 +134,7 @@ fn show(container: &UIView) -> AppView {
    }
    ```
 
-布局参数决定区域。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 只运行 TSX：Rust 应用，以及带 Rust 代码或 Rust nshm 的 TSX 应用，在 Android 上以 `nsh package --target android` 构建的 APK 发布。
+布局参数决定区域。要在应用无法继续运行时回退，用 `setAppErrorListener` 设置监听器并检查 `error.isFatal()`。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 只运行 TSX：Rust 应用，以及带 Rust 代码或 Rust nshm 的 TSX 应用，在 Android 上以 `nsh package --target android` 构建的 APK 发布。
 
 ## 桌面端
 

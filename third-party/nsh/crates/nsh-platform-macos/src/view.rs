@@ -2391,6 +2391,7 @@ define_class!(
                 // batches, and an idle surface has no frame to revisit at.
                 if self.window().is_some() {
                     surface.revisit();
+                    crate::shader::window_shown(&surface);
                 }
             }
         }
@@ -2422,9 +2423,6 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
             crate::decor::apply_drop_shadow(&NshView(self.retain()));
-            if let Some(surface) = self.surface() {
-                crate::system::appearance_changed(&surface);
-            }
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -3271,6 +3269,32 @@ thread_local! {
     static GONE_LEAVES: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The leaves that went in bare in the batch being applied
+    /// ([`NshView::insert_leaf`]); `None` outside one, when each gets its
+    /// layer as it goes in.
+    static BARE_LEAVES: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+}
+
+/// A batch starts: its new texts may go in with no layer until
+/// [`dress_shown_leaves`].
+pub(crate) fn begin_bare_leaves() {
+    BARE_LEAVES.with_borrow_mut(|bare| {
+        bare.get_or_insert_default();
+    });
+}
+
+/// The batch is applied and what it changed in sight is drawn: the leaves
+/// that wait out of sight to be drawn stay bare; any other gets its layer.
+pub(crate) fn dress_shown_leaves() {
+    let bare = BARE_LEAVES.take().unwrap_or_default();
+    for leaf in bare {
+        if !leaf.is_stale() {
+            leaf.dress();
+        }
+    }
+}
+
 /// Compacts the leaf lists of the views leaves left (at the end of a batch):
 /// the leaves deleted are let go of then, not when the list is next read.
 pub(crate) fn compact_gone_leaves() {
@@ -3329,6 +3353,10 @@ pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
     while let Some(v) = at {
         if let Some(ours) = NshView::from_ns(&v) {
             return ours.is_within(ancestor);
+        }
+        // An input's pad raised above the overlay (`set_raised`).
+        if let Some(overlay) = crate::popup::overlay_in(&v) {
+            return overlay.is_within(ancestor);
         }
         at = superview(&v);
     }
@@ -3765,7 +3793,7 @@ impl NshView {
             && let Some(to) = c.layer()
         {
             for leaf in &children {
-                if let Some(layer) = leaf.shown_layer() {
+                if let Some(layer) = leaf.made_layer() {
                     to.addSublayer(&layer);
                 }
             }
@@ -3881,7 +3909,7 @@ impl NshView {
     /// drawn again separately, [`NshView::redraw`]).
     pub(crate) fn restyle(&self) {
         // Opacity is the layer's (an animated one changes without a move).
-        if let Some(layer) = self.shown_layer() {
+        if let Some(layer) = self.made_layer() {
             layer.setOpacity(self.state().opacity().clamp(0.0, 1.0));
         }
         crate::decor::apply(self);
@@ -4191,6 +4219,7 @@ impl NshView {
             self.clear_content_layers();
             return None;
         };
+        self.dress();
         let existing = self
             .ivars()
             .content
@@ -4274,9 +4303,94 @@ impl NshView {
         }
     }
 
+    /// Whether it is a text leaf with no layer yet: it went in out of sight
+    /// ([`NshView::insert_leaf`]) and nothing has shown it or read its layer
+    /// since. All the leaves of its parent are then bare, in the order of
+    /// the parent's list.
+    fn is_bare_leaf(&self) -> bool {
+        self.is_leaf_layer()
+            && self.kind() == ViewKind::Text
+            && self.ivars().content.borrow().is_none()
+    }
+
+    /// Whether it has the layer that shows it, without making it.
+    #[cfg(test)]
+    pub(crate) fn has_layer(&self) -> bool {
+        self.made_layer().is_some()
+    }
+
+    /// Whether it holds bare leaves ([`NshView::is_bare_leaf`]), which are
+    /// all of its leaves.
+    fn has_bare_leaves(&self) -> bool {
+        let this = Retained::as_ptr(&self.0) as usize;
+        self.ivars()
+            .leaf_kids
+            .borrow()
+            .as_deref()
+            .is_some_and(|lc| {
+                lc.leaves
+                    .iter()
+                    .rev()
+                    .find(|l| l.ivars().leaf_of.get() == this)
+                    .is_some_and(|l| NshView(l.clone()).is_bare_leaf())
+            })
+    }
+
+    /// Gives its bare leaves their layers, in their order, each where the
+    /// leaf's state puts it: one of them shows, or its layer is asked for.
+    fn dress_leaves(&self) {
+        if !self.has_bare_leaves() {
+            return;
+        }
+        let Some(host) = self.leaf_host_layer() else {
+            return;
+        };
+        for leaf in self.leaf_children() {
+            if !leaf.is_bare_leaf() {
+                continue;
+            }
+            let size = leaf.ns().frame().size;
+            let layer = leaf.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
+            layer.setZPosition(0.0);
+            // One out of sight is drawn once it shows.
+            if !leaf.is_stale() {
+                layer.setNeedsDisplay();
+            }
+            host.addSublayer(&layer);
+            leaf.clip_content(&layer);
+            // Made at the density its scale needs now, which may have
+            // changed since the last walk marked it.
+            leaf.ivars().sharpened.set(0.0);
+            leaf.set_layer_geometry();
+            if leaf
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+            {
+                crate::text::sync_selection(&leaf);
+            }
+        }
+    }
+
+    /// Gives it its layer if it is a bare leaf, and its siblings theirs.
+    fn dress(&self) {
+        if self.is_bare_leaf()
+            && let Some(parent) = self.parent_view()
+        {
+            crate::surface::quiet(|| parent.dress_leaves());
+        }
+    }
+
     /// The layer its position, transform, opacity and visibility go on:
-    /// a leaf's content layer, or its view's layer.
+    /// a leaf's content layer (made now for a bare leaf), or its view's
+    /// layer.
     pub(crate) fn shown_layer(&self) -> Option<Retained<CALayer>> {
+        self.dress();
+        self.made_layer()
+    }
+
+    /// [`NshView::shown_layer`], or `None` for a bare leaf: for what a layer
+    /// made later takes from the view's state anyway.
+    fn made_layer(&self) -> Option<Retained<CALayer>> {
         if self.is_leaf_layer() {
             if let Some(b) = &*self.ivars().cell_box.borrow() {
                 return Some(b.clone());
@@ -4341,7 +4455,10 @@ impl NshView {
         }
         let size = self.ns().frame().size;
         let layer = self.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
-        layer.setNeedsDisplay();
+        // One out of sight is drawn once it shows.
+        if !self.is_stale() {
+            layer.setNeedsDisplay();
+        }
         layer
     }
 
@@ -4902,7 +5019,7 @@ impl NshView {
     pub(crate) fn shift_layer(&self) {
         self.ivars().layer_shifted.set(true);
         crate::sight::moved();
-        let Some(layer) = self.shown_layer() else {
+        let Some(layer) = self.made_layer() else {
             return;
         };
         let origin = self.placed_rect().origin;
@@ -5016,7 +5133,12 @@ impl NshView {
                 }
             }
         }
-        let Some(layer) = self.shown_layer() else {
+        let Some(layer) = self.made_layer() else {
+            // A bare leaf has no layer to tell a new transform by, and an
+            // animated one may bring it into sight with no other sign.
+            if self.ivars().waiting.get() != 0 {
+                crate::sight::moved();
+            }
             return;
         };
         let (transform, opacity, hidden) = {
@@ -5323,6 +5445,37 @@ impl NshView {
         crate::scroll::inserted(parent, self);
     }
 
+    /// Puts its `layer` in its parent's, below the one of `before`.
+    fn put_leaf_layer(
+        &self,
+        layer: &CALayer,
+        parent: &NshView,
+        parent_layer: &CALayer,
+        before: Option<&NshView>,
+    ) {
+        // Among its siblings' views and layers, not behind the parent's
+        // decoration as in its own view's layer.
+        layer.setZPosition(0.0);
+        // The layer order is the child order: the list is put in it when
+        // read ([`NshView::order_leaves`]), not searched for `before` here,
+        // which made reordering n leaves O(n²).
+        let below = before
+            .and_then(|b| b.shown_layer())
+            .filter(|b| b.superlayer().as_deref() == Some(parent_layer));
+        match &below {
+            Some(b) => {
+                parent_layer.insertSublayer_below(layer, Some(b));
+                parent
+                    .ivars()
+                    .leaf_kids
+                    .borrow_mut()
+                    .get_or_insert_with(Box::default)
+                    .unordered = true;
+            }
+            None => parent_layer.addSublayer(layer),
+        }
+    }
+
     /// Puts its content layer in `parent`'s container layer, below
     /// `before`'s, with no view in the hierarchy (#2066): AppKit's
     /// per-subview cost (geometry, display and accessibility bookkeeping)
@@ -5334,29 +5487,32 @@ impl NshView {
         let Some(parent_layer) = parent.leaf_host_layer() else {
             return self.insert_view(parent, before);
         };
-        let layer = self.leaf_content_layer();
-        // Among its siblings' views and layers, not behind the parent's
-        // decoration as in its own view's layer.
-        layer.setZPosition(0.0);
-        // The layer order is the child order: the list is put in it when
-        // read ([`NshView::order_leaves`]), not searched for `before` here,
-        // which made reordering n leaves O(n²).
-        let below = before
-            .and_then(|b| b.shown_layer())
-            .filter(|b| b.superlayer().as_deref() == Some(&*parent_layer));
-        match &below {
-            Some(b) => {
-                parent_layer.insertSublayer_below(&layer, Some(b));
-                parent
-                    .ivars()
-                    .leaf_kids
-                    .borrow_mut()
-                    .get_or_insert_with(Box::default)
-                    .unordered = true;
-            }
-            None => parent_layer.addSublayer(&layer),
-        }
+        // A new text goes in with no layer while the batch is applied, and
+        // gets one when it is drawn: most rows of a long page are out of
+        // sight, and an empty layer costs Core Animation's commit nearly
+        // what one with a picture does. One batch's rows go in whole, so the
+        // leaves of a parent are bare together, and their list is their
+        // order.
         let this = Retained::as_ptr(&parent.0) as usize;
+        let bare = before.is_none()
+            && self.kind() == ViewKind::Text
+            && self.ivars().content.borrow().is_none()
+            && self.ivars().listed_in.get() != this
+            && (parent.has_bare_leaves() || !parent.has_leaves())
+            && BARE_LEAVES.with_borrow_mut(|bare| match bare {
+                Some(bare) => {
+                    bare.push(self.clone());
+                    true
+                }
+                None => false,
+            });
+        if !bare {
+            if parent.has_bare_leaves() {
+                crate::surface::quiet(|| parent.dress_leaves());
+            }
+            let layer = self.leaf_content_layer();
+            self.put_leaf_layer(&layer, parent, &parent_layer, before);
+        }
         let listed = self.ivars().listed_in.get();
         if listed == this {
             // Back in the list it left and still is in: no second entry,
@@ -5627,7 +5783,7 @@ impl NshView {
         self.ivars().box_paint.set(Default::default());
         self.clear_box_sides();
         for leaf in self.leaf_children() {
-            if let Some(l) = leaf.shown_layer() {
+            if let Some(l) = leaf.made_layer() {
                 b.addSublayer(&l);
             }
             if leaf
@@ -5770,10 +5926,15 @@ impl NshView {
             return false;
         }
         let s = self.state();
+        let props_ok = s.props.is_none() || *s.props() == *ViewState::default_props() || {
+            let mut props = s.props().clone();
+            props.selection_margins = Default::default();
+            props == *ViewState::default_props()
+        };
         // Shown by its content layer alone, it has no layer to decorate.
         crate::decor::bare(&s)
             && leaf_events(s.events)
-            && (s.props.is_none() || *s.props() == *ViewState::default_props())
+            && props_ok
             && s.tracked == 0
             && s.natives().is_empty()
             && s.input_count == 0
@@ -5889,11 +6050,11 @@ impl NshView {
         };
         let leaves = &mut lc.leaves;
         let mut by_layer = std::collections::HashMap::with_capacity(leaves.len());
-        // A leaf always has a layer; one without (none should be) is kept,
-        // on top, rather than lost.
+        // Bare leaves have no layers and are in order already: kept as they
+        // are.
         let mut rest = Vec::new();
         for leaf in leaves.drain(..) {
-            match NshView(leaf.clone()).shown_layer() {
+            match NshView(leaf.clone()).made_layer() {
                 Some(layer) => {
                     by_layer.insert(Retained::as_ptr(&layer) as usize, leaf);
                 }
@@ -6192,6 +6353,11 @@ impl NshView {
             let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
+                continue;
+            }
+            // Its overlay went to another window (`crate::popup`): placing
+            // its input moves the pad there, which keeps the focus in it.
+            if superview(&view).is_some() && view.window() != container.window() {
                 continue;
             }
             let subviews = container.subviews();

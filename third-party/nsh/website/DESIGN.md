@@ -369,6 +369,54 @@ in the room `--arch-room` keeps.
 - Code shown as "a file you wrote" uses the macOS window frame
   (`.code-window`): traffic lights, centred title.
 
+## Effects
+
+`/effects` is a wall of pictures, and `/effects/<id>` one effect on a big
+stage. Both follow the reader's theme as every page does; an effect keeps the
+ground it was made on, inside its tile or its stage.
+
+- The wall opens with the inner pages' head, a title and one line, then rows
+  20px apart of a big tile, two thirds wide, and a tall one, by turns on the
+  left and on the right (`src/lib/mosaic.ts`). A last one that is alone has the
+  row to itself. Outer edges are flush and rows end together. Every picture is
+  made in its tile's shape, so none is cut. A phone shows one below the other.
+  There are few effects, chosen: no filter.
+- A tile shows one thing, large and centred, with quiet space round it: no whole
+  screens, lists or small text. It is a still, taken in the middle of the
+  action. A short silent loop plays while it is pointed at or focused, and on
+  touch in the tile nearest the middle; reduced motion and data saving keep the
+  still. The player never runs in a tile. Its hairline lies over the picture,
+  so one of the page's own tone keeps its shape.
+- The name stands under the picture, with how it is made in grey at the right.
+  Nothing is written over the picture.
+- The stage's height follows the screen, not the demo, with the effect's name
+  in view below it. An effect in the style of a website or desktop app
+  (`stage: 'wide'`) fills it, unframed. One in the style of a phone app
+  (`stage: 'phone'`) runs in a plain, drawn phone of 390 by 844 points,
+  scaled to fit; on a phone's screen it fills the stage without the frame.
+- Whose work an effect goes back to stands right under its name, linked:
+  "Inspired by". The idea may be another's, the design is always ours. One
+  without a source says "Our own idea." The photographers are named beside the source.
+- Until the demo has drawn its first frame, shaders included, a still covers
+  it, sharp and whole, then fades out in 200ms (at once with reduced motion).
+  Where the player is still on its way, the tile's loop plays on over it in the
+  stage until then, unless its shape is another than the stage's and words would be cut off. After about a second "Loading the effect…" stands at the
+  stage's foot, small, with a dot that breathes, and is spoken once; on a fast
+  line it never shows. No bar, no percentage.
+  In the phone frame it is the demo's own first screen; elsewhere the tile's
+  still, or, where the tile shows the demo at another size, one of its own
+  openings, by the shape of the stage: wide, tall or between, and where the demo
+  is laid out differently there, a low phone and one on its side. Nothing
+  changes its size or place as the demo appears. Without JavaScript it stays.
+- An effect opens out of its tile, at the press: the picture grows into the stage
+  in 340ms, `cubic-bezier(.2, 0, 0, 1)`, whatever the network does, and has gone
+  over into the stage's own after 110ms; everything else fades in 180ms. When the
+  page is late the picture stands in its place, with the same line. Back is the
+  same way, into the tile, at the place the reader left. The tiles below the
+  source move the same way; Previous and Next cross over in place, in 180ms. The
+  demo starts when nothing moves any more. A pressed tile gives a little. With
+  reduced motion the pages only fade, in 120ms.
+
 ## Motion
 
 Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,

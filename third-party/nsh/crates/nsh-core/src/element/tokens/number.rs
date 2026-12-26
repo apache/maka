@@ -11,7 +11,8 @@ const REM: f32 = 16.0;
 
 /// The deepest nesting of variable lookups, `var()` fallbacks, `calc()`
 /// and parenthesized sub-expressions a number token is read through:
-/// deeper, it is no number.
+/// deeper, it is no number. Also the most color functions a `color-mix()`
+/// nests, itself included: deeper, it is no color.
 #[doc(hidden)]
 pub const MAX_EXPR_DEPTH: usize = 64;
 

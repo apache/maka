@@ -227,6 +227,10 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         self.inner.draws_colors_from_text()
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        self.inner.shapes_across_paint_spans()
+    }
+
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
         match self.scaled() {
             Some(s) => self.inner.layout(prepared, size * s),

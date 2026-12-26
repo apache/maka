@@ -286,9 +286,9 @@ element with its text as the label, and on the web the role makes its children p
 is not reached on its own. Prefer one of these:
 
 - A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
-  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
-  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
-  the title text outside it.
+  inside its paragraph. VoiceOver lists it with the Links rotor, and on Android, in a terminal and in a browser it is
+  a stop of the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and
+  leave the title text outside it.
 - Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
 
 ```tsx tabs

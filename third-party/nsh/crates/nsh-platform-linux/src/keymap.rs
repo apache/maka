@@ -364,6 +364,12 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
     })
 }
 
+/// The binding whose key is held down.
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn held_binding(surface: &Surface) -> Option<u32> {
+    surface.keymap.held.get()
+}
+
 /// Listens to the releases of `window` (once per window), so that a held
 /// key's binding fires again after it is released.
 fn watch_releases(surface: &Surface, window: &gtk::Window) {

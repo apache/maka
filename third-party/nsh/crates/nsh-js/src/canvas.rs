@@ -606,30 +606,67 @@ fn throw_not_recording(cx: *mut JsContext) -> JsValue {
     unsafe { qjs::JS_ThrowTypeError(cx, c"not a canvas context or path".as_ptr()) }
 }
 
-/// Records `code` and `args` (borrowed) on `this`'s recording.
-fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
-    let p = recording_ptr(cx, this);
-    // SAFETY: the recording `this` owns; each `&mut` is made only while no
-    // other recording is read (`to_rec` reads one, possibly this one).
-    unsafe {
-        let Some(r) = p.as_mut() else {
-            return throw_not_recording(cx);
-        };
-        if r.closed {
-            return UNDEFINED;
-        }
-        let start = r.out.len();
-        r.out.push(Rec::Num(code as f64));
-        let mut used = Vec::new();
-        let mut budget = items_budget();
-        for &a in args {
-            let rec = to_rec(cx, a, &mut used, 0, &mut budget);
-            (*p).out.push(rec);
-        }
-        (*p).used.append(&mut used);
-        offscreen::recorded(cx, &mut *p, start);
+/// Records `code` and its `len` arguments on `this`'s recording: `arg` gives
+/// each, `default` what stands for one left undefined. They are borrowed: the
+/// caller keeps them alive while JS runs, so one from the drawing state is
+/// dup'd first.
+fn record_args(
+    cx: *mut JsContext,
+    this: JsValue,
+    code: i32,
+    len: usize,
+    arg: impl Fn(usize) -> JsValue,
+    default: impl Fn(usize) -> Option<Rec>,
+) -> JsValue {
+    let Some(r) = recording(cx, this) else {
+        return throw_not_recording(cx);
+    };
+    if r.closed {
+        return UNDEFINED;
     }
+    let mut used = Vec::new();
+    let mut budget = items_budget();
+    let mut convert = |i| {
+        let v = arg(i);
+        if is_undefined(v)
+            && let Some(default) = default(i)
+        {
+            return default;
+        }
+        to_rec(cx, v, &mut used, 0, &mut budget)
+    };
+    // Reading an object may run JS (a getter), which may record on the same
+    // context: its arguments are converted before the recording is borrowed.
+    // Most calls have none, and write theirs straight into it.
+    // SAFETY: inline tag checks.
+    if !(0..len).any(|i| unsafe { qjs::JS_IsObject(arg(i)) }) {
+        let start = r.out.len();
+        r.out.reserve(len + 1);
+        r.out.push(Rec::Num(code as f64));
+        for i in 0..len {
+            r.out.push(convert(i));
+        }
+        offscreen::recorded(cx, r, start);
+        return UNDEFINED;
+    }
+    let converted: Vec<Rec> = (0..len).map(convert).collect();
+    // Looked up again: that JS may have closed it.
+    let Some(r) = recording(cx, this).filter(|r| !r.closed) else {
+        free_values(cx, used);
+        return UNDEFINED;
+    };
+    let start = r.out.len();
+    r.out.reserve(len + 1);
+    r.out.push(Rec::Num(code as f64));
+    r.out.extend(converted);
+    r.used.append(&mut used);
+    offscreen::recorded(cx, r, start);
     UNDEFINED
+}
+
+/// [`record_args`] of `args`, without defaults.
+fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
+    record_args(cx, this, code, args.len(), |i| args[i], |_| None)
 }
 
 fn free_values(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
@@ -669,32 +706,14 @@ unsafe extern "C" fn record_method(
         Some(m) => m,
         None => &s.context[magic - s.path.len()],
     };
-    let p = recording_ptr(cx, this);
-    // SAFETY: as in `record`.
-    unsafe {
-        let Some(r) = p.as_mut() else {
-            return throw_not_recording(cx);
-        };
-        if r.closed {
-            return UNDEFINED;
-        }
-        r.out.reserve(m.params.len() + 1);
-        let start = r.out.len();
-        r.out.push(Rec::Num(m.code as f64));
-        let mut used = Vec::new();
-        let mut budget = items_budget();
-        for (i, param) in m.params.iter().enumerate() {
-            let a = arg(argc, argv, i);
-            let rec = match param.default {
-                Some(default) if is_undefined(a) => literal(default),
-                _ => to_rec(cx, a, &mut used, 0, &mut budget),
-            };
-            (*p).out.push(rec);
-        }
-        (*p).used.append(&mut used);
-        offscreen::recorded(cx, &mut *p, start);
-    }
-    UNDEFINED
+    record_args(
+        cx,
+        this,
+        m.code,
+        m.params.len(),
+        |i| arg(argc, argv, i),
+        |i| m.params[i].default.map(literal),
+    )
 }
 
 /// Property `magic`'s name, code (`None`: hand-written) and initial value.
@@ -772,10 +791,17 @@ unsafe extern "C" fn property_set(
         ("fillStyle", _) => record(cx, this, CV_FILL_STYLE, &[value]),
         ("strokeStyle", _) => record(cx, this, CV_STROKE_STYLE, &[value]),
         _ => {
-            let zero = new_number(0.0);
-            let x = r.state.get("shadowOffsetX").unwrap_or(zero);
-            let y = r.state.get("shadowOffsetY").unwrap_or(zero);
-            record(cx, this, CV_SHADOW_OFFSET, &[x, y])
+            // Owned: a getter that recording them runs may set the offsets
+            // again, which frees the state's.
+            let offset = |name| match r.state.get(name) {
+                // SAFETY: a dup of the kept value, freed below.
+                Some(v) => unsafe { qjs::JS_DupValue(cx, v) },
+                None => new_number(0.0),
+            };
+            let offsets = [offset("shadowOffsetX"), offset("shadowOffsetY")];
+            let out = record(cx, this, CV_SHADOW_OFFSET, &offsets);
+            free_values(cx, offsets);
+            out
         }
     }
 }
@@ -979,7 +1005,11 @@ native!(
     get_line_dash,
     |cx, this, _a| {
         let kept = recording(cx, this).and_then(|r| r.state.get("lineDash"));
+        // SAFETY: a dup, freed below: reading the array may run JS that sets
+        // the dash, which frees the state's.
+        let kept = kept.map(|v| unsafe { qjs::JS_DupValue(cx, v) });
         let mut d = kept.map(|v| numbers(cx, v)).unwrap_or_default();
+        free_values(cx, kept);
         if d.len() % 2 == 1 {
             d.extend_from_within(..);
         }
@@ -1059,9 +1089,13 @@ native!(
     |cx, this, a| {
         let text = dom::string_arg(cx, at(a, 0)).unwrap_or_default();
         let state = |name| {
-            recording(cx, this)
-                .and_then(|r| r.state.get(name))
-                .and_then(|f| dom::string_arg(cx, f))
+            let kept = recording(cx, this)?.state.get(name)?;
+            // SAFETY: a dup, freed below: a `toString` may set the property,
+            // which frees the state's.
+            let kept = unsafe { qjs::JS_DupValue(cx, kept) };
+            let text = dom::string_arg(cx, kept);
+            free_values(cx, [kept]);
+            text
         };
         let numeric = state("fontVariantNumeric")
             .as_deref()
@@ -1381,10 +1415,12 @@ unsafe extern "C" fn canvas_layout(
         let (w, h) = (field(bounds_size, c"width"), field(bounds_size, c"height"));
         qjs::JS_FreeValue(cx, bounds_size);
         qjs::JS_FreeValue(cx, bounds);
-        let current = reactive::peek(cx, size);
+        // Owned: `draw` got this object, whose fields may be getters by now.
+        let current = qjs::JS_DupValue(cx, reactive::peek(cx, size));
         let same = qjs::JS_IsObject(current)
             && field(current, c"width") == w
             && field(current, c"height") == h;
+        qjs::JS_FreeValue(cx, current);
         if !same {
             let s = qjs::JS_NewObject(cx);
             qjs::JS_SetPropertyStr(cx, s, c"width".as_ptr(), new_number(w));

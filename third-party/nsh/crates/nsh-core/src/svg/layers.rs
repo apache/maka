@@ -2,16 +2,19 @@
 //! estimate made before drawing, so that an SVG of a few hundred bytes
 //! cannot make the renderer allocate gigabytes.
 //!
-//! It follows resvg 0.46 (`render.rs`, `mask.rs`, `clip.rs`, `filter/mod.rs`
-//! and `path.rs`). Every isolated group (opacity, a clip path, a mask,
-//! filters, a blend mode) is drawn into a layer of its own: the group's layer
-//! box at the drawing's scale, 2 pixels wider each side, at most 5 × the
-//! canvas each way, and alive while its children draw into it, so nested
-//! groups add up (usvg nests elements up to 1024 deep). Once the children
-//! are drawn, a filter allocates a pixmap of its region per primitive (the
-//! results stay until the filter ends; the region is not clamped), a clip
-//! path a layer-sized pixmap and an alpha mask per level of clipping, a mask
-//! a layer-sized pixmap and its alpha masks beside what its content draws.
+//! It follows resvg 0.51 (`render.rs`, `mask.rs`, `clip.rs`, `filter.rs` and
+//! `path.rs`). Every isolated group (opacity, a clip path, a mask, filters, a
+//! blend mode) is drawn into a layer of its own, alive while its children
+//! draw into it, so nested groups add up (usvg nests elements up to 1024
+//! deep). The layer is the group's layer box at the drawing's scale. Without
+//! filters it is 2 pixels wider each side and only the part that shows in the
+//! layer around it (at most the canvas). With filters it is at most 5 × the
+//! canvas each way and is drawn without its rotation and skew, which are
+//! undone on that limit too: a rotated one may be larger, and so may what is
+//! nested in it. Once the children are drawn, a filter allocates the buffers
+//! filtra plans for it, each at most the layer, a clip path a layer-sized
+//! pixmap and an alpha mask per level of clipping, a mask a layer-sized
+//! pixmap and its alpha masks beside what its content draws.
 //! A pattern draws its tile (the pattern's box at the path's scale, not
 //! clamped) whenever a path fills or strokes with it. An inline raster image
 //! takes a pixmap of its own decoded size while it is drawn; a GIF adds the
@@ -21,6 +24,7 @@
 //! resolver (it would hide its tree from this estimate), so it counts as
 //! over budget if one ever reaches the walker.
 
+use filtra::types::{Primitive, TransferFunction};
 use resvg::{tiny_skia::Transform, usvg};
 
 /// The most nodes the estimate visits, usvg's limit on a document's
@@ -33,14 +37,57 @@ pub(super) const MAX_VISITS: u32 = 1_000_000;
 /// `tree` with `transform` into a canvas of `size` pixels; `None` when the
 /// drawing visits more than [`MAX_VISITS`] nodes.
 pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<f64> {
-    // resvg's `max_bbox`: no layer is larger each way.
-    let clamp = (5.0 * f64::from(size.0), 5.0 * f64::from(size.1));
+    let size = (f64::from(size.0), f64::from(size.1));
+    let clamp = Clamp {
+        filtered: (5.0 * size.0, 5.0 * size.1),
+        plain: size,
+    };
     // resvg draws the root's children, not the root as a group.
     Walk { visits: 0 }.nodes(tree.root(), transform, clamp)
 }
 
-/// The largest a layer gets each way, in pixels.
-type Clamp = (f64, f64);
+/// The largest a layer gets each way, in pixels (the sizes of resvg's
+/// `Context`).
+#[derive(Clone, Copy)]
+struct Clamp {
+    /// Of a group with filters (`max_bbox`).
+    filtered: (f64, f64),
+    /// Of a group without (`needed_bbox`): the layer it is drawn into.
+    plain: (f64, f64),
+}
+
+impl Clamp {
+    /// The limits in the space `ts` maps to: the box around each, rounded
+    /// out.
+    fn transform(self, ts: Transform) -> Self {
+        let around = |size| {
+            let (w, h) = extent(size, ts);
+            (w.ceil() + 2.0, h.ceil() + 2.0)
+        };
+        Self {
+            filtered: around(self.filtered),
+            plain: around(self.plain),
+        }
+    }
+}
+
+/// How many regions, of two `f32`s, a filter's plan makes of a transfer
+/// function.
+fn regions(function: &TransferFunction) -> usize {
+    match function {
+        TransferFunction::Identity | TransferFunction::Linear { .. } => 1,
+        TransferFunction::Table(values) | TransferFunction::Discrete(values) => values.len().max(1),
+        TransferFunction::Gamma { .. } => 255,
+    }
+}
+
+/// The size of the box around a box of `size` mapped by `ts`. Where the box
+/// is does not count: at a large offset a thin one would round to nothing,
+/// and resvg, which moves it to its layer first, draws it.
+fn extent((w, h): (f64, f64), ts: Transform) -> (f64, f64) {
+    let [sx, ky, kx, sy] = [ts.sx, ts.ky, ts.kx, ts.sy].map(|v| f64::from(v.abs()));
+    (sx * w + kx * h, ky * w + sy * h)
+}
 
 /// The walk over a tree, counting the nodes it visits.
 struct Walk {
@@ -49,7 +96,13 @@ struct Walk {
 
 impl Walk {
     fn visit(&mut self) -> Option<()> {
-        self.visits += 1;
+        self.charge(1)
+    }
+
+    /// Counts work as slow as visiting `nodes` nodes.
+    fn charge(&mut self, nodes: usize) -> Option<()> {
+        let nodes = u32::try_from(nodes).unwrap_or(u32::MAX);
+        self.visits = self.visits.saturating_add(nodes);
         (self.visits <= MAX_VISITS).then_some(())
     }
 
@@ -93,15 +146,39 @@ impl Walk {
         if !group.should_isolate() {
             return self.nodes(group, ts, clamp);
         }
-        // resvg draws nothing of a group whose box does not transform.
-        let Some(bbox) = group.layer_bounding_box().transform(ts) else {
+        // A group with filters is drawn scaled only: resvg takes the rotation
+        // and skew that remain out of the transform, and out of the limits.
+        let filtered = !group.filters().is_empty();
+        let (ts, clamp) = if filtered {
+            let (sx, sy) = (ts.sx.hypot(ts.ky), ts.kx.hypot(ts.sy));
+            let rest =
+                Transform::from_row(ts.sx / sx, ts.ky / sx, ts.kx / sy, ts.sy / sy, 0.0, 0.0);
+            let Some(back) = rest.invert() else {
+                return Some(0.0);
+            };
+            (back.pre_concat(ts), clamp.transform(back))
+        } else {
+            (ts, clamp)
+        };
+        // resvg draws nothing of a group without a box.
+        let Some(bbox) = group.layer_bounding_box() else {
             return Some(0.0);
         };
-        let layer = (f64::from(bbox.width()).ceil() + 4.0).min(clamp.0)
-            * (f64::from(bbox.height()).ceil() + 4.0).min(clamp.1);
+        let (w, h) = extent((f64::from(bbox.width()), f64::from(bbox.height())), ts);
+        let limit = if filtered {
+            clamp.filtered
+        } else {
+            clamp.plain
+        };
+        let size = ((w.ceil() + 4.0).min(limit.0), (h.ceil() + 4.0).min(limit.1));
+        let clamp = Clamp {
+            plain: size,
+            ..clamp
+        };
+        let layer = size.0 * size.1;
         let mut after = self.nodes(group, ts, clamp)?;
         for filter in group.filters() {
-            after = after.max(self.filter(filter, ts, layer)?);
+            after = after.max(self.filter(filter, ts, size)?);
         }
         if let Some(clip) = group.clip_path() {
             after = after.max(self.clip(clip, ts, layer, clamp)?);
@@ -112,29 +189,103 @@ impl Walk {
         Some(layer + after)
     }
 
-    /// A filter on a layer: every primitive's result, as large as the
-    /// region (or the layer), stays until the filter ends, beside the input
-    /// copied for the primitive being made and its own result.
-    fn filter(&mut self, filter: &usvg::filter::Filter, ts: Transform, layer: f64) -> Option<f64> {
-        let Some(region) = filter.rect().transform(ts) else {
-            return Some(0.0);
-        };
-        let (w, h) = (
-            f64::from(region.width()).ceil() + 1.0,
-            f64::from(region.height()).ceil() + 1.0,
-        );
-        let results = (filter.primitives().len() as f64 + 2.0) * (w * h).max(layer);
-        // `feImage` draws its content into a region-sized pixmap, its
-        // layers clamped to the region.
-        let (sx, sy) = ts.get_scale();
-        let mut content = 0.0f64;
-        for primitive in filter.primitives() {
-            if let usvg::filter::Kind::Image(image) = primitive.kind() {
-                content =
-                    content.max(self.nodes(image.root(), Transform::from_scale(sx, sy), (w, h))?);
+    /// A filter on a layer of `size`: the buffers filtra plans for the
+    /// results its primitives read later, none larger than the layer, beside
+    /// what one primitive works in, and the plan itself.
+    fn filter(
+        &mut self,
+        filter: &usvg::filter::Filter,
+        ts: Transform,
+        size: (f64, f64),
+    ) -> Option<f64> {
+        // Every use plans the filter anew, here and in resvg: it copies the
+        // inputs, matrices and transfer functions, and looks for a buffer for
+        // each node among those of the others.
+        let nodes = filter.nodes();
+        self.charge(nodes.len().saturating_mul(1 + nodes.len() / 256))?;
+        // The plan lives while an `feImage` in it draws, so nested ones add
+        // up: at most a KiB of steps for a node.
+        let mut plan = 256.0 * nodes.len() as f64;
+        for node in nodes {
+            self.charge(node.inputs.len())?;
+            // Its id, and what a merge borrows of it.
+            plan += 16.0 * node.inputs.len() as f64;
+            match &node.primitive {
+                Primitive::ConvolveMatrix(matrix) => {
+                    self.charge(matrix.kernel.len())?;
+                    plan += matrix.kernel.len() as f64;
+                }
+                Primitive::ComponentTransfer(transfer) => {
+                    for function in [
+                        &transfer.red,
+                        &transfer.green,
+                        &transfer.blue,
+                        &transfer.alpha,
+                    ] {
+                        let regions = regions(function);
+                        self.charge(regions / 16)?;
+                        plan += 2.0 * regions as f64;
+                    }
+                }
+                _ => {}
             }
         }
-        Some(results + content)
+        let (w, h) = size;
+        let (sx, sy) = ts.get_scale();
+        // Where the region falls does not change how many buffers there are.
+        // The plan is dropped here, before the walk goes on into an `feImage`.
+        let buffers = filtra::Plan::new(
+            filter,
+            filtra::Transform::new(sx, sy, 0.0, 0.0),
+            w as u32,
+            h as u32,
+        )
+        .buffer_count() as f64;
+        // A buffer that grows is alive beside the one it replaces.
+        let mut scratch = w * h;
+        let bordered = (w + 64.0) * (h + 64.0);
+        let blur = |x: f32, y: f32| {
+            // Two planes. Along an axis of a small deviation they are not
+            // shrunk; with one deviation both are a quarter or less.
+            let (x, y) = (x * sx, y * sy);
+            let even = (x - y).abs() <= 0.001 * x.max(y);
+            let planes = if even { 1.0 } else { 2.0 };
+            planes * bordered
+        };
+        let mut content = 0.0f64;
+        for node in nodes {
+            match &node.primitive {
+                // `feImage` draws its content into its buffer, its layers
+                // clamped to it.
+                Primitive::Image(root) => {
+                    let clamp = Clamp {
+                        filtered: size,
+                        plain: size,
+                    };
+                    let ts = Transform::from_scale(sx, sy);
+                    content = content.max(self.nodes(root, ts, clamp)?);
+                }
+                Primitive::GaussianBlur(b) => {
+                    scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
+                }
+                Primitive::DropShadow(b) => {
+                    scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
+                }
+                // The image after its vertical pass, and a window of rows as
+                // high as the image, which may be copied as it grows.
+                Primitive::Morphology(_) => scratch = scratch.max(2.5 * bordered),
+                // A row of `f32` channels for each row of the matrix. One of
+                // another size than its order is ignored.
+                Primitive::ConvolveMatrix(matrix) => {
+                    let (columns, rows) = (f64::from(matrix.order_x), f64::from(matrix.order_y));
+                    if columns * rows == matrix.kernel.len() as f64 {
+                        scratch = scratch.max(rows * 4.0 * (w + columns + 64.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(buffers * w * h + scratch + plan + content)
     }
 
     /// A clip path on a layer: a layer-sized pixmap and the alpha mask made
@@ -200,23 +351,55 @@ impl Walk {
     }
 
     /// A path's fill and stroke: a pattern draws its content into a tile of
-    /// its own, the pattern's box at the path's scale.
+    /// its own, the pattern's box at the path's scale, and a gradient copies
+    /// its stops.
     fn paints(&mut self, path: &usvg::Path, ts: Transform, clamp: Clamp) -> Option<f64> {
         let fill = path.fill().map(|fill| fill.paint());
         let stroke = path.stroke().map(|stroke| stroke.paint());
         let mut peak = 0.0f64;
         for paint in [fill, stroke].into_iter().flatten() {
-            let usvg::Paint::Pattern(pattern) = paint else {
-                continue;
+            let pattern = match paint {
+                usvg::Paint::Pattern(pattern) => pattern,
+                usvg::Paint::LinearGradient(gradient) => {
+                    peak = peak.max(self.stops(gradient)?);
+                    continue;
+                }
+                usvg::Paint::RadialGradient(gradient) => {
+                    peak = peak.max(self.stops(gradient)?);
+                    continue;
+                }
+                usvg::Paint::Color(_) => continue,
             };
             let (sx, sy) = ts.pre_concat(pattern.transform()).get_scale();
             let rect = pattern.rect();
-            let tile = (f64::from(rect.width()) * f64::from(sx)).round()
-                * (f64::from(rect.height()) * f64::from(sy)).round();
-            let content = self.nodes(pattern.root(), Transform::from_scale(sx, sy), clamp)?;
+            let (w, h) = ((rect.width() * sx).round(), (rect.height() * sy).round());
+            // resvg draws nothing of a tile smaller than a pixel.
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            let ts = Transform::from_scale(w / rect.width(), h / rect.height());
+            let size = (f64::from(w), f64::from(h));
+            let tile = size.0 * size.1;
+            let clamp = Clamp {
+                plain: size,
+                ..clamp
+            };
+            let content = self.nodes(pattern.root(), ts, clamp)?;
             peak = peak.max(tile + content);
         }
         Some(peak)
+    }
+
+    /// A gradient's stops, copied a few times. In linear RGB resvg puts up to
+    /// 255 more between two of them.
+    fn stops(&mut self, gradient: &usvg::BaseGradient) -> Option<f64> {
+        let stops = gradient.stops().len();
+        let (work, pixels) = match gradient.color_interpolation() {
+            usvg::ColorInterpolation::SRGB => (0, 64.0),
+            usvg::ColorInterpolation::LinearRGB => (4, 4096.0),
+        };
+        self.charge(stops.saturating_mul(work))?;
+        Some(stops as f64 * pixels)
     }
 }
 

@@ -865,7 +865,7 @@ impl Dv {
             };
             (st.geometry.top(row), st.geometry.text_height(row))
         };
-        // Insets scroll with the rows, but the controls they reserve stay over the viewport.
+        // Insets scroll with the rows, while the controls they reserve stay over the viewport.
         let inset = self.content_inset_untracked();
         let view = self.viewport.get_untracked().height - inset.top - inset.bottom;
         if view <= Points::ZERO {
