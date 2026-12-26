@@ -5201,6 +5201,148 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
     desktop.close().await;
     fixture.finish().await;
 }
+
+async fn assert_composer_and_selection_bar_centered(
+    dimensions: nsh_terminal::Size<nsh_terminal::DevicePixels>,
+    wide: bool,
+) {
+    let mut fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        dimensions,
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    let window_width = px(dimensions.width.0 as f32);
+
+    // 1. Empty state (Logo + Composer).
+    let empty_composer = desktop.control("Focus message composer").await;
+    assert!(
+        empty_composer.left() >= px(0.) && empty_composer.right() <= window_width,
+        "empty composer overflowed viewport {dimensions:?}: {empty_composer:?}"
+    );
+    assert!(
+        empty_composer.size.width <= px(800.),
+        "empty composer exceeded max column width at {dimensions:?}: {empty_composer:?}"
+    );
+    if !wide {
+        assert!(
+            (empty_composer.center().x - window_width / 2.).abs() <= px(4.),
+            "narrow empty composer should center in {dimensions:?}: {empty_composer:?}"
+        );
+    }
+
+    // Pending new conversation empty state (selected() === null, hero Logo + Composer).
+    desktop.new_draft().await;
+    let pending_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (pending_composer.left() - empty_composer.left()).abs() <= px(2.)
+            && (pending_composer.right() - empty_composer.right()).abs() <= px(2.),
+        "pending empty composer shifted horizontally at {dimensions:?}: empty={empty_composer:?}, pending={pending_composer:?}"
+    );
+
+    // 2. Active conversation (messages + Composer dock).
+    desktop
+        .type_text("Verify composer horizontal centering")
+        .await;
+    desktop.submit().await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("Centering reply body").await;
+    desktop.finish_turn(reply).await;
+    desktop.control("Quote message").await;
+    let active_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (active_composer.left() - empty_composer.left()).abs() <= px(2.)
+            && (active_composer.right() - empty_composer.right()).abs() <= px(2.),
+        "active composer shifted horizontally relative to empty composer at {dimensions:?}: empty={empty_composer:?}, active={active_composer:?}"
+    );
+
+    // 3. Multi-select mode (Composer hidden, selection bar centered to reading column).
+    desktop.press("Export").await;
+    desktop.press("Select messages").await;
+    let reading_row = desktop.control("Select message").await;
+    desktop
+        .until("composer should hide in message selection mode", || {
+            desktop
+                .controls("Focus message composer")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+
+    if wide {
+        assert!(
+            reading_row.left() > px(400.),
+            "wide reading column should sit well inside the main pane, not flush left: {reading_row:?}"
+        );
+    } else {
+        assert!(
+            (reading_row.center().x - window_width / 2.).abs() <= px(4.),
+            "narrow reading column should center in {dimensions:?}: {reading_row:?}"
+        );
+    }
+    assert!(
+        (empty_composer.center().x - reading_row.center().x).abs() <= px(2.)
+            && (active_composer.center().x - reading_row.center().x).abs() <= px(2.),
+        "composer did not share the centered reading column at {dimensions:?}: empty={empty_composer:?}, active={active_composer:?}, reading_row={reading_row:?}"
+    );
+    let left_inset = active_composer.left() - reading_row.left();
+    let right_inset = reading_row.right() - active_composer.right();
+    assert!(
+        (left_inset - right_inset).abs() <= px(2.) && left_inset.abs() <= px(16.),
+        "composer horizontal edges were not symmetric with the reading column at {dimensions:?}: active={active_composer:?}, reading_row={reading_row:?}"
+    );
+
+    let cancel = desktop.control("Cancel").await;
+    let forward = desktop.control("Forward to conversation").await;
+    assert!(
+        cancel.left() >= active_composer.left() - px(2.)
+            && forward.right() <= active_composer.right() + px(2.)
+            && cancel.left() >= px(0.)
+            && forward.right() <= window_width,
+        "selection bar escaped the centered column at {dimensions:?}: cancel={cancel:?}, forward={forward:?}, composer={active_composer:?}"
+    );
+    if wide {
+        assert!(
+            (active_composer.right() - forward.right()).abs() <= px(24.),
+            "wide selection bar should align to the right edge of the centered column: forward={forward:?}, composer={active_composer:?}"
+        );
+    }
+
+    // 4. Exit multi-select mode (display: none -> flex keeps column centering).
+    desktop.press("Cancel").await;
+    let restored_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (restored_composer.left() - active_composer.left()).abs() <= px(2.)
+            && (restored_composer.right() - active_composer.right()).abs() <= px(2.)
+            && (restored_composer.center().x - reading_row.center().x).abs() <= px(2.),
+        "restored composer lost horizontal centering at {dimensions:?}: restored={restored_composer:?}, active={active_composer:?}, reading_row={reading_row:?}"
+    );
+
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_composer_and_selection_bar_stay_horizontally_centered() {
+    assert_composer_and_selection_bar_centered(
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(800),
+        ),
+        true,
+    )
+    .await;
+    assert_composer_and_selection_bar_centered(
+        size(
+            nsh_terminal::DevicePixels(720),
+            nsh_terminal::DevicePixels(640),
+        ),
+        false,
+    )
+    .await;
+}
+
 /// Native cases run on the process main thread, required by AppKit.
 pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
@@ -5232,6 +5374,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
     "desktop_composer_large_paste_keeps_controls_on_screen",
+    "desktop_composer_and_selection_bar_stay_horizontally_centered",
     "desktop_system_permission_guidance_uses_native_actions_without_paths",
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
@@ -5331,6 +5474,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_composer_large_paste_keeps_controls_on_screen" => {
             runtime.block_on(desktop_composer_large_paste_keeps_controls_on_screen())
+        }
+        "desktop_composer_and_selection_bar_stay_horizontally_centered" => {
+            runtime.block_on(desktop_composer_and_selection_bar_stay_horizontally_centered())
         }
         "desktop_system_permission_guidance_uses_native_actions_without_paths" => {
             runtime.block_on(desktop_system_permission_guidance_uses_native_actions_without_paths())
