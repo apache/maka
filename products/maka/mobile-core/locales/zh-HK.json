@@ -157,5 +157,9 @@
   "Room space is disconnected.": "房間空間已斷開連線。",
   "Awaiting form": "等待填寫表格",
   "What can I help you with?": "想我幫你做甚麼？",
-  "Send a message to the user": "傳送訊息給用戶"
+  "Send a message to the user": "傳送訊息給用戶",
+  "Pinned ({count}/{max})": "已置頂（{count}/{max}）",
+  "Baka keeps active personal memories at the start of conversations and maintains them directly.": "Baka 會在對話開始時載入有效的個人記憶，並按需要更新。",
+  "What should Baka remember?": "希望 Baka 記住甚麼？",
+  "Pin memory": "置頂記憶"
 }

@@ -89,6 +89,11 @@ import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
+import {
+  MemoryEditor,
+  MemorySettingsScreen,
+  type MemoryTarget,
+} from './screens/settings/MemorySettingsScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
 import {
   RolesSettingsScreen,
@@ -199,6 +204,7 @@ type SettingsRoute =
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
+  | { name: 'memory'; rootId: string; target: MemoryTarget }
   | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -1247,6 +1253,10 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'memory')
+      return (
+        <MemoryEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
+      );
     if (route.name === 'role')
       return (
         <RoleEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
@@ -1281,6 +1291,16 @@ function MainTabShell() {
     if (route.name === 'hostSetting') {
       const backLabel = route.backLabel ?? tr('Settings');
       switch (route.domain) {
+        case 'memory':
+          return (
+            <MemorySettingsScreen
+              rootId={route.rootId}
+              active={active}
+              onBack={back}
+              backLabel={backLabel}
+              open={(target) => settingsNav.push({ name: 'memory', rootId: route.rootId, target })}
+            />
+          );
         case 'roles':
           return (
             <RolesSettingsScreen
