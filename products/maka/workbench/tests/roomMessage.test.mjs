@@ -147,6 +147,17 @@ test('Room previews decode only generated quote labels and keep ordinary backsla
   assert.ok(preview.includes(ordinary));
 });
 
+test('Room previews shorten links after backslash pairs and preserve escaped link syntax', () => {
+  const link = '[manual](guide.md)';
+  const text = [0, 1, 2, 3, 4].map((count) => '\\'.repeat(count) + link).join(' ');
+  assert.equal(
+    formatRoomPreviewText(text),
+    ['manual', link, '\\manual', '\\' + link, '\\\\manual'].join(' '),
+  );
+  const code = '`\\\\[manual](guide.md)`';
+  assert.equal(formatRoomPreviewText(code + ' ' + link), code + ' manual');
+});
+
 test('Stage quote labels remain searchable by original filename in Room FTS', () => {
   const db = new DatabaseSync(':memory:');
   db.exec(`

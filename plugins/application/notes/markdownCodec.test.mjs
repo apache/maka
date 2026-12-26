@@ -911,6 +911,16 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
 });
 
+test('buildNoteExportHtml distinguishes escaped brackets from links after backslash pairs', () => {
+  const markdown = String.raw`\[[Draft]] \\[[Guide|Read]] \\[manual](guide.md)`;
+  const html = buildNoteExportHtml({ markdown, title: 'Links' });
+  assert.ok(
+    html.includes(
+      '<p>[[Draft]] \\<span class="wikilink">Read</span> \\<a href="guide.md">manual</a></p>',
+    ),
+  );
+});
+
 test('buildNoteExportHtml keeps inline code spans containing backticks whole', () => {
   const body = (markdown) => {
     const html = buildNoteExportHtml({ markdown, title: 'T' });

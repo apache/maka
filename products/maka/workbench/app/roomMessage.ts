@@ -581,7 +581,8 @@ export function stripInlineMention(text: string, sessionId: string): string {
   return text.replace(re, '');
 }
 
-const MARKDOWN_LINK_RE = /(?<!\\)\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
+const PREVIEW_TOKEN_RE =
+  /(?<![\\`])(?:\\\\)*(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)|(?<!\\)(\\*)\[((?:\\[^\r\n]|[^\[\]\\\r\n])+)\]\([^\r\n)]+\)/g;
 
 /** Format raw Room message Markdown into clean single/multi-line preview prose for quotes, pins, and search snippets. */
 export type RoomLink = {
@@ -600,7 +601,12 @@ const GENERATED_QUOTE_LABEL_RE =
 export function formatRoomPreviewText(text: string): string {
   const preview = (part: string) =>
     part
-      .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
+      .replace(PREVIEW_TOKEN_RE, (match, ticks, slashes: string, label: string) => {
+        if (ticks) return match;
+        const prefix = '\\'.repeat(Math.floor(slashes.length / 2));
+        if (slashes.length % 2) return prefix + match.slice(slashes.length);
+        return prefix + label.replace(/\\([\[\]\\])/g, '$1');
+      })
       .replace(/\s+/g, ' ');
 
   let out = '';

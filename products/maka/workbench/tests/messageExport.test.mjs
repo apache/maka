@@ -232,6 +232,29 @@ test('exports treat one backslash before a code opener as escaped and two as a l
   assert.ok(markdownToPlainText(two).includes('\\a\\.b'));
 });
 
+test('exports pair backslashes before links and escape the opener only for odd runs', () => {
+  const link = '[manual](guide.md)';
+  const anchor = '<a href="guide.md">manual</a>';
+  for (const [count, expectedHtml, expectedText] of [
+    [0, anchor, 'manual'],
+    [1, link, link],
+    [2, '\\' + anchor, '\\manual'],
+    [3, '\\' + link, '\\' + link],
+    [4, '\\\\' + anchor, '\\\\manual'],
+  ]) {
+    const markdown = 'Docs: ' + '\\'.repeat(count) + link;
+    const html = buildMessageExportHtml([{ role: 'user', author: 'You', markdown }]);
+    assert.ok(html.includes('<p>Docs: ' + expectedHtml + '</p>'), markdown);
+    assert.equal(markdownToPlainText(markdown), 'Docs: ' + expectedText);
+  }
+});
+
+test('brackets in plain text do not split surrounding emphasis', () => {
+  const markdown = '**See \\\\[draft] and \\\\\\[manual](guide.md)**';
+  const html = buildMessageExportHtml([{ role: 'user', author: 'You', markdown }]);
+  assert.ok(html.includes('<p><strong>See \\[draft] and \\[manual](guide.md)</strong></p>'));
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];

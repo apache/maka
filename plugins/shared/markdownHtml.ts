@@ -85,11 +85,15 @@ export function formatTextEmphases(raw: string, paragraph = false): string {
     close += '\uE001';
   }
   const escaped: string[] = [];
-  const source = raw.replace(/\\([!"#$%&'()*+,\-./:;<=>?@\[\]^_`{|}~])/g, (_m, ch: string) => {
-    const idx = escaped.length;
-    escaped.push(ch);
-    return `${open}${idx}${close}`;
-  });
+  const source = raw.replace(
+    /(?<!\\)\\+(?=\[)|\\([!"#$%&'()*+,\-./:;<=>?@\[\]^_`{|}~])/g,
+    (token, ch: string | undefined) => {
+      if (ch === undefined) return '\\'.repeat(Math.floor(token.length / 2));
+      const idx = escaped.length;
+      escaped.push(ch);
+      return `${open}${idx}${close}`;
+    },
+  );
   let out = escHtml(source);
   if (paragraph) {
     out = out.replace(/(?<! ) {2,}\n|(?<!\\)((?:\\\\)*)\\\n/g, '$1<br />').replaceAll('\n', ' ');
@@ -143,7 +147,7 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)|(?<!\\)\\+(?=`)|(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/g;
+    /(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(?<!\\)(?:\\\\)*(?:(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\]))|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)|(?<codeEscape>(?<!\\)\\+(?=`))|(?<!`)(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/g;
   let out = '';
   let lastIdx = 0;
   for (let match = tokenRe.exec(raw); match; match = tokenRe.exec(raw)) {
@@ -156,7 +160,9 @@ export function renderInlineMarkdown(
     const strong = ticks && /(?:^|\n)\*\*$/.test(prefix) && raw.startsWith('**', tokenRe.lastIndex);
     if (strong) prefix = prefix.slice(0, -2);
     if (prefix) out += formatTextEmphases(prefix, paragraph);
-    if (match[0][0] === '\\') {
+    const link = match[4] ?? match[7];
+    if (link) out += '\\'.repeat((match[0].length - link.length) / 2);
+    if (match.groups?.codeEscape) {
       const count = match[0].length;
       out += '\\'.repeat(Math.floor(count / 2));
       if (count % 2) {
