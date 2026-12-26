@@ -1007,7 +1007,9 @@ fn schedule_candidate(
                 return Err("scheduler_execution_unavailable".into());
             }
             next.task.next_fire_at = Some(at);
-            next.claim(at).map_err(reason)?;
+            if !matches!(next.task.schedule, TaskSchedule::Script { .. }) {
+                next.claim(at).map_err(reason)?;
+            }
             next
         }
         ScheduleChange::ClearHistory { .. } => plan()?.clear_history(at),

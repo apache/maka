@@ -81,26 +81,7 @@ impl Owner {
         }
         let session = self.session(&target.session_id).await?;
         super::super::discovery::check_target(&session, target)?;
-        let configured = session.configuration.tools.clone();
-        let allowed: Vec<String> = tools
-            .names
-            .iter()
-            .filter(|name| {
-                name.as_str() != super::super::discovery::COMPLETE
-                    && name.as_str() != super::super::discovery::MEMORY
-                    && (self.settings.recall
-                        || !super::super::discovery::RECALL_TOOLS.contains(&name.as_str()))
-                    && configured
-                        .as_ref()
-                        .is_none_or(|configured| configured.contains(name))
-            })
-            .cloned()
-            .collect();
-        let mut config = session.configuration;
-        config.tools = Some(allowed);
-        if tools.profile == DiscoveryWorkerTools::ReadOnly {
-            config.permissions = super::super::discovery::permissions();
-        }
+        let config = self.discovery_script_config(session.configuration, tools);
         self.run_script_check(
             &target.session_id,
             config,
@@ -112,6 +93,23 @@ impl Owner {
             prev_state,
         )
         .await
+    }
+
+    pub(super) fn discovery_script_config(
+        &self,
+        mut config: ResolvedConfiguration,
+        tools: &super::DiscoveryToolGrant,
+    ) -> ResolvedConfiguration {
+        let mut allowed = self.discovery_worker_tools(&tools.names, config.tools.as_deref(), None);
+        allowed.retain(|name| {
+            name != super::super::discovery::COMPLETE && name != super::super::discovery::MEMORY
+        });
+        config.tools = Some(allowed);
+        if tools.profile == DiscoveryWorkerTools::ReadOnly {
+            config.permissions = super::super::discovery::permissions();
+            config.native_access_before_external = None;
+        }
+        config
     }
 
     async fn run_script_check(

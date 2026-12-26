@@ -532,6 +532,12 @@ impl Owner {
                 && let TaskSchedule::Script { source, .. } = &plan.task.schedule
                 && plan.task.expires_at.is_none_or(|at| at > loaded_at)
             {
+                let discovery_granted =
+                    matches!(plan.task.effect, ScheduledEffect::Discovery { .. })
+                        && matches!(plan.authorization, Some(Approval::Discovery { .. }));
+                if discovery_granted && !self.settings.bot {
+                    continue;
+                }
                 let execution = match &plan.authorization {
                     Some(Approval::Execution { approval }) => Some(approval.clone()),
                     _ => None,
@@ -539,12 +545,11 @@ impl Owner {
                 let discovery = match &plan.authorization {
                     Some(Approval::Discovery {
                         approval, tools, ..
-                    }) if matches!(plan.task.effect, ScheduledEffect::Discovery { .. }) => {
-                        Some((approval.clone(), tools.clone()))
-                    }
+                    }) if discovery_granted => Some((approval.clone(), tools.clone())),
                     _ => None,
                 };
                 let discovery_stale = match &discovery {
+                    Some((approval, _)) if !self.bot.is(&approval.target.session_id) => true,
                     Some((approval, _)) => match self.session(&approval.target.session_id).await {
                         Ok(source) => {
                             super::super::discovery::check_target(&source, &approval.target)
@@ -592,13 +597,14 @@ impl Owner {
                     },
                 ) = &plan.authorization
             {
-                let source_changed = match self.session(&grant.target.session_id).await {
-                    Ok(source) => {
-                        super::super::discovery::check_target(&source, &grant.target).is_err()
-                    }
-                    Err(error) if error == "agent_session_unavailable" => true,
-                    Err(error) => return Err(error),
-                };
+                let source_changed = !self.bot.is(&grant.target.session_id)
+                    || match self.session(&grant.target.session_id).await {
+                        Ok(source) => {
+                            super::super::discovery::check_target(&source, &grant.target).is_err()
+                        }
+                        Err(error) if error == "agent_session_unavailable" => true,
+                        Err(error) => return Err(error),
+                    };
                 let followup_changed = match approval.followup_grant() {
                     Some(followup) => !self.scheduler.followup_is_current(followup).await?,
                     None => false,

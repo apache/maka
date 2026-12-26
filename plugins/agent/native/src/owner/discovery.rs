@@ -561,7 +561,7 @@ impl Owner {
             )
     }
 
-    fn discovery_worker_tools(
+    pub(super) fn discovery_worker_tools(
         &self,
         names: &[String],
         configured: Option<&[String]>,

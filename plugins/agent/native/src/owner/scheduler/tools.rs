@@ -2546,7 +2546,7 @@ mod tests {
                     "kind": "script",
                     "source": script,
                     "everySeconds": 1,
-                    "startAt": now_ms() + 100
+                    "startAt": now_ms() + 60_000
                 },
                 "effect": {
                     "kind": "discovery",
@@ -2571,6 +2571,18 @@ mod tests {
             .await;
         assert_eq!(created["kind"], "committed", "{created}");
         let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let pending = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert!(pending["detail"]["pendingFire"].is_null(), "{pending}");
+        let revision = pending["detail"]["revision"].as_u64().unwrap();
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "trigger_now", "taskId": task_id, "revision": revision}),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if seen_prompt.lock().await.is_some() {
@@ -2606,6 +2618,39 @@ mod tests {
         })
         .await
         .expect("discovery report should settle");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn discovery_script_read_only_clears_external_native_access() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
+        let fx = Boundary::open_full(mock, true, "read_only", None, None, true, false).await;
+        let bot = fx
+            .mutate(
+                "openBot",
+                json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let mut config = fx.owner.session(&id).await.unwrap().configuration;
+        config.permissions.access = crate::contract::WorkspaceAccess::DangerFullAccess;
+        config.native_access_before_external =
+            Some(crate::contract::WorkspaceAccess::WorkspaceWrite);
+        let grant = super::super::DiscoveryToolGrant {
+            profile: crate::contract::DiscoveryWorkerTools::ReadOnly,
+            names: vec!["Read".into(), super::super::super::discovery::MEMORY.into()],
+        };
+        let prepared = fx.owner.discovery_script_config(config, &grant);
+        assert_eq!(
+            prepared.permissions,
+            super::super::super::discovery::permissions()
+        );
+        assert_eq!(prepared.native_access_before_external, None);
+        assert_eq!(
+            prepared.tools,
+            Some(vec!["Read".to_owned()]),
+            "read-only discovery scripts keep only approved read tools"
+        );
         fx.shutdown().await;
     }
 
