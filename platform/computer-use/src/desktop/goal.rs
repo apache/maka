@@ -231,12 +231,25 @@ impl Model for Replies<'_> {
                 let _ = sender.send(match model.complete(prompt, text, &cancel).await {
                     Ok(ModelFinishReason::Length) => Some(Err(ModelError::TooLong)),
                     Ok(_) => None,
-                    Err(error) => Some(Err(ModelError::Reply(error.to_string()))),
+                    Err(error) => Some(Err(model_error(error.to_string()))),
                 });
             },
             &self.job.runtime,
         );
         reply
+    }
+}
+
+// `sample` crosses a service boundary that carries text only. These are the reasons of
+// `ProviderFailure` as its `Display` writes them; under another text the goal fails at once
+// instead of asking again.
+fn model_error(text: String) -> ModelError {
+    let code = [("(RateLimit)", 429), ("(ProviderUnavailable)", 503)]
+        .into_iter()
+        .find(|(reason, _)| text.contains(&format!("provider failed {reason}")));
+    match code {
+        Some((_, code)) => ModelError::Status { code, body: text },
+        None => ModelError::Reply(text),
     }
 }
 
@@ -610,6 +623,18 @@ mod tests {
                 escape.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    #[test]
+    fn a_provider_without_room_is_told_from_one_that_failed() {
+        use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason as Reason};
+        let error = |reason| {
+            let failure = ProviderFailure::new(reason, "token rate limit", true, None);
+            model_error(failed(failure).to_string())
+        };
+        assert!(error(Reason::RateLimit).is_busy());
+        assert!(error(Reason::ProviderUnavailable).is_busy());
+        assert!(!error(Reason::QuotaExhausted).is_busy());
     }
 
     #[derive(Default)]

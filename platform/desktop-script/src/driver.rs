@@ -32,6 +32,13 @@ use crate::prompt;
 use crate::runner::{Runner, Step};
 use crate::script::{Command, LineSplitter, parse_line};
 
+/// How long the driver waits before each new request to a server that had no room for the last.
+const BUSY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(8),
+];
+
 const MAX_ROUNDS: usize = 10;
 /// Stands in the model's view for a text that names the person or the machine.
 const HIDDEN: &str = "(hidden)";
@@ -422,12 +429,12 @@ impl<'a> Driver<'a> {
             });
             reported = self.lines.len();
             self.runner.resume();
-            cut_off = match self.ask(model, &messages, round) {
+            cut_off = match self.ask_when_free(model, &messages, round) {
                 Ok(()) => None,
                 Err(ModelError::TooLong) => Some("Your reply was too long and was cut off."),
                 // The lines that ran stay as they are; the model is told of them, as after a line
                 // that failed, and writes only the rest.
-                Err(error) if error.may_pass() && !asked_again => {
+                Err(error) if error.may_pass() && !error.is_busy() && !asked_again => {
                     asked_again = true;
                     self.warnings.push(format!(
                         "{error}; asked the model once more, after {} lines had run",
@@ -613,6 +620,33 @@ impl<'a> Driver<'a> {
             ));
         }
         parts.join("\n\n")
+    }
+
+    /// Asks again after a pause when the server had no room for the request and wrote nothing.
+    fn ask_when_free(
+        &mut self,
+        model: &dyn Model,
+        messages: &[Message],
+        round: usize,
+    ) -> Result<(), ModelError> {
+        for pause in BUSY_PAUSES {
+            match self.ask(model, messages, round) {
+                Err(error)
+                    if error.is_busy()
+                        && self
+                            .rounds
+                            .last()
+                            .is_some_and(|round| round.first_token.is_none()) =>
+                {
+                    self.rounds.pop();
+                    self.warnings
+                        .push(format!("{error}; asked again after {} s", pause.as_secs()));
+                    self.desktop.pause(pause);
+                }
+                result => return result,
+            }
+        }
+        self.ask(model, messages, round)
     }
 
     /// Runs the lines of one reply as they arrive. Stops reading at the answer, at a failed line and
@@ -1286,6 +1320,74 @@ mod tests {
         );
         assert_eq!(desktop.desktop.commands.len(), 2);
         assert_eq!(model.requests.borrow().len(), 1);
+    }
+
+    /// A model whose server has no room for the first requests.
+    struct Busy {
+        refusals: Cell<usize>,
+        code: u16,
+        model: ScriptedModel,
+    }
+
+    impl Model for Busy {
+        fn stream(&self, messages: &[Message]) -> crate::model::Pieces {
+            if self.refusals.get() == 0 {
+                return self.model.stream(messages);
+            }
+            self.refusals.set(self.refusals.get() - 1);
+            Box::new(std::iter::once(Err(ModelError::Status {
+                code: self.code,
+                body: "token rate limit".into(),
+            })))
+        }
+    }
+
+    /// A desktop that counts the pauses and takes no time for them.
+    struct Patient {
+        desktop: FakeDesktop,
+        paused: Vec<u64>,
+    }
+
+    impl Desktop for Patient {
+        fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
+            self.desktop.run(command, gate)
+        }
+        fn context(&mut self, goal: &str) -> String {
+            self.desktop.context(goal)
+        }
+        fn pause(&mut self, time: Duration) {
+            self.paused.push(time.as_secs());
+        }
+    }
+
+    #[test]
+    fn a_request_that_a_busy_server_refused_is_made_again_after_a_pause() {
+        let run = |refusals: usize, code: u16| {
+            let reply: &[&str] =
+                &["open \"Calculator\"\ntype \"12+34=\"\nread \"Display\"\nsay \"It is {1}\""];
+            let model = Busy {
+                refusals: Cell::new(refusals),
+                code,
+                model: ScriptedModel::new(&[reply]),
+            };
+            let mut desktop = Patient {
+                desktop: FakeDesktop::calculator(),
+                paused: Vec::new(),
+            };
+            let report = Driver::run(GOAL, &mut desktop, &model);
+            (
+                report.outcome.map_err(|error| error.to_string()),
+                report.lines.iter().map(|line| line.round).max(),
+                desktop.paused,
+            )
+        };
+        assert_eq!(run(2, 429), (Ok("It is 46".into()), Some(1), vec![1, 3]));
+        assert_eq!(run(1, 503), (Ok("It is 46".into()), Some(1), vec![1]));
+        let (outcome, _, paused) = run(99, 429);
+        assert!(outcome.unwrap_err().contains("429"));
+        assert_eq!(paused, [1, 3, 8]);
+        // A request that the server rejects is not made again.
+        assert_eq!(run(1, 401).2, Vec::<u64>::new());
     }
 
     #[test]

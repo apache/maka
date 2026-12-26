@@ -97,6 +97,12 @@ impl ModelError {
             Self::Settings(_) | Self::TooLong => false,
         }
     }
+
+    /// Whether the server had no room for the request: the same one succeeds when some time has
+    /// passed, and not at once.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Status { code, .. } if *code == 429 || *code >= 500)
+    }
 }
 
 impl std::error::Error for ModelError {
