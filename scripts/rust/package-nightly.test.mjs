@@ -77,6 +77,10 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
   );
   const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LLVM LTO');
   assert.ok(swapStep && !swapStep.run.includes('/usr/share/swift'));
+  assert.ok(
+    !swapStep.run.includes('/swapfile') && swapStep.run.includes('/maka-lto-swapfile'),
+    'swap step must use a dedicated swapfile path rather than colliding with runner /swapfile',
+  );
   assert.equal(
     macBuild.env.CARGO_PROFILE_DIST_LTO,
     "${{ inputs.channel == 'release' && 'fat' || 'thin' }}",
