@@ -19,6 +19,7 @@
 "No active sessions" = "沒有活躍對話";
 "Attention was needed at last sync" = "上次同步時有待處理項目";
 "Observed at" = "更新於";
+"Status expired" = "狀態已過期";
 "Last observed" = "上次更新";
 "Activity at last sync" = "上次同步時的活動";
 "Running: %lld" = "執行中：%lld";

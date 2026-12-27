@@ -32,9 +32,9 @@ import {
   retryDisconnectedHosts,
   savedHosts,
 } from '../../state/hostPool';
-import { openHostBot, type ScopedSession } from '../../state/sessions';
+import { openHostBaka, type ScopedSession } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
-import { type } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
 import { ActionButton, EmptyState, Icon } from '../../ui';
 
@@ -149,7 +149,7 @@ export function BakaHome(props: {
       current = false;
     });
     failed.set(false);
-    const request = untracked(() => openHostBot(id, hostById(id)!.hostName, epoch));
+    const request = untracked(() => openHostBaka(id, hostById(id)!.hostName, epoch));
     request.then(
       (item) => {
         if (current && props.active() && generation() === epoch && root() === id) props.open(item);
@@ -178,6 +178,11 @@ export function BakaHome(props: {
       ({ rootId }) => rootId !== current && hasAgentEndpoint(activeHostInfo(rootId)),
     );
   });
+  const actionTitle = () => {
+    if (!root()) return tr('Add Computer');
+    if (progress() || unavailable() || opening()) return;
+    return generation() !== undefined ? tr('Retry') : tr('Reconnect');
+  };
   return (
     <NavPage
       title="Baka"
@@ -194,55 +199,51 @@ export function BakaHome(props: {
       style={{ flex: 1, backgroundColor: token('canvas') }}
     >
       <View style={{ flex: 1, justifyContent: 'center' }}>
-        <If when={progress()}>
-          {(kind) => (
-            <View style={{ alignItems: 'center', gap: 12 }}>
-              <Icon name="baka" size={56} color={token('primary')} />
-              <Text style={{ ...type.headline, color: token('foreground'), textAlign: 'center' }}>
-                {hostById(root()!)?.hostName}
-              </Text>
-              <ConnectionProgress kind={kind()} surface="canvas" />
-            </View>
-          )}
-        </If>
-        <If when={!progress()}>
-          <EmptyState
-            icon="baka"
-            title={root() ? hostById(root()!)!.hostName : 'Baka'}
-            subtitle={
-              !root()
-                ? undefined
-                : unavailable()
-                  ? tr('This computer is connected, and Agent conversations are not enabled on it.')
-                  : opening()
-                    ? tr('Loading…')
-                    : failed() && generation() !== undefined
-                      ? tr('Could not open the conversation.')
-                      : hostStatusText(root()!)
-            }
-            actionTitle={
-              !root()
-                ? tr('Add Computer')
-                : unavailable() || opening()
-                  ? undefined
+        <EmptyState
+          icon="baka"
+          title={root() ? hostById(root()!)!.hostName : 'Baka'}
+          subtitle={
+            !root() || progress()
+              ? undefined
+              : unavailable()
+                ? tr('This computer is connected, and Agent conversations are not enabled on it.')
+                : opening()
+                  ? tr('Loading…')
                   : failed() && generation() !== undefined
-                    ? tr('Retry')
-                    : tr('Reconnect')
-            }
-            onAction={retryOpening}
-          />
-        </If>
-        <If when={alternative()}>
-          {(host) => (
-            <View style={{ alignSelf: 'center', paddingHorizontal: 24, marginTop: 12 }}>
-              <ActionButton
-                variant="secondary"
-                title={tr('Switch to {name}', { name: host().hostName })}
-                onPress={() => props.choose(host().rootId)}
-              />
-            </View>
-          )}
-        </If>
+                    ? tr('Could not open the conversation.')
+                    : hostStatusText(root()!)
+          }
+        >
+          <If when={progress()}>
+            {(kind) => (
+              <View style={{ minHeight: type.subheadline.lineHeight, justifyContent: 'center' }}>
+                <ConnectionProgress kind={kind()} surface="canvas" />
+              </View>
+            )}
+          </If>
+          <View
+            style={{
+              marginTop: 8,
+              width: '100%',
+              maxWidth: 260,
+              gap: 12,
+              minHeight: alternative() ? 2 * spacing.buttonMinHeight + 12 : spacing.buttonMinHeight,
+            }}
+          >
+            <If when={actionTitle()}>
+              {(title) => <ActionButton title={title()} onPress={retryOpening} />}
+            </If>
+            <If when={alternative()}>
+              {(host) => (
+                <ActionButton
+                  variant="secondary"
+                  title={tr('Switch to {name}', { name: host().hostName })}
+                  onPress={() => props.choose(host().rootId)}
+                />
+              )}
+            </If>
+          </View>
+        </EmptyState>
       </View>
     </NavPage>
   );

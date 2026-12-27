@@ -1212,7 +1212,7 @@ impl Owner {
             });
         }
         let landmark = caller_agent
-            .filter(|c| self.bot.is(&c.session_id))
+            .filter(|c| self.baka.is(&c.session_id))
             .map(|exec| {
                 super::joined_rooms::ReplyLandmark::new(
                     exec,

@@ -3872,14 +3872,14 @@ mod external_steering_index {
             "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
         );
         assert_indexed(
-            "bot_run_slept_indexed",
-            crate::session_history::source_tree::BOT_RUN_SLEPT_INDEXED_SQL,
+            "baka_run_slept_indexed",
+            crate::session_history::source_tree::BAKA_RUN_SLEPT_INDEXED_SQL,
             params!["r1", 100i64, 1i64],
             "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
         );
         assert_indexed(
-            "bot_run_slept_legacy",
-            crate::session_history::source_tree::BOT_RUN_SLEPT_LEGACY_SQL,
+            "baka_run_slept_legacy",
+            crate::session_history::source_tree::BAKA_RUN_SLEPT_LEGACY_SQL,
             params!["r1", 100i64, 1i64],
             "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
         );
@@ -3905,7 +3905,7 @@ mod external_steering_index {
             !cell_plan
                 .iter()
                 .any(|d| d.contains("agent_facts") || d.contains("contents")),
-            "completed bot cell summary query must not read agent_facts or contents BLOBs: {cell_plan:?}"
+            "completed baka cell summary query must not read agent_facts or contents BLOBs: {cell_plan:?}"
         );
         assert!(
             !crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL
@@ -3927,14 +3927,14 @@ mod external_steering_index {
             "ordinary completed-work aggregate must not run correlated scalar subqueries or read BLOBs: {aggregate_plan:?}"
         );
         let phase_plan = explain(
-            crate::session_history::source_tree::BOT_TURN_ASSISTANT_PHASE_SQL,
+            crate::session_history::source_tree::BAKA_TURN_ASSISTANT_PHASE_SQL,
             params![1i64, "t1", 100i64, "r1", "a1"],
         );
         assert!(
             !phase_plan.iter().any(|d| d.contains("SCALAR SUBQUERY")
                 || d.starts_with("SCAN agent_session_history")
                 || d.starts_with("SCAN h")),
-            "bot assistant commentary check must be a single-pass indexed join without correlated subqueries: {phase_plan:?}"
+            "baka assistant commentary check must be a single-pass indexed join without correlated subqueries: {phase_plan:?}"
         );
         use crate::session_history::source_tree::{
             PositionFilter, ROOM_USER_SQL, RunRows, TranscriptFilter, live_positions_sql,
@@ -3988,7 +3988,7 @@ mod external_steering_index {
                 let filter = PositionFilter::Transcript {
                     run,
                     transcript: if turns.is_some() {
-                        TranscriptFilter::BotChat {
+                        TranscriptFilter::BakaChat {
                             send_user_turns: ["t1".to_string()].into(),
                         }
                     } else {

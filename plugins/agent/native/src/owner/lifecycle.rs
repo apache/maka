@@ -246,18 +246,18 @@ impl Owner {
             return Ok(session_rejected(Rejection::SessionUnavailable));
         }
         if matches!(input.action, SessionAction::Archive) {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
         let mut cascade_descendants =
-            matches!(input.action, SessionAction::Archive) && self.bot.is(&input.session_id);
+            matches!(input.action, SessionAction::Archive) && self.baka.is(&input.session_id);
         let producer = if matches!(input.action, SessionAction::Restore) || cascade_descendants {
             Some(Arc::new(self.producer_gate.clone().lock_owned().await))
         } else {
             None
         };
         if cascade_descendants {
-            self.bot.load().await.map_err(|error| error.to_string())?;
-            cascade_descendants = self.bot.is(&input.session_id);
+            self.baka.load().await.map_err(|error| error.to_string())?;
+            cascade_descendants = self.baka.is(&input.session_id);
         }
         let (descendants, ordered) = loop {
             if self.stop.is_cancelled() {
@@ -868,7 +868,7 @@ impl Statement for SessionLifecycle {
         })
     }
     fn committed((owner, session, cleanup, guest_bindings): Self::Value) {
-        owner.bot.session_changed(&session);
+        owner.baka.session_changed(&session);
         if let Some(runtime) = cleanup {
             owner.sync_removed_guest_bindings(session.clone(), guest_bindings, &runtime);
             owner.finish_removed_session(session, &runtime);

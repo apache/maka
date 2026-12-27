@@ -108,7 +108,7 @@ function QuickQaTool(props: {
         await pending;
         return;
       }
-      const sessionId = await store.openBot();
+      const sessionId = await store.openBaka();
       if (!input.visible()) return;
       const id = await store.createQuickSession(sessionId);
       if (!input.visible()) return;

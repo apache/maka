@@ -1553,7 +1553,7 @@ test('shared history and Room changes select iOS without selecting it for unrela
   };
   const selectsIos = (file) => selectsIosPath('products/maka/workbench/app/' + file);
   assert.ok(selectsIos('agentLoader.ts'));
-  assert.ok(selectsIos('botChoicesCore.ts'));
+  assert.ok(selectsIos('bakaChoicesCore.ts'));
   assert.ok(selectsIos('history.ts'));
   assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
@@ -1796,7 +1796,7 @@ test('Android APK workflow narrows pull_request paths to Android-dependent crate
     'plugins/shared/MirrorBrowser.tsx',
     'plugins/shared/ServerEnrollmentForm.tsx',
     'plugins/shared/makaServer.ts',
-    'products/maka/workbench/app/botChoicesCore.ts',
+    'products/maka/workbench/app/bakaChoicesCore.ts',
     'products/maka/workbench/app/queueOrder.ts',
     'products/maka/workbench/app/roomSpacesCore.ts',
     'products/maka/workbench/app/workerProgress.ts',

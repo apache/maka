@@ -75,9 +75,9 @@ export const configurations = {
         type: 'boolean',
         default: false,
       },
-      bot: {
+      baka: {
         description:
-          'Enable the Bot mode: one persistent Session that reaches its user only\nthrough `SendUser`, with a Host-owned outbox.',
+          'Enable the Baka mode: one persistent Session that reaches its user only\nthrough `SendUser`, with a Host-owned outbox.',
         type: 'boolean',
         default: false,
       },

@@ -1147,7 +1147,7 @@ impl Owner {
         let bundle = self.attachment_bundle(&sources, true).await?;
         let session_id = input.session_id;
         let landmark = caller
-            .filter(|c| self.bot.is(&c.session_id))
+            .filter(|c| self.baka.is(&c.session_id))
             .map(|_| reply_label(&binding.title, &input.text));
         let post = Publication {
             operation: operation.operation,

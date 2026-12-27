@@ -1161,12 +1161,12 @@ export function RoomMembersModal(props: {
   const renameDraft = signal('');
   const pickingGuestAgent = signal(false);
   const guestAgentQuery = signal('');
-  const guestAgentBot = signal<{ id: string; title: string } | null>(null);
+  const guestAgentBaka = signal<{ id: string; title: string } | null>(null);
   const guestAgentCandidates = signal<AgentSession[]>([]);
   const selectedGuestSession = signal<{ id: string; title: string } | null>(null);
   const guestAgentTitleDraft = signal('');
   let guestAgentGen = 0;
-  let guestBotLoaded = false;
+  let guestBakaLoaded = false;
   let gen = 0;
   let alive = true;
   let roleStream: { close(): Promise<void> } | null = null;
@@ -1226,10 +1226,10 @@ export function RoomMembersModal(props: {
     if (!props.guest || !pickingGuestAgent()) return;
     const q = guestAgentQuery();
     const current = ++guestAgentGen;
-    if (!guestBotLoaded) {
-      guestBotLoaded = true;
+    if (!guestBakaLoaded) {
+      guestBakaLoaded = true;
       void props.host
-        .query('agent', 'botOutbox', { limit: 0 })
+        .query('agent', 'bakaOutbox', { limit: 0 })
         .then(async (head) => {
           if (!alive || !head.sessionId) return;
           let title = tr('Local Baka');
@@ -1242,7 +1242,7 @@ export function RoomMembersModal(props: {
             // Keep fallback label.
           }
           if (alive) {
-            guestAgentBot.set({ id: head.sessionId, title });
+            guestAgentBaka.set({ id: head.sessionId, title });
             if (!selectedGuestSession() && props.guestLocalSessionId?.() === head.sessionId) {
               selectedGuestSession.set({ id: head.sessionId, title });
             }
@@ -1290,14 +1290,14 @@ export function RoomMembersModal(props: {
     guestAgentQuery.set('');
     guestAgentTitleDraft.set(currentAgent?.title ?? '');
     const boundId = props.guestLocalSessionId?.();
-    const bot = guestAgentBot();
-    if (boundId && bot && bot.id === boundId) {
-      selectedGuestSession.set(bot);
+    const baka = guestAgentBaka();
+    if (boundId && baka && baka.id === boundId) {
+      selectedGuestSession.set(baka);
     } else if (boundId) {
       const existing = guestAgentCandidates().find((s) => s.id === boundId);
       selectedGuestSession.set(existing ? { id: existing.id, title: existing.title } : null);
     } else {
-      selectedGuestSession.set(bot);
+      selectedGuestSession.set(baka);
     }
     pickingGuestAgent.set(true);
   };
@@ -2039,16 +2039,16 @@ export function RoomMembersModal(props: {
                 {ownGuestAgent() ? tr('Change Agent') : tr('Add my Agent')}
               </Text>
               <View style={{ gap: 4 }}>
-                <If when={guestAgentBot()}>
-                  {(bot) => {
-                    const selected = () => selectedGuestSession()?.id === bot().id;
+                <If when={guestAgentBaka()}>
+                  {(baka) => {
+                    const selected = () => selectedGuestSession()?.id === baka().id;
                     return (
                       <Button
                         accessibilityLabel={tr('Local Baka')}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
                         onPress={() => {
-                          selectedGuestSession.set(bot());
+                          selectedGuestSession.set(baka());
                           error.set('');
                         }}
                         style={{
@@ -2103,7 +2103,7 @@ export function RoomMembersModal(props: {
                   focusStyle={{ borderColor: C.accent }}
                 />
                 <Each
-                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBot()?.id)}
+                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBaka()?.id)}
                   key={(s) => s.id}
                 >
                   {(session) => {

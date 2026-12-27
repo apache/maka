@@ -448,7 +448,7 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
             _dir,
             root,
             store: _store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop,
@@ -472,7 +472,7 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
                 json!({
                     "id": account_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key.to_string()],
+                    "installationId": [baka_key.to_string()],
                     "providerPackage": "maka.channel.dingtalk",
                     "channelKind": "dingtalk",
                     "enabled": true,
@@ -607,7 +607,7 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
             let conn = rusqlite::Connection::open(&settings_db_path).unwrap();
             let status: Option<String> = conn
                 .query_row(
-                    "SELECT status FROM channel_outbox WHERE account_id = ? AND bot_outbox_sequence = 1",
+                    "SELECT status FROM channel_outbox WHERE account_id = ? AND baka_outbox_sequence = 1",
                     [account_id.to_string()],
                     |r| r.get(0),
                 )
