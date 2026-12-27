@@ -33,6 +33,7 @@ import { AlertDialog, Input, MenuButton, NavPage, Presence, Switch as BaseSwitch
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import { tr } from '../../locale';
 import { hostById } from '../../state/hostPool';
+import { choiceMenuItems, type MenuOption } from '../../state/modelMenu';
 import type { SettingsWork } from '../../state/settings/rpc';
 import { motion, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupDivider, GroupRow, ScreenHeader } from '../../ui';
@@ -288,7 +289,7 @@ export function SettingSwitch(props: {
 export function SettingChoice<T extends string>(props: {
   title: string;
   value: T;
-  options: readonly { id: T; label: string }[];
+  options: readonly MenuOption<T>[];
   disabled?: boolean;
   divider?: boolean;
   change: (value: T) => void;
@@ -298,11 +299,7 @@ export function SettingChoice<T extends string>(props: {
       title={props.title}
       accessibilityLabel={props.title}
       disabled={props.disabled}
-      items={props.options.map((option) => ({
-        ...option,
-        checked: option.id === props.value,
-        singleSelection: true,
-      }))}
+      items={choiceMenuItems(props.options, props.value)}
       onSelect={({ id }) => {
         const option = props.options.find((item) => item.id === id);
         if (option) props.change(option.id);
