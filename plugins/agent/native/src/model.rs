@@ -93,6 +93,10 @@ pub(crate) struct AcceptedModel {
     pub(crate) route: ExecutionRoute,
     model_override: Option<ModelOverride>,
     body_overlay: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral_effort: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thinking_levels: Vec<ThinkingLevel>,
 }
 impl AcceptedModel {
     pub(crate) fn selection(&self) -> ModelSelection {
@@ -116,16 +120,8 @@ impl AcceptedModel {
         self.model_override.clone()
     }
 
-    pub(crate) fn declared_thinking_levels(&self) -> Vec<ThinkingLevel> {
-        self.model_override
-            .as_ref()
-            .and_then(|o| o.thinking_levels.clone())
-            .or_else(|| {
-                self.public_model
-                    .as_ref()
-                    .and_then(|m| m.thinking_levels.clone())
-            })
-            .unwrap_or_default()
+    pub(crate) fn declared_thinking_levels(&self) -> &[ThinkingLevel] {
+        &self.thinking_levels
     }
 
     pub(crate) fn same_execution_route(&self, current: &Self) -> bool {
@@ -167,7 +163,7 @@ impl AcceptedModel {
 
 // The fixture starts at provider observation, not recorded requests or Host authority.
 #[cfg(test)]
-pub(crate) type Observation = fn(&ModelBinding, &mut Model) -> ModelRequestContext;
+pub(crate) type Observation = fn(&ModelBinding, &mut Model) -> Option<ModelRequestContext>;
 
 #[derive(Clone)]
 pub(crate) struct Credentials {
@@ -198,6 +194,8 @@ pub(crate) struct PublicModelPreparation {
     pub options: Value,
     pub context: Option<ModelRequestContext>,
     pub main_output_limit: Option<u64>,
+    pub ephemeral_effort: bool,
+    pub thinking_levels: Vec<ThinkingLevel>,
 }
 
 pub(crate) struct Source {
@@ -299,6 +297,8 @@ impl Source {
                 },
                 model_override: prepared.model_override.clone(),
                 body_overlay: None,
+                ephemeral_effort: prepared.ephemeral_effort,
+                thinking_levels: prepared.thinking_levels.clone(),
             };
             let input_modalities = Some(prepared.input_modalities);
             return Ok(Self {
@@ -434,6 +434,8 @@ impl Source {
                     model_override: row.model_overrides.as_ref()
                         .and_then(|models| models.get(&model.info.id)).cloned(),
                     body_overlay: row.request_body_overlay.clone(),
+                    ephemeral_effort: model.ephemeral_effort,
+                    thinking_levels: model.thinking_levels.clone(),
                 },
                 definition: Some(definition),
                 remote: None,
@@ -624,7 +626,7 @@ impl Source {
             request_context.codex = Some(provenance);
         }
         #[cfg(test)]
-        if let Some(context) = observed_context {
+        if let Some(context) = observed_context.flatten() {
             request_context = context;
         }
         let credentials = self
@@ -875,6 +877,8 @@ impl Source {
             options: model.provider_options,
             context: Some(request_context),
             main_output_limit: model.main_output_limit,
+            ephemeral_effort: model.ephemeral_effort,
+            thinking_levels: model.thinking_levels,
         })
     }
 

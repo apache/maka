@@ -283,6 +283,47 @@ fn render_system_text(system: Option<&str>, view: &RunView) -> String {
     rendered
 }
 
+fn select_step_effort(
+    requested: Option<maka_agent_facts::execution::ThinkingLevel>,
+    ephemeral_effort: bool,
+    (provider_kind, model_options): (
+        &maka_agent_facts::model::request::ProviderKind,
+        &serde_json::Value,
+    ),
+    accepted_thinking_level: Option<maka_agent_facts::execution::ThinkingLevel>,
+    supported_levels: &[maka_agent_facts::execution::ThinkingLevel],
+    eligible_for_turn: impl FnOnce() -> bool,
+    build_signals: impl FnOnce() -> super::decisions::effort::StepEscalationSignals,
+) -> Option<(
+    maka_agent_facts::execution::ThinkingLevel,
+    maka_model::prompt::Message,
+)> {
+    if !ephemeral_effort {
+        return None;
+    }
+    let requested = requested?;
+    let anchor = maka_model::reasoning::anchor_thinking_level(provider_kind, model_options)
+        .or(accepted_thinking_level);
+    if anchor == Some(maka_agent_facts::execution::ThinkingLevel::Off) {
+        return None;
+    }
+    if !super::decisions::effort::has_multiple_active_levels(supported_levels) {
+        return None;
+    }
+    if !eligible_for_turn() {
+        return None;
+    }
+    let level = super::decisions::effort::resolve_step_effort(
+        requested,
+        anchor,
+        supported_levels,
+        build_signals(),
+    )?;
+    let directive =
+        maka_model::reasoning::ephemeral_effort_directive(provider_kind, model_options, level)?;
+    Some((level, directive))
+}
+
 fn native_compaction(
     options: &CompactionOptions,
     model: &maka_agent_engine::PreparedModel,
@@ -1175,59 +1216,53 @@ impl DriverModel {
         } else {
             None
         };
-        let step_effort = if !summary && !manual_continuation_admission {
-            let fresh_steering = !steering_refs.is_empty();
-            let requested = if fresh_steering {
-                steering_thinking_level
-            } else if let RunInput::Message { content, .. } = input.as_ref()
-                && let Some(level) = content
-                    .turn_recommendations
-                    .as_ref()
-                    .and_then(|rec| rec.thinking_level)
-                && !prior_steering
-                && !view.attempts.keys().any(|id| view.model_steered(*id))
-            {
-                Some(level)
+        let step_effort =
+            if !summary && !manual_continuation_admission && source.accepted.ephemeral_effort {
+                let fresh_steering = !steering_refs.is_empty();
+                let requested = if fresh_steering {
+                    steering_thinking_level
+                } else if !prior_steering && let RunInput::Message { content, .. } = input.as_ref()
+                {
+                    content
+                        .turn_recommendations
+                        .as_ref()
+                        .and_then(|rec| rec.thinking_level)
+                } else {
+                    None
+                };
+                if let Some((level, directive)) = select_step_effort(
+                    requested,
+                    source.accepted.ephemeral_effort,
+                    (&model.provider.kind, &model.options),
+                    source.accepted.thinking_level,
+                    source.accepted.declared_thinking_levels(),
+                    || fresh_steering || !view.attempts.keys().any(|id| view.model_steered(*id)),
+                    || super::decisions::effort::StepEscalationSignals {
+                        fresh_steering,
+                        prior_steps: view.steps.len(),
+                        has_tool_failure: !fresh_steering
+                            && view.tools.values().any(|tool| {
+                                tool.prohibited_before_host.is_some()
+                                    || tool.approval_refusal.is_some()
+                                    || tool
+                                        .accepted
+                                        .as_ref()
+                                        .is_some_and(|a| a.outcome != AcceptedResult::Succeeded)
+                            }),
+                        has_attempt_failure: !fresh_steering
+                            && view.attempts.values().any(|attempt| {
+                                attempt.has_provider_failure_evidence() || attempt.retry.is_some()
+                            }),
+                    },
+                ) {
+                    messages.append(directive).await?;
+                    Some(level)
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let anchor =
-                maka_model::reasoning::anchor_thinking_level(&model.provider.kind, &model.options)
-                    .or(source.accepted.thinking_level);
-            let signals = super::decisions::effort::StepEscalationSignals {
-                fresh_steering,
-                prior_steps: view.steps.len(),
-                has_tool_failure: view.tools.values().any(|tool| {
-                    tool.prohibited_before_host.is_some()
-                        || tool.approval_refusal.is_some()
-                        || tool
-                            .accepted
-                            .as_ref()
-                            .is_some_and(|a| a.outcome != AcceptedResult::Succeeded)
-                }),
-                has_attempt_failure: view.attempts.values().any(|attempt| {
-                    attempt.has_provider_failure_evidence() || attempt.retry.is_some()
-                }),
-            };
-            let supported_levels = source.accepted.declared_thinking_levels();
-            if let Some(level) = super::decisions::effort::resolve_step_effort(
-                requested,
-                anchor,
-                &supported_levels,
-                signals,
-            ) && let Some(directive) = maka_model::reasoning::ephemeral_effort_directive(
-                &model.provider.kind,
-                &model.options,
-                level,
-            ) {
-                messages.append(directive).await?;
-                Some(level)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let purpose = if summary {
             ModelPurpose::Summary
         } else {

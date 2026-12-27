@@ -53,14 +53,14 @@ struct WatchedSessionMeta {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WakePassOutcome {
+pub(super) struct WakePassOutcome {
     awaiting_completions: bool,
     needs_poll_retry: bool,
 }
 
 impl Bot {
     /// Record the watch for `worker`, keeping what was already reported.
-    async fn watch_mutation(&self, worker: &str) -> Result<Mutation, StoreError> {
+    pub(super) async fn watch_mutation(&self, worker: &str) -> Result<Mutation, StoreError> {
         let key = watch_key(worker);
         let record = self.storage.read(key.clone()).await?;
         let revision = record.as_ref().map(|record| record.revision);
@@ -216,20 +216,13 @@ impl Owner {
                 if stop.is_cancelled() {
                     return;
                 }
-                let Some(producer) = owner.producer().await else {
-                    return;
-                };
-                let result = async {
-                    owner.bot.load().await.map_err(|error| error.to_string())?;
-                    owner.wake_bot_pass().await
-                }
-                .await;
-                drop(producer);
+                let result = owner.run_bot_wake_pass().await;
                 let outcome = match result {
-                    Ok(outcome) => {
+                    Ok(Some(outcome)) => {
                         previous_error = None;
                         outcome
                     }
+                    Ok(None) => return,
                     Err(error) => {
                         if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
                             eprintln!("Bot worker wake: {error}");
@@ -259,9 +252,55 @@ impl Owner {
         });
     }
 
+    /// Runs a Bot wake pass while ensuring external dynamic-effort classification
+    /// executes outside `producer_gate`, then reacquires the lock and revalidates state.
+    pub(super) async fn run_bot_wake_pass(
+        self: &Arc<Self>,
+    ) -> Result<Option<WakePassOutcome>, String> {
+        let Some(producer) = self.producer().await else {
+            return Ok(None);
+        };
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let mut effort_requests = Vec::new();
+        let collect_pass = match self.dynamic_effort_language().await {
+            Some(language) => crate::owner::decisions::EffortPass::Collect {
+                language,
+                requests: &mut effort_requests,
+            },
+            None => crate::owner::decisions::EffortPass::None,
+        };
+        let pass1 = self.wake_bot_pass_inner(collect_pass).await;
+        drop(producer);
+        if effort_requests.is_empty() {
+            return pass1.map(Some);
+        }
+        let efforts = self.classify_notification_efforts(effort_requests).await;
+        let Some(producer) = self.producer().await else {
+            return Ok(None);
+        };
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let pass2 = self
+            .wake_bot_pass_inner(crate::owner::decisions::EffortPass::Apply(&efforts))
+            .await;
+        drop(producer);
+        match (pass2, pass1) {
+            (Ok(outcome), Ok(_)) => Ok(Some(outcome)),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        }
+    }
+
     /// Report each finished worker run to the Bot once. A Bot that is busy keeps the
     /// report pending; it is retried on the next pass.
+    #[cfg(test)]
     async fn wake_bot_pass(self: &Arc<Self>) -> Result<WakePassOutcome, String> {
+        self.wake_bot_pass_inner(crate::owner::decisions::EffortPass::None)
+            .await
+    }
+
+    async fn wake_bot_pass_inner(
+        self: &Arc<Self>,
+        mut effort_pass: crate::owner::decisions::EffortPass<'_>,
+    ) -> Result<WakePassOutcome, String> {
         let Some(bot) = self.bot.session() else {
             return Ok(WakePassOutcome::default());
         };
@@ -453,8 +492,38 @@ impl Owner {
             };
             let run_label = run.to_string();
             let inline = self.run_result(&worker, run, &terminal).await.inline();
+            let origin = MessageOrigin::BotWorker {
+                session_id: worker.clone(),
+                run_id: Some(run),
+            };
+            if let crate::owner::decisions::EffortPass::Collect { language, requests } =
+                effort_pass.reborrow()
+                && let Some(model) = route.model.as_ref()
+                && Self::model_supports_dynamic_effort(model)
+                && self
+                    .durable
+                    .queue()
+                    .entry(bot.clone(), RequestId(identity.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                let message: MessageInput =
+                    (worker_message(language, &worker, &title, &run_label, result)
+                        + inline.as_str())
+                    .into();
+                requests.push(crate::owner::decisions::NotificationEffortRequest {
+                    recipient: bot.clone(),
+                    identity,
+                    model: model.clone(),
+                    origin,
+                    message,
+                });
+                continue;
+            }
+            let effort = effort_pass.applied(&bot, &identity);
             let Some(admission) = self
-                .prepare_notification(
+                .prepare_notification_with_effort(
                     &source,
                     &route,
                     &identity,
@@ -462,10 +531,8 @@ impl Owner {
                         worker_message(language, &worker, &title, &run_label, result)
                             + inline.as_str()
                     },
-                    MessageOrigin::BotWorker {
-                        session_id: worker.clone(),
-                        run_id: Some(run),
-                    },
+                    origin,
+                    effort,
                 )
                 .await?
             else {
@@ -544,8 +611,32 @@ impl Owner {
                 }
             };
             let run_label = run.to_string();
+            let origin = MessageOrigin::BotWorker {
+                session_id: worker.clone(),
+                run_id: Some(run),
+            };
+            if let crate::owner::decisions::EffortPass::Collect { language, requests } =
+                effort_pass.reborrow()
+                && let Some(model) = route.model.as_ref()
+                && Self::model_supports_dynamic_effort(model)
+            {
+                let message: MessageInput =
+                    crate::owner::completions::interaction_attention_message(
+                        language, &worker, &request, &run_label,
+                    )
+                    .into();
+                requests.push(crate::owner::decisions::NotificationEffortRequest {
+                    recipient: bot.clone(),
+                    identity,
+                    model: model.clone(),
+                    origin,
+                    message,
+                });
+                continue;
+            }
+            let effort = effort_pass.applied(&bot, &identity);
             let Some(admission) = self
-                .prepare_notification(
+                .prepare_notification_with_effort(
                     &source,
                     &route,
                     &identity,
@@ -554,10 +645,8 @@ impl Owner {
                             language, &worker, &request, &run_label,
                         )
                     },
-                    MessageOrigin::BotWorker {
-                        session_id: worker.clone(),
-                        run_id: Some(run),
-                    },
+                    origin,
+                    effort,
                 )
                 .await?
             else {

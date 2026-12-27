@@ -6412,135 +6412,272 @@ mod prompt_tests {
         fx.shutdown().await;
     }
 
+    fn effort_reply(
+        choice: &str,
+        p_choice: f64,
+        confidence: f64,
+        p_deep: f64,
+        score: f64,
+    ) -> BTreeMap<String, maka_workspace_api::decisions_api::Answer> {
+        use maka_workspace_api::decisions_api::{
+            Answer, ChoiceProbability, ChoiceValue, ScoreProbability,
+        };
+        let rest = (1.0 - p_choice).max(0.0) / 2.0;
+        BTreeMap::from([
+            (
+                "effort_tier".into(),
+                Answer::Choice {
+                    choice: ChoiceValue::Text(choice.into()),
+                    confidence,
+                    probabilities: ["low", "medium", "high"]
+                        .into_iter()
+                        .map(|label| ChoiceProbability {
+                            value: ChoiceValue::Text(label.into()),
+                            probability: if label == choice { p_choice } else { rest },
+                        })
+                        .collect(),
+                },
+            ),
+            (
+                "needs_deep_reasoning".into(),
+                Answer::Predicate {
+                    probability: p_deep,
+                },
+            ),
+            (
+                "complexity_score".into(),
+                Answer::Score {
+                    score,
+                    confidence: 0.9,
+                    probabilities: vec![ScoreProbability {
+                        value: 0,
+                        label: "l0".into(),
+                        probability: 1.0,
+                    }],
+                    legend: BTreeMap::new(),
+                },
+            ),
+        ])
+    }
+
+    type EffortResponder = Arc<
+        dyn Fn(&Value) -> BTreeMap<String, maka_workspace_api::decisions_api::Answer>
+            + std::marker::Send
+            + Sync,
+    >;
+    type EffortBarrier = (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    );
+
+    struct ScriptedEffortDecisions {
+        effort_inputs: std::sync::Mutex<Vec<Value>>,
+        responder: EffortResponder,
+        barrier: Option<EffortBarrier>,
+    }
+
+    impl maka_host_runtime::application::Handler for ScriptedEffortDecisions {
+        fn call(
+            &self,
+            name: String,
+            input: Value,
+            _context: maka_host_runtime::application::Context,
+        ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
+        {
+            use maka_host_runtime::application::{HandlerError, HandlerValue};
+            use maka_workspace_api::decisions_api::{
+                Answer, EvaluationResult, Protocol, ResultValue, Status, Usage, YES_NO_QUESTION,
+            };
+            use std::sync::atomic::Ordering;
+
+            match name.as_str() {
+                "status" => {
+                    let status = Status {
+                        available: true,
+                        protocol: Some(Protocol::Jev),
+                    };
+                    Box::pin(async move {
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(status).expect("status json"),
+                        ))
+                    })
+                }
+                "evaluate" => {
+                    let is_effort = input["questions"].get("effort_tier").is_some();
+                    let answer_map = if is_effort {
+                        self.effort_inputs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(input.clone());
+                        (self.responder)(&input)
+                    } else {
+                        BTreeMap::from([(
+                            YES_NO_QUESTION.into(),
+                            Answer::Predicate { probability: 0.05 },
+                        )])
+                    };
+                    let barrier = if is_effort {
+                        self.barrier.clone()
+                    } else {
+                        None
+                    };
+                    Box::pin(async move {
+                        if let Some((armed, entered, release)) = barrier
+                            && armed.swap(false, Ordering::SeqCst)
+                        {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let value = EvaluationResult {
+                            model: "jev-latest".into(),
+                            answers: answer_map,
+                            usage: Usage {
+                                input_tokens: 120,
+                                output_tokens: 0,
+                            },
+                        };
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(ResultValue::Completed { value })
+                                .expect("completed json"),
+                        ))
+                    })
+                }
+                other => {
+                    let msg = format!("unexpected method {other}");
+                    Box::pin(async move { Err(HandlerError::from(msg)) })
+                }
+            }
+        }
+    }
+
+    async fn register_openai_test_connection(
+        fx: &super::settings_test_support::Boundary,
+        base_url: &str,
+        slug: &str,
+        models: &[&str],
+    ) -> String {
+        use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+        let provider = serde_json::json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai"
+        });
+        let overrides: serde_json::Map<String, Value> = models
+            .iter()
+            .map(|id| ((*id).to_owned(), serde_json::json!({ "codeMode": false })))
+            .collect();
+        let rev = fx.config.catalog().await.expect("catalog").revision;
+        let maka_agent_facts::configuration::CatalogMutationResult::Committed {
+            connection: Some(conn),
+            ..
+        } = fx
+            .config
+            .create_connection(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCatalogRevision": rev,
+                    "connection": {
+                        "slug": slug,
+                        "name": slug,
+                        "provider": provider,
+                        "configuration": { "baseUrl": base_url },
+                        "enabled": true,
+                        "enabledModelIds": models,
+                        "modelOverrides": overrides,
+                    }
+                }))
+                .expect("connection input"),
+            )
+            .await
+            .expect("create connection")
+        else {
+            panic!("expected committed connection");
+        };
+        let LoginPreparation::Ready(login) = fx
+            .config
+            .prepare_oauth_login(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": conn.connection_id,
+                            "revision": conn.revision,
+                            "provider": provider,
+                            "slug": slug,
+                            "configuration": { "baseUrl": base_url }
+                        },
+                        "configuration": { "baseUrl": base_url }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "effort-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare login")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    maka_agent_facts::provider::Credential {
+                        secret: "effort-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+        conn.connection_id
+    }
+
+    async fn set_dynamic_effort(fx: &super::settings_test_support::Boundary, enabled: bool) {
+        let mut policy_snap = fx.config.runtime_policy().await.expect("runtime policy");
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = enabled;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .expect("replace runtime policy");
+    }
+
     #[tokio::test]
     async fn dynamic_effort_routes_baka_turns_with_cache_safe_configuration_update_and_safety_gate()
     {
         use super::settings_test_support::{Boundary, mock_ai, tool_call};
-        use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
-        use maka_workspace_api::decisions_api::{
-            Answer, ChoiceProbability, ChoiceValue, EvaluationResult, Protocol, ResultValue,
-            ScoreProbability, Status, Usage, YES_NO_QUESTION,
-        };
         use std::collections::VecDeque;
 
-        struct ScriptedEffortDecisions {
-            effort_inputs: std::sync::Mutex<Vec<Value>>,
-            effort_replies: std::sync::Mutex<VecDeque<BTreeMap<String, Answer>>>,
-        }
-
-        impl maka_host_runtime::application::Handler for ScriptedEffortDecisions {
-            fn call(
-                &self,
-                name: String,
-                input: Value,
-                _context: maka_host_runtime::application::Context,
-            ) -> futures_util::future::BoxFuture<
-                'static,
-                maka_host_runtime::application::HandlerResult,
-            > {
-                use maka_host_runtime::application::{HandlerError, HandlerValue};
-                match name.as_str() {
-                    "status" => {
-                        let status = Status {
-                            available: true,
-                            protocol: Some(Protocol::Jev),
-                        };
-                        Box::pin(async move {
-                            Ok(HandlerValue::Json(
-                                serde_json::to_value(status).expect("status json"),
-                            ))
-                        })
-                    }
-                    "evaluate" => {
-                        let answers = if input["questions"].get("effort_tier").is_some() {
-                            self.effort_inputs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push(input);
-                            self.effort_replies
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .pop_front()
-                                .expect("scripted effort reply")
-                        } else {
-                            BTreeMap::from([(
-                                YES_NO_QUESTION.into(),
-                                Answer::Predicate { probability: 0.05 },
-                            )])
-                        };
-                        let value = EvaluationResult {
-                            model: "jev-latest".into(),
-                            answers,
-                            usage: Usage {
-                                input_tokens: 420,
-                                output_tokens: 0,
-                            },
-                        };
-                        Box::pin(async move {
-                            Ok(HandlerValue::Json(
-                                serde_json::to_value(ResultValue::Completed { value })
-                                    .expect("completed json"),
-                            ))
-                        })
-                    }
-                    other => {
-                        let msg = format!("unexpected method {other}");
-                        Box::pin(async move { Err(HandlerError::from(msg)) })
-                    }
-                }
-            }
-        }
-
-        let effort_reply =
-            |choice: &str, p_choice: f64, confidence: f64, p_deep: f64, score: f64| {
-                let rest = (1.0 - p_choice).max(0.0) / 2.0;
-                BTreeMap::from([
-                    (
-                        "effort_tier".into(),
-                        Answer::Choice {
-                            choice: ChoiceValue::Text(choice.into()),
-                            confidence,
-                            probabilities: ["low", "medium", "high"]
-                                .into_iter()
-                                .map(|label| ChoiceProbability {
-                                    value: ChoiceValue::Text(label.into()),
-                                    probability: if label == choice { p_choice } else { rest },
-                                })
-                                .collect(),
-                        },
-                    ),
-                    (
-                        "needs_deep_reasoning".into(),
-                        Answer::Predicate {
-                            probability: p_deep,
-                        },
-                    ),
-                    (
-                        "complexity_score".into(),
-                        Answer::Score {
-                            score,
-                            confidence: 0.9,
-                            probabilities: vec![ScoreProbability {
-                                value: 0,
-                                label: "l0".into(),
-                                probability: 1.0,
-                            }],
-                            legend: BTreeMap::new(),
-                        },
-                    ),
-                ])
-            };
-
+        let replies = std::sync::Mutex::new(VecDeque::from([
+            // Turn 1: trivial acknowledgement -> Low.
+            effort_reply("low", 0.88, 0.84, 0.02, 0.30),
+            // Turn 2: complex debug turn -> raw Low overridden by high complexity score -> High.
+            effort_reply("low", 0.90, 0.90, 0.15, 2.35),
+            // Notification classification for bot_id (bot_wake) -> Low.
+            effort_reply("low", 0.92, 0.88, 0.01, 0.20),
+            // Same notification identity for another recipient (background) -> High.
+            effort_reply("high", 0.95, 0.95, 0.80, 2.50),
+        ]));
         let decisions = Arc::new(ScriptedEffortDecisions {
             effort_inputs: std::sync::Mutex::new(Vec::new()),
-            effort_replies: std::sync::Mutex::new(VecDeque::from([
-                // Turn 1: normalized-margin confidence=0.60 with raw p_choice=0.88 -> Low.
-                effort_reply("low", 0.88, 0.60, 0.02, 0.35),
-                // Turn 2: raw choice=low contradicted by needs_deep_reasoning=0.72 -> High (anchor).
-                effort_reply("low", 0.80, 0.70, 0.72, 1.40),
-                // Proactive BotWorker wake -> Low.
-                effort_reply("low", 0.92, 0.88, 0.01, 0.20),
-            ])),
+            responder: Arc::new(move |_| {
+                replies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .expect("scripted effort reply")
+            }),
+            barrier: None,
         });
 
         let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
@@ -6569,109 +6706,32 @@ mod prompt_tests {
         })
         .await;
         let base_url = mock.base_url();
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
-
-        // Register an OpenAI Responses connection anchored at High.
-        let responses_provider = serde_json::json!({
-            "packageId": "maka.providers",
-            "entryId": "maka.providers",
-            "scope": "profile",
-            "name": "openai-responses-compatible"
-        });
-        let rev = fx.config.catalog().await.expect("catalog").revision;
-        let maka_agent_facts::configuration::CatalogMutationResult::Committed {
-            connection: Some(responses_conn),
-            ..
-        } = fx
-            .config
-            .create_connection(
-                serde_json::from_value(serde_json::json!({
-                    "expectedCatalogRevision": rev,
-                    "connection": {
-                        "slug": "responses-effort-fixture",
-                        "name": "Responses Effort Fixture",
-                        "provider": responses_provider,
-                        "configuration": { "baseUrl": base_url },
-                        "enabled": true,
-                        "enabledModelIds": ["responses-effort-model"],
-                        "modelOverrides": {
-                            "responses-effort-model": {
-                                "contextWindow": 128000,
-                                "codeMode": false,
-                                "apiProtocol": "openai-responses",
-                                "thinkingLevels": ["low", "medium", "high"],
-                                "defaultThinkingLevel": "high"
-                            }
-                        }
-                    }
-                }))
-                .expect("responses connection input"),
-            )
-            .await
-            .expect("create responses connection")
-        else {
-            panic!("expected committed responses connection");
+        let observe_canonical: crate::model::Observation = |binding, model| {
+            if matches!(binding.model.as_str(), "gpt-5.4" | "gpt-5.3-chat-latest") {
+                model.ephemeral_effort = true;
+            }
+            None
         };
-        let LoginPreparation::Ready(login) = fx
-            .config
-            .prepare_oauth_login(
-                serde_json::from_value(serde_json::json!({
-                    "expectedCredential": null,
-                    "attemptId": Uuid::new_v4(),
-                    "target": {
-                        "kind": "existing",
-                        "expected": {
-                            "connectionId": responses_conn.connection_id,
-                            "revision": responses_conn.revision,
-                            "provider": responses_provider,
-                            "slug": "responses-effort-fixture",
-                            "configuration": { "baseUrl": base_url }
-                        },
-                        "configuration": { "baseUrl": base_url }
-                    },
-                    "authentication": {
-                        "method": "api-key",
-                        "input": { "apiKey": "responses-test-key" }
-                    }
-                }))
-                .expect("login input"),
-            )
-            .await
-            .expect("prepare credential")
-        else {
-            panic!("expected ready login");
-        };
-        assert!(login.claim().await.expect("claim login"));
-        assert!(matches!(
-            login
-                .complete(
-                    maka_agent_facts::provider::Credential {
-                        secret: "responses-test-key".into(),
-                        refresh_at: None,
-                    },
-                    1,
-                )
-                .await
-                .expect("complete login"),
-            LoginCompletion::Committed(_)
-        ));
-
-        // Enable ONLY dynamic_effort (recommend_tools/recommend_skills/computer_risk all false).
-        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
-        policy_snap.policy.decisions.recommend_tools = false;
-        policy_snap.policy.decisions.recommend_skills = false;
-        policy_snap.policy.decisions.computer_risk = false;
-        policy_snap.policy.decisions.dynamic_effort = true;
-        fx.config
-            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
-            .await
-            .unwrap();
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_canonical),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "responses-effort-fixture",
+            &["gpt-5.4", "gpt-5.3-chat-latest", "gpt-5.4-mini"],
+        )
+        .await;
+        set_dynamic_effort(&fx, true).await;
 
         let bot_id = open_bot_on(&fx).await;
         let responses_backend = serde_json::json!({
             "kind": "model",
-            "connectionId": responses_conn.connection_id,
-            "modelId": "responses-effort-model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
             "thinkingLevel": "high"
         });
 
@@ -6720,15 +6780,16 @@ mod prompt_tests {
             "turn 2 safety-gated to High must stay on the high anchor without emitting configuration_update"
         );
 
-        // Proactive Baka wake notification routing uses surface=bot_wake and origin=bot_worker.
-        let model_source = crate::model::Source::select(
+        // Production notification classification keys by (recipient, identity) so two recipients
+        // receiving the same worker completion identity never reuse each other's effort tier.
+        let high_model = crate::model::Source::select(
             fx.config.clone(),
             fx.owner.catalog.clone(),
             fx.owner.credentials.clone(),
             maka_agent_facts::configuration::ModelSelection {
                 host_root_id: None,
-                connection_id: responses_conn.connection_id.clone(),
-                model_id: "responses-effort-model".into(),
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
                 service_tier: None,
             },
             Some(ThinkingLevel::High),
@@ -6736,46 +6797,112 @@ mod prompt_tests {
             fx.owner.revision.clone(),
         )
         .await
-        .expect("select responses model");
-        let mut wake_msg: MessageInput = "Worker finished: no errors found.".to_owned().into();
-        fx.owner
-            .prepare_notification_effort(
-                &bot_id,
-                &model_source.accepted,
-                &MessageOrigin::BotWorker {
-                    session_id: "worker-1".into(),
-                    run_id: None,
+        .expect("select high model")
+        .accepted;
+        let low_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::Low),
+            "other-session".into(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select low model")
+        .accepted;
+        let classified = fx
+            .owner
+            .classify_notification_efforts(vec![
+                super::decisions::NotificationEffortRequest {
+                    recipient: bot_id.clone(),
+                    identity: "shared-notice-id".into(),
+                    model: high_model,
+                    origin: MessageOrigin::BotWorker {
+                        session_id: "worker-1".into(),
+                        run_id: None,
+                    },
+                    message: "Worker finished: no errors found.".to_owned().into(),
                 },
-                &mut wake_msg,
-            )
+                super::decisions::NotificationEffortRequest {
+                    recipient: "other-session".into(),
+                    identity: "shared-notice-id".into(),
+                    model: low_model,
+                    origin: MessageOrigin::SessionCompletion {
+                        session_id: "worker-1".into(),
+                        message_id: "m-1".into(),
+                    },
+                    message: "Worker hit multi-constraint conflict.".to_owned().into(),
+                },
+            ])
             .await;
         assert_eq!(
-            wake_msg
-                .turn_recommendations
-                .as_ref()
-                .and_then(|r| r.thinking_level),
+            classified
+                .get(&(bot_id.clone(), "shared-notice-id".into()))
+                .map(|c| c.level),
             Some(ThinkingLevel::Low)
         );
+        assert_eq!(
+            classified
+                .get(&("other-session".into(), "shared-notice-id".into()))
+                .map(|c| c.level),
+            Some(ThinkingLevel::High)
+        );
 
-        // Verify all 3 effort evaluations carried expected surface/origin metadata.
         let eval_inputs = decisions
             .effort_inputs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        assert_eq!(eval_inputs.len(), 3);
+        assert_eq!(eval_inputs.len(), 4);
         assert_eq!(eval_inputs[0]["input"]["surface"], "bot");
         assert_eq!(eval_inputs[1]["input"]["surface"], "bot");
         assert_eq!(eval_inputs[2]["input"]["surface"], "bot_wake");
         assert_eq!(eval_inputs[2]["input"]["origin"], "bot_worker");
+        assert_eq!(eval_inputs[3]["input"]["surface"], "background");
+        assert_eq!(eval_inputs[3]["input"]["origin"], "session_completion");
+
+        // Zero-thinking-level catalog model (gpt-5.3-chat-latest, reasoning: false) must skip
+        // dynamic effort even when ephemeral_effort is enabled on the endpoint.
+        let sent_non_reasoning = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Hi there",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.3-chat-latest"
+                    }
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent_non_reasoning).await;
+
+        // Unpatched custom-baseUrl OpenAI model (ephemeral_effort=false) must skip dynamic effort.
+        let sent_relay = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Ping",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.4-mini",
+                        "thinkingLevel": "high"
+                    }
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent_relay).await;
 
         // Disabling dynamic_effort emits zero additional effort evaluations and no configuration_update.
-        let mut policy_off = fx.config.runtime_policy().await.unwrap();
-        policy_off.policy.decisions.dynamic_effort = false;
-        fx.config
-            .replace_runtime_policy(policy_off.revision, policy_off.policy)
-            .await
-            .unwrap();
+        set_dynamic_effort(&fx, false).await;
         let sent3 = fx
             .send(
                 &bot_id,
@@ -6789,22 +6916,852 @@ mod prompt_tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .len(),
-            3,
-            "dynamic_effort=false must not issue effort evaluations"
+            4,
+            "zero-level, non-canonical, and dynamic_effort=false turns must not issue effort evaluations"
         );
         let bodies_after = captured_bodies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        assert_eq!(bodies_after.len(), 3);
-        assert!(
-            !bodies_after[2]["input"]
+        assert_eq!(bodies_after.len(), 5);
+        for (idx, body) in bodies_after[2..].iter().enumerate() {
+            assert!(
+                !body["input"]
+                    .as_array()
+                    .expect("turn input array")
+                    .iter()
+                    .any(|item| item["type"] == "configuration_update"),
+                "turn {} must not emit configuration_update",
+                idx + 3
+            );
+        }
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notification_effort_classification_releases_producer_and_goal_gates() {
+        use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
+        use maka_agent_state::queue::{Placement as QueuePlacement, RequestId};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|input| {
+                // Return distinct tiers per surface so two recipients for the same worker run
+                // deterministically prove (recipient, identity) isolation.
+                if input["input"]["surface"] == "background" {
+                    effort_reply("high", 0.94, 0.94, 0.80, 2.40)
+                } else {
+                    effort_reply("low", 0.92, 0.92, 0.02, 0.25)
+                }
+            }),
+            barrier: Some((armed.clone(), entered.clone(), release.clone())),
+        });
+
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let has_sleep = req.raw_body["tools"]
                 .as_array()
-                .expect("turn 3 input array")
-                .iter()
-                .any(|item| item["type"] == "configuration_update")
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == SLEEP));
+            async move {
+                if has_sleep {
+                    tool_call(
+                        format!("call-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-lock-free-{n}"),
+                                "messages": [{ "text": format!("ok-{n}") }]
+                            }
+                        }),
+                    )
+                } else {
+                    reply(&format!("worker-ok-{n}"))
+                }
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let observe_canonical: crate::model::Observation = |binding, model| {
+            if binding.model == "gpt-5.4" {
+                model.ephemeral_effort = true;
+            }
+            None
+        };
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_canonical),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "lock-free-effort-fixture",
+            &["gpt-5.4"],
+        )
+        .await;
+
+        let bot_id = open_bot_on(&fx).await;
+        let gpt_high_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "high"
+        });
+        let gpt_low_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "low"
+        });
+        let seed_turn = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Seed bot route", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &seed_turn).await;
+        let bot_run = fx
+            .owner
+            .durable
+            .latest_run(bot_id.clone())
+            .await
+            .expect("latest bot run")
+            .expect("bot run id");
+        let bot_view = fx
+            .owner
+            .durable
+            .frontier(bot_run)
+            .await
+            .expect("bot frontier");
+        let bot_session = fx.owner.session(&bot_id).await.expect("bot session");
+        let base_stored_cfg = fx
+            .owner
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .await
+            .expect("read stored bot session")
+            .expect("bot session exists")
+            .configuration;
+
+        let spawn_child_session = |title: &str| {
+            let id = format!("{}{}", fx.owner.prefix, Uuid::new_v4().simple());
+            let mut cfg = base_stored_cfg.clone();
+            cfg.title = title.into();
+            cfg.parent_session_id = Some(bot_id.clone());
+            let store = fx.owner.store.clone();
+            async move {
+                store
+                    .create_session(&id, &id, &cfg, 1_000)
+                    .await
+                    .expect("create child session");
+                id
+            }
+        };
+
+        let read_queued_effort = |session_id: String, identity: RequestId| {
+            let durable = fx.owner.durable.clone();
+            async move {
+                let entry = durable
+                    .queue()
+                    .entry(session_id.clone(), identity.clone())
+                    .await
+                    .expect("queue entry")
+                    .expect("notification enqueued");
+                let bytes = durable
+                    .queue()
+                    .content(session_id, identity, entry.request.source)
+                    .await
+                    .expect("source bytes");
+                let source: maka_agent_facts::message::RootSourceMessage =
+                    serde_json::from_slice(&bytes).expect("source json");
+                source
+                    .message
+                    .content
+                    .turn_recommendations
+                    .and_then(|r| r.thinking_level)
+            }
+        };
+
+        // Subtest 1: Real background start_bot_wake classifies outside producer_gate and goals.gate.
+        let worker_wake = spawn_child_session("Wake Worker").await;
+        let wake_sent = fx
+            .send(
+                &worker_wake,
+                serde_json::json!({ "message": "Worker done", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&worker_wake, &wake_sent).await;
+        let worker_wake_run = fx
+            .owner
+            .durable
+            .latest_run(worker_wake.clone())
+            .await
+            .expect("latest worker run")
+            .expect("worker run id");
+        let healthy_watch = fx
+            .owner
+            .bot
+            .watch_mutation(&worker_wake)
+            .await
+            .expect("watch mutation");
+
+        set_dynamic_effort(&fx, true).await;
+        armed.store(true, Ordering::SeqCst);
+        fx.owner
+            .bot
+            .storage
+            .batch(vec![healthy_watch])
+            .await
+            .expect("commit watch");
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("background bot wake entered effort evaluation");
+        {
+            let _producer =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.producer_gate.lock())
+                    .await
+                    .expect("producer_gate must not be held during bot wake Decision HTTP");
+            let _goal =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.goals.gate.lock())
+                    .await
+                    .expect("goals.gate must not be held during bot wake Decision HTTP");
+        }
+        release.notify_one();
+
+        let wake_identity = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{worker_wake}/{worker_wake_run}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fx
+                .owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), wake_identity.clone())
+                .await
+                .expect("queue poll")
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("healthy wake notification enqueued despite corrupt watch");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), wake_identity).await,
+            Some(ThinkingLevel::Low)
+        );
+        fx.wait_idle(&bot_id).await;
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1,
+            "expected exactly 1 effort evaluation for bot wake"
         );
 
+        // Subtest 2: Real background completion delivery classifies outside producer_gate and
+        // goals.gate, isolates (recipient, identity) across two recipients watching the same run,
+        // and does not let a broken recipient route starve healthy deliveries.
+        set_dynamic_effort(&fx, false).await;
+        let other_recipient = spawn_child_session("Other Recipient").await;
+        let other_seed = fx
+            .send(
+                &other_recipient,
+                serde_json::json!({ "message": "Seed other", "backend": gpt_low_backend }),
+            )
+            .await;
+        fx.wait_done(&other_recipient, &other_seed).await;
+        let other_run = fx
+            .owner
+            .durable
+            .latest_run(other_recipient.clone())
+            .await
+            .expect("other run")
+            .expect("other run id");
+        let other_view = fx
+            .owner
+            .durable
+            .frontier(other_run)
+            .await
+            .expect("other view");
+        let other_session = fx
+            .owner
+            .session(&other_recipient)
+            .await
+            .expect("other session");
+        // Give bad_recipient its own completed run so pair eligibility passes and delivery hits
+        // the broken route Err path rather than being retired early for mismatched source.session_id.
+        let bad_recipient = spawn_child_session("Broken Route Recipient").await;
+        let bad_seed = fx
+            .send(
+                &bad_recipient,
+                serde_json::json!({ "message": "Seed bad recipient", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&bad_recipient, &bad_seed).await;
+        let bad_run = fx
+            .owner
+            .durable
+            .latest_run(bad_recipient.clone())
+            .await
+            .expect("bad run")
+            .expect("bad run id");
+        let bad_view = fx.owner.durable.frontier(bad_run).await.expect("bad view");
+        let bad_session = fx.owner.session(&bad_recipient).await.expect("bad session");
+
+        let retire_recipient = spawn_child_session("Retire Recipient").await;
+        let retire_seed = fx
+            .send(
+                &retire_recipient,
+                serde_json::json!({ "message": "Seed retire recipient", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&retire_recipient, &retire_seed).await;
+        let retire_run = fx
+            .owner
+            .durable
+            .latest_run(retire_recipient.clone())
+            .await
+            .expect("retire run")
+            .expect("retire run id");
+        let retire_view = fx
+            .owner
+            .durable
+            .frontier(retire_run)
+            .await
+            .expect("retire view");
+        let retire_session = fx
+            .owner
+            .session(&retire_recipient)
+            .await
+            .expect("retire session");
+
+        let worker_comp = spawn_child_session("Completion Worker").await;
+        let comp_sent = fx
+            .send(
+                &worker_comp,
+                serde_json::json!({ "message": "Completion work", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&worker_comp, &comp_sent).await;
+        let comp_run = fx
+            .owner
+            .durable
+            .latest_run(worker_comp.clone())
+            .await
+            .expect("latest comp run")
+            .expect("comp run id");
+        let comp_msg_id = comp_sent["messageId"]
+            .as_str()
+            .expect("completion messageId");
+
+        set_dynamic_effort(&fx, true).await;
+        armed.store(true, Ordering::SeqCst);
+        // Broken route recipient + bot_id (High -> Low) + other_recipient (Low -> High) on same run.
+        fx.owner
+            .store
+            .register_message_completion(
+                &fx.owner.prefix,
+                &worker_comp,
+                comp_msg_id,
+                &bad_recipient,
+                serde_json::json!({
+                    "source": {
+                        "sessionId": bad_recipient,
+                        "turnId": bad_view.spec.turn_id,
+                        "runId": bad_run,
+                    },
+                    "model": {
+                        "connectionId": "missing-connection-id",
+                        "modelId": "gpt-5.4",
+                        "thinkingLevel": "high",
+                    },
+                    "workspace": bad_session.configuration.workspace,
+                    "binding": bad_session.configuration.binding,
+                }),
+            )
+            .await
+            .expect("register broken completion");
+        fx.owner
+            .store
+            .register_message_completion(
+                &fx.owner.prefix,
+                &worker_comp,
+                comp_msg_id,
+                &bot_id,
+                serde_json::json!({
+                    "source": {
+                        "sessionId": bot_id,
+                        "turnId": bot_view.spec.turn_id,
+                        "runId": bot_run,
+                    },
+                    "model": {
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.4",
+                        "thinkingLevel": "high",
+                    },
+                    "workspace": bot_session.configuration.workspace,
+                    "binding": bot_session.configuration.binding,
+                }),
+            )
+            .await
+            .expect("register bot completion");
+        fx.owner
+            .store
+            .register_message_completion(
+                &fx.owner.prefix,
+                &worker_comp,
+                comp_msg_id,
+                &other_recipient,
+                serde_json::json!({
+                    "source": {
+                        "sessionId": other_recipient,
+                        "turnId": other_view.spec.turn_id,
+                        "runId": other_run,
+                    },
+                    "model": {
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.4",
+                        "thinkingLevel": "low",
+                    },
+                    "workspace": other_session.configuration.workspace,
+                    "binding": other_session.configuration.binding,
+                }),
+            )
+            .await
+            .expect("register other completion");
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("background completion delivery entered effort evaluation");
+        {
+            let _producer =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.producer_gate.lock())
+                    .await
+                    .expect("producer_gate must not be held during completion Decision HTTP");
+            let _goal =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.goals.gate.lock())
+                    .await
+                    .expect("goals.gate must not be held during completion Decision HTTP");
+        }
+        release.notify_one();
+
+        let comp_identity = RequestId(crate::owner::completions::finished_run_identity(
+            &worker_comp,
+            comp_run,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bot_ready = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), comp_identity.clone())
+                    .await
+                    .expect("bot queue poll")
+                    .is_some();
+                let other_ready = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(other_recipient.clone(), comp_identity.clone())
+                    .await
+                    .expect("other queue poll")
+                    .is_some();
+                if bot_ready && other_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both healthy recipients must receive completions");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            read_queued_effort(other_recipient.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::High)
+        );
+        assert!(
+            fx.owner
+                .store
+                .has_message_completions(&fx.owner.prefix, &worker_comp, &bad_recipient)
+                .await
+                .expect("check broken recipient watch"),
+            "broken recipient route must hit the deferred error path instead of retiring early"
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bad_recipient.clone(), comp_identity.clone())
+                .await
+                .expect("bad recipient queue")
+                .is_none()
+        );
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            3,
+            "expected exactly 3 effort evaluations (1 bot wake + 2 healthy completion recipients)"
+        );
+        fx.wait_idle(&bot_id).await;
+        fx.wait_idle(&other_recipient).await;
+
+        // Subtest 3: Retiring a caller's completions while producer_gate is released for external
+        // Decision I/O must prevent Pass 2 of that same pass from re-enqueuing the retired watch.
+        // Hold producer_gate across registration, then immediately drive run_completion_delivery_pass
+        // during spawn_completion_delivery's 250ms coalesce window so we await Pass 2 directly.
+        let retire_pass = {
+            let pause_producer = fx.owner.producer_gate.lock().await;
+            armed.store(true, Ordering::SeqCst);
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &retire_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": retire_recipient,
+                            "turnId": retire_view.spec.turn_id,
+                            "runId": retire_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": retire_session.configuration.workspace,
+                        "binding": retire_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register retire completion");
+            drop(pause_producer);
+            let owner_for_retire = fx.owner.clone();
+            tokio::spawn(async move {
+                owner_for_retire
+                    .run_completion_delivery_pass_with_clock(|| 2_000)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("retire completion entered effort evaluation");
+        fx.owner
+            .retire_caller_completions(&retire_recipient)
+            .await
+            .expect("retire caller completions while unlocked");
+        release.notify_one();
+        retire_pass
+            .await
+            .expect("retire pass join")
+            .expect("retire pass ok");
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            4,
+            "expected retire pass to run Pass 1 classification before Pass 2 skipped retired watch"
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(retire_recipient.clone(), comp_identity)
+                .await
+                .expect("retire queue entry")
+                .is_none(),
+            "retired completion watch must not be re-enqueued by Pass 2"
+        );
+
+        // Subtest 4: Anchor/model drift between classification and commit discards stale effort.
+        let high_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::High),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select high model")
+        .accepted;
+        let drifted_low_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id,
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::Low),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select low model")
+        .accepted;
+        let stale_classification = super::decisions::ClassifiedNotificationEffort {
+            level: ThinkingLevel::High,
+            model: drifted_low_model,
+        };
+        let route = super::notifications::ReturnRoute::new(
+            high_model,
+            bot_session.configuration.workspace.clone(),
+            bot_session.configuration.binding,
+        );
+        let drift_id = "drift-guard-notice";
+        fx.owner
+            .prepare_notification_checked(
+                &bot_id,
+                &route,
+                drift_id,
+                |_| "Route anchor drifted since classification.".into(),
+                MessageOrigin::BotWorker {
+                    session_id: worker_wake,
+                    run_id: Some(worker_wake_run),
+                },
+                QueuePlacement::Followup,
+                None,
+                Some(&stale_classification),
+                maka_agent_facts::durable::UnixMillis(2_000),
+            )
+            .await
+            .expect("prepare drifted notification")
+            .expect("prepared drifted request");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), RequestId(drift_id.into())).await,
+            None,
+            "stale effort classification must be discarded when anchor/model drifted"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_bot_wake_pass_delivers_healthy_wake_when_pass1_records_unreadable_error() {
+        use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
+        use maka_agent_state::queue::RequestId;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Fail the second wake route resolution during Pass 1 (simulating an unreadable backend
+        // on one candidate in the batch) while letting Pass 1's first candidate and Pass 2 succeed.
+        static FAIL_ROUTE_ON_CALL: AtomicUsize = AtomicUsize::new(0);
+        static ROUTE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let observe_unreadable_on_second: crate::model::Observation = |binding, model| {
+            if binding.model == "gpt-5.4" {
+                model.ephemeral_effort = true;
+                let fail_on = FAIL_ROUTE_ON_CALL.load(Ordering::SeqCst);
+                if fail_on > 0 && ROUTE_CALLS.fetch_add(1, Ordering::SeqCst) + 1 == fail_on {
+                    FAIL_ROUTE_ON_CALL.store(0, Ordering::SeqCst);
+                    model.info.capabilities.get_or_insert_default().chat = Some(false);
+                }
+            }
+            None
+        };
+
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|_| effort_reply("low", 0.92, 0.92, 0.02, 0.20)),
+            barrier: None,
+        });
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let has_sleep = req.raw_body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == SLEEP));
+            async move {
+                if has_sleep {
+                    tool_call(
+                        format!("call-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-unreadable-{n}"),
+                                "messages": [{ "text": format!("ok-{n}") }]
+                            }
+                        }),
+                    )
+                } else {
+                    reply(&format!("worker-ok-{n}"))
+                }
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_unreadable_on_second),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "unreadable-wake-fixture",
+            &["gpt-5.4"],
+        )
+        .await;
+        let bot_id = open_bot_on(&fx).await;
+        let gpt_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "high"
+        });
+        let seed_turn = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Seed bot", "backend": gpt_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &seed_turn).await;
+        let base_stored_cfg = fx
+            .owner
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .await
+            .expect("stored bot")
+            .expect("bot exists")
+            .configuration;
+
+        let mut workers = Vec::new();
+        for (idx, title) in ["Worker A", "Worker B"].into_iter().enumerate() {
+            let id = format!("{}{:032x}", fx.owner.prefix, idx + 1);
+            let mut cfg = base_stored_cfg.clone();
+            cfg.title = title.into();
+            cfg.parent_session_id = Some(bot_id.clone());
+            fx.owner
+                .store
+                .create_session(&id, &id, &cfg, 1_000)
+                .await
+                .expect("create worker");
+            let sent = fx
+                .send(
+                    &id,
+                    serde_json::json!({ "message": format!("Work {title}"), "backend": gpt_backend }),
+                )
+                .await;
+            fx.wait_done(&id, &sent).await;
+            let run = fx
+                .owner
+                .durable
+                .latest_run(id.clone())
+                .await
+                .expect("worker run")
+                .expect("worker run id");
+            workers.push((id, run));
+        }
+
+        set_dynamic_effort(&fx, true).await;
+        // Commit both watches and immediately drive run_bot_wake_pass() during start_bot_wake's
+        // 250ms coalesce window so our explicit pass observes the injected Pass 1 route error.
+        let mut mutations = Vec::new();
+        for (worker, _) in &workers {
+            mutations.push(
+                fx.owner
+                    .bot
+                    .watch_mutation(worker)
+                    .await
+                    .expect("watch mutation"),
+            );
+        }
+        fx.owner
+            .bot
+            .storage
+            .batch(mutations)
+            .await
+            .expect("commit watches");
+
+        // Each Source::select invokes model_observation twice (resolve + prepare_with), so
+        // call #4 hits prepare_with for the second worker in Pass 1 while worker 1 succeeds.
+        ROUTE_CALLS.store(0, Ordering::SeqCst);
+        FAIL_ROUTE_ON_CALL.store(4, Ordering::SeqCst);
+        let result = fx.owner.run_bot_wake_pass().await;
+        let err = result.expect_err("Pass 1 unreadable backend error must be preserved");
+        assert!(
+            err.contains("backend for "),
+            "expected unreadable backend error, got: {err}"
+        );
+
+        // Even though Pass 1 recorded an unreadable error on Worker B, Worker A was still
+        // classified outside producer_gate and delivered in Pass 2 with ThinkingLevel::Low.
+        let (worker_a, run_a) = &workers[0];
+        let identity_a = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{worker_a}/{run_a}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        let entry_a = fx
+            .owner
+            .durable
+            .queue()
+            .entry(bot_id.clone(), identity_a.clone())
+            .await
+            .expect("queue entry A")
+            .expect("healthy Worker A must be enqueued despite Pass 1 unreadable error");
+        let bytes_a = fx
+            .owner
+            .durable
+            .queue()
+            .content(bot_id.clone(), identity_a, entry_a.request.source)
+            .await
+            .expect("source bytes A");
+        let source_a: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes_a).expect("source json A");
+        assert_eq!(
+            source_a
+                .message
+                .content
+                .turn_recommendations
+                .as_ref()
+                .and_then(|r| r.thinking_level),
+            Some(ThinkingLevel::Low)
+        );
+        assert!(
+            !decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "healthy Worker A must have been classified via Decisions API"
+        );
+
+        fx.wait_idle(&bot_id).await;
         fx.shutdown().await;
     }
 }

@@ -554,17 +554,15 @@ impl Owner {
                 if stop.is_cancelled() {
                     return;
                 }
-                let Some(producer) = owner.producer().await else {
-                    return;
-                };
-                let pending = match owner.deliver_completions().await {
+                let Some(pending) = (match owner.run_completion_delivery_pass().await {
                     Ok(pending) => pending,
                     Err(error) => {
                         tracing::warn!(%error, "Session completion notification deferred");
-                        true
+                        Some(true)
                     }
+                }) else {
+                    return;
                 };
-                drop(producer);
                 tokio::select! {
                     () = stop.cancelled() => return,
                     () = tokio::time::sleep(Duration::from_secs(2)), if pending => {},
@@ -580,9 +578,113 @@ impl Owner {
             }
         });
     }
-    pub(super) async fn deliver_completions(self: &Arc<Self>) -> Result<bool, String> {
-        self.deliver_completions_at(now()).await
+    pub(super) async fn run_completion_delivery_pass(
+        self: &Arc<Self>,
+    ) -> Result<Option<bool>, String> {
+        self.run_completion_delivery_pass_with_clock(now).await
     }
+
+    pub(super) async fn run_completion_delivery_pass_with_clock(
+        self: &Arc<Self>,
+        clock: impl Fn() -> u64,
+    ) -> Result<Option<bool>, String> {
+        let mut after = None;
+        loop {
+            let Some(producer) = self.producer().await else {
+                return Ok(None);
+            };
+            // Keep carry strictly inside one producer_gate acquisition; after each batch,
+            // resume from the last processed key so rows retired while unlocked are never replayed.
+            let mut carry: Vec<Completion> = Vec::new();
+            let (batch, eof) = self.next_completion_batch(&mut after, &mut carry).await?;
+            drop(carry);
+            let Some(batch) = batch else {
+                drop(producer);
+                return Ok(Some(eof));
+            };
+            if !eof {
+                after = batch.last().map(|entry| entry.key.clone());
+            }
+            let mut effort_requests = Vec::new();
+            let collect_pass = match self.dynamic_effort_language().await {
+                Some(language) => decisions::EffortPass::Collect {
+                    language,
+                    requests: &mut effort_requests,
+                },
+                None => decisions::EffortPass::None,
+            };
+            let pass1 = self
+                .deliver_completion_batch_inner(batch, clock(), collect_pass)
+                .await;
+            drop(producer);
+            if !effort_requests.is_empty() {
+                let deferred_pairs: BTreeSet<(String, String)> = effort_requests
+                    .iter()
+                    .filter_map(|req| match &req.origin {
+                        MessageOrigin::SessionCompletion { session_id, .. } => {
+                            Some((session_id.clone(), req.recipient.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let efforts = self.classify_notification_efforts(effort_requests).await;
+                let Some(producer) = self.producer().await else {
+                    return Ok(None);
+                };
+                let mut deferred_batch = Vec::new();
+                for (worker_session, recipient) in deferred_pairs {
+                    deferred_batch.extend(
+                        self.live_completions_for_recipient(&worker_session, &recipient)
+                            .await?,
+                    );
+                }
+                let pass2 = if deferred_batch.is_empty() {
+                    Ok(())
+                } else {
+                    self.deliver_completion_batch_inner(
+                        deferred_batch,
+                        clock(),
+                        decisions::EffortPass::Apply(&efforts),
+                    )
+                    .await
+                };
+                drop(producer);
+                pass2?;
+            }
+            pass1?;
+            if eof {
+                return Ok(Some(true));
+            }
+        }
+    }
+
+    async fn live_completions_for_recipient(
+        &self,
+        worker_session: &str,
+        recipient: &str,
+    ) -> Result<Vec<Completion>, String> {
+        let mut entries = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .message_completions_for_recipient(
+                    &self.prefix,
+                    worker_session,
+                    recipient,
+                    after.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            entries.extend(page.entries);
+            let Some(last) = page.last else {
+                break;
+            };
+            after = Some(last);
+        }
+        Ok(entries)
+    }
+
     /// Settle the completion notice for `(worker_session, run)` when `recipient` has already
     /// read the finished tail via `SessionRead`. Uses the queue's sticky `RequestId` row as
     /// the sole serialization point so a concurrent background sweep with an older watch
@@ -694,9 +796,28 @@ impl Owner {
         Err("agent_queue_revision_conflict".into())
     }
     /// `now` decides which unanswered requests have passed the limit.
+    #[cfg(test)]
     pub(super) async fn deliver_completions_at(self: &Arc<Self>, now: u64) -> Result<bool, String> {
         let mut after = None;
         let mut carry: Vec<Completion> = Vec::new();
+        loop {
+            let (batch, eof) = self.next_completion_batch(&mut after, &mut carry).await?;
+            let Some(batch) = batch else {
+                return Ok(eof);
+            };
+            self.deliver_completion_batch_inner(batch, now, decisions::EffortPass::None)
+                .await?;
+            if eof {
+                return Ok(true);
+            }
+        }
+    }
+
+    async fn next_completion_batch(
+        &self,
+        after: &mut Option<String>,
+        carry: &mut Vec<Completion>,
+    ) -> Result<(Option<Vec<Completion>>, bool), String> {
         loop {
             let page = self
                 .store
@@ -715,12 +836,12 @@ impl Owner {
             }
             let eof = page.last.is_none();
             if let Some(last) = page.last {
-                after = Some(last);
+                *after = Some(last);
             }
             carry.extend(page.entries);
             if carry.is_empty() {
                 if eof {
-                    return Ok(after.is_some());
+                    return Ok((None, after.is_some()));
                 }
                 // A page of only undecodable rows is not EOF: later keys still need delivery.
                 continue;
@@ -743,11 +864,7 @@ impl Owner {
             if split == 0 {
                 continue;
             }
-            let batch: Vec<Completion> = carry.drain(..split).collect();
-            self.deliver_completion_batch(batch, now).await?;
-            if eof {
-                return Ok(true);
-            }
+            return Ok((Some(carry.drain(..split).collect()), eof));
         }
     }
 
@@ -755,6 +872,16 @@ impl Owner {
         self: &Arc<Self>,
         entries: Vec<Completion>,
         now: u64,
+    ) -> Result<(), String> {
+        self.deliver_completion_batch_inner(entries, now, decisions::EffortPass::None)
+            .await
+    }
+
+    async fn deliver_completion_batch_inner(
+        self: &Arc<Self>,
+        entries: Vec<Completion>,
+        now: u64,
+        mut effort_pass: decisions::EffortPass<'_>,
     ) -> Result<(), String> {
         type CompletionGroup = Vec<(Completion, CompletionRequest, MessageResolution)>;
         let mut groups: BTreeMap<(String, String), CompletionGroup> = BTreeMap::new();
@@ -809,12 +936,12 @@ impl Owner {
             // One invalid route must not prevent unrelated callers from receiving results.
             if let Err(error) = self
                 .deliver_pair_completions(
-                    &worker_session,
-                    &recipient,
+                    (&worker_session, &recipient),
                     pair_entries,
                     &states,
                     &interaction_requests,
                     now,
+                    effort_pass.reborrow(),
                 )
                 .await
             {
@@ -826,12 +953,12 @@ impl Owner {
 
     async fn deliver_pair_completions(
         self: &Arc<Self>,
-        worker_session: &str,
-        recipient: &str,
+        (worker_session, recipient): (&str, &str),
         entries: Vec<(Completion, CompletionRequest, MessageResolution)>,
         states: &BTreeMap<RunId, NotificationState>,
         interaction_requests: &BTreeMap<RunId, Vec<String>>,
         now: u64,
+        mut effort_pass: decisions::EffortPass<'_>,
     ) -> Result<(), String> {
         let _goal = self.goals.gate.lock().await;
         let parent = match self.session(recipient).await {
@@ -1008,7 +1135,14 @@ impl Owner {
         }
         for (_, (notice, watches)) in buckets {
             if let Err(error) = self
-                .deliver_notice_bucket(worker_session, recipient, &notice, &watches, now)
+                .deliver_notice_bucket(
+                    worker_session,
+                    recipient,
+                    &notice,
+                    &watches,
+                    now,
+                    effort_pass.reborrow(),
+                )
                 .await
             {
                 tracing::warn!(%error, "Session completion delivery deferred");
@@ -1024,6 +1158,7 @@ impl Owner {
         notice: &Notice,
         watches: &[EligibleWatch],
         now: u64,
+        mut effort_pass: decisions::EffortPass<'_>,
     ) -> Result<(), String> {
         let display_message_id = watches
             .iter()
@@ -1076,15 +1211,50 @@ impl Owner {
                     session_id: worker_session.to_owned(),
                     message_id: display_message_id.clone(),
                 };
+                if let decisions::EffortPass::Collect { language, requests } =
+                    effort_pass.reborrow()
+                {
+                    for idx in Self::ordered_candidate_indices(watches) {
+                        let candidate = &watches[idx];
+                        let Ok(route) = self
+                            .resolve_notification_route(
+                                candidate.request.backend.clone(),
+                                &candidate.request.source.session_id,
+                                candidate.request.workspace.clone(),
+                                candidate.request.binding,
+                            )
+                            .await
+                        else {
+                            continue;
+                        };
+                        if let Some(model) = route.model
+                            && Self::model_supports_dynamic_effort(&model)
+                        {
+                            let message: MessageInput = notice
+                                .message(worker_session, &display_message_id, &result, language)
+                                .into();
+                            requests.push(decisions::NotificationEffortRequest {
+                                recipient: recipient.to_owned(),
+                                identity,
+                                model,
+                                origin,
+                                message,
+                            });
+                            return Ok(());
+                        }
+                        break;
+                    }
+                }
+                let effort = effort_pass.applied(recipient, &identity);
                 let Some(prepared) = self
                     .enqueue_candidates(
-                        recipient,
-                        &identity,
+                        (recipient, &identity),
                         watches,
                         origin,
                         |language| {
                             notice.message(worker_session, &display_message_id, &result, language)
                         },
+                        effort,
                         now,
                     )
                     .await?
@@ -1107,11 +1277,11 @@ impl Owner {
 
     async fn enqueue_candidates(
         self: &Arc<Self>,
-        recipient: &str,
-        identity: &str,
+        (recipient, identity): (&str, &str),
         watches: &[EligibleWatch],
         origin: MessageOrigin,
         render: impl Fn(Language) -> String,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
         now: u64,
     ) -> Result<Option<maka_agent_state::queue::PreparedRequest>, String> {
         let mut last_error: Option<String> = None;
@@ -1141,6 +1311,7 @@ impl Owner {
                     origin.clone(),
                     candidate.placement.clone(),
                     None,
+                    effort,
                     UnixMillis(now as i64),
                 )
                 .await

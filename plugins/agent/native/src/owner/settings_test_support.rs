@@ -335,6 +335,14 @@ impl Boundary {
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
+        Self::open_bot_with_decisions_and_observation(mock, decisions, None).await
+    }
+
+    pub(crate) async fn open_bot_with_decisions_and_observation(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+    ) -> Self {
         Self::open_full_with_decisions(
             mock,
             true,
@@ -344,6 +352,7 @@ impl Boundary {
             false,
             false,
             decisions,
+            model_observation,
         )
         .await
     }
@@ -361,6 +370,7 @@ impl Boundary {
             true,
             false,
             decisions,
+            None,
         )
         .await
     }
@@ -383,6 +393,7 @@ impl Boundary {
             scheduled_tasks,
             recall,
             None,
+            None,
         )
         .await
     }
@@ -397,6 +408,7 @@ impl Boundary {
         scheduled_tasks: bool,
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -532,6 +544,7 @@ impl Boundary {
             scheduled_tasks,
             recall,
             decisions,
+            model_observation,
         )
         .await;
         Self {
@@ -581,6 +594,7 @@ impl Boundary {
         scheduled_tasks: bool,
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -607,7 +621,10 @@ impl Boundary {
                             catalog,
                             state,
                             helper,
-                            crate::Resources::default(),
+                            crate::Resources {
+                                model_observation,
+                                ..crate::Resources::default()
+                            },
                         )
                         .await
                         {
@@ -1030,6 +1047,7 @@ impl Boundary {
             false,
             self.recall,
             None,
+            None,
         )
         .await;
         self.revision += 1;
@@ -1058,6 +1076,7 @@ impl Boundary {
             external,
             false,
             self.recall,
+            None,
             None,
         )
         .await;

@@ -80,6 +80,7 @@ pub(super) enum EffortTier {
 pub(super) struct EffortRoutingInput<'a> {
     pub surface: EffortSurface,
     pub protocol: &'a ProviderKind,
+    pub ephemeral_effort: bool,
     pub anchor: Option<ThinkingLevel>,
     pub supported_levels: &'a [ThinkingLevel],
     pub origin: Option<&'a MessageOrigin>,
@@ -115,7 +116,7 @@ fn bounded_excerpt(text: &str) -> String {
     )
 }
 
-fn has_multiple_active_levels(levels: &[ThinkingLevel]) -> bool {
+pub(in crate::owner) fn has_multiple_active_levels(levels: &[ThinkingLevel]) -> bool {
     let mut distinct = 0usize;
     for (idx, level) in levels.iter().enumerate() {
         if *level != ThinkingLevel::Off && !levels[..idx].contains(level) {
@@ -131,15 +132,16 @@ fn has_multiple_active_levels(levels: &[ThinkingLevel]) -> bool {
 /// Returns a 3-question parallel `Evaluation` when this turn is eligible for
 /// cache-safe dynamic effort routing, or `None` to fail open to the model anchor.
 pub(super) fn build_effort_evaluation(input: &EffortRoutingInput<'_>) -> Option<Evaluation> {
-    if !maka_model::reasoning::supports_ephemeral_effort(input.protocol) {
+    if !input.ephemeral_effort || !maka_model::reasoning::supports_ephemeral_effort(input.protocol)
+    {
         return None;
     }
     // Never override an explicit Off selection.
     if input.anchor == Some(ThinkingLevel::Off) {
         return None;
     }
-    // Skip models that explicitly declare fewer than two non-Off levels.
-    if !input.supported_levels.is_empty() && !has_multiple_active_levels(input.supported_levels) {
+    // Require at least two non-Off thinking levels to route dynamically.
+    if !has_multiple_active_levels(input.supported_levels) {
         return None;
     }
     // Decision endpoints do not inspect image/audio/video/file attachments; fail open.
@@ -267,25 +269,24 @@ pub(super) fn decide_effort_tier(answers: &BTreeMap<String, Answer>) -> Option<E
     let raw_prob = tier_answer.choice_probability().filter(|p| p.is_finite())?;
 
     let p_deep = match answers.get(NEEDS_DEEP_REASONING_QUESTION) {
-        Some(Answer::Predicate { probability }) if probability.is_finite() => Some(*probability),
-        _ => None,
+        Some(Answer::Predicate { probability }) if probability.is_finite() => *probability,
+        _ => return None,
     };
     let score = match answers.get(COMPLEXITY_SCORE_QUESTION) {
-        Some(Answer::Score { score, .. }) if score.is_finite() => Some(*score),
-        _ => None,
+        Some(Answer::Score { score, .. }) if score.is_finite() => *score,
+        _ => return None,
     };
 
     // Hard escalation overrides any softer label when auxiliary signals indicate complexity.
-    if p_deep.is_some_and(|p| p >= HIGH_DEEP_MIN_PROB) || score.is_some_and(|s| s >= HIGH_SCORE_MIN)
-    {
+    if p_deep >= HIGH_DEEP_MIN_PROB || score >= HIGH_SCORE_MIN {
         return Some(EffortTier::High);
     }
 
     match raw_choice {
         "low" => {
             let allow_low = raw_prob >= LOW_CHOICE_MIN_PROB
-                && p_deep.is_none_or(|p| p < LOW_DEEP_MAX_PROB)
-                && score.is_none_or(|s| s < LOW_SCORE_MAX);
+                && p_deep < LOW_DEEP_MAX_PROB
+                && score < LOW_SCORE_MAX;
             Some(if allow_low {
                 EffortTier::Low
             } else {
@@ -319,7 +320,7 @@ pub(super) fn resolve_thinking_level(
     anchor: Option<ThinkingLevel>,
     supported_levels: &[ThinkingLevel],
 ) -> Option<ThinkingLevel> {
-    if anchor == Some(ThinkingLevel::Off) {
+    if anchor == Some(ThinkingLevel::Off) || !has_multiple_active_levels(supported_levels) {
         return None;
     }
     let desired = match tier {
@@ -351,19 +352,18 @@ pub(in crate::owner) struct StepEscalationSignals {
 /// Resolves the effective per-step `ThinkingLevel` target from a turn's dynamic
 /// effort recommendation plus deterministic run-state recovery signals.
 ///
-/// Returns `None` when dynamic effort is inactive (`requested == None`), when the
-/// user explicitly selected `Off`, or when escalating back to an anchor already
+/// Returns `None` when the user explicitly selected `Off`, when the model lacks
+/// multiple active thinking levels, or when escalating back to an anchor already
 /// at or above `High` (preserving `Xhigh`/`Max`/`Ultra` without downgrading).
 pub(in crate::owner) fn resolve_step_effort(
-    requested: Option<ThinkingLevel>,
+    requested: ThinkingLevel,
     anchor: Option<ThinkingLevel>,
     supported_levels: &[ThinkingLevel],
     signals: StepEscalationSignals,
 ) -> Option<ThinkingLevel> {
-    if anchor == Some(ThinkingLevel::Off) {
+    if anchor == Some(ThinkingLevel::Off) || !has_multiple_active_levels(supported_levels) {
         return None;
     }
-    let requested = requested?;
     let escalate_to_high = || {
         if requested >= ThinkingLevel::High {
             Some(requested)
@@ -397,9 +397,6 @@ fn snap_upward(
     desired: ThinkingLevel,
     supported_levels: &[ThinkingLevel],
 ) -> Option<ThinkingLevel> {
-    if supported_levels.is_empty() {
-        return Some(desired);
-    }
     supported_levels
         .iter()
         .copied()
@@ -450,11 +447,12 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_guards_respect_protocol_off_anchor_attachments_and_single_level_models() {
+    fn eligibility_guards_respect_protocol_capability_off_anchor_attachments_and_level_counts() {
         let msg: MessageInput = "check status".to_owned().into();
         let eval = build_effort_evaluation(&EffortRoutingInput {
             surface: EffortSurface::Chat,
             protocol: &ProviderKind::OpenaiResponses,
+            ephemeral_effort: true,
             anchor: Some(ThinkingLevel::High),
             supported_levels: &[
                 ThinkingLevel::Low,
@@ -469,11 +467,26 @@ mod tests {
             .expect("effort evaluation passes schema validation");
         assert_eq!(eval.questions.len(), 3);
 
+        // Non-canonical / third-party endpoints without explicit ephemeral_effort support are skipped.
+        assert!(
+            build_effort_evaluation(&EffortRoutingInput {
+                surface: EffortSurface::Chat,
+                protocol: &ProviderKind::OpenaiResponses,
+                ephemeral_effort: false,
+                anchor: Some(ThinkingLevel::High),
+                supported_levels: &[ThinkingLevel::Low, ThinkingLevel::High],
+                origin: None,
+                message: &msg,
+            })
+            .is_none()
+        );
+
         // Chat Completions lacks mid-conversation effort directives.
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Chat,
                 protocol: &ProviderKind::OpenaiChatCompletions,
+                ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::High),
                 supported_levels: &[ThinkingLevel::Low, ThinkingLevel::High],
                 origin: None,
@@ -487,6 +500,7 @@ mod tests {
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Bot,
                 protocol: &ProviderKind::OpenaiResponses,
+                ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::Off),
                 supported_levels: &[ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High],
                 origin: None,
@@ -495,11 +509,36 @@ mod tests {
             .is_none()
         );
 
+        // Zero-level / non-reasoning models must skip dynamic effort instead of fabricating levels.
+        assert!(
+            build_effort_evaluation(&EffortRoutingInput {
+                surface: EffortSurface::Chat,
+                protocol: &ProviderKind::OpenaiResponses,
+                ephemeral_effort: true,
+                anchor: None,
+                supported_levels: &[],
+                origin: None,
+                message: &msg,
+            })
+            .is_none()
+        );
+        assert_eq!(resolve_thinking_level(EffortTier::Low, None, &[]), None);
+        assert_eq!(
+            resolve_step_effort(
+                ThinkingLevel::Low,
+                None,
+                &[],
+                StepEscalationSignals::default(),
+            ),
+            None
+        );
+
         // Single non-Off level cannot vary dynamically.
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::BotWake,
                 protocol: &ProviderKind::Anthropic,
+                ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::High),
                 supported_levels: &[ThinkingLevel::Off, ThinkingLevel::High],
                 origin: None,
@@ -524,6 +563,7 @@ mod tests {
             build_effort_evaluation(&EffortRoutingInput {
                 surface: EffortSurface::Chat,
                 protocol: &ProviderKind::OpenaiResponses,
+                ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::High),
                 supported_levels: &[ThinkingLevel::Low, ThinkingLevel::High],
                 origin: None,
@@ -612,11 +652,18 @@ mod tests {
         ]);
         assert_eq!(decide_effort_tier(&deep_override), Some(EffortTier::High));
 
-        // Low-confidence medium escalates to High.
-        let uncertain_medium = BTreeMap::from([(
-            EFFORT_TIER_QUESTION.into(),
-            choice_answer("medium", 0.52, 0.52),
-        )]);
+        // Low-confidence medium with valid auxiliary answers escalates to High.
+        let uncertain_medium = BTreeMap::from([
+            (
+                EFFORT_TIER_QUESTION.into(),
+                choice_answer("medium", 0.52, 0.52),
+            ),
+            (
+                NEEDS_DEEP_REASONING_QUESTION.into(),
+                Answer::Predicate { probability: 0.20 },
+            ),
+            (COMPLEXITY_SCORE_QUESTION.into(), score_answer(1.00)),
+        ]);
         assert_eq!(
             decide_effort_tier(&uncertain_medium),
             Some(EffortTier::High)
@@ -625,6 +672,64 @@ mod tests {
         // Refusal or missing choice fails open to None.
         let refused = BTreeMap::from([(EFFORT_TIER_QUESTION.into(), Answer::Refusal)]);
         assert_eq!(decide_effort_tier(&refused), None);
+
+        // Any auxiliary Refusal must strictly fail open to None across Low, Medium, High, and
+        // otherwise escalating answers so the user anchor is never altered on partial refusal.
+        for answers in [
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("low", 0.96, 0.96),
+                ),
+                (NEEDS_DEEP_REASONING_QUESTION.into(), Answer::Refusal),
+                (COMPLEXITY_SCORE_QUESTION.into(), Answer::Refusal),
+            ]),
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("low", 0.95, 0.95),
+                ),
+                (
+                    NEEDS_DEEP_REASONING_QUESTION.into(),
+                    Answer::Predicate { probability: 0.02 },
+                ),
+                (COMPLEXITY_SCORE_QUESTION.into(), Answer::Refusal),
+            ]),
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("medium", 0.92, 0.92),
+                ),
+                (NEEDS_DEEP_REASONING_QUESTION.into(), Answer::Refusal),
+                (COMPLEXITY_SCORE_QUESTION.into(), score_answer(0.90)),
+            ]),
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("medium", 0.50, 0.50),
+                ),
+                (NEEDS_DEEP_REASONING_QUESTION.into(), Answer::Refusal),
+                (COMPLEXITY_SCORE_QUESTION.into(), Answer::Refusal),
+            ]),
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("high", 0.95, 0.95),
+                ),
+                (NEEDS_DEEP_REASONING_QUESTION.into(), Answer::Refusal),
+                (COMPLEXITY_SCORE_QUESTION.into(), Answer::Refusal),
+            ]),
+            BTreeMap::from([
+                (
+                    EFFORT_TIER_QUESTION.into(),
+                    choice_answer("low", 0.95, 0.95),
+                ),
+                (NEEDS_DEEP_REASONING_QUESTION.into(), Answer::Refusal),
+                (COMPLEXITY_SCORE_QUESTION.into(), score_answer(2.20)),
+            ]),
+        ] {
+            assert_eq!(decide_effort_tier(&answers), None);
+        }
     }
 
     #[test]
@@ -672,23 +777,10 @@ mod tests {
             ThinkingLevel::High,
             ThinkingLevel::Xhigh,
         ];
-        // Inactive turn (None) never escalates.
-        assert_eq!(
-            resolve_step_effort(
-                None,
-                Some(ThinkingLevel::Low),
-                &full,
-                StepEscalationSignals {
-                    has_tool_failure: true,
-                    ..Default::default()
-                },
-            ),
-            None
-        );
         // Explicit Off anchor is never overridden.
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::High),
+                ThinkingLevel::High,
                 Some(ThinkingLevel::Off),
                 &full,
                 StepEscalationSignals::default(),
@@ -698,7 +790,7 @@ mod tests {
         // Clean Low turn stays Low on steps 0..1, bumps to Medium on steps 2..3, High on step 4+.
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::High),
                 &full,
                 StepEscalationSignals {
@@ -710,7 +802,7 @@ mod tests {
         );
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::High),
                 &full,
                 StepEscalationSignals {
@@ -722,7 +814,7 @@ mod tests {
         );
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::Xhigh),
                 &full,
                 StepEscalationSignals {
@@ -735,7 +827,7 @@ mod tests {
         // Tool failure on a Low-anchored turn escalates upward to High.
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::Low),
                 &full,
                 StepEscalationSignals {
@@ -749,7 +841,7 @@ mod tests {
         // Tool failure on an Xhigh-anchored turn restores Xhigh (returns None).
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::Xhigh),
                 &full,
                 StepEscalationSignals {
@@ -763,7 +855,7 @@ mod tests {
         // Fresh steering starts cleanly at its own requested effort.
         assert_eq!(
             resolve_step_effort(
-                Some(ThinkingLevel::Low),
+                ThinkingLevel::Low,
                 Some(ThinkingLevel::High),
                 &full,
                 StepEscalationSignals {
