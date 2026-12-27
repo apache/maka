@@ -276,10 +276,15 @@ impl ApiProvider {
 
     fn model_metadata(&self, model: ModelInfo, overrides: Option<&ModelOverride>) -> ModelMetadata {
         let info = self.snapshot.resolve(self.id, model, overrides);
-        let thinking_levels = overrides
-            .and_then(|o| o.thinking_levels.clone())
-            .or_else(|| info.thinking_levels.clone())
-            .unwrap_or_default();
+        let reasoning_disabled = info.capabilities.and_then(|c| c.reasoning) == Some(false);
+        let thinking_levels = if reasoning_disabled {
+            Vec::new()
+        } else {
+            overrides
+                .and_then(|o| o.thinking_levels.clone())
+                .or_else(|| info.thinking_levels.clone())
+                .unwrap_or_default()
+        };
         let default_thinking_level = overrides.and_then(|o| o.default_thinking_level).or(info
             .default_thinking_level
             .filter(|level| thinking_levels.contains(level)));
@@ -380,6 +385,18 @@ impl ApiProvider {
             }
             _ => maka_agent_facts::configuration::MediaTransportCapabilities::default(),
         };
+        let ephemeral_effort = is_canonical_endpoint
+            && info.capabilities.and_then(|c| c.reasoning) != Some(false)
+            && matches!(
+                (self.id, &route.kind),
+                (
+                    "openai",
+                    maka_agent_ports::model::ProviderKind::OpenaiResponses
+                ) | (
+                    "anthropic",
+                    maka_agent_ports::model::ProviderKind::Anthropic
+                )
+            );
         if matches!(
             route.kind,
             maka_agent_ports::model::ProviderKind::OpenaiResponses
@@ -402,6 +419,7 @@ impl ApiProvider {
             main_output_limit: output,
             request_compression: configuration.request_compression,
             media_transport,
+            ephemeral_effort,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)

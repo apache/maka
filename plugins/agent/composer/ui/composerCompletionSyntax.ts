@@ -258,10 +258,10 @@ export function sessionInvocation(
   session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
     readonly rootId?: string;
     readonly rootName?: string;
-    readonly isBot?: boolean;
+    readonly isBaka?: boolean;
   },
 ): string {
-  const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
+  const baseTitle = session.title || (session.isBaka ? 'Baka' : session.id);
   const displayTitle =
     session.rootId && session.rootName ? `${baseTitle} (${session.rootName})` : baseTitle;
   const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
@@ -272,19 +272,19 @@ export function sessionInvocation(
   return `[${marker}${label}](${target})`;
 }
 
-export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
+export function matchesBakaMentionQuery(rawQuery: string, computerName?: string): boolean {
   const query = rawQuery.trim().toLowerCase();
   if (!query) return true;
   const compactQuery = query.replace(/\s+/g, '');
   const targets = computerName
     ? [
         'baka',
-        'maka bot',
+        'maka baka',
         computerName.toLowerCase(),
         `baka ${computerName}`.toLowerCase(),
-        `maka bot ${computerName}`.toLowerCase(),
+        `maka baka ${computerName}`.toLowerCase(),
       ]
-    : ['baka', 'maka bot'];
+    : ['baka', 'maka baka'];
   return targets.some(
     (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
   );
@@ -296,13 +296,13 @@ export function peerSessionMentions(
   sessions: readonly AgentSession[],
   root: { rootId: string; name: string },
   query: string,
-  botId?: string,
+  bakaId?: string,
   mounted: Iterable<AgentSession> = [],
 ) {
   const nameQuery = query.trim().toLowerCase();
   const matchesComputer = nameQuery !== '' && root.name.toLowerCase().includes(nameQuery);
   const matches = (session: AgentSession) =>
-    session.id !== botId && (matchesComputer || session.title.includes(query));
+    session.id !== bakaId && (matchesComputer || session.title.includes(query));
   const found = sessions.filter(matches).slice(0, PEER_MENTION_LIMIT);
   if (found.length < PEER_MENTION_LIMIT) {
     const seen = new Set(sessions.map((session) => session.id));
@@ -315,7 +315,7 @@ export function peerSessionMentions(
   return found.map((session) => ({ ...session, rootId: root.rootId, rootName: root.name }));
 }
 
-export function sessionMentionGroups<T extends { rootId?: string; isBot?: boolean; kind: string }>(
+export function sessionMentionGroups<T extends { rootId?: string; isBaka?: boolean; kind: string }>(
   sessions: readonly T[],
 ) {
   const current = sessions.filter((session) => !session.rootId);
@@ -327,9 +327,9 @@ export function sessionMentionGroups<T extends { rootId?: string; isBot?: boolea
     else peers.set(session.rootId, [session]);
   }
   return [
-    current.filter((session) => session.isBot),
+    current.filter((session) => session.isBaka),
     current.filter((session) => session.kind === 'room').slice(0, 8),
-    current.filter((session) => !session.isBot && session.kind === 'agent').slice(0, 12),
+    current.filter((session) => !session.isBaka && session.kind === 'agent').slice(0, 12),
     ...peers.values(),
   ].filter((items) => items.length > 0);
 }

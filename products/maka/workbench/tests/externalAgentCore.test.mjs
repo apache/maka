@@ -21,8 +21,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   canUseAcpCandidate,
+  connectionTestFromOutcome,
   filterAcpCandidates,
+  formatConnectedAcpSummary,
+  needsAcpExecutionConsent,
+  needsAcpSaveConsent,
   resolveConfiguredAcpCandidateId,
+  shouldResetConnectionTest,
 } from '../app/externalAgentCore.ts';
 
 test('filterAcpCandidates matches name, executable, and args case-insensitively', () => {
@@ -104,4 +109,80 @@ test('resolveConfiguredAcpCandidateId and canUseAcpCandidate fall back to Use wh
     ),
     false,
   );
+});
+
+test('consent gates require explicit acknowledgment before executing or enabling unapproved ACP agents', () => {
+  assert.equal(needsAcpExecutionConsent({ wasEnabled: false, acknowledged: false }), true);
+  assert.equal(needsAcpExecutionConsent({ wasEnabled: false, acknowledged: true }), false);
+  assert.equal(needsAcpExecutionConsent({ wasEnabled: true, acknowledged: false }), false);
+
+  assert.equal(
+    needsAcpSaveConsent({ enabled: true, wasEnabled: false, acknowledged: false }),
+    true,
+  );
+  assert.equal(
+    needsAcpSaveConsent({ enabled: false, wasEnabled: false, acknowledged: false }),
+    false,
+  );
+  assert.equal(
+    needsAcpSaveConsent({ enabled: true, wasEnabled: false, acknowledged: true }),
+    false,
+  );
+  assert.equal(
+    needsAcpSaveConsent({ enabled: true, wasEnabled: true, acknowledged: false }),
+    false,
+  );
+});
+
+test('connectionTestFromOutcome maps every outcome variant', () => {
+  assert.deepEqual(
+    connectionTestFromOutcome({
+      kind: 'connected',
+      protocolVersion: 'ACP v2',
+      agent: 'Mock ACP v2 2.1.0',
+    }),
+    { kind: 'connected', protocolVersion: 'ACP v2', agent: 'Mock ACP v2 2.1.0' },
+  );
+  assert.deepEqual(connectionTestFromOutcome({ kind: 'connected', protocolVersion: 'ACP v1' }), {
+    kind: 'connected',
+    protocolVersion: 'ACP v1',
+    agent: null,
+  });
+  assert.deepEqual(
+    connectionTestFromOutcome({ kind: 'connected', protocolVersion: 'ACP v2', agent: null }),
+    { kind: 'connected', protocolVersion: 'ACP v2', agent: null },
+  );
+  assert.deepEqual(connectionTestFromOutcome({ kind: 'not_found' }), {
+    kind: 'failed',
+    reason: 'not_found',
+    detail: null,
+  });
+  assert.deepEqual(connectionTestFromOutcome({ kind: 'unsupported', detail: 'batch shim' }), {
+    kind: 'failed',
+    reason: 'unsupported',
+    detail: 'batch shim',
+  });
+  assert.deepEqual(connectionTestFromOutcome({ kind: 'failed', detail: 'closed' }), {
+    kind: 'failed',
+    reason: 'failed',
+    detail: 'closed',
+  });
+});
+
+test('formatConnectedAcpSummary joins agent identity with protocol version', () => {
+  assert.equal(
+    formatConnectedAcpSummary('ACP v2', 'Mock ACP v2 2.1.0'),
+    'Mock ACP v2 2.1.0 (ACP v2)',
+  );
+  assert.equal(formatConnectedAcpSummary('ACP v1', null), 'ACP v1');
+});
+
+test('shouldResetConnectionTest reacts only to command, args, and env edits', () => {
+  assert.equal(shouldResetConnectionTest({ executable: 'agent' }), true);
+  assert.equal(shouldResetConnectionTest({ argsText: '--acp' }), true);
+  assert.equal(shouldResetConnectionTest({ envText: 'KEY=VALUE' }), true);
+  assert.equal(shouldResetConnectionTest({}), false);
+  assert.equal(shouldResetConnectionTest({ name: 'renamed' }), false);
+  assert.equal(shouldResetConnectionTest({ enabled: false }), false);
+  assert.equal(shouldResetConnectionTest({ acknowledged: true }), false);
 });

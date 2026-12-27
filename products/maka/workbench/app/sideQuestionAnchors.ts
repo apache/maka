@@ -39,7 +39,7 @@ export function quoteFromSession(quote: QuoteRef, sessionId: string): boolean {
 
 /**
  * Resolves the fork anchor for a finished Turn: prefers its last `body` row and falls
- * back to its last positioned row (covering Bot Turns with only `SendUser`/`sleep` tool
+ * back to its last positioned row (covering Baka Turns with only `SendUser`/`sleep` tool
  * rows as well as snapshot Turns in forked sessions). Returns `null` while the Turn is
  * still running.
  */
@@ -212,15 +212,15 @@ export function pendingSideQuotesForRow(
     .map((quote) => quote.text);
 }
 
-/** Passages quoted by an open unsent side-question card that belong to a Bot message. */
-export function pendingSideQuotesForBotMessage(
+/** Passages quoted by an open unsent side-question card that belong to a Baka message. */
+export function pendingSideQuotesForBakaMessage(
   pending: readonly QuoteRef[],
   sessionId: string,
   turnId: string,
   messageSequence: number,
 ): string[] {
   return pendingSideQuotesForRow(pending, sessionId, {
-    messageId: `bot/${messageSequence}`,
+    messageId: `baka/${messageSequence}`,
     turnId,
   });
 }

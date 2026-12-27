@@ -75,9 +75,9 @@ export const configurations = {
         type: 'boolean',
         default: false,
       },
-      bot: {
+      baka: {
         description:
-          'Enable the Bot mode: one persistent Session that reaches its user only\nthrough `SendUser`, with a Host-owned outbox.',
+          'Enable the Baka mode: one persistent Session that reaches its user only\nthrough `SendUser`, with a Host-owned outbox.',
         type: 'boolean',
         default: false,
       },
@@ -474,16 +474,16 @@ export const configurations = {
           },
           env: {
             type: 'object',
-            additionalProperties: {
-              type: 'string',
-              pattern: '^[^\\u0000]*$',
-            },
-            default: {},
             propertyNames: {
               type: 'string',
               pattern:
                 '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
             },
+            additionalProperties: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: {},
           },
         },
         additionalProperties: false,

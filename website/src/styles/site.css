@@ -915,7 +915,7 @@ h2 {
   box-shadow: 0 0 0 3px color-mix(in oklch, var(--success) 24%, transparent);
 }
 
-/* 02: Bot & 6 IM channels */
+/* 02: Baka & 6 IM channels */
 .chip-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -33,7 +33,7 @@ use serde::de::DeserializeOwned;
 use std::io::BufReader;
 
 #[derive(Clone)]
-pub(super) enum HistorySource<'a> {
+pub(crate) enum HistorySource<'a> {
     Live {
         state: &'a Store,
         history: SessionHistory,
@@ -43,7 +43,7 @@ pub(super) enum HistorySource<'a> {
     Snapshot(Snapshot, Vec<RunId>),
 }
 impl<'a> HistorySource<'a> {
-    pub(super) fn live(state: &'a Store, cut: &HistoryCut) -> Self {
+    pub(crate) fn live(state: &'a Store, cut: &HistoryCut) -> Self {
         Self::Live {
             state,
             history: state.session_history(cut.owner.clone(), cut.session.clone()),
@@ -51,13 +51,13 @@ impl<'a> HistorySource<'a> {
             artifacts: state.artifacts(),
         }
     }
-    pub(super) fn as_live(&self) -> Option<(&SessionHistory, &HistoryCut)> {
+    pub(crate) fn as_live(&self) -> Option<(&SessionHistory, &HistoryCut)> {
         match self {
             Self::Live { history, cut, .. } => Some((history, cut)),
             Self::Snapshot(..) => None,
         }
     }
-    pub(super) async fn previous_page(
+    pub(crate) async fn previous_page(
         &self,
         before: Option<u64>,
         limit: u32,
@@ -73,7 +73,7 @@ impl<'a> HistorySource<'a> {
             }
         }
     }
-    pub(super) async fn run_revision_through(
+    pub(crate) async fn run_revision_through(
         &self,
         run: RunId,
         through: u64,
@@ -85,13 +85,13 @@ impl<'a> HistorySource<'a> {
             Self::Snapshot(snapshot, _) => snapshot.run_revision_through(run, through).await?,
         })
     }
-    pub(super) async fn run_source(&self, run: RunId) -> Result<RunSource, RunError> {
+    pub(crate) async fn run_source(&self, run: RunId) -> Result<RunSource, RunError> {
         Ok(match self {
             Self::Live { history, .. } => history.run_source(run).await?,
             Self::Snapshot(snapshot, _) => snapshot.run_source(run).await?,
         })
     }
-    pub(super) async fn view(&self, run: RunId) -> Result<RunView, RunError> {
+    pub(crate) async fn view(&self, run: RunId) -> Result<RunView, RunError> {
         match self {
             Self::Live { history, cut, .. } => Ok(history.view_at(cut, run).await?),
             Self::Snapshot(snapshot, _) => {
@@ -112,7 +112,7 @@ impl<'a> HistorySource<'a> {
             }
         }
     }
-    pub(super) async fn history(
+    pub(crate) async fn history(
         &self,
         run: RunId,
         after: u64,
@@ -123,13 +123,13 @@ impl<'a> HistorySource<'a> {
             Self::Snapshot(snapshot, _) => snapshot.history(run, after, limit).await?,
         })
     }
-    pub(super) async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, RunError> {
+    pub(crate) async fn request(&self, run: RunId, step: StepId) -> Result<RequestSpec, RunError> {
         Ok(match self {
             Self::Live { history, cut, .. } => history.request(cut, run, step).await?,
             Self::Snapshot(snapshot, _) => snapshot.request(run, step).await?,
         })
     }
-    pub(super) async fn compaction_options(
+    pub(crate) async fn compaction_options(
         &self,
         run: RunId,
         key: Option<&maka_agent_facts::durable::ToolKey>,
@@ -141,7 +141,7 @@ impl<'a> HistorySource<'a> {
         super::CompactionOptions::from_input(&call.input).map_err(RunError::Json)
     }
 
-    pub(super) async fn tool_call(
+    pub(crate) async fn tool_call(
         &self,
         run: RunId,
         key: &maka_agent_facts::durable::ToolKey,
@@ -151,7 +151,7 @@ impl<'a> HistorySource<'a> {
             Self::Snapshot(snapshot, _) => snapshot.tool_call(run, key).await?,
         })
     }
-    pub(super) async fn decode<T: DeserializeOwned + Send + 'static>(
+    pub(crate) async fn decode<T: DeserializeOwned + Send + 'static>(
         &self,
         run: RunId,
         reference: &ContentRef,
@@ -175,7 +175,7 @@ impl<'a> HistorySource<'a> {
         };
         decoded.map_err(RunError::Json)
     }
-    pub(super) async fn operation_reply(
+    pub(crate) async fn operation_reply(
         &self,
         run: RunId,
         reply: &maka_agent_facts::operation::RecordedOperationReply,
@@ -188,13 +188,13 @@ impl<'a> HistorySource<'a> {
         resolve_reply(reply.clone(), result).map_err(|reason| RunError::InvalidInput(reason.into()))
     }
 
-    pub(super) fn content_source(&self) -> preparation::ContentSource<'_> {
+    pub(crate) fn content_source(&self) -> preparation::ContentSource<'_> {
         match self {
             Self::Live { history, cut, .. } => preparation::ContentSource::Live { history, cut },
             Self::Snapshot(snapshot, _) => preparation::ContentSource::Snapshot(snapshot),
         }
     }
-    pub(super) fn tool_result_reader(
+    pub(crate) fn tool_result_reader(
         &self,
         run: RunId,
         stop: &tokio_util::sync::CancellationToken,
@@ -205,25 +205,25 @@ impl<'a> HistorySource<'a> {
             Self::Snapshot(snapshot, _) => ToolResultReader::snapshot(snapshot, run, stop),
         }
     }
-    pub(super) fn media_source(&self, scope: ArtifactReadScope) -> MediaSource<'_> {
+    pub(crate) fn media_source(&self, scope: ArtifactReadScope) -> MediaSource<'_> {
         match self {
             Self::Live { artifacts, .. } => MediaSource::Live { artifacts, scope },
             Self::Snapshot(snapshot, _) => MediaSource::Snapshot { snapshot, scope },
         }
     }
-    pub(super) fn notification_source(&self) -> NotificationSource<'_> {
+    pub(crate) fn notification_source(&self) -> NotificationSource<'_> {
         match self {
             Self::Live { state, .. } => NotificationSource::Live(state),
             Self::Snapshot(snapshot, _) => NotificationSource::Snapshot(snapshot),
         }
     }
-    pub(super) fn as_snapshot(&self) -> Option<&Snapshot> {
+    pub(crate) fn as_snapshot(&self) -> Option<&Snapshot> {
         match self {
             Self::Live { .. } => None,
             Self::Snapshot(snapshot, _) => Some(snapshot),
         }
     }
-    pub(super) async fn nested(&self, run: RunId) -> Result<Self, RunError> {
+    pub(crate) async fn nested(&self, run: RunId) -> Result<Self, RunError> {
         let mut path = self.source_path().to_vec();
         path.push(run);
         let snapshot = match self {
@@ -232,7 +232,7 @@ impl<'a> HistorySource<'a> {
         };
         Ok(Self::Snapshot(snapshot, path))
     }
-    pub(super) fn source_path(&self) -> &[RunId] {
+    pub(crate) fn source_path(&self) -> &[RunId] {
         match self {
             Self::Live { .. } => &[],
             Self::Snapshot(_, path) => path,

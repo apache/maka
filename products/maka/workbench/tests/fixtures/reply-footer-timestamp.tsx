@@ -18,8 +18,8 @@
  */
 
 import { mount, View } from 'nsh';
-import { BotReply } from '../../app/BotReply';
-import type { BotTranscriptMessage } from '../../app/botTranscript';
+import { BakaReply } from '../../app/BakaReply';
+import type { BakaTranscriptMessage } from '../../app/bakaTranscript';
 import { FinalActions } from '../../app/FinalActions';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -117,18 +117,18 @@ mount(() => {
     attachments: [],
   });
 
-  const botText: BotTranscriptMessage[] = [
+  const bakaText: BakaTranscriptMessage[] = [
     {
       sequence: 1,
       messageId: 'b-text',
       index: 0,
       at: ts(19, 34),
       turnId: 't1',
-      text: 'Bot text reply',
+      text: 'Baka text reply',
     },
   ];
 
-  const botAttachmentOnly: BotTranscriptMessage[] = [
+  const bakaAttachmentOnly: BakaTranscriptMessage[] = [
     {
       sequence: 2,
       messageId: 'b-attachment',
@@ -148,7 +148,7 @@ mount(() => {
     },
   ];
 
-  const botChoicesOnly: BotTranscriptMessage[] = [
+  const bakaChoicesOnly: BakaTranscriptMessage[] = [
     {
       sequence: 3,
       messageId: 'b-choice',
@@ -168,7 +168,7 @@ mount(() => {
     },
   ];
 
-  const botDiscoveryOnly: BotTranscriptMessage[] = [
+  const bakaDiscoveryOnly: BakaTranscriptMessage[] = [
     {
       sequence: 4,
       messageId: 'b-discovery',
@@ -184,7 +184,7 @@ mount(() => {
     },
   ];
 
-  const botEmpty: BotTranscriptMessage[] = [
+  const bakaEmpty: BakaTranscriptMessage[] = [
     {
       sequence: 5,
       messageId: 'b-empty',
@@ -195,25 +195,25 @@ mount(() => {
     },
   ];
 
-  const botInvalidTs: BotTranscriptMessage[] = [
+  const bakaInvalidTs: BakaTranscriptMessage[] = [
     {
       sequence: 6,
       messageId: 'b-invalid-ts',
       index: 0,
       at: Number.NaN,
       turnId: 't6',
-      text: 'Bot invalid timestamp reply',
+      text: 'Baka invalid timestamp reply',
     },
   ];
 
-  const compactBotMessages: BotTranscriptMessage[] = [
+  const compactBakaMessages: BakaTranscriptMessage[] = [
     {
       sequence: 7,
       messageId: 'b-compact',
       index: 0,
       at: ts(19, 38),
       turnId: 't7',
-      text: 'Compact bot reply',
+      text: 'Compact baka reply',
     },
   ];
 
@@ -321,9 +321,9 @@ mount(() => {
             toolMaxHeight={() => 400}
           />
         </View>
-        <View testID="bot-text">
-          <BotReply
-            messages={() => botText}
+        <View testID="baka-text">
+          <BakaReply
+            messages={() => bakaText}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -331,9 +331,9 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-attachment">
-          <BotReply
-            messages={() => botAttachmentOnly}
+        <View testID="baka-attachment">
+          <BakaReply
+            messages={() => bakaAttachmentOnly}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -341,9 +341,9 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-choice">
-          <BotReply
-            messages={() => botChoicesOnly}
+        <View testID="baka-choice">
+          <BakaReply
+            messages={() => bakaChoicesOnly}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -351,9 +351,9 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-discovery">
-          <BotReply
-            messages={() => botDiscoveryOnly}
+        <View testID="baka-discovery">
+          <BakaReply
+            messages={() => bakaDiscoveryOnly}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -361,9 +361,9 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-empty">
-          <BotReply
-            messages={() => botEmpty}
+        <View testID="baka-empty">
+          <BakaReply
+            messages={() => bakaEmpty}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -371,9 +371,9 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-invalid-ts">
-          <BotReply
-            messages={() => botInvalidTs}
+        <View testID="baka-invalid-ts">
+          <BakaReply
+            messages={() => bakaInvalidTs}
             sessionId="s1"
             quote={() => true}
             askBeside={() => true}
@@ -381,11 +381,11 @@ mount(() => {
             userScroll={() => {}}
           />
         </View>
-        <View testID="bot-compact">
-          <BotReply
-            messages={() => compactBotMessages}
+        <View testID="baka-compact">
+          <BakaReply
+            messages={() => compactBakaMessages}
             sessionId="s1"
-            metrics={() => ({ name: 'bot-model', elapsed: 500 })}
+            metrics={() => ({ name: 'baka-model', elapsed: 500 })}
             openLink={async () => {}}
             userScroll={() => {}}
           />

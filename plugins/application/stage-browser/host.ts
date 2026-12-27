@@ -18,11 +18,15 @@
  */
 
 import {
-  type BrowserPollInput,
+  type BrowserWatchInput,
   STAGE_BROWSER_CONTROL_CONTRACT,
   STAGE_BROWSER_TOOL_PROVIDER_CONTRACT,
 } from './contract.ts';
-import { type CallToolInput, createStageBrowserHostController } from './hostService.ts';
+import {
+  type CallToolInput,
+  createStageBrowserHostController,
+  type StageBrowserRequestContext,
+} from './hostService.ts';
 
 type StageBrowserHostController = ReturnType<typeof createStageBrowserHostController>;
 
@@ -75,7 +79,11 @@ export const controlService = {
   snapshot() {
     return requireActiveController().controlService.snapshot();
   },
-  pollOpenRequests(input: BrowserPollInput) {
-    return requireActiveController().controlService.pollOpenRequests(input);
+  watchOpenRequests(
+    input: BrowserWatchInput | undefined,
+    observation?: unknown,
+    context?: StageBrowserRequestContext,
+  ) {
+    return requireActiveController().controlService.watchOpenRequests(input, observation, context);
   },
 };

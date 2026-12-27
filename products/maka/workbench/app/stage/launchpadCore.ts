@@ -88,11 +88,11 @@ export function resolveTerminalBackingSession(
   sessionId: string | null,
   sessions: readonly string[],
   hideWorkspaceTools?: (sessionId: string) => boolean,
-  botSessionId?: string | null,
+  bakaSessionId?: string | null,
 ): string | null {
   if (sessionId !== null) return sessionId;
-  if (botSessionId) return botSessionId;
-  // Root scope only backs its human-only quick terminal with the hidden-workspace Bot
+  if (bakaSessionId) return bakaSessionId;
+  // Root scope only backs its human-only quick terminal with the hidden-workspace Baka
   // session ($HOME); never borrow a regular workspace session.
   return sessions.find((id) => hideWorkspaceTools?.(id) ?? false) ?? null;
 }

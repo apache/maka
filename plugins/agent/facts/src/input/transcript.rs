@@ -64,9 +64,19 @@ pub fn validate_quotes(quotes: &[QuoteRef]) -> Result<(), &'static str> {
     let mut messages = 0;
     let mut body_bytes = 0;
     let mut retained_bytes = 0;
+    let mut reply_count = 0usize;
     for (index, quote) in quotes.iter().enumerate() {
         if quote.text.trim().is_empty() {
             return Err("invalid draft quotes");
+        }
+        if quote.is_reply {
+            reply_count += 1;
+            if reply_count > 1 {
+                return Err("at most one reply target is allowed");
+            }
+            if quote.transcript.is_some() {
+                return Err("reply target cannot wrap a forwarded transcript");
+            }
         }
         let Some(card) = &quote.transcript else {
             continue;
