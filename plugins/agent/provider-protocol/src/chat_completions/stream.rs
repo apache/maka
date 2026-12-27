@@ -207,7 +207,12 @@ impl Stream {
                 && let Some(error) = provider_error(&raw)
             {
                 self.finish = Some((Stop::Error, None));
-                events.push(Event::ProviderError { usage: None, error });
+                let usage = response::decode::<Option<Usage>>(raw["usage"].clone())
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.usage.take())
+                    .map(|usage| Box::new(usage.normalized()));
+                events.push(Event::ProviderError { usage, error });
                 continue;
             }
             let envelope = match envelope {

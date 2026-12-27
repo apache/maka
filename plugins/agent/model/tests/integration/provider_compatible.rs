@@ -24,6 +24,7 @@ use std::{sync::Arc, time::Duration};
 use maka_agent_facts::model::ModelFinishReason;
 use maka_agent_facts::model::ModelPart;
 use maka_agent_facts::model::ModelStep;
+use maka_agent_facts::model::ModelUsage;
 use maka_agent_facts::model::TextKind;
 use maka_model::{ModelExecutor, ModelRequest, ProviderConfig, ProviderKind, StepBuilder};
 use serde_json::{Value, json};
@@ -133,20 +134,26 @@ fn completion(deltas: &[Value]) -> String {
 }
 
 async fn collect(executor: &ModelExecutor, url: &str) -> Result<ModelStep, String> {
+    collect_with_usage(executor, url).await.0
+}
+
+async fn collect_with_usage(
+    executor: &ModelExecutor,
+    url: &str,
+) -> (Result<ModelStep, String>, Option<ModelUsage>) {
     let mut stream = executor
         .stream(request(url), CancellationToken::new())
         .await
         .unwrap();
+    let usage = stream.terminal_usage();
     let mut builder = StepBuilder::default();
+    let mut failure = None;
     while let Some(event) = stream.next().await {
         match event {
             Ok(event) => builder.push(event.event).unwrap(),
             Err(error) => {
-                stream
-                    .cancel_and_wait()
-                    .await
-                    .expect("actual stream cleanup");
-                return Err(error.to_string());
+                failure = Some(error.to_string());
+                break;
             }
         }
     }
@@ -154,7 +161,8 @@ async fn collect(executor: &ModelExecutor, url: &str) -> Result<ModelStep, Strin
         .cancel_and_wait()
         .await
         .expect("actual stream cleanup");
-    Ok(builder.finish().unwrap())
+    let step = failure.map_or_else(|| Ok(builder.finish().unwrap()), Err);
+    (step, usage.get().cloned())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -315,7 +323,7 @@ async fn chat_annotations_resolve_reopened_text_parts_through_model_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause() {
+async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
     let finish =
         |reason| json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":reason}]});
     let mut rate_limited = finish("error");
@@ -354,10 +362,23 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause() {
             "model input exceeds provider capacity (observed output: true)",
         ),
     ];
+    let usage = ModelUsage {
+        input_tokens: Some(12),
+        output_tokens: Some(3),
+        ..Default::default()
+    };
+    let cases = cases.map(|(last, expected)| (last, expected, Some(&usage)));
+    // Without a finish reason the response was cut off, and its count may be short.
+    let cut_off = (
+        json!({"choices":[{"index":0,"delta":{"content":" answer"}}]}),
+        "provider failed (StreamTruncated): model stream ended without finish",
+        None,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
-    for (last, expected) in cases {
+    for (mut last, expected, usage) in cases.into_iter().chain([cut_off]) {
+        last["usage"] = json!({"prompt_tokens":12,"completion_tokens":3});
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             body(&mut socket).await;
@@ -365,8 +386,9 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause() {
             let stream = format!("data: {text}\n\ndata: {last}\n\ndata: [DONE]\n\n");
             response(&mut socket, 200, &stream).await;
         };
-        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        let ((step, reported), ()) = tokio::join!(collect_with_usage(&executor, &url), serve);
         assert_eq!(step.unwrap_err(), expected);
+        assert_eq!(reported.as_ref(), usage, "{expected}");
     }
 }
 
