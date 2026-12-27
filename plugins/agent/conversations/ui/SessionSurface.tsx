@@ -69,6 +69,7 @@ import {
   fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
+  peerSessionMentions,
   sessionInvocation,
   stripSessionReference,
 } from '../../composer/ui/composerCompletionSyntax';
@@ -6155,16 +6156,10 @@ function projectComposerCompletion(
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
-            const found = await directory!.searchAgents(root.rootId, query);
-            const peerBotId = peerBotIds.get(root.rootId) ?? null;
-            return found
-              .filter((session) => session.id !== peerBotId)
-              .map((session) => ({
-                ...session,
-                rootId: root.rootId,
-                rootName: root.name,
-              }));
-          } catch {
+            const found = await directory!.searchAgents(root.rootId, '');
+            return peerSessionMentions(found, root, query, peerBotIds.get(root.rootId));
+          } catch (reason) {
+            console.warn('Could not list conversation references:', root.rootId, reason);
             return [];
           }
         }),
@@ -6172,11 +6167,12 @@ function projectComposerCompletion(
       const filteredLocalConversations = ownBotId
         ? conversations.filter((session) => session.id !== ownBotId)
         : conversations;
-      const mergedConversations = interleavePeerGroups(
-        [filteredLocalConversations, ...peerLists],
-        12,
-      );
-      return [...botCandidates, ...rooms, ...mergedConversations];
+      return [
+        ...botCandidates,
+        ...rooms,
+        ...filteredLocalConversations,
+        ...interleavePeerGroups(peerLists, 12),
+      ];
     },
     async notes(query) {
       try {

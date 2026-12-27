@@ -2230,31 +2230,11 @@ function App(
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);
-      if (!found) {
+      if (!found?.connected || !found.endpoints.includes('agent')) {
         reportRoots(new UiError('Could not open the conversation.'));
         return false;
       }
-      const generation = ++navigationGeneration;
-      const current = () => alive && !blocked() && navigationGeneration === generation;
-      let kind: AgentSessionKind = 'agent';
-      if (found.connected && found.endpoints.includes('agent')) {
-        try {
-          const meta = (
-            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
-              sessionIds: [sessionId],
-            })
-          ).sessions[0];
-          kind =
-            meta?.kind ??
-            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
-        } catch {
-          kind = 'agent';
-        }
-      }
-      if (!current()) return false;
-      const opened = await switchSelection({ rootId: targetRootId, sessionId, kind }, current);
-      if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
-      return opened;
+      return openSessionOn(targetRootId, sessionId);
     },
     botSessionId: (targetRootId) => rootCatalog.botStates().get(targetRootId)?.sessionId ?? null,
     openBot: (targetRootId) =>
