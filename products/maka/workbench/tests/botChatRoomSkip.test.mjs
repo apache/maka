@@ -24,7 +24,6 @@ import {
   botTurnEnding,
   createBotTranscriptCore,
   groupBotReplyMessages,
-  reportedWorkers,
   shouldAcknowledgeBotReply,
 } from '../app/botTranscriptCore.ts';
 import {
@@ -519,9 +518,7 @@ test('same turnId with two independent worker SendUser reports preserves attribu
   );
 
   // Adjacent same-source messages share one group: [ordinary x2], [A x2], [B], [A] => 4 groups.
-  const groups = groupBotReplyMessages(reloaded, {
-    legacyTurnWorkers: ['worker-git', 'worker-docs'],
-  });
+  const groups = groupBotReplyMessages(reloaded);
   assert.equal(groups.length, 4);
   assert.equal(groups[0].workerSessionId, undefined);
   assert.deepEqual(
@@ -547,15 +544,15 @@ test('same turnId with two independent worker SendUser reports preserves attribu
   transcript.close();
 });
 
-test('groupBotReplyMessages keeps legacy single-worker compatibility and never guesses on ambiguous legacy turns', () => {
-  const legacyMessages = [
+test('groupBotReplyMessages uses explicit per-message workerSessionId uniformly and stays invariant across pagination', () => {
+  const unattributedTail = [
     {
       sequence: 10,
       messageId: 'm10',
       index: 0,
       text: 'Part 1',
       at: 1000,
-      turnId: 't-legacy',
+      turnId: 't-paged',
     },
     {
       sequence: 11,
@@ -563,32 +560,34 @@ test('groupBotReplyMessages keeps legacy single-worker compatibility and never g
       index: 0,
       text: 'Part 2',
       at: 1005,
-      turnId: 't-legacy',
+      turnId: 't-paged',
     },
   ];
+  const earlierAttributed = {
+    sequence: 9,
+    messageId: 'm9',
+    index: 0,
+    text: 'Earlier worker report',
+    at: 990,
+    turnId: 't-paged',
+    workerSessionId: 'worker-a',
+  };
 
-  // Unambiguous single legacy worker falls back cleanly and shares one group.
-  const singleLegacy = groupBotReplyMessages(legacyMessages, {
-    legacyTurnWorkers: ['worker-only'],
-  });
-  assert.equal(singleLegacy.length, 1);
-  assert.equal(singleLegacy[0].workerSessionId, 'worker-only');
-  assert.equal(singleLegacy[0].messages.length, 2);
+  // Without explicit workerSessionId, messages stay unattributed (never guessed from turn summaries).
+  const page1Groups = groupBotReplyMessages(unattributedTail);
+  assert.equal(page1Groups.length, 1);
+  assert.equal(page1Groups[0].workerSessionId, undefined);
+  assert.equal(page1Groups[0].messages.length, 2);
 
-  // Multiple workers in a legacy turn without per-message workerSessionId must NOT guess.
-  const ambiguousLegacy = groupBotReplyMessages(legacyMessages, {
-    legacyTurnWorkers: ['worker-a', 'worker-b'],
-  });
-  assert.equal(ambiguousLegacy.length, 1);
-  assert.equal(ambiguousLegacy[0].workerSessionId, undefined);
-
-  // reportedWorkers collects all distinct worker origins in a turn.
-  const rows = [
-    { turnId: 't-multi', origin: { kind: 'bot_worker', sessionId: 'worker-a' } },
-    { turnId: 't-multi', origin: { kind: 'session_completion', sessionId: 'worker-b' } },
-    { turnId: 't-multi', work: { reportedWorker: 'worker-a' } },
-  ];
-  assert.deepEqual(reportedWorkers(rows, 't-multi'), ['worker-a', 'worker-b']);
+  // Loading an earlier attributed message into the same turn does not alter the tail's attribution.
+  const combinedGroups = groupBotReplyMessages([earlierAttributed, ...unattributedTail]);
+  assert.equal(combinedGroups.length, 2);
+  assert.equal(combinedGroups[0].workerSessionId, 'worker-a');
+  assert.equal(combinedGroups[1].workerSessionId, undefined);
+  assert.deepEqual(
+    combinedGroups[1].messages.map((m) => m.sequence),
+    [10, 11],
+  );
 });
 
 test('Baka long user message preview uses 7-line width-aware threshold while ordinary chats keep 5 lines', () => {

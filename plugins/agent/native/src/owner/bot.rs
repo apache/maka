@@ -1646,17 +1646,6 @@ impl Owner {
             {
                 Appended::Duplicate(count)
             } else {
-                let unambiguous_worker = if publication.is_none()
-                    && !context.execution.is_automation()
-                    && raw_messages.iter().any(|m| m.worker_session_id.is_none())
-                {
-                    captured
-                        .unambiguous_active_delivery_worker_origin(context.execution.run_id)
-                        .await
-                        .map_err(ToolError::Failed)?
-                } else {
-                    None
-                };
                 let at = now();
                 let call_digest = call_key(&context.execution.session_id, &message_id);
                 let mut recorded = Vec::with_capacity(raw_messages.len());
@@ -1684,7 +1673,6 @@ impl Owner {
                                 Err(error) => return Err(ToolError::Failed(error)),
                             }
                         }
-                        None if publication.is_none() => unambiguous_worker.clone(),
                         None => None,
                     };
                     let (attachments, copies) = captured
@@ -1911,139 +1899,6 @@ impl Owner {
             match ancestor {
                 Some(source) => current = source,
                 None => return Ok(true),
-            }
-        }
-    }
-
-    /// Returns `Some(worker_session_id)` only when every source message in the
-    /// most recent Host-recorded delivery batch waking this Bot step (either the
-    /// latest steering batch—native `request.steering` or external `ExternalSteeringSpec`—
-    /// or, if no steering has arrived yet, the run's opening `Trigger::Message`)
-    /// belongs to the exact same worker completion origin.
-    ///
-    /// Returns `None` when the latest delivery batch contains a human message,
-    /// zero worker origins, or two or more distinct worker origins (never guessing).
-    pub(super) async fn unambiguous_active_delivery_worker_origin(
-        &self,
-        run: maka_agent_facts::durable::RunId,
-    ) -> Result<Option<String>, String> {
-        use maka_agent_facts::{
-            durable::{RequestSpec, Trigger},
-            input::RunInput,
-            message::{MessageOrigin, RootSourceMessage},
-        };
-        use maka_agent_state::external_steering::ExternalSteeringSpec;
-
-        fn worker_of(origin: Option<&MessageOrigin>) -> Option<&str> {
-            match origin {
-                Some(
-                    MessageOrigin::BotWorker { session_id, .. }
-                    | MessageOrigin::SessionCompletion { session_id, .. }
-                    | MessageOrigin::DiscoveryReport { session_id, .. },
-                ) if !session_id.trim().is_empty() => Some(session_id.as_str()),
-                _ => None,
-            }
-        }
-
-        fn single_worker_of_sources(sources: &[RootSourceMessage]) -> Option<String> {
-            if sources.is_empty() {
-                return None;
-            }
-            let mut single: Option<String> = None;
-            for source in sources {
-                let worker = worker_of(source.message.origin.as_ref())?;
-                match &single {
-                    None => single = Some(worker.to_owned()),
-                    Some(existing) if existing == worker => {}
-                    Some(_) => return None,
-                }
-            }
-            single
-        }
-
-        let mut current = run;
-        let mut visited = std::collections::BTreeSet::new();
-        loop {
-            if !visited.insert(current) {
-                return Ok(None);
-            }
-            let Some(view) = self
-                .durable
-                .find_run(current)
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(None);
-            };
-
-            // 1. Check the latest Host-recorded steering batch delivered to this run.
-            if view.external.is_some() {
-                let descriptors = self
-                    .durable
-                    .external_steering_descriptors(view.run)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if let Some(latest_descriptor) = descriptors.last() {
-                    let spec: ExternalSteeringSpec = self
-                        .run_content(view.run, latest_descriptor)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let mut sources = Vec::with_capacity(spec.sources.len());
-                    for entry in &spec.sources {
-                        let source: RootSourceMessage = self
-                            .run_content(view.run, &entry.source)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        sources.push(source);
-                    }
-                    return Ok(single_worker_of_sources(&sources));
-                }
-            } else {
-                let step_refs = self
-                    .durable
-                    .step_requests(view.run)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                for request_ref in step_refs.into_iter().rev() {
-                    let request: RequestSpec = self
-                        .run_content(view.run, &request_ref)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !request.steering.is_empty() {
-                        let mut sources = Vec::with_capacity(request.steering.len());
-                        for steering_ref in &request.steering {
-                            let source: RootSourceMessage = self
-                                .run_content(view.run, steering_ref)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            sources.push(source);
-                        }
-                        return Ok(single_worker_of_sources(&sources));
-                    }
-                }
-            }
-
-            // 2. No steering arrived on this run: inspect its opening trigger.
-            match &view.spec.trigger {
-                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
-                    current = *source;
-                }
-                Trigger::Message { .. } => {
-                    let input: RunInput = self
-                        .run_content(view.run, &view.spec.input)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    return Ok(match &input {
-                        RunInput::Message {
-                            source_messages, ..
-                        } => single_worker_of_sources(source_messages),
-                        _ => None,
-                    });
-                }
-                Trigger::ContextCompact
-                | Trigger::HistorySource
-                | Trigger::Schedule { .. }
-                | Trigger::Goal { .. } => return Ok(None),
             }
         }
     }
@@ -6131,6 +5986,72 @@ mod prompt_tests {
         let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("马上开个 worker"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_user_publish_bot_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let worker_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let worker_for_mock = worker_id_slot.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let worker_for_mock = worker_for_mock.clone();
+            async move {
+                match last_tool(&req) {
+                    None => {
+                        let worker_id = worker_for_mock.lock().unwrap().clone();
+                        tool_call(
+                            format!("call-send-mixed-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-mixed-attribution",
+                                "messages": [
+                                    {
+                                        "text": "Worker A completed check.",
+                                        "workerSessionId": worker_id
+                                    },
+                                    {
+                                        "text": "Ordinary summary with no worker attribution."
+                                    }
+                                ]
+                            }),
+                        )
+                    }
+                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, None).await;
+        let bot_id = open_bot_on(&fx).await;
+        let created = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                    "title": "worker-a",
+                    "labels": [],
+                }),
+            )
+            .await;
+        let worker_id = created["session"]["id"]
+            .as_str()
+            .expect("worker session id")
+            .to_owned();
+        *worker_id_slot.lock().unwrap() = worker_id.clone();
+
+        let sent = send_bot(&fx, &bot_id, "report worker and summary").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].worker_session_id.as_deref(),
+            Some(worker_id.as_str())
+        );
+        assert_eq!(msgs[1].worker_session_id, None);
         fx.shutdown().await;
     }
 

@@ -779,18 +779,10 @@ fn worker_message(
     };
     let mut text =
         maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker);
-    if matches!(
-        language,
-        Language::ZH_CN | Language::ZH_TW | Language::ZH_HK
-    ) {
-        text.push_str(&format!(
-            "\n如果通过 SendUser 或 sleep.reply 向用户回报本任务结果，请在该条消息的 workerSessionId 字段填入 \"{worker}\"。"
-        ));
-    } else {
-        text.push_str(&format!(
-            "\nWhen reporting this task's result via SendUser or sleep.reply, set workerSessionId to \"{worker}\" on that message."
-        ));
-    }
+    text.push('\n');
+    text.push_str(&maka_agent_facts::i18n::bot::worker_attribution_hint(
+        language, worker,
+    ));
     text
 }
 

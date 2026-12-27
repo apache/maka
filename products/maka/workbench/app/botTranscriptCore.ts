@@ -866,37 +866,6 @@ export function botTurnEnding(turn: {
 }
 
 /**
- * All unique worker sessions reported in a Bot Turn's history rows, in encounter order.
- */
-export function reportedWorkers(
-  rows: Iterable<{
-    turnId?: string;
-    origin?: { kind: string; sessionId?: string | null } | null;
-    work?: { reportedWorker?: string | null } | null;
-    foldedWork?: { reportedWorker?: string | null } | null;
-  }>,
-  turnId: string,
-): string[] {
-  const seen = new Set<string>();
-  const add = (value: string | null | undefined) => {
-    const trimmed = value?.trim();
-    if (trimmed) seen.add(trimmed);
-  };
-  for (const row of rows) {
-    if (row.turnId !== turnId) continue;
-    if (
-      row.origin?.kind === 'bot_worker' ||
-      row.origin?.kind === 'discovery_report' ||
-      row.origin?.kind === 'session_completion'
-    )
-      add(row.origin.sessionId);
-    add(row.work?.reportedWorker);
-    add(row.foldedWork?.reportedWorker);
-  }
-  return [...seen];
-}
-
-/**
  * The worker a Bot Turn reports, when the Bot started that Turn because the worker
  * finished a run: the Host marks the Turn's opening message with the worker as its origin.
  */
@@ -909,13 +878,24 @@ export function reportedWorker(
   }>,
   turnId: string,
 ): string | undefined {
-  return reportedWorkers(rows, turnId)[0];
+  for (const row of rows) {
+    if (row.turnId !== turnId) continue;
+    if (
+      row.origin?.kind === 'bot_worker' ||
+      row.origin?.kind === 'discovery_report' ||
+      row.origin?.kind === 'session_completion'
+    )
+      return row.origin.sessionId ?? undefined;
+    if (row.work?.reportedWorker) return row.work.reportedWorker;
+    if (row.foldedWork?.reportedWorker) return row.foldedWork.reportedWorker;
+  }
+  return undefined;
 }
 
 export type BotReplyMessageGroup = {
   /** Stable key anchored to the first message sequence in this group. */
   readonly key: string;
-  /** Verified worker session id for this group, or undefined for ordinary Baka / discovery. */
+  /** Explicit structured worker session id for this group, or undefined for ordinary Baka / discovery. */
   readonly workerSessionId: string | undefined;
   readonly messages: readonly BotTranscriptMessage[];
 };
@@ -923,27 +903,17 @@ export type BotReplyMessageGroup = {
 /**
  * Splits one Bot Turn's `SendUser` messages into visual attribution groups.
  *
- * - Adjacent messages sharing the same structured `workerSessionId` (or both ordinary)
- *   share one group and one header.
+ * Explicit per-message `workerSessionId` is the single source of truth (so grouping
+ * stays deterministic across pagination and never infers attribution from lossy folded
+ * turn-level worker summaries):
+ * - Adjacent messages sharing the same `workerSessionId` (or both ordinary) share one header.
  * - Independent worker reports within the same `turnId` split into separate groups.
- * - Legacy turns (no message carries `workerSessionId`) fall back to the turn-level
- *   worker origin ONLY when there is exactly one unambiguous worker origin in that turn;
- *   if 0 or >=2 worker origins exist, no guessing is performed.
+ * - Discovery messages stay unattributed to a worker header (they keep their own action button).
  */
 export function groupBotReplyMessages(
   messages: readonly BotTranscriptMessage[],
-  options?: { legacyTurnWorkers?: readonly string[] },
 ): BotReplyMessageGroup[] {
   if (messages.length === 0) return [];
-  const hasExplicitWorker = messages.some((m) => Boolean(m.workerSessionId?.trim()));
-  const uniqueLegacy = new Set<string>();
-  for (const id of options?.legacyTurnWorkers ?? []) {
-    const trimmed = id.trim();
-    if (trimmed) uniqueLegacy.add(trimmed);
-  }
-  const legacyFallback =
-    !hasExplicitWorker && uniqueLegacy.size === 1 ? [...uniqueLegacy][0] : undefined;
-
   const groups: {
     key: string;
     workerSessionId: string | undefined;
@@ -953,8 +923,7 @@ export function groupBotReplyMessages(
 
   for (const message of messages) {
     const isDiscovery = Boolean(message.discovery);
-    const explicit = message.workerSessionId?.trim() || undefined;
-    const workerSessionId = isDiscovery ? undefined : (explicit ?? legacyFallback);
+    const workerSessionId = isDiscovery ? undefined : message.workerSessionId?.trim() || undefined;
     const prev = groups[groups.length - 1];
     if (prev && prev.workerSessionId === workerSessionId && prev.isDiscovery === isDiscovery) {
       prev.messages.push(message);

@@ -10221,9 +10221,6 @@ export function Conversation(props: ConversationProps) {
                       })
                     : undefined
                 }
-                legacyTurnWorkers={() =>
-                  reportedWorkers(historyRows().byTurn.get(initial.turnId) ?? [], initial.turnId)
-                }
                 worker={
                   worker() !== undefined && canOpenWorker()
                     ? {

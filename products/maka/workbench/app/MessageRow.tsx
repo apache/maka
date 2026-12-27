@@ -71,7 +71,6 @@ import {
   floatingStyle,
   highContrast,
   IconButton,
-  isDark,
   isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
@@ -403,7 +402,11 @@ export function MessageRow({
         const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
         const isBakaMainChat = () => Boolean(bakaChat?.()) && platform.idiom !== 'terminal';
-        const userBubbleWidth = signal(0);
+        const userRowWidth = signal(0);
+        // Measure only the full-width outer row container (78% max bubble width), never the
+        // shrink-wrapped inner bubble, to avoid false folding or expand/collapse oscillation.
+        const maxUserBubbleWidth = () =>
+          userRowWidth() > 0 ? Math.floor(userRowWidth() * 0.78) : 0;
         const userPresentation = computed(() => userMessagePresentation(row()));
         const userMarkdownVirtualized = computed(
           () =>
@@ -414,7 +417,7 @@ export function MessageRow({
             userMessagePreviewText(
               row().text,
               isBakaMainChat()
-                ? { maxLines: bakaUserMessagePreviewLines, availableWidth: userBubbleWidth() }
+                ? { maxLines: bakaUserMessagePreviewLines, availableWidth: maxUserBubbleWidth() }
                 : undefined,
             ) !== null,
         );
@@ -816,11 +819,21 @@ export function MessageRow({
         const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
         const userTopPadding = () => (!userTopSpacer() ? 0 : isBakaMainChat() ? 6 : 16);
-        const bakaBubbleFill = () => (isDark() ? '#323b49' : '#eaf0f6');
+        const bakaBubbleFill = () => C.raised;
         const message = (
           <View
             testID={testID}
             class={menu && 'group'}
+            onLayout={
+              user() && !compactChat
+                ? ({ bounds }) => {
+                    const width = bounds.size.width;
+                    if (width > 0 && Math.abs(width - userRowWidth()) >= 2) {
+                      userRowWidth.set(width);
+                    }
+                  }
+                : undefined
+            }
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
             style={[
@@ -1244,12 +1257,6 @@ export function MessageRow({
                         }
                       >
                         <View
-                          onLayout={({ bounds }) => {
-                            const width = bounds.size.width;
-                            if (width > 0 && Math.abs(width - userBubbleWidth()) >= 2) {
-                              userBubbleWidth.set(width);
-                            }
-                          }}
                           class={
                             highlighted && !reduceMotion()
                               ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
@@ -1309,7 +1316,7 @@ export function MessageRow({
                             text={() => row().text}
                             expanded={expanded}
                             maxLines={isBakaMainChat() ? bakaUserMessagePreviewLines : undefined}
-                            availableWidth={isBakaMainChat() ? userBubbleWidth : undefined}
+                            availableWidth={isBakaMainChat() ? maxUserBubbleWidth : undefined}
                             menu={menu ? withMenu : undefined}
                             onCollapse={selection.clear}
                           >

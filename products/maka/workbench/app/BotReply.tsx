@@ -273,8 +273,6 @@ export function BotReply(props: {
     exists: () => boolean;
     open(): void;
   };
-  /** Turn-level worker origins for legacy single-worker fallback when messages predate `workerSessionId`. */
-  legacyTurnWorkers?(): readonly string[];
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   highlighted?: () => boolean;
@@ -310,9 +308,7 @@ export function BotReply(props: {
     Boolean(props.bakaChat?.()) && !props.metrics && platform.idiom !== 'terminal';
   const replyGroups = computed(() =>
     useBakaHeader()
-      ? groupBotReplyMessages(props.messages(), {
-          legacyTurnWorkers: props.legacyTurnWorkers?.(),
-        })
+      ? groupBotReplyMessages(props.messages())
       : [
           {
             key: 'turn',
@@ -388,7 +384,7 @@ export function BotReply(props: {
               <View
                 style={{
                   width: '100%',
-                  gap: props.metrics ? 0 : useBakaHeader() ? 8 : 16,
+                  gap: props.metrics ? 0 : useBakaHeader() ? (isTouchIdiom() ? 8 : 0) : 16,
                 }}
               >
                 <Each of={group().messages} key={(message) => String(message.sequence)}>
@@ -510,7 +506,7 @@ export function BotReply(props: {
                           width: '100%',
                           gap: props.metrics ? 0 : useBakaHeader() ? (isTouchIdiom() ? 4 : 0) : 8,
                           paddingBottom:
-                            useBakaHeader() && !isTouchIdiom() && isLastInGroup() ? 22 : 0,
+                            useBakaHeader() && !isTouchIdiom() ? (isLastInGroup() ? 28 : 20) : 0,
                         }}
                       >
                         <View style={{ gap: useBakaHeader() ? 6 : 12 }}>
@@ -912,30 +908,16 @@ export function BotReply(props: {
                                 }
                                 style={
                                   useBakaHeader() && !isTouchIdiom()
-                                    ? isLastInGroup()
-                                      ? {
-                                          position: 'absolute',
-                                          left: hasText() ? compactCopyInset : 0,
-                                          bottom: 0,
-                                          height: 22,
-                                          flexDirection: 'row',
-                                          alignItems: 'center',
-                                          gap: 4,
-                                          zIndex: 10,
-                                        }
-                                      : {
-                                          ...floatingStyle(),
-                                          position: 'absolute',
-                                          right: 0,
-                                          top: -2,
-                                          height: 24,
-                                          paddingHorizontal: 4,
-                                          borderRadius: radius(8),
-                                          flexDirection: 'row',
-                                          alignItems: 'center',
-                                          gap: 2,
-                                          zIndex: 20,
-                                        }
+                                    ? {
+                                        position: 'absolute',
+                                        left: hasText() ? compactCopyInset : 0,
+                                        bottom: isLastInGroup() ? 8 : 0,
+                                        height: 20,
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        gap: 4,
+                                        zIndex: 10,
+                                      }
                                     : {
                                         flexDirection: 'row',
                                         flexWrap: 'wrap',
