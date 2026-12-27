@@ -29,6 +29,15 @@
 - **`maka-eval batch`**（[`src/batch.rs`](src/batch.rs)）— 按 `--concurrency` 并发调度 `(task × repeat × subject)` 矩阵，通过 `--task` / `--tasks-dir` 以及单配置 CLI 参数或 `--subjects-file` JSON 数组声明被测对象，两类 subject 可以混跑。每格复用 `run_trial` 遵循题目原生预算并将日志与产物保存在 `cells/<task>/<subject>/r<repeat>/`，原子写入 `plan.json` 与每格 `cell.json`；支持 `--resume`（仅补未完成格）与 `--retry-infra`（仅补跑 `pending` 与 `infra_failed` 格，绝不重抽已 `scored` 格），最终原子输出 `summary.json` 及多 subject 时的 `paired.csv`。已评分的 `cell.json` 记录 `toolScope` 和可用的 `cellTools`。subject 汇总记录 `toolScope`，跨版本口径不一致时标为 `mixed`，并在所有已评分 trial 均支持对应计数时报告 `providerToolCalls` 和 `cellToolCalls`。存在 `infra_failed` 或 `pending` 时仍写出完整报告但返回非零退出码。
 - **`maka-eval guest-run`**（[`src/guest.rs`](src/guest.rs)）— 在评测容器内部执行：通过 `maka host init --settings-stdin` 初始化独立 State Root，拉起 `maka host serve --root`，直接经由 `HostClient` / `maka-app-client` 驱动会话跑完任务，等待执行进入终态后，把模型与模型侧工具的汇总写入 `guest-result.json` 的 `hostUsage`，在同一记账水位保留完整的 `byModel` 和 `byTool` 分组。Cell 内层调用写入 `cellTools`。同一记账水位线下，`modelCalls` 记录主会话和委派会话已结算模型调用的结果、耗时、已报告 Token 及来源，涵盖已结算的重试和中止调用。未结算的调用仍计入 `hostUsage.summary.pending`。`transcript.json` 包含主会话历史。`maka-eval run` 将 `usage`、`cellTools` 和 `modelCalls` 一并带入 `run-summary.json`。
 
+## 主动发现评估
+
+- **`maka-eval discovery`**（[`src/discovery.rs`](src/discovery.rs)）— 在全新的隔离本地 Host（临时 HOME 与 State Root）上运行内嵌的 [`seeded-inbox`](fixtures/discovery/scenario.json) 场景，通过真实 proactive-discovery 调度器与 Bot outbox 推进多轮。该工具只做测量，不修改发现提示词、调度、限制或其他产品行为。报告包含 `told`、`misses`（在 `fromRound` 及之后从未被告知的发现）、`repeats`（没有实质变化却再次通知）、`latencyMs`（`perRound` 与 `totalMs`，从触发到调度结算且 Bot 空闲）、`cost`（来自 Host 用量账本的已结算模型汇总），以及每轮 `notified`/`usage` 明细。`--api-key-env` 接收宿主环境变量名，不要把密钥直接写在命令行。场景文件中的日期占位符（`{{date:+N}}`）会按评测运行时间渲染。
+
+```sh
+maka-eval discovery --out /tmp/discovery-report \
+  --provider deepseek --model deepseek-chat --api-key-env DEEPSEEK_API_KEY
+```
+
 ## Harbor subject
 
 Harbor subject 用 `batch --subjects-file` 的 JSON 数组配置。单题调试用 `batch --task TASK --subjects-file SUBJECTS.json`。Maka subject 可以写 `"kind": "maka"` 或省略 `kind`，两类 subject 共用并发池。
