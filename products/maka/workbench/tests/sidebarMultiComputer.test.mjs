@@ -38,6 +38,7 @@ import {
 import {
   interleavePeerGroups,
   matchesBotMentionQuery,
+  peerSessionMentions,
   sessionInvocation,
   sessionMentionGroups,
   stripSessionReference,
@@ -590,6 +591,23 @@ test('mentions keep current sessions first and preserve peer identity across ins
   const remote = sessionInvocation(peer);
   assert.equal(remote, `[@Build (Studio)](maka://root/${rootId}/session/same)`);
   assert.equal(stripSessionReference(`${sessionInvocation(local)} ${remote}`, local.id), remote);
+});
+
+test('peer mentions match literal Host title substrings but ignore case for computer names', () => {
+  const page = [
+    makeSession('upper', { title: 'Twin Ready' }),
+    makeSession('lower', { title: 'twin Ready' }),
+    makeSession('bot', { title: 'Twin Bot' }),
+  ];
+  const matches = (query) =>
+    peerSessionMentions(page, remoteRoot, query, 'bot').map((session) => session.id);
+
+  assert.deepEqual(matches('Twin'), ['upper']);
+  assert.deepEqual(matches('in R'), ['upper', 'lower']);
+  assert.deepEqual(matches('TwIn'), []);
+  assert.deepEqual(matches(' Twin'), []);
+  assert.deepEqual(matches('studio'), ['upper', 'lower']);
+  assert.deepEqual(matches(''), ['upper', 'lower']);
 });
 
 test('cross-computer Bot @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {

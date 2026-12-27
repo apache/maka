@@ -100,6 +100,7 @@ const CONTROL_METHODS: &[&str] = &[
     "changeGoal",
     "schedule",
     "testScheduleScript",
+    "testExternalAcpAgent",
     "project",
     "changeSessionGroup",
     "githubSubmitReview",
@@ -1191,7 +1192,13 @@ impl Client {
         // Some controls are scoped to the Host, rather than a Session.
         let session_id = if matches!(
             method,
-            "create" | "openBot" | "joinRoom" | "schedule" | "project" | "changeSessionGroup"
+            "create"
+                | "openBot"
+                | "joinRoom"
+                | "schedule"
+                | "project"
+                | "changeSessionGroup"
+                | "testExternalAcpAgent"
         ) {
             None
         } else {
@@ -1520,6 +1527,7 @@ impl Client {
                     operation.method.as_str(),
                     "predictNextMessage"
                         | "testScheduleScript"
+                        | "testExternalAcpAgent"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"
@@ -3858,5 +3866,120 @@ mod tests {
         server.await.unwrap();
         assert_eq!(ui_child.pending_requests().await, 0);
         assert_eq!(client.pending_requests().await, 0);
+    }
+
+    #[tokio::test]
+    async fn host_level_test_external_acp_agent_control_opens_without_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = test_local_socket(dir.path(), "host");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let agent_contract: maka_plugin_core::contract::Contract = serde_json::from_value(json!({
+            "name": "maka.test.Agent",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "testExternalAcpAgent": {
+                        "mode": "mutation",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "agent": {
+                    "provider": provider,
+                    "export": "Agent",
+                    "contract": agent_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let source = DeploymentRef {
+            state_domain: "0".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source,
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("agent".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        };
+
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+            let call_open: Opening = call_conn.read().await.unwrap();
+            assert!(matches!(call_open.request, Request::Call { session: s } if s == session));
+            wire::write(&mut call_conn.inner, &Response::Accepted)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let op_id = Uuid::new_v4();
+        let mutation = client
+            .control(
+                op_id,
+                "testExternalAcpAgent",
+                json!({
+                    "executable": "/usr/local/bin/demo-acp",
+                    "args": ["--acp"],
+                    "env": {}
+                }),
+            )
+            .await
+            .expect("host-level testExternalAcpAgent control must open without sessionId");
+        let recorded = client.operation_for_control(op_id).await.unwrap();
+        assert_eq!(recorded.session_id, None);
+        assert!(
+            client.pending_controls().await.unwrap().is_empty(),
+            "ephemeral testExternalAcpAgent must not appear in pending_controls"
+        );
+        drop(mutation);
+        client.abandon_unprepared(op_id).await.unwrap();
+        server.await.unwrap();
     }
 }

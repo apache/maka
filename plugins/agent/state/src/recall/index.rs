@@ -4009,7 +4009,11 @@ fn index_sources_with_layout(
     mut packer: Option<&mut ReplayPacker>,
 ) -> Result<Vec<u64>, StoreError> {
     match &fact.fact {
-        Fact::RunAdmitted { .. } | Fact::ExternalTaskPrepared { .. } => {}
+        Fact::RunAdmitted { .. }
+        | Fact::ExternalTaskPrepared { .. }
+        | Fact::ExternalSteering {
+            event: maka_agent_facts::external_steering::ExternalSteeringEvent::Admitted { .. },
+        } => {}
         Fact::StepPrepared { .. } if index_step_sources => {}
         _ => return Ok(Vec::new()),
     }

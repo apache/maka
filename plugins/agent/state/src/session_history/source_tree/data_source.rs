@@ -243,6 +243,25 @@ impl HistoryDataSource {
             Self::Snapshot(source) => source.request(run, step).await,
         }
     }
+    pub async fn all_contents_available(
+        &self,
+        run: RunId,
+        references: Vec<ContentRef>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Live { history, cut } => {
+                history
+                    .query_hot(queries::AllContentsAvailableAt(
+                        history.namespace.clone(),
+                        cut.clone(),
+                        run,
+                        references,
+                    ))
+                    .await
+            }
+            Self::Snapshot(source) => source.all_contents_available(run, references).await,
+        }
+    }
     pub async fn with_content<T: Send + 'static>(
         &self,
         run: RunId,

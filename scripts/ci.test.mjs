@@ -1950,7 +1950,97 @@ test('CI setup keys support standard LLVM builds without MAKA_CI_FORGE_VERSION a
   assert.notEqual(llvmKeys.compiled, forgeKeys.compiled);
 });
 
-test('release and nightly workflows wire both Linux and Darwin ARM64 V8 pins into build-release-artifacts', () => {
+test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper and session state', async () => {
+  const { nestedCargoConfig } = await import('../products/maka/web-nsh/scripts/build.mjs');
+  const posix = nestedCargoConfig(
+    {
+      PATH: '/tmp/maka-forge-abc/bin:/usr/bin:/bin',
+      CARGO: '/tmp/maka-forge-abc/bin/cargo',
+      FORGE_HOME: '/tmp/maka-forge-abc',
+      FORGE_CARGO: '/home/runner/.rustup/toolchains/1.101.0/bin/cargo',
+      FORGE_LTO: 'auto',
+      FORGE_LAZY_LIBS: '1',
+      FORGE_NO_LLVM_FALLBACK: '1',
+      __FORGE_WRAPPER: '1',
+      __FORGE_SESSION: '/tmp/outer-forge.session',
+      __FORGE_CROSS: '1',
+      RUSTC_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      CARGO_BUILD_RUSTC_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTC_WORKSPACE_WRAPPER: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTDOC: '/tmp/maka-forge-abc/bin/cargo',
+      RUSTFLAGS: '-C target-cpu=native',
+      CARGO_TARGET_DIR: '/repo/target',
+      CARGO_BUILD_TARGET: 'aarch64-apple-darwin',
+      KEEP_ME: 'ok',
+    },
+    { platform: 'linux', llvmDir: '/rustup/llvm/bin' },
+  );
+  assert.equal(posix.cargoBin, '/home/runner/.rustup/toolchains/1.101.0/bin/cargo');
+  assert.equal(posix.env.CARGO, '/home/runner/.rustup/toolchains/1.101.0/bin/cargo');
+  assert.equal(posix.env.PATH, '/rustup/llvm/bin:/usr/bin:/bin');
+  assert.equal(posix.env.KEEP_ME, 'ok');
+  for (const stripped of [
+    'FORGE_HOME',
+    'FORGE_CARGO',
+    'FORGE_LTO',
+    'FORGE_LAZY_LIBS',
+    'FORGE_NO_LLVM_FALLBACK',
+    '__FORGE_WRAPPER',
+    '__FORGE_SESSION',
+    '__FORGE_CROSS',
+    'RUSTC_WRAPPER',
+    'CARGO_BUILD_RUSTC_WRAPPER',
+    'RUSTC_WORKSPACE_WRAPPER',
+    'RUSTDOC',
+    'RUSTFLAGS',
+    'CARGO_TARGET_DIR',
+    'CARGO_BUILD_TARGET',
+  ]) {
+    assert.equal(posix.env[stripped], undefined, `expected ${stripped} to be stripped`);
+  }
+
+  const win = nestedCargoConfig(
+    {
+      Path: 'C:\\Temp\\maka-forge-1\\bin;C:\\Windows\\System32',
+      FORGE_HOME: 'C:\\Temp\\maka-forge-1\\',
+      FORGE_CARGO: 'C:\\rustup\\bin\\cargo.exe',
+      FORGE_EXPERIMENTAL_WINDOWS: '1',
+      __FORGE_SESSION: 'C:\\Temp\\session.log',
+      RUSTC_WRAPPER: 'C:\\Temp\\maka-forge-1\\bin\\cargo.exe',
+    },
+    { platform: 'win32', llvmDir: 'C:\\rustup\\llvm\\bin' },
+  );
+  assert.equal(win.cargoBin, 'C:\\rustup\\bin\\cargo.exe');
+  assert.equal(win.env.CARGO, 'C:\\rustup\\bin\\cargo.exe');
+  assert.equal(win.env.Path, 'C:\\rustup\\llvm\\bin;C:\\Windows\\System32');
+  assert.equal(win.env.FORGE_EXPERIMENTAL_WINDOWS, undefined);
+  assert.equal(win.env.__FORGE_SESSION, undefined);
+  assert.equal(win.env.RUSTC_WRAPPER, undefined);
+
+  const winMixedSlashes = nestedCargoConfig(
+    {
+      Path: 'C:/Forge/bin;C:\\Windows\\System32',
+      FORGE_HOME: 'C:/Forge',
+      CARGO: 'C:/Forge/bin/cargo.exe',
+      RUSTC_WRAPPER: 'C:/Forge/bin/cargo.exe',
+    },
+    { platform: 'win32' },
+  );
+  assert.equal(winMixedSlashes.cargoBin, 'cargo');
+  assert.equal(winMixedSlashes.env.CARGO, undefined);
+  assert.equal(winMixedSlashes.env.Path, 'C:\\Windows\\System32');
+  assert.equal(winMixedSlashes.env.RUSTC_WRAPPER, undefined);
+
+  const plain = nestedCargoConfig(
+    { PATH: '/usr/bin', CARGO: '/custom/cargo' },
+    { platform: 'linux' },
+  );
+  assert.equal(plain.cargoBin, '/custom/cargo');
+  assert.equal(plain.env.CARGO, '/custom/cargo');
+  assert.equal(plain.env.PATH, '/usr/bin');
+});
+
+test('release and nightly workflows wire Linux ARM64, Darwin ARM64, and Windows x64 V8 pins and verify artifacts', () => {
   const buildArtifacts = readFileSync(
     join(root, '.github/workflows/build-release-artifacts.yml'),
     'utf8',
@@ -1960,11 +2050,29 @@ test('release and nightly workflows wire both Linux and Darwin ARM64 V8 pins int
     'v8_linux_arm64_pinned',
     'v8_darwin_arm64_key',
     'v8_darwin_arm64_pinned',
+    'v8_win32_x64_key',
+    'v8_win32_x64_pinned',
   ]) {
     assert.ok(buildArtifacts.includes(`${key}:`), key);
     for (const caller of ['.github/workflows/release.yml', '.github/workflows/nightly.yml']) {
       const text = readFileSync(join(root, caller), 'utf8');
       assert.ok(text.includes(`${key}:`), `${caller} missing ${key}`);
     }
+  }
+  const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-nightly-windows-x64.zip',
+    'Maka-nightly-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(nightly.includes(artifact), `nightly.yml missing check for ${artifact}`);
+  }
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-${VERSION}-windows-x64.zip',
+    'Maka-${VERSION}-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(release.includes(artifact), `release.yml missing check for ${artifact}`);
   }
 });

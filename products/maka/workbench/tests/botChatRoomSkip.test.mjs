@@ -23,10 +23,30 @@ import {
   botTurnActivity,
   botTurnEnding,
   createBotTranscriptCore,
+  describeBotReplyMessages,
+  groupBotReplyMessages,
+  parseBotMessageSequence,
+  replyToBotMessage,
   shouldAcknowledgeBotReply,
+  summarizeBotReplyExcerpt,
+  summarizeTextExcerpt,
 } from '../app/botTranscriptCore.ts';
 import {
+  appendDistinctDraftQuotes,
+  restoredDraftQuotes,
+  setDraftReplyQuote,
+  upsertDraftQuote,
+} from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import {
+  bakaUserMessagePreviewLines,
+  hasHardLineOverflow,
+  isTextLayoutOverflowing,
+  normalizeUserMessagePreviewText,
+  userMessagePreview,
+} from '../../../../plugins/shared/userMessagePreview.ts';
+import {
   HistoryRows,
+  canRegenerateFromText,
   historyFollowPosition,
   historyFollowTail,
   roomOnlyTurns,
@@ -151,6 +171,50 @@ test('bot chat follow tail preserves host-origin anchor and closedStarts never s
   });
   // Without a loaded tail, follow starts from the beginning rather than skipping ahead.
   assert.deepEqual(historyFollowPosition(undefined, [], [25]), { kind: 'start' });
+});
+
+test('discovery openings project as process activity, stay non-regenerable, and exclude sender sessions', () => {
+  const human = row('m1', 'Check releases', 1, {
+    role: 'user',
+    turnId: 't1',
+    attachments: [],
+    hasReferences: false,
+  });
+  const opening = row('m2', 'Scheduled instructions', 2, {
+    role: 'user',
+    turnId: 't2',
+    origin: { kind: 'discovery', taskId: 'task-1', title: 'Check releases' },
+    attachments: [],
+    hasReferences: false,
+  });
+  const report = row('m3', 'Findings', 3, {
+    role: 'user',
+    turnId: 't3',
+    origin: { kind: 'discovery_report', sessionId: 'worker-1' },
+    attachments: [],
+    hasReferences: false,
+  });
+  const history = new HistoryRows();
+  history.put([human, opening, report]);
+
+  assert.deepEqual([...history.senderIds], ['worker-1']);
+  assert.equal(historyFollowTail(history.ordered, 'chat'), human);
+  assert.equal(historyFollowTail([human, opening], 'chat'), human);
+  assert.equal(historyFollowTail([human, opening], 'conversation'), opening);
+  assert.equal(canRegenerateFromText(human), true);
+  assert.equal(canRegenerateFromText(opening), false);
+  assert.equal(canRegenerateFromText(report), false);
+
+  const projected = projectProcessGroups({
+    rows: [human, opening],
+    toolActivity: [],
+    activeTurnId: 't2',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), opening);
 });
 
 test('roomOnlyTurns identifies turns initiated solely by a Room while preserving direct and mixed turns', () => {
@@ -371,4 +435,525 @@ test('a folded wake anchors the Bot SendUser reply without creating a direct pro
   assert.equal(reply.label, 'Personal alert');
   assert.equal(reply.botReply, true);
   assert.deepEqual(reply.anchor.position, anchor.position);
+});
+
+test('same turnId with two independent worker SendUser reports preserves attribution across reload', async () => {
+  const persistedOutbox = [
+    {
+      sequence: 1,
+      messageId: 'su-n1',
+      index: 0,
+      text: 'Ordinary 1.',
+      at: 1_700_000_000_000,
+      turnId: 'turn-shared',
+    },
+    {
+      sequence: 2,
+      messageId: 'su-n2',
+      index: 0,
+      text: 'Ordinary 2.',
+      at: 1_700_000_000_500,
+      turnId: 'turn-shared',
+    },
+    {
+      sequence: 3,
+      messageId: 'su-w1',
+      index: 0,
+      text: 'Git status checked.',
+      at: 1_700_000_001_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+    {
+      sequence: 4,
+      messageId: 'su-w1-extra',
+      index: 0,
+      text: 'Git status details.',
+      at: 1_700_000_001_500,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+    {
+      sequence: 5,
+      messageId: 'su-w2',
+      index: 0,
+      text: 'Docs counted.',
+      at: 1_700_000_002_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-docs',
+    },
+    {
+      sequence: 6,
+      messageId: 'su-w1-again',
+      index: 0,
+      text: 'Git follow-up.',
+      at: 1_700_000_003_000,
+      turnId: 'turn-shared',
+      workerSessionId: 'worker-git',
+    },
+  ];
+
+  // Simulate reloading history from botOutbox into a fresh transcript core.
+  const host = {
+    query: async (_endpoint, _method, input) => {
+      if (input.limit === 0) {
+        return { sessionId: SESSION, isBot: true, through: 6, messages: [] };
+      }
+      return {
+        sessionId: SESSION,
+        isBot: true,
+        through: 6,
+        nextAfter: null,
+        nextBefore: null,
+        messages: persistedOutbox.map((m) => ({ ...m })),
+      };
+    },
+    subscribe: async () => ({
+      next: () => new Promise(() => {}),
+      close: async () => {},
+    }),
+  };
+
+  let resolveReady;
+  const ready = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const transcript = createBotTranscriptCore(host, SESSION, () => {
+    if (transcript.outboxStatus() === 'ready') resolveReady();
+  });
+  transcript.isBot();
+  await ready;
+
+  const reloaded = transcript.forTurn('turn-shared');
+  assert.equal(reloaded.length, 6);
+  assert.deepEqual(
+    reloaded.map((m) => m.workerSessionId ?? null),
+    [null, null, 'worker-git', 'worker-git', 'worker-docs', 'worker-git'],
+  );
+
+  // Adjacent same-source messages share one group: [ordinary x2], [A x2], [B], [A] => 4 groups.
+  const groups = groupBotReplyMessages(reloaded);
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0].workerSessionId, undefined);
+  assert.deepEqual(
+    groups[0].messages.map((m) => m.sequence),
+    [1, 2],
+  );
+  assert.equal(groups[1].workerSessionId, 'worker-git');
+  assert.deepEqual(
+    groups[1].messages.map((m) => m.sequence),
+    [3, 4],
+  );
+  assert.equal(groups[2].workerSessionId, 'worker-docs');
+  assert.deepEqual(
+    groups[2].messages.map((m) => m.sequence),
+    [5],
+  );
+  assert.equal(groups[3].workerSessionId, 'worker-git');
+  assert.deepEqual(
+    groups[3].messages.map((m) => m.sequence),
+    [6],
+  );
+
+  transcript.close();
+});
+
+test('groupBotReplyMessages uses explicit per-message workerSessionId uniformly and stays invariant across pagination', () => {
+  const unattributedTail = [
+    {
+      sequence: 10,
+      messageId: 'm10',
+      index: 0,
+      text: 'Part 1',
+      at: 1000,
+      turnId: 't-paged',
+    },
+    {
+      sequence: 11,
+      messageId: 'm11',
+      index: 0,
+      text: 'Part 2',
+      at: 1005,
+      turnId: 't-paged',
+    },
+  ];
+  const earlierAttributed = {
+    sequence: 9,
+    messageId: 'm9',
+    index: 0,
+    text: 'Earlier worker report',
+    at: 990,
+    turnId: 't-paged',
+    workerSessionId: 'worker-a',
+  };
+
+  // Without explicit workerSessionId, messages stay unattributed (never guessed from turn summaries).
+  const page1Groups = groupBotReplyMessages(unattributedTail);
+  assert.equal(page1Groups.length, 1);
+  assert.equal(page1Groups[0].workerSessionId, undefined);
+  assert.equal(page1Groups[0].messages.length, 2);
+
+  // Loading an earlier attributed message into the same turn does not alter the tail's attribution.
+  const combinedGroups = groupBotReplyMessages([earlierAttributed, ...unattributedTail]);
+  assert.equal(combinedGroups.length, 2);
+  assert.equal(combinedGroups[0].workerSessionId, 'worker-a');
+  assert.equal(combinedGroups[1].workerSessionId, undefined);
+  assert.deepEqual(
+    combinedGroups[1].messages.map((m) => m.sequence),
+    [10, 11],
+  );
+});
+
+test('Baka long user message preview uses 7-line width-aware threshold while ordinary chats keep 5 lines', () => {
+  const sixLines = ['任务一', '', '任务二', '1. 独立执行', '2. 不要统一总结', '3. 不改文件'].join(
+    '\n',
+  );
+  // Ordinary chat (5-line default) folds 6-line messages.
+  assert.notEqual(userMessagePreview(sixLines, false), null);
+  // Baka main chat (7 lines, wide bubble) keeps 6-line messages unfolded.
+  assert.equal(
+    userMessagePreview(sixLines, false, {
+      maxLines: bakaUserMessagePreviewLines,
+      columnsPerLine: 64,
+    }),
+    null,
+  );
+  // Genuine 9-line overflow still folds cleanly in Baka main chat.
+  const nineLines = Array.from({ length: 9 }, (_, i) => `第 ${i + 1} 行内容`).join('\n');
+  const folded = userMessagePreview(nineLines, false, {
+    maxLines: bakaUserMessagePreviewLines,
+    columnsPerLine: 64,
+  });
+  assert.notEqual(folded, null);
+  assert.ok(folded.endsWith('…'));
+});
+
+test('describeBotReplyMessages keeps flat per-sequence layout stable when prepending older same-source messages', () => {
+  const isVisible = (m) => m.text.trim().length > 0 || Boolean(m.choices);
+  const tailOnly = [
+    {
+      sequence: 11,
+      messageId: 'm11',
+      index: 0,
+      text: 'Choose an option',
+      choices: { id: 'c1', prompt: 'Proceed?', mode: 'single', options: [], allowOther: false },
+      at: 2000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-a',
+    },
+    {
+      sequence: 12,
+      messageId: 'm12',
+      index: 0,
+      text: 'Worker B summary',
+      at: 3000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-b',
+    },
+  ];
+  const beforePrepend = describeBotReplyMessages(tailOnly, isVisible);
+  assert.equal(beforePrepend.get(11)?.isFirstVisibleInGroup, true);
+  assert.equal(beforePrepend.get(11)?.isLastInGroup, true);
+  assert.equal(beforePrepend.get(11)?.groupIndex, 0);
+  assert.equal(beforePrepend.get(12)?.isGroupStart, true);
+  assert.equal(beforePrepend.get(12)?.groupIndex, 1);
+
+  // Prepending sequence 10 from the same worker shifts header ownership to 10 without changing
+  // sequence 11's key identity, keeping BotChoiceCard mounted state intact.
+  const prepended = [
+    {
+      sequence: 10,
+      messageId: 'm10',
+      index: 0,
+      text: 'Earlier Worker A message',
+      at: 1000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-a',
+    },
+    ...tailOnly,
+  ];
+  const afterPrepend = describeBotReplyMessages(prepended, isVisible);
+  assert.equal(afterPrepend.get(10)?.isFirstVisibleInGroup, true);
+  assert.equal(afterPrepend.get(10)?.isLastInGroup, false);
+  assert.equal(afterPrepend.get(11)?.isFirstVisibleInGroup, false);
+  assert.equal(afterPrepend.get(11)?.isLastInGroup, true);
+  assert.equal(afterPrepend.get(11)?.workerSessionId, 'worker-a');
+  assert.equal(afterPrepend.get(12)?.isGroupStart, true);
+  assert.equal(afterPrepend.get(12)?.groupIndex, 1);
+  assert.equal(afterPrepend.get(12)?.workerSessionId, 'worker-b');
+});
+
+test('createBotTranscriptCore tracks workerSessionIds incrementally with stable reference when unchanged', async () => {
+  const pages = [
+    [
+      {
+        sequence: 1,
+        messageId: 'm1',
+        index: 0,
+        text: 'Ordinary greeting',
+        at: 1000,
+        turnId: 't1',
+      },
+      {
+        sequence: 2,
+        messageId: 'm2',
+        index: 0,
+        text: 'Worker report',
+        at: 2000,
+        turnId: 't1',
+        workerSessionId: 'worker-alpha',
+      },
+    ],
+  ];
+  let resolveSubNext;
+  const host = {
+    query: async (_endpoint, _method, input) => {
+      if (input.limit === 0) {
+        return { sessionId: SESSION, isBot: true, through: 2, messages: [] };
+      }
+      return {
+        sessionId: SESSION,
+        isBot: true,
+        through: 2,
+        nextAfter: null,
+        nextBefore: null,
+        messages: pages[0],
+      };
+    },
+    subscribe: async () => ({
+      next: () =>
+        new Promise((resolve) => {
+          resolveSubNext = resolve;
+        }),
+      close: async () => {},
+    }),
+  };
+
+  let resolveReady;
+  const ready = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const transcript = createBotTranscriptCore(host, SESSION, () => {
+    if (transcript.outboxStatus() === 'ready') resolveReady();
+  });
+  transcript.isBot();
+  await ready;
+
+  const firstSet = transcript.workerSessionIds();
+  assert.deepEqual([...firstSet], ['worker-alpha']);
+
+  // A read_through tick with no new worker IDs must preserve the exact Set reference.
+  resolveSubNext?.({ sessionId: SESSION, through: 2 });
+  await settle();
+  assert.equal(transcript.workerSessionIds(), firstSet);
+  transcript.close();
+
+  // Opening a known Bot session triggers `changed()` synchronously during startup; reading
+  // `workerSessionIds()` inside `changed()` after binding must never fail or stall sync.
+  let syncReady;
+  const knownReady = new Promise((resolve) => {
+    syncReady = resolve;
+  });
+  let knownCore;
+  let syncCallbacks = 0;
+  knownCore = createBotTranscriptCore(
+    host,
+    SESSION,
+    () => {
+      syncCallbacks += 1;
+      if (knownCore && knownCore.outboxStatus() === 'ready') syncReady();
+    },
+    undefined,
+    () => SESSION,
+  );
+  await knownReady;
+  assert.ok(syncCallbacks >= 1);
+  assert.deepEqual([...knownCore.workerSessionIds()], ['worker-alpha']);
+  knownCore.close();
+});
+
+test('native onTextLayout overflow helper handles proportional CJK, wide Latin, and markdown links accurately', () => {
+  const cjkSevenLines = Array.from(
+    { length: 7 },
+    (_, i) => `第${i + 1}行约二十个中文字符的内容`,
+  ).join('\n');
+  assert.equal(hasHardLineOverflow(cjkSevenLines, bakaUserMessagePreviewLines), false);
+  // Real layout fits in 7 shaped lines => must NOT fold early.
+  assert.equal(
+    isTextLayoutOverflowing(
+      cjkSevenLines.split('\n').map((text) => ({ text })),
+      cjkSevenLines,
+      bakaUserMessagePreviewLines,
+    ),
+    false,
+  );
+
+  // Wide Latin glyphs wrapping onto 8 shaped lines => MUST fold.
+  const wideSevenParagraphs = Array.from({ length: 7 }, () => 'WWWWWWWWWWWWWWWW').join('\n');
+  assert.equal(hasHardLineOverflow(wideSevenParagraphs, bakaUserMessagePreviewLines), false);
+  const wrappedEightLines = [...Array.from({ length: 8 }, () => ({ text: 'WWWWWWWWWWWWWW' }))];
+  assert.equal(
+    isTextLayoutOverflowing(wrappedEightLines, wideSevenParagraphs, bakaUserMessagePreviewLines),
+    true,
+  );
+
+  // Explicit 8 lines trigger synchronous hard overflow before layout measurement.
+  const eightExplicitLines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join('\n');
+  assert.equal(hasHardLineOverflow(eightExplicitLines, bakaUserMessagePreviewLines), true);
+
+  // Markdown links normalize to their visible labels so long URLs do not skew measurement.
+  assert.equal(
+    normalizeUserMessagePreviewText('See [release notes](https://example.com/a/very/long/url)'),
+    'See release notes',
+  );
+});
+
+test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuote replaces only the reply target', () => {
+  assert.equal(parseBotMessageSequence('bot/42'), 42);
+  assert.equal(parseBotMessageSequence('bot/0'), null);
+  assert.equal(parseBotMessageSequence('msg-42'), null);
+
+  const codeMsg = {
+    sequence: 4,
+    messageId: 'm4',
+    index: 0,
+    text: '```ts\nconst ok = true;\nconsole.log(ok);\n```',
+    at: 1000,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(codeMsg), 'ts: const ok = true;');
+
+  const attMsg = {
+    sequence: 5,
+    messageId: 'm5',
+    index: 0,
+    text: '',
+    attachments: [
+      { id: 'a1', name: 'report.pdf', mimeType: 'application/pdf', bytes: 10, kind: 'file' },
+    ],
+    at: 1001,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(attMsg), '[report.pdf]');
+
+  const choiceMsg = {
+    sequence: 6,
+    messageId: 'm6',
+    index: 0,
+    text: '',
+    choices: {
+      id: 'c1',
+      prompt: '确认发布到生产环境吗？',
+      mode: 'single',
+      options: [],
+      allowOther: false,
+    },
+    at: 1002,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
+
+  const reply1 = replyToBotMessage(codeMsg, 'bot-session', 'Baka', 2000, '检查运行环境');
+  assert.ok(reply1);
+  assert.equal(reply1.isReply, true);
+  assert.equal(reply1.sourceMessageId, 'bot/4');
+  assert.equal(reply1.label, 'Baka · 检查运行环境');
+
+  const ordinaryQuote = { text: 'ordinary passage', label: 'Doc', note: 'keep this note' };
+  const afterFirst = setDraftReplyQuote([ordinaryQuote], reply1, []);
+  assert.ok(afterFirst);
+  assert.equal(afterFirst.quotes.length, 2);
+  assert.equal(afterFirst.quotes[0].sourceMessageId, 'bot/4');
+  assert.equal(afterFirst.quotes[1].note, 'keep this note');
+
+  // Switching reply target replaces only the reply entry and keeps ordinary quotes intact.
+  const reply2 = replyToBotMessage(choiceMsg, 'bot-session', 'Baka', 2001);
+  assert.ok(reply2);
+  const afterSecond = setDraftReplyQuote(afterFirst.quotes, reply2, []);
+  assert.ok(afterSecond);
+  assert.equal(afterSecond.quotes.length, 2);
+  assert.equal(afterSecond.quotes[0].sourceMessageId, 'bot/6');
+  assert.equal(afterSecond.quotes[1].text, 'ordinary passage');
+
+  // Draft recovery must preserve the single-isReply invariant: active reply B stays sole reply.
+  const recovered = restoredDraftQuotes(afterSecond.quotes, [reply1, ordinaryQuote]);
+  assert.equal(recovered.filter((q) => q.isReply).length, 1);
+  assert.equal(recovered[0].sourceMessageId, 'bot/6');
+  assert.equal(recovered.length, 2);
+
+  // Restoring a reply into a draft with no active reply places it at index 0.
+  const restoredIntoPlain = restoredDraftQuotes([ordinaryQuote], [reply1]);
+  assert.equal(restoredIntoPlain.length, 2);
+  assert.equal(restoredIntoPlain[0].isReply, true);
+  assert.equal(restoredIntoPlain[0].sourceMessageId, 'bot/4');
+
+  // appendDistinctDraftQuotes and upsertDraftQuote also enforce a single reply target.
+  const appended = appendDistinctDraftQuotes(afterSecond.quotes, [reply1], []);
+  assert.ok(appended);
+  assert.equal(appended.filter((q) => q.isReply).length, 1);
+  assert.equal(appended[0].sourceMessageId, 'bot/4');
+
+  const upserted = upsertDraftQuote(afterSecond.quotes, reply1, []);
+  assert.ok(upserted);
+  assert.equal(upserted.quotes.filter((q) => q.isReply).length, 1);
+  assert.equal(upserted.quotes[0].sourceMessageId, 'bot/4');
+
+  // Two messages with identical first lines retain distinguishing body text + distinct IDs.
+  const sameHeadA = {
+    sequence: 10,
+    messageId: 'm10',
+    index: 0,
+    text: '## Summary\nFirst build succeeded on Windows.',
+    at: 3000,
+    turnId: 't-same',
+  };
+  const sameHeadB = {
+    sequence: 11,
+    messageId: 'm11',
+    index: 0,
+    text: '## Summary\nSecond build failed on macOS.',
+    at: 3001,
+    turnId: 't-same',
+  };
+  const rA = replyToBotMessage(sameHeadA, 'bot-session', 'Baka', 3002);
+  const rB = replyToBotMessage(sameHeadB, 'bot-session', 'Baka', 3003);
+  assert.ok(rA && rB);
+  assert.notEqual(rA.sourceMessageId, rB.sourceMessageId);
+  assert.notEqual(rA.text, rB.text);
+  assert.ok(rA.text.includes('Windows'));
+  assert.ok(rB.text.includes('macOS'));
+
+  // Truncating at REPLY_CONTEXT_MAX_CHARS (400) must never split a UTF-16 surrogate pair
+  // (e.g. 🙂 spanning indices 398 and 399), keeping the quote valid UTF-16 / UTF-8.
+  const prefix = `Build report\n${'a'.repeat(398 - 'Build report\n'.length)}`;
+  assert.equal(prefix.length, 398);
+  const emojiAtBoundary = {
+    sequence: 12,
+    messageId: 'm12',
+    index: 0,
+    text: `${prefix}🙂 tail`,
+    at: 3004,
+    turnId: 't-emoji',
+  };
+  const replyEmoji = replyToBotMessage(emojiAtBoundary, 'bot-session', 'Baka', 3005);
+  assert.ok(replyEmoji);
+  assert.equal(replyEmoji.source?.truncated, true);
+  assert.equal(replyEmoji.text.isWellFormed(), true);
+  assert.equal(replyEmoji.text, `${prefix}…`);
+
+  // One position earlier fits the complete emoji before the ellipsis.
+  const emojiBeforeBoundary = {
+    ...emojiAtBoundary,
+    sequence: 13,
+    text: `${prefix.slice(0, 397)}🙂 tail`,
+  };
+  const replyEmojiFits = replyToBotMessage(emojiBeforeBoundary, 'bot-session', 'Baka', 3006);
+  assert.ok(replyEmojiFits);
+  assert.equal(replyEmojiFits.text.isWellFormed(), true);
+  assert.equal(replyEmojiFits.text, `${prefix.slice(0, 397)}🙂…`);
+
+  // Excerpt truncation must also preserve complete UTF-16 characters.
+  const excerptWithEmoji = summarizeTextExcerpt(`${'x'.repeat(10)}🙂tail`, 12);
+  assert.equal(excerptWithEmoji.isWellFormed(), true);
+  assert.equal(excerptWithEmoji, `${'x'.repeat(10)}…`);
 });

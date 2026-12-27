@@ -362,16 +362,20 @@ impl Owner {
             self.require_execution(session)
                 .await
                 .map_err(RunError::InvalidInput)?;
-            match engine
-                .current_authority_unavailable(
-                    claim.clone(),
-                    stage.clone(),
-                    diagnostic.clone(),
-                    &self.revision.activation,
-                    UnixMillis(now().try_into().expect("Unix milliseconds")),
-                )
-                .await
-            {
+            let result = engine.current_authority_unavailable(
+                claim.clone(),
+                stage.clone(),
+                diagnostic.clone(),
+                &self.revision.activation,
+                UnixMillis(now().try_into().expect("Unix milliseconds")),
+            );
+            #[cfg(test)]
+            let result = super::queue::e2e_tests::BusyRead::CurrentAuthority.read(
+                session,
+                result,
+                RunError::from,
+            );
+            match result.await {
                 Err(RunError::PublicationUncertain {
                     publication,
                     source,
@@ -397,7 +401,19 @@ impl Owner {
             self.require_execution_spec(&view.spec)
                 .await
                 .map_err(|error| RunError::InvalidInput(error.to_string()))?;
-            let current = match self.mutable_session(&view.spec.session_id).await {
+            if cancellation.is_cancelled()
+                || (!view.stopped && self.mcp_projects.client_closing(&view.spec.session_id))
+            {
+                return Ok(DriverExit::Retired { run: view.run });
+            }
+            let current = self.mutable_session(&view.spec.session_id);
+            #[cfg(test)]
+            let current = super::queue::e2e_tests::BusyRead::DriverSession.read(
+                &view.spec.session_id,
+                current,
+                |_| "agent_store_unavailable".to_owned(),
+            );
+            let current = match current.await {
                 Ok(current) => current,
                 Err(error) => {
                     let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
@@ -511,6 +527,7 @@ impl Owner {
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
                         video_view_enabled: catalog.contains(super::video_view::NAME),
+                        include_user_message_ids: catalog.contains(super::bot::SEND_USER),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -584,7 +601,12 @@ impl Owner {
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
-                        let memory_block = if self.is_baka_memory_session(&view.spec.session_id)
+                        let is_baka_memory_session = self.is_baka_memory_session(&view.spec.session_id);
+                        let isolate_excluded_conversation = self
+                            .has_baka_memory_history(&view.spec.session_id)
+                            .await
+                            .map_err(RunError::Internal)?;
+                        let memory_block = if is_baka_memory_session
                             && view.spec.memory_admission
                                 == maka_agent_facts::memory::MemoryAdmission::Enabled
                         {
@@ -602,7 +624,8 @@ impl Owner {
                             (None, None) => None,
                         };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        let include_user_message_ids = catalog.contains(super::bot::SEND_USER);
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };
@@ -620,7 +643,8 @@ impl Owner {
                 original_driver = Some(driver.clone());
                 preflight_cells = None;
                 if let Some(effects) = original_external_effects { driver.attach_external_effects(effects)?; }
-                self.runs.state().await.controls.insert(
+                let mut runs = self.runs.state().await;
+                runs.controls.insert(
                     view.spec.session_id.clone(),
                     Control {
                         compacting: false,
@@ -631,7 +655,8 @@ impl Owner {
                         cancellation: cancellation.clone(),
                     },
                 );
-                self.runs.state().await.preparing.remove(&view.spec.session_id);
+                runs.preparing.remove(&view.spec.session_id);
+                drop(runs);
                 if let Some(title) = view
                     .external
                     .as_ref()

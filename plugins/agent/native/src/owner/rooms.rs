@@ -906,6 +906,7 @@ impl Owner {
                     source_message_id: Some(replied.id.clone()),
                     source: None,
                     note: None,
+                    is_reply: false,
                 }]);
             }
         }

@@ -73,6 +73,8 @@ mod execution;
 pub use execution::*;
 mod compaction;
 pub use compaction::*;
+mod request_context;
+pub use request_context::*;
 mod system_prompt;
 pub use system_prompt::*;
 mod room_invites;
@@ -2894,6 +2896,10 @@ pub fn contract() -> Contract {
                     method::<HistoryRequestsRead, HistoryRequests>(MethodMode::Query),
                 ),
                 (
+                    "historyRequestContext".into(),
+                    method::<HistoryRequestContextRead, HistoryRequestContext>(MethodMode::Query),
+                ),
+                (
                     "historyTranscript".into(),
                     method::<HistoryTranscriptRead, HistoryTranscriptPage>(MethodMode::Query),
                 ),
@@ -3144,6 +3150,13 @@ pub fn contract() -> Contract {
                 ("model".into(), method::<ModelRead, ModelResult>(MethodMode::Query)),
                 ("externalAgents".into(),method::<crate::external::ExternalAgentsRead, crate::external::ExternalAgents>(MethodMode::Query)),
                 ("externalAcpCandidates".into(),method::<crate::external::ExternalAcpCandidatesRead, crate::external::ExternalAcpCandidates>(MethodMode::Query)),
+                (
+                    "testExternalAcpAgent".into(),
+                    method::<
+                        crate::external::ExternalAcpTestRead,
+                        crate::external::ExternalAcpTestResult,
+                    >(MethodMode::Mutation),
+                ),
                 ("externalUsageLimits".into(),method::<crate::external::ExternalUsageLimitsRead, crate::external::ExternalUsageLimits>(MethodMode::Query)),
                 (
                     "executorSetup".into(),

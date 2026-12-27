@@ -96,6 +96,8 @@ export type RuntimeProtocol =
   | AgentExternalAgents
   | AgentExternalAcpCandidatesRead
   | AgentExternalAcpCandidates
+  | AgentExternalAcpTestRead
+  | AgentExternalAcpTestResult
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -1107,6 +1109,23 @@ export type AgentExternalModels =
     }
   | {
       kind: 'error';
+      detail: string;
+    };
+export type AgentExternalAcpTestResult =
+  | {
+      kind: 'connected';
+      protocolVersion: string;
+      agent?: string | null;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'unsupported';
+      detail: string;
+    }
+  | {
+      kind: 'failed';
       detail: string;
     };
 export type ExternalTaskId = string;
@@ -5675,6 +5694,9 @@ export type HostRequest =
       value: unknown;
     }
   | {
+      operation: 'waitCancelled';
+    }
+  | {
       operation: 'call';
       import: string;
       provider?: number;
@@ -5885,6 +5907,11 @@ export interface QuoteRef {
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;
+  /**
+   * True when this quote represents a single-target direct reply to a specific message
+   * (distinct from ordinary multi-passage quotes and comments).
+   */
+  isReply?: boolean;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -7003,6 +7030,13 @@ export interface AgentExternalAcpCandidate {
   args: string[];
   configuredId?: string | null;
 }
+export interface AgentExternalAcpTestRead {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
+}
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
  * No path, invocation or conversation key is authority.
@@ -7204,6 +7238,7 @@ export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;
@@ -9892,6 +9927,7 @@ export interface HistoryQuote {
   truncated: boolean;
   note?: HistoryNote | null;
   forwarded?: HistoryTranscriptRef | null;
+  isReply?: boolean;
 }
 /**
  * Bounded display preview of a user comment attached to a quote.

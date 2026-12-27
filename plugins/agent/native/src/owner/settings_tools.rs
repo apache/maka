@@ -1093,17 +1093,26 @@ mod tests {
             ),
             SettingsMutationPolicy::Denied(reason) if reason.contains("worker")
         ));
-        assert!(matches!(
-            classify_turn_messages(
-                &[TurnMessageProvenance::NonHuman(
-                    MessageOrigin::DiscoveryReport {
-                        session_id: "disc-1".into(),
-                    }
-                )],
-                SettingsMutationPolicy::RequireApproval
-            ),
-            SettingsMutationPolicy::Denied(reason) if reason.contains("discovery")
-        ));
+        for origin in [
+            MessageOrigin::Discovery {
+                task_id: "task-1".into(),
+                title: "Check releases".into(),
+            },
+            MessageOrigin::DiscoveryReport {
+                session_id: "disc-1".into(),
+            },
+        ] {
+            let messages = [TurnMessageProvenance::NonHuman(origin)];
+            for base in [
+                SettingsMutationPolicy::AllowDirect,
+                SettingsMutationPolicy::RequireApproval,
+            ] {
+                assert!(matches!(
+                    classify_turn_messages(&messages, base),
+                    SettingsMutationPolicy::Denied(reason) if reason.contains("discovery")
+                ));
+            }
+        }
         assert!(matches!(
             classify_turn_messages(
                 &[TurnMessageProvenance::Channel],
