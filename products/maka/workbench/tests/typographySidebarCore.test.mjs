@@ -101,6 +101,34 @@ test('resolveSansFont scopes Windows Noto stack strictly to Windows non-terminal
   const paperCopied = readThemeBlock(JSON.parse(writeThemeBlock(paperSystem.look)));
   assert.ok(paperCopied);
   assert.ok(sameLook(paperSystem.look, paperCopied.look));
+
+  // Switching a font-bearing preset (e.g. Paper, Terminal, Blueprint, Bauhaus) to Default (omitted font-sans)
+  // must round-trip through writeThemeBlock / readThemeBlock as Default (Windows Noto stack), NOT System (null).
+  for (const presetId of ['paper', 'terminal', 'blueprint', 'bauhaus']) {
+    const basePreset = presetLooks[presetId];
+    const themeWithoutFont = { ...basePreset.cssVars.theme };
+    delete themeWithoutFont['font-sans'];
+    const presetDefault = {
+      ...basePreset,
+      cssVars: { ...basePreset.cssVars, theme: themeWithoutFont },
+    };
+    const serialized = JSON.parse(writeThemeBlock(presetDefault));
+    assert.equal(serialized.cssVars.theme['font-sans'], 'default', presetId);
+    const parsed = readThemeBlock(serialized);
+    assert.ok(parsed, presetId);
+    assert.equal(parsed.ignored, 0, presetId);
+    assert.equal(parsed.look.cssVars.theme['font-sans'], undefined, presetId);
+    assert.equal(
+      resolveSansFont(parsed.look, 'windows', 'desktop'),
+      WINDOWS_DEFAULT_SANS_FONT,
+      presetId,
+    );
+    assert.equal(resolveSansFont(parsed.look, 'macos', 'mac'), undefined, presetId);
+    assert.ok(sameLook(presetDefault, parsed.look), presetId);
+    const persisted = readLook(JSON.parse(JSON.stringify(presetDefault)));
+    assert.ok(persisted, presetId);
+    assert.ok(sameLook(presetDefault, persisted), presetId);
+  }
 });
 
 test('shouldMergeProjectsHeader uses measured tab width so wide locales or narrow sidebars never clip Add project', () => {
