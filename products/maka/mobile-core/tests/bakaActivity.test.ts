@@ -113,12 +113,98 @@ test('Baka history keeps worker receipts in order while merging tool results and
 test('ordinary conversations preview the last thought paragraph alongside the current action', () => {
   const active = { ...preview, thinking: 'Old\n\n**Checking**\nchanges', tools: [tool('Shell')] };
   assert.equal(
-    currentThinkingSummary(currentWorkStatus(run, active, false), active),
+    currentThinkingSummary(currentWorkStatus(run, active, false), active, run.runId, []),
     'Checking changes',
   );
-  assert.equal(currentThinkingSummary(currentWorkStatus(run, active, true), active), '');
   assert.equal(
-    currentThinkingSummary(currentWorkStatus({ ...run, runId: 'new' }, active, false), active),
+    currentThinkingSummary(currentWorkStatus(run, active, true), active, run.runId, []),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(
+      currentWorkStatus({ ...run, runId: 'new' }, active, false),
+      active,
+      'new',
+      [],
+    ),
+    '',
+  );
+});
+
+test('ordinary preview hands off to the current live work thought after history catches up', () => {
+  const work = (runId: string, thought?: string, kind = 'live') =>
+    ({
+      first: { runId, position: { kind }, work: { lastThought: thought && { text: thought } } },
+    }) as HistoryRow;
+  const previous = work('previous', 'Previous run');
+  const current = work('r', 'Earlier\n\n**Current** thought');
+  const running = { ...preview, thinking: 'Live thought', tools: [tool('Shell')] };
+  const covered = { ...running, thinking: '' };
+
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, running, false), running, run.runId, [
+      previous,
+      current,
+    ]),
+    'Live thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, covered, false), covered, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  const stalePreview = { ...running, runId: 'previous' };
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, stalePreview, false), stalePreview, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  const preparing = { ...preview, tools: [tool('Shell', false)] };
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preparing, false), preparing, run.runId, [
+      current,
+    ]),
+    'Current thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [previous]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      current,
+      work('r'),
+    ]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      work('r', 'Imported', 'imported'),
+    ]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, running, true), running, run.runId, [current]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(
+      currentWorkStatus({ ...run, runId: 'new' }, running, false),
+      running,
+      'new',
+      [current],
+    ),
     '',
   );
 });

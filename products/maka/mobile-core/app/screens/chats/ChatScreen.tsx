@@ -4723,7 +4723,12 @@ export function ChatScreen(
                           workStatus: status(),
                           detail: isBot()
                             ? ''
-                            : currentThinkingSummary(status(), ctrl.livePreview()),
+                            : currentThinkingSummary(
+                                status(),
+                                ctrl.livePreview(),
+                                ctrl.runTarget()?.runId,
+                                historyRows(),
+                              ),
                           waiting: status() === 'Waiting for your response',
                           runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
                             .length,

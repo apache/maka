@@ -77,10 +77,26 @@ function runningAction(preview: LivePreviewSnapshot) {
   if (tool) return tool.name === 'Shell' ? 'Running a command' : actionLabel(tool.name);
 }
 
-export function currentThinkingSummary(status: MessageKey, preview: LivePreviewSnapshot) {
-  return status === 'Thinking…' || status === runningAction(preview)
-    ? thinkingSummary(preview.thinking)
-    : '';
+export function currentThinkingSummary(
+  status: MessageKey,
+  preview: LivePreviewSnapshot,
+  runId: string | undefined,
+  rows: readonly HistoryRow[],
+) {
+  if (!runId) return '';
+  if (
+    status !== 'Thinking…' &&
+    status !== 'Working…' &&
+    status !== 'Preparing tool' &&
+    status !== runningAction(preview)
+  )
+    return '';
+  const live = preview.runId === runId ? thinkingSummary(preview.thinking) : '';
+  if (live) return live;
+  const group = rows.findLast(
+    ({ first }) => first.position.kind === 'live' && first.runId === runId && first.work,
+  );
+  return thinkingSummary(group?.first.work?.lastThought?.text ?? '');
 }
 
 export function currentWorkStatus(
