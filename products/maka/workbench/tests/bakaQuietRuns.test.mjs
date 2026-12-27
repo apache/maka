@@ -24,9 +24,9 @@ import {
   formatQuietRunLiveMeta,
   formatQuietRunSummary,
   formatQuietTurnLabel,
-  groupBotChatTurns,
+  groupBakaChatTurns,
   quietGroupKey,
-} from '../app/botQuietRuns.ts';
+} from '../app/bakaQuietRuns.ts';
 import { formatDuration } from '../app/duration.ts';
 import {
   buildTurnNavigationItems,
@@ -42,7 +42,7 @@ function quietSlice(turnKey, overrides = {}) {
     running: false,
     bodyEntries: [{ kind: 'work', item: { kind: 'process', key: `proc/${turnKey}`, turnKey } }],
     trailingVisible: [],
-    hasBotReply: false,
+    hasBakaReply: false,
     ...overrides,
   };
 }
@@ -67,7 +67,7 @@ const zhLabels = {
 
 test('collapses 17 contiguous quiet background turns into a single quietSummary row', () => {
   const turns = Array.from({ length: 17 }, (_, i) => quietSlice(`t-${i + 1}`));
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -79,14 +79,14 @@ test('collapses 17 contiguous quiet background turns into a single quietSummary 
   assert.equal(out[0].kind, 'quietSummary');
   assert.equal(out[0].key, 'quiet/t-1');
   assert.equal(out[0].turnKeys.length, 17);
-  assert.equal(out[0].followedByBotTurnId, undefined);
+  assert.equal(out[0].followedByBakaTurnId, undefined);
 });
 
 test('single-turn summary and multi-turn quietSummary use distinct keys for clean remounts', () => {
   const oneTurn = [quietSlice('t-1')];
 
   // Single completed turn emits summary with turn/t-1.
-  const single = groupBotChatTurns({
+  const single = groupBakaChatTurns({
     turns: oneTurn,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -98,7 +98,7 @@ test('single-turn summary and multi-turn quietSummary use distinct keys for clea
   assert.equal(single[0].key, 'turn/t-1');
 
   // Trailing wake-up upgrades to quietSummary with distinct key quiet/t-1.
-  const promoted = groupBotChatTurns({
+  const promoted = groupBakaChatTurns({
     turns: oneTurn,
     trailingWorkingPlaceholder: true,
     isGroupExpanded: () => false,
@@ -111,7 +111,7 @@ test('single-turn summary and multi-turn quietSummary use distinct keys for clea
   assert.notEqual(promoted[0].key, single[0].key);
 
   // Subsequent wake-ups keep the same quiet/t-1 key in place.
-  const grown = groupBotChatTurns({
+  const grown = groupBakaChatTurns({
     turns: [...oneTurn, quietSlice('t-2', { running: true })],
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -124,7 +124,7 @@ test('single-turn summary and multi-turn quietSummary use distinct keys for clea
   assert.deepEqual(grown[0].turnKeys, ['t-1', 't-2']);
 
   // Reverting from placeholder back to a single settled turn switches key back to turn/t-1.
-  const reverted = groupBotChatTurns({
+  const reverted = groupBakaChatTurns({
     turns: oneTurn,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -140,11 +140,11 @@ test('merges preceding quiet turns into the single work row above a following Se
   const turns = [
     ...Array.from({ length: 17 }, (_, i) => quietSlice(`t-${i + 1}`)),
     quietSlice('t-18', {
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/t-18', turnId: 't-18' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/t-18', turnId: 't-18' }],
     }),
   ];
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -159,8 +159,8 @@ test('merges preceding quiet turns into the single work row above a following Se
   assert.equal(out[0].key, 'quiet/t-1');
   assert.equal(out[0].turnKeys.length, 18);
   assert.equal(out[0].turnKeys[17], 't-18');
-  assert.equal(out[0].followedByBotTurnId, 't-18');
-  assert.equal(out[1].item.key, 'bot/t-18');
+  assert.equal(out[0].followedByBakaTurnId, 't-18');
+  assert.equal(out[1].item.key, 'baka/t-18');
 });
 
 test('alternating visible messages and quiet runs never emit more than one work row between visible entries', () => {
@@ -170,19 +170,19 @@ test('alternating visible messages and quiet runs never emit more than one work 
     }),
     quietSlice('q-1'),
     quietSlice('q-2', {
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/q-2', turnId: 'q-2' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/q-2', turnId: 'q-2' }],
     }),
     quietSlice('q-3'),
     quietSlice('q-4'),
     quietSlice('h-2', {
       leadingVisible: [{ kind: 'row', key: 'row/h-2' }],
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/h-2', turnId: 'h-2' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/h-2', turnId: 'h-2' }],
     }),
   ];
 
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -201,16 +201,16 @@ test('alternating visible messages and quiet runs never emit more than one work 
     [
       'visible:row/h-1',
       'quiet:h-1,q-1,q-2',
-      'visible:bot/q-2',
+      'visible:baka/q-2',
       'quiet:q-3,q-4',
       'visible:row/h-2',
       'summary:h-2',
-      'visible:bot/h-2',
+      'visible:baka/h-2',
     ],
   );
 });
 
-test('in-progress trailing quiet wake-up reuses the same summary key in place without spawning botWorking', () => {
+test('in-progress trailing quiet wake-up reuses the same summary key in place without spawning bakaWorking', () => {
   const baseTurns = [quietSlice('t-1'), quietSlice('t-2')];
 
   // Hidden wake-up user row creates an empty silent slice for t-3 before its first process arrives.
@@ -219,7 +219,7 @@ test('in-progress trailing quiet wake-up reuses the same summary key in place wi
     running: true,
     bodyEntries: [],
   });
-  const beforeProjection = groupBotChatTurns({
+  const beforeProjection = groupBakaChatTurns({
     turns: [...baseTurns, emptyTrailingWake],
     trailingWorkingPlaceholder: true,
     isGroupExpanded: () => false,
@@ -233,7 +233,7 @@ test('in-progress trailing quiet wake-up reuses the same summary key in place wi
   assert.equal(beforeProjection[0].activePlaceholder, true);
 
   // Once t-3 projects as running, key stays quiet/t-1 and turnKeys grows in place.
-  const afterProjection = groupBotChatTurns({
+  const afterProjection = groupBakaChatTurns({
     turns: [...baseTurns, quietSlice('t-3', { running: true })],
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -246,12 +246,12 @@ test('in-progress trailing quiet wake-up reuses the same summary key in place wi
   assert.deepEqual(afterProjection[0].turnKeys, ['t-1', 't-2', 't-3']);
   assert.equal(afterProjection[0].activePlaceholder, undefined);
 
-  // When no preceding quiet work exists (directly after a visible reply), botWorking still appears.
-  const freshRun = groupBotChatTurns({
+  // When no preceding quiet work exists (directly after a visible reply), bakaWorking still appears.
+  const freshRun = groupBakaChatTurns({
     turns: [
       quietSlice('t-done', {
-        hasBotReply: true,
-        trailingVisible: [{ kind: 'bot', key: 'bot/t-done', turnId: 't-done' }],
+        hasBakaReply: true,
+        trailingVisible: [{ kind: 'baka', key: 'baka/t-done', turnId: 't-done' }],
       }),
     ],
     trailingWorkingPlaceholder: true,
@@ -261,7 +261,7 @@ test('in-progress trailing quiet wake-up reuses the same summary key in place wi
   });
   assert.deepEqual(
     freshRun.map((item) => item.kind),
-    ['summary', 'visible', 'botWorking'],
+    ['summary', 'visible', 'bakaWorking'],
   );
 });
 
@@ -272,12 +272,12 @@ test('empty silent slices in the middle of a quiet run do not split the group', 
     quietSlice('t-empty', { hasSummary: false, bodyEntries: [] }),
     quietSlice('t-3'),
     quietSlice('t-4', {
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/t-4', turnId: 't-4' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/t-4', turnId: 't-4' }],
     }),
   ];
 
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -291,7 +291,7 @@ test('empty silent slices in the middle of a quiet run do not split the group', 
   );
   assert.equal(out[0].key, 'quiet/t-1');
   assert.deepEqual(out[0].turnKeys, ['t-1', 't-2', 't-3', 't-4']);
-  assert.equal(out[0].followedByBotTurnId, 't-4');
+  assert.equal(out[0].followedByBakaTurnId, 't-4');
 });
 
 test('mid-turn user steering preserves exact work-A -> steer -> work-B order without reordering', () => {
@@ -306,12 +306,12 @@ test('mid-turn user steering preserves exact work-A -> steer -> work-B order wit
         { kind: 'visible', item: { kind: 'row', key: 'row/mid-turn-steer' } },
         { kind: 'work', item: { kind: 'process', key: 'proc/work-b', turnKey: 't-steer' } },
       ],
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/t-steer', turnId: 't-steer' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/t-steer', turnId: 't-steer' }],
     }),
   ];
 
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -336,7 +336,7 @@ test('mid-turn user steering preserves exact work-A -> steer -> work-B order wit
       'work:proc/work-a',
       'visible:row/mid-turn-steer',
       'work:proc/work-b',
-      'visible:bot/t-steer',
+      'visible:baka/t-steer',
     ],
   );
 });
@@ -346,14 +346,14 @@ test('progressive disclosure expands quietTurn rows first and only expands click
     quietSlice('t-1'),
     quietSlice('t-2'),
     quietSlice('t-3', {
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/t-3', turnId: 't-3' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/t-3', turnId: 't-3' }],
     }),
   ];
   const groupKey = quietGroupKey('t-1');
 
   // Level 1: expand group -> compact per-turn rows, none of the heavy work panels loaded yet.
-  const level1 = groupBotChatTurns({
+  const level1 = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: (key) => key === groupKey,
@@ -376,7 +376,7 @@ test('progressive disclosure expands quietTurn rows first and only expands click
   );
 
   // Level 2: expand only t-2 -> nested work entries appear right under t-2.
-  const level2 = groupBotChatTurns({
+  const level2 = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: (key) => key === groupKey,
@@ -410,7 +410,7 @@ test('unrecovered failed turn breaks quiet grouping so its failure remains visib
     quietSlice('t-4'),
   ];
 
-  const out = groupBotChatTurns({
+  const out = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -503,16 +503,16 @@ test('quiet run summary aggregates active work duration and omits context token 
   assert.equal(expandedTurn, 'Update #17 · Replied · 4 tools · 18s · 368,420 tokens');
 });
 
-test('TurnNavigation anchor resolution stays aligned with bot replies after quiet turns collapse', () => {
+test('TurnNavigation anchor resolution stays aligned with baka replies after quiet turns collapse', () => {
   const turns = [
     quietSlice('q-1'),
     quietSlice('q-2'),
     quietSlice('t-reply', {
-      hasBotReply: true,
-      trailingVisible: [{ kind: 'bot', key: 'bot/t-reply', turnId: 't-reply' }],
+      hasBakaReply: true,
+      trailingVisible: [{ kind: 'baka', key: 'baka/t-reply', turnId: 't-reply' }],
     }),
   ];
-  const grouped = groupBotChatTurns({
+  const grouped = groupBakaChatTurns({
     turns,
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -538,14 +538,14 @@ test('TurnNavigation anchor resolution stays aligned with bot replies after quie
           position: pos,
           lastPosition: pos,
           label: 'Background wake-up',
-          origin: { kind: 'bot_worker', sessionId: 'w-1' },
+          origin: { kind: 'baka_worker', sessionId: 'w-1' },
         },
       ],
     },
     userRows: [],
     reading: 'chat',
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) =>
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) =>
       turnKey === 't-reply'
         ? [
             {
@@ -565,15 +565,15 @@ test('TurnNavigation anchor resolution stays aligned with bot replies after quie
   const anchorKey = resolveLoadedNavigationAnchorKey({
     item: navItems[0],
     reading: 'chat',
-    botView: 'bot',
+    bakaView: 'baka',
     resolveTrajectoryKey: () => null,
     lookupDisplayEntry: (key) => displayByKey.get(key),
     lookupUserRowKey: () => null,
   });
-  assert.equal(anchorKey, 'bot/t-reply');
+  assert.equal(anchorKey, 'baka/t-reply');
   assert.equal(grouped[0].kind, 'quietSummary');
   assert.equal(grouped[0].key, 'quiet/q-1');
-  assert.equal(grouped[0].followedByBotTurnId, 't-reply');
+  assert.equal(grouped[0].followedByBakaTurnId, 't-reply');
 });
 
 function spliceDiff(prevKeys, nextKeys) {
@@ -604,15 +604,15 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
       `t-${index + 1}`,
       index === 63
         ? {
-            hasBotReply: true,
-            trailingVisible: [{ kind: 'bot', key: 'bot/t-64', turnId: 't-64' }],
+            hasBakaReply: true,
+            trailingVisible: [{ kind: 'baka', key: 'baka/t-64', turnId: 't-64' }],
           }
         : {},
     ),
   );
 
   // Cold-start tail page: last 8 turns (t-57..t-64).
-  let prev = groupBotChatTurns({
+  let prev = groupBakaChatTurns({
     turns: allQuiet.slice(56),
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -624,7 +624,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
 
   // Prepend 8 older turns per page until all 64 turns are loaded.
   for (let start = 48; start >= 0; start -= 8) {
-    const next = groupBotChatTurns({
+    const next = groupBakaChatTurns({
       turns: allQuiet.slice(start),
       trailingWorkingPlaceholder: false,
       isGroupExpanded: () => false,
@@ -640,7 +640,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
   }
 
   // Prepending an older visible user row before the 64-turn quiet run is a pure insert with zero deletes.
-  const withOlderVisible = groupBotChatTurns({
+  const withOlderVisible = groupBakaChatTurns({
     turns: [
       quietSlice('t-0', {
         leadingVisible: [{ kind: 'row', key: 'row/u-0' }],
@@ -660,9 +660,9 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
   assert.equal(withOlderVisible[1].key, stableKey);
   assert.deepEqual(spliceDiff(displayKeysOf(prev), displayKeysOf(withOlderVisible)), [0, 0, 1]);
 
-  // Live tail append on an open quiet run (no trailing bot reply yet) also preserves key stability in both directions.
+  // Live tail append on an open quiet run (no trailing baka reply yet) also preserves key stability in both directions.
   const openQuiet = Array.from({ length: 64 }, (_, index) => quietSlice(`q-${index + 1}`));
-  let openPrev = groupBotChatTurns({
+  let openPrev = groupBakaChatTurns({
     turns: openQuiet.slice(56),
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -673,7 +673,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
   assert.equal(openKey, 'quiet/q-57');
 
   for (let start = 48; start >= 0; start -= 8) {
-    const next = groupBotChatTurns({
+    const next = groupBakaChatTurns({
       turns: openQuiet.slice(start),
       trailingWorkingPlaceholder: false,
       isGroupExpanded: () => false,
@@ -690,7 +690,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
   const liveSlices = [...openQuiet];
   for (let n = 65; n <= 68; n++) {
     liveSlices.push(quietSlice(`q-${n}`));
-    const next = groupBotChatTurns({
+    const next = groupBakaChatTurns({
       turns: liveSlices,
       trailingWorkingPlaceholder: n === 68,
       isGroupExpanded: () => false,
@@ -705,7 +705,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
   }
 
   // Expanding the group survives an older prepend: the summary stays mounted and only new sub-turns insert.
-  const expandedBefore = groupBotChatTurns({
+  const expandedBefore = groupBakaChatTurns({
     turns: openQuiet.slice(56),
     trailingWorkingPlaceholder: false,
     isGroupExpanded: (key) => key === openKey,
@@ -713,7 +713,7 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
     isSubTurnExpanded: () => false,
     previousQuietGroupKeys: [openKey],
   });
-  const expandedAfter = groupBotChatTurns({
+  const expandedAfter = groupBakaChatTurns({
     turns: openQuiet.slice(48),
     trailingWorkingPlaceholder: false,
     isGroupExpanded: (key) => key === openKey,
@@ -730,16 +730,16 @@ test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live ap
 
 test('quietSummary handles merges, splits, and single-turn transitions deterministically without key collisions', () => {
   // Two separate quiet groups plus a third unmerged group.
-  const beforeMerge = groupBotChatTurns({
+  const beforeMerge = groupBakaChatTurns({
     turns: [
       quietSlice('t-1'),
       quietSlice('t-2', {
-        trailingVisible: [{ kind: 'botNote', key: 'bot/t-2/note', turnId: 't-2' }],
+        trailingVisible: [{ kind: 'bakaNote', key: 'baka/t-2/note', turnId: 't-2' }],
       }),
       quietSlice('t-4'),
       quietSlice('t-5', {
-        hasBotReply: true,
-        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+        hasBakaReply: true,
+        trailingVisible: [{ kind: 'baka', key: 'baka/t-5', turnId: 't-5' }],
       }),
       quietSlice('t-7'),
       quietSlice('t-8'),
@@ -753,15 +753,15 @@ test('quietSummary handles merges, splits, and single-turn transitions determini
 
   // When the first two groups merge via t-3, the merged group deterministically picks the tail-closer
   // anchor (quiet/t-4) while the unmerged group keeps quiet/t-7 with no key collision.
-  const afterMerge = groupBotChatTurns({
+  const afterMerge = groupBakaChatTurns({
     turns: [
       quietSlice('t-1'),
       quietSlice('t-2'),
       quietSlice('t-3'),
       quietSlice('t-4'),
       quietSlice('t-5', {
-        hasBotReply: true,
-        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+        hasBakaReply: true,
+        trailingVisible: [{ kind: 'baka', key: 'baka/t-5', turnId: 't-5' }],
       }),
       quietSlice('t-7'),
       quietSlice('t-8'),
@@ -776,18 +776,18 @@ test('quietSummary handles merges, splits, and single-turn transitions determini
 
   // Splitting a merged group (anchor quiet/t-4) when t-2 gains a reply gives the older half a fresh
   // key (quiet/t-1) and preserves quiet/t-4 on the newer half without collision.
-  const afterSplit = groupBotChatTurns({
+  const afterSplit = groupBakaChatTurns({
     turns: [
       quietSlice('t-1'),
       quietSlice('t-2', {
-        hasBotReply: true,
-        trailingVisible: [{ kind: 'bot', key: 'bot/t-2', turnId: 't-2' }],
+        hasBakaReply: true,
+        trailingVisible: [{ kind: 'baka', key: 'baka/t-2', turnId: 't-2' }],
       }),
       quietSlice('t-3'),
       quietSlice('t-4'),
       quietSlice('t-5', {
-        hasBotReply: true,
-        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+        hasBakaReply: true,
+        trailingVisible: [{ kind: 'baka', key: 'baka/t-5', turnId: 't-5' }],
       }),
       quietSlice('t-7'),
       quietSlice('t-8'),
@@ -803,7 +803,7 @@ test('quietSummary handles merges, splits, and single-turn transitions determini
   assert.equal(new Set(splitKeys).size, splitKeys.length);
 
   // Demoting a group back to a single turn still switches from quiet/... to turn/... for clean remounts.
-  const demoted = groupBotChatTurns({
+  const demoted = groupBakaChatTurns({
     turns: [quietSlice('t-4')],
     trailingWorkingPlaceholder: false,
     isGroupExpanded: () => false,
@@ -819,11 +819,11 @@ test('quietSummary handles merges, splits, and single-turn transitions determini
 test('switching to Trajectory and back to Chat preserves prepended quiet/q-9 key and expanded state', () => {
   const allQuiet = Array.from({ length: 16 }, (_, index) => quietSlice(`q-${index + 1}`));
   const expandedGroups = new Set();
-  let lastBotChat = undefined;
+  let lastBakaChat = undefined;
 
-  const projectBotChat = (turns) => {
-    const previousQuietGroupKeys = lastBotChat ? quietKeysOf(lastBotChat) : undefined;
-    lastBotChat = groupBotChatTurns({
+  const projectBakaChat = (turns) => {
+    const previousQuietGroupKeys = lastBakaChat ? quietKeysOf(lastBakaChat) : undefined;
+    lastBakaChat = groupBakaChatTurns({
       turns,
       trailingWorkingPlaceholder: false,
       isGroupExpanded: (key) => expandedGroups.has(key),
@@ -831,24 +831,24 @@ test('switching to Trajectory and back to Chat preserves prepended quiet/q-9 key
       isSubTurnExpanded: () => false,
       previousQuietGroupKeys,
     });
-    return lastBotChat;
+    return lastBakaChat;
   };
 
   // Load tail q-9..q-16, prepend q-1..q-8, and expand the stable quiet/q-9 group.
-  const initial = projectBotChat(allQuiet.slice(8));
+  const initial = projectBakaChat(allQuiet.slice(8));
   assert.equal(initial[0].kind, 'quietSummary');
   assert.equal(initial[0].key, 'quiet/q-9');
 
-  const prepended = projectBotChat(allQuiet);
+  const prepended = projectBakaChat(allQuiet);
   assert.equal(prepended[0].kind, 'quietSummary');
   assert.equal(prepended[0].key, 'quiet/q-9');
 
   expandedGroups.add('quiet/q-9');
-  const expandedInChat = projectBotChat(allQuiet);
+  const expandedInChat = projectBakaChat(allQuiet);
   assert.equal(expandedInChat[0].key, 'quiet/q-9');
   assert.equal(expandedInChat.filter((item) => item.kind === 'quietTurn').length, 16);
 
-  // Switch to Trajectory (separate display branch; Bot Chat memo retains its previous output
+  // Switch to Trajectory (separate display branch; Baka Chat memo retains its previous output
   // and quietGroupStates is not pruned against Trajectory entries).
   let mode = 'trajectory';
   const displayed = () =>
@@ -857,7 +857,7 @@ test('switching to Trajectory and back to Chat preserves prepended quiet/q-9 key
           kind: 'trajectory-turn',
           key: `trajectory-turn/${slice.turnKey}`,
         }))
-      : projectBotChat(allQuiet);
+      : projectBakaChat(allQuiet);
 
   assert.equal(displayed()[0].kind, 'trajectory-turn');
   assert.equal(expandedGroups.has('quiet/q-9'), true);

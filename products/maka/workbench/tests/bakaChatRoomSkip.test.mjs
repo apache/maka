@@ -20,17 +20,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  botTurnActivity,
-  botTurnEnding,
-  createBotTranscriptCore,
-  describeBotReplyMessages,
-  groupBotReplyMessages,
-  parseBotMessageSequence,
-  replyToBotMessage,
-  shouldAcknowledgeBotReply,
-  summarizeBotReplyExcerpt,
+  bakaTurnActivity,
+  bakaTurnEnding,
+  createBakaTranscriptCore,
+  describeBakaReplyMessages,
+  groupBakaReplyMessages,
+  parseBakaMessageSequence,
+  replyToBakaMessage,
+  shouldAcknowledgeBakaReply,
+  summarizeBakaReplyExcerpt,
   summarizeTextExcerpt,
-} from '../app/botTranscriptCore.ts';
+} from '../app/bakaTranscriptCore.ts';
 import {
   appendDistinctDraftQuotes,
   restoredDraftQuotes,
@@ -57,7 +57,7 @@ import {
 import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
 import { buildTurnNavigationItems } from '../app/turnNavigationCore.ts';
 
-const SESSION = 'bot-session';
+const SESSION = 'baka-session';
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const row = (id, text, sequence, extra = {}) => ({
@@ -72,16 +72,16 @@ const row = (id, text, sequence, extra = {}) => ({
   ...extra,
 });
 
-test('outboxStatus tracks initial Bot outbox sync lifecycle from loading to ready or failed', async () => {
+test('outboxStatus tracks initial Baka outbox sync lifecycle from loading to ready or failed', async () => {
   let releasePage;
   const botHost = {
     query: async (_endpoint, _method, input) => {
-      if (input.limit === 0) return { sessionId: SESSION, isBot: true, through: 1, messages: [] };
+      if (input.limit === 0) return { sessionId: SESSION, isBaka: true, through: 1, messages: [] };
       return await new Promise((resolve) => {
         releasePage = () =>
           resolve({
             sessionId: SESSION,
-            isBot: true,
+            isBaka: true,
             through: 1,
             messages: [
               {
@@ -101,7 +101,7 @@ test('outboxStatus tracks initial Bot outbox sync lifecycle from loading to read
       close: async () => {},
     }),
   };
-  const botCore = createBotTranscriptCore(
+  const botCore = createBakaTranscriptCore(
     botHost,
     SESSION,
     () => {},
@@ -120,7 +120,7 @@ test('outboxStatus tracks initial Bot outbox sync lifecycle from loading to read
   );
   botCore.close();
 
-  const failingCore = createBotTranscriptCore(
+  const failingCore = createBakaTranscriptCore(
     {
       query: async () => {
         throw new Error('persistent failure');
@@ -140,7 +140,7 @@ test('outboxStatus tracks initial Bot outbox sync lifecycle from loading to read
   failingCore.close();
 });
 
-test('bot chat follow tail preserves host-origin anchor and closedStarts never skips past tail', () => {
+test('baka chat follow tail preserves host-origin anchor and closedStarts never skips past tail', () => {
   const direct = row('u-1', 'Direct', 10, {
     role: 'user',
     field: 'body',
@@ -151,11 +151,11 @@ test('bot chat follow tail preserves host-origin anchor and closedStarts never s
     role: 'user',
     field: 'body',
     turnId: 'turn-2',
-    origin: { kind: 'bot_worker', sessionId: 'worker-1' },
+    origin: { kind: 'baka_worker', sessionId: 'worker-1' },
     fragments: [{ offset: 0, text: 'Worker report' }],
   });
 
-  // Ordinary chat skips activity user rows, while Bot Chat keeps SendUser host-origin anchors.
+  // Ordinary chat skips activity user rows, while Baka Chat keeps SendUser host-origin anchors.
   assert.equal(historyFollowTail([direct, workerAnchor], 'chat', false), direct);
   assert.equal(historyFollowTail([direct, workerAnchor], 'chat', true), workerAnchor);
 
@@ -247,11 +247,11 @@ test('roomOnlyTurns identifies turns initiated solely by a Room while preserving
   assert.deepEqual([...hidden], ['room-only']);
 });
 
-test('shouldAcknowledgeBotReply clears unread at or past the latest reply and when pushed above history tail', () => {
+test('shouldAcknowledgeBakaReply clears unread at or past the latest reply and when pushed above history tail', () => {
   const base = {
     latest: { turnId: 'turn-reply', at: 1000 },
-    displayKeys: ['row/1', 'bot/turn-reply', 'quiet/2', 'quiet/3'],
-    visibleRows: new Set(['bot/turn-reply']),
+    displayKeys: ['row/1', 'baka/turn-reply', 'quiet/2', 'quiet/3'],
+    visibleRows: new Set(['baka/turn-reply']),
     reading: 'chat',
     ready: true,
     atHistoryTail: true,
@@ -267,21 +267,21 @@ test('shouldAcknowledgeBotReply clears unread at or past the latest reply and wh
   };
 
   // Directly visible reply acknowledges.
-  assert.equal(shouldAcknowledgeBotReply(base), true);
+  assert.equal(shouldAcknowledgeBakaReply(base), true);
   // Scrolled past the reply into subsequent quiet turns at the bottom still acknowledges.
   assert.equal(
-    shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['quiet/2', 'quiet/3']) }),
+    shouldAcknowledgeBakaReply({ ...base, visibleRows: new Set(['quiet/2', 'quiet/3']) }),
     true,
   );
   // Scrolled up above the reply does not prematurely acknowledge.
-  assert.equal(shouldAcknowledgeBotReply({ ...base, visibleRows: new Set(['row/1']) }), false);
-  // Trajectory view does not acknowledge unseen Bot Chat replies.
-  assert.equal(shouldAcknowledgeBotReply({ ...base, reading: 'trajectory' }), false);
+  assert.equal(shouldAcknowledgeBakaReply({ ...base, visibleRows: new Set(['row/1']) }), false);
+  // Trajectory view does not acknowledge unseen Baka Chat replies.
+  assert.equal(shouldAcknowledgeBakaReply({ ...base, reading: 'trajectory' }), false);
 
   // Reply pushed above the loaded history tail window by subsequent quiet/room turns
   // acknowledges once the user reaches the bottom of the tail.
   assert.equal(
-    shouldAcknowledgeBotReply({
+    shouldAcknowledgeBakaReply({
       ...base,
       latest: { turnId: 'turn-older', at: 500 },
       displayKeys: ['quiet/10', 'quiet/11'],
@@ -295,7 +295,7 @@ test('shouldAcknowledgeBotReply clears unread at or past the latest reply and wh
 
   // Brand-new outbox reply whose turn has not yet arrived in history does not prematurely acknowledge.
   assert.equal(
-    shouldAcknowledgeBotReply({
+    shouldAcknowledgeBakaReply({
       ...base,
       latest: { turnId: 'turn-brand-new', at: 2000 },
       displayKeys: ['quiet/10', 'quiet/11'],
@@ -372,7 +372,7 @@ test('folded live Room inputs need earlier pages without hiding an admitted mixe
   }
 });
 
-test('Bot projection keeps compaction and explicit replies without a spurious unanswered note', () => {
+test('Baka projection keeps compaction and explicit replies without a spurious unanswered note', () => {
   const compact = row('c', '', 3, {
     turnId: 'turn',
     role: 'compaction',
@@ -397,11 +397,11 @@ test('Bot projection keeps compaction and explicit replies without a spurious un
         (entry) => entry.kind === 'message' && section.rowsById.get(entry.rowId) === compact,
       ),
     );
-    return botTurnEnding({
+    return bakaTurnEnding({
       finished: !turn.active,
       outcome: turnOutcome(turn),
       sent,
-      activity: botTurnActivity(section.rowsById.values()).get('turn'),
+      activity: bakaTurnActivity(section.rowsById.values()).get('turn'),
     });
   };
   assert.equal(ending([compact], false), 'other');
@@ -411,7 +411,7 @@ test('Bot projection keeps compaction and explicit replies without a spurious un
   assert.equal(ending([{ ...direct, foldedWork: { slept: true } }, compact], false), 'quiet');
 });
 
-test('a folded wake anchors the Bot SendUser reply without creating a direct prompt', () => {
+test('a folded wake anchors the Baka SendUser reply without creating a direct prompt', () => {
   const rows = new HistoryRows();
   const anchor = row(undefined, '', 1, {
     role: 'user',
@@ -427,13 +427,13 @@ test('a folded wake anchors the Bot SendUser reply without creating a direct pro
       userRows: rows.userRows.values(),
       rowsByTurn: rows.byTurn,
       reading: 'chat',
-      botView: 'bot',
-      botMessagesForTurn: () => messages,
+      bakaView: 'baka',
+      bakaMessagesForTurn: () => messages,
     });
   assert.deepEqual(navigation([]), []);
   const [reply] = navigation([{ turnId: 'sent', text: 'Personal alert' }]);
   assert.equal(reply.label, 'Personal alert');
-  assert.equal(reply.botReply, true);
+  assert.equal(reply.bakaReply, true);
   assert.deepEqual(reply.anchor.position, anchor.position);
 });
 
@@ -493,15 +493,15 @@ test('same turnId with two independent worker SendUser reports preserves attribu
     },
   ];
 
-  // Simulate reloading history from botOutbox into a fresh transcript core.
+  // Simulate reloading history from bakaOutbox into a fresh transcript core.
   const host = {
     query: async (_endpoint, _method, input) => {
       if (input.limit === 0) {
-        return { sessionId: SESSION, isBot: true, through: 6, messages: [] };
+        return { sessionId: SESSION, isBaka: true, through: 6, messages: [] };
       }
       return {
         sessionId: SESSION,
-        isBot: true,
+        isBaka: true,
         through: 6,
         nextAfter: null,
         nextBefore: null,
@@ -518,10 +518,10 @@ test('same turnId with two independent worker SendUser reports preserves attribu
   const ready = new Promise((resolve) => {
     resolveReady = resolve;
   });
-  const transcript = createBotTranscriptCore(host, SESSION, () => {
+  const transcript = createBakaTranscriptCore(host, SESSION, () => {
     if (transcript.outboxStatus() === 'ready') resolveReady();
   });
-  transcript.isBot();
+  transcript.isBaka();
   await ready;
 
   const reloaded = transcript.forTurn('turn-shared');
@@ -532,7 +532,7 @@ test('same turnId with two independent worker SendUser reports preserves attribu
   );
 
   // Adjacent same-source messages share one group: [ordinary x2], [A x2], [B], [A] => 4 groups.
-  const groups = groupBotReplyMessages(reloaded);
+  const groups = groupBakaReplyMessages(reloaded);
   assert.equal(groups.length, 4);
   assert.equal(groups[0].workerSessionId, undefined);
   assert.deepEqual(
@@ -558,7 +558,7 @@ test('same turnId with two independent worker SendUser reports preserves attribu
   transcript.close();
 });
 
-test('groupBotReplyMessages uses explicit per-message workerSessionId uniformly and stays invariant across pagination', () => {
+test('groupBakaReplyMessages uses explicit per-message workerSessionId uniformly and stays invariant across pagination', () => {
   const unattributedTail = [
     {
       sequence: 10,
@@ -588,13 +588,13 @@ test('groupBotReplyMessages uses explicit per-message workerSessionId uniformly 
   };
 
   // Without explicit workerSessionId, messages stay unattributed (never guessed from turn summaries).
-  const page1Groups = groupBotReplyMessages(unattributedTail);
+  const page1Groups = groupBakaReplyMessages(unattributedTail);
   assert.equal(page1Groups.length, 1);
   assert.equal(page1Groups[0].workerSessionId, undefined);
   assert.equal(page1Groups[0].messages.length, 2);
 
   // Loading an earlier attributed message into the same turn does not alter the tail's attribution.
-  const combinedGroups = groupBotReplyMessages([earlierAttributed, ...unattributedTail]);
+  const combinedGroups = groupBakaReplyMessages([earlierAttributed, ...unattributedTail]);
   assert.equal(combinedGroups.length, 2);
   assert.equal(combinedGroups[0].workerSessionId, 'worker-a');
   assert.equal(combinedGroups[1].workerSessionId, undefined);
@@ -628,7 +628,7 @@ test('Baka long user message preview uses 7-line width-aware threshold while ord
   assert.ok(folded.endsWith('…'));
 });
 
-test('describeBotReplyMessages keeps flat per-sequence layout stable when prepending older same-source messages', () => {
+test('describeBakaReplyMessages keeps flat per-sequence layout stable when prepending older same-source messages', () => {
   const isVisible = (m) => m.text.trim().length > 0 || Boolean(m.choices);
   const tailOnly = [
     {
@@ -651,7 +651,7 @@ test('describeBotReplyMessages keeps flat per-sequence layout stable when prepen
       workerSessionId: 'worker-b',
     },
   ];
-  const beforePrepend = describeBotReplyMessages(tailOnly, isVisible);
+  const beforePrepend = describeBakaReplyMessages(tailOnly, isVisible);
   assert.equal(beforePrepend.get(11)?.isFirstVisibleInGroup, true);
   assert.equal(beforePrepend.get(11)?.isLastInGroup, true);
   assert.equal(beforePrepend.get(11)?.groupIndex, 0);
@@ -659,7 +659,7 @@ test('describeBotReplyMessages keeps flat per-sequence layout stable when prepen
   assert.equal(beforePrepend.get(12)?.groupIndex, 1);
 
   // Prepending sequence 10 from the same worker shifts header ownership to 10 without changing
-  // sequence 11's key identity, keeping BotChoiceCard mounted state intact.
+  // sequence 11's key identity, keeping BakaChoiceCard mounted state intact.
   const prepended = [
     {
       sequence: 10,
@@ -672,7 +672,7 @@ test('describeBotReplyMessages keeps flat per-sequence layout stable when prepen
     },
     ...tailOnly,
   ];
-  const afterPrepend = describeBotReplyMessages(prepended, isVisible);
+  const afterPrepend = describeBakaReplyMessages(prepended, isVisible);
   assert.equal(afterPrepend.get(10)?.isFirstVisibleInGroup, true);
   assert.equal(afterPrepend.get(10)?.isLastInGroup, false);
   assert.equal(afterPrepend.get(11)?.isFirstVisibleInGroup, false);
@@ -683,7 +683,7 @@ test('describeBotReplyMessages keeps flat per-sequence layout stable when prepen
   assert.equal(afterPrepend.get(12)?.workerSessionId, 'worker-b');
 });
 
-test('createBotTranscriptCore tracks workerSessionIds incrementally with stable reference when unchanged', async () => {
+test('createBakaTranscriptCore tracks workerSessionIds incrementally with stable reference when unchanged', async () => {
   const pages = [
     [
       {
@@ -709,11 +709,11 @@ test('createBotTranscriptCore tracks workerSessionIds incrementally with stable 
   const host = {
     query: async (_endpoint, _method, input) => {
       if (input.limit === 0) {
-        return { sessionId: SESSION, isBot: true, through: 2, messages: [] };
+        return { sessionId: SESSION, isBaka: true, through: 2, messages: [] };
       }
       return {
         sessionId: SESSION,
-        isBot: true,
+        isBaka: true,
         through: 2,
         nextAfter: null,
         nextBefore: null,
@@ -733,10 +733,10 @@ test('createBotTranscriptCore tracks workerSessionIds incrementally with stable 
   const ready = new Promise((resolve) => {
     resolveReady = resolve;
   });
-  const transcript = createBotTranscriptCore(host, SESSION, () => {
+  const transcript = createBakaTranscriptCore(host, SESSION, () => {
     if (transcript.outboxStatus() === 'ready') resolveReady();
   });
-  transcript.isBot();
+  transcript.isBaka();
   await ready;
 
   const firstSet = transcript.workerSessionIds();
@@ -748,7 +748,7 @@ test('createBotTranscriptCore tracks workerSessionIds incrementally with stable 
   assert.equal(transcript.workerSessionIds(), firstSet);
   transcript.close();
 
-  // Opening a known Bot session triggers `changed()` synchronously during startup; reading
+  // Opening a known Baka session triggers `changed()` synchronously during startup; reading
   // `workerSessionIds()` inside `changed()` after binding must never fail or stall sync.
   let syncReady;
   const knownReady = new Promise((resolve) => {
@@ -756,7 +756,7 @@ test('createBotTranscriptCore tracks workerSessionIds incrementally with stable 
   });
   let knownCore;
   let syncCallbacks = 0;
-  knownCore = createBotTranscriptCore(
+  knownCore = createBakaTranscriptCore(
     host,
     SESSION,
     () => {
@@ -808,10 +808,10 @@ test('native onTextLayout overflow helper handles proportional CJK, wide Latin, 
   );
 });
 
-test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuote replaces only the reply target', () => {
-  assert.equal(parseBotMessageSequence('bot/42'), 42);
-  assert.equal(parseBotMessageSequence('bot/0'), null);
-  assert.equal(parseBotMessageSequence('msg-42'), null);
+test('replyToBakaMessage summarizes code/attachments/choices and setDraftReplyQuote replaces only the reply target', () => {
+  assert.equal(parseBakaMessageSequence('baka/42'), 42);
+  assert.equal(parseBakaMessageSequence('baka/0'), null);
+  assert.equal(parseBakaMessageSequence('msg-42'), null);
 
   const codeMsg = {
     sequence: 4,
@@ -821,7 +821,7 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     at: 1000,
     turnId: 't-1',
   };
-  assert.equal(summarizeBotReplyExcerpt(codeMsg), 'ts: const ok = true;');
+  assert.equal(summarizeBakaReplyExcerpt(codeMsg), 'ts: const ok = true;');
 
   const attMsg = {
     sequence: 5,
@@ -834,7 +834,7 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     at: 1001,
     turnId: 't-1',
   };
-  assert.equal(summarizeBotReplyExcerpt(attMsg), '[report.pdf]');
+  assert.equal(summarizeBakaReplyExcerpt(attMsg), '[report.pdf]');
 
   const choiceMsg = {
     sequence: 6,
@@ -851,52 +851,52 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     at: 1002,
     turnId: 't-1',
   };
-  assert.equal(summarizeBotReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
+  assert.equal(summarizeBakaReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
 
-  const reply1 = replyToBotMessage(codeMsg, 'bot-session', 'Baka', 2000, '检查运行环境');
+  const reply1 = replyToBakaMessage(codeMsg, 'baka-session', 'Baka', 2000, '检查运行环境');
   assert.ok(reply1);
   assert.equal(reply1.isReply, true);
-  assert.equal(reply1.sourceMessageId, 'bot/4');
+  assert.equal(reply1.sourceMessageId, 'baka/4');
   assert.equal(reply1.label, 'Baka · 检查运行环境');
 
   const ordinaryQuote = { text: 'ordinary passage', label: 'Doc', note: 'keep this note' };
   const afterFirst = setDraftReplyQuote([ordinaryQuote], reply1, []);
   assert.ok(afterFirst);
   assert.equal(afterFirst.quotes.length, 2);
-  assert.equal(afterFirst.quotes[0].sourceMessageId, 'bot/4');
+  assert.equal(afterFirst.quotes[0].sourceMessageId, 'baka/4');
   assert.equal(afterFirst.quotes[1].note, 'keep this note');
 
   // Switching reply target replaces only the reply entry and keeps ordinary quotes intact.
-  const reply2 = replyToBotMessage(choiceMsg, 'bot-session', 'Baka', 2001);
+  const reply2 = replyToBakaMessage(choiceMsg, 'baka-session', 'Baka', 2001);
   assert.ok(reply2);
   const afterSecond = setDraftReplyQuote(afterFirst.quotes, reply2, []);
   assert.ok(afterSecond);
   assert.equal(afterSecond.quotes.length, 2);
-  assert.equal(afterSecond.quotes[0].sourceMessageId, 'bot/6');
+  assert.equal(afterSecond.quotes[0].sourceMessageId, 'baka/6');
   assert.equal(afterSecond.quotes[1].text, 'ordinary passage');
 
   // Draft recovery must preserve the single-isReply invariant: active reply B stays sole reply.
   const recovered = restoredDraftQuotes(afterSecond.quotes, [reply1, ordinaryQuote]);
   assert.equal(recovered.filter((q) => q.isReply).length, 1);
-  assert.equal(recovered[0].sourceMessageId, 'bot/6');
+  assert.equal(recovered[0].sourceMessageId, 'baka/6');
   assert.equal(recovered.length, 2);
 
   // Restoring a reply into a draft with no active reply places it at index 0.
   const restoredIntoPlain = restoredDraftQuotes([ordinaryQuote], [reply1]);
   assert.equal(restoredIntoPlain.length, 2);
   assert.equal(restoredIntoPlain[0].isReply, true);
-  assert.equal(restoredIntoPlain[0].sourceMessageId, 'bot/4');
+  assert.equal(restoredIntoPlain[0].sourceMessageId, 'baka/4');
 
   // appendDistinctDraftQuotes and upsertDraftQuote also enforce a single reply target.
   const appended = appendDistinctDraftQuotes(afterSecond.quotes, [reply1], []);
   assert.ok(appended);
   assert.equal(appended.filter((q) => q.isReply).length, 1);
-  assert.equal(appended[0].sourceMessageId, 'bot/4');
+  assert.equal(appended[0].sourceMessageId, 'baka/4');
 
   const upserted = upsertDraftQuote(afterSecond.quotes, reply1, []);
   assert.ok(upserted);
   assert.equal(upserted.quotes.filter((q) => q.isReply).length, 1);
-  assert.equal(upserted.quotes[0].sourceMessageId, 'bot/4');
+  assert.equal(upserted.quotes[0].sourceMessageId, 'baka/4');
 
   // Two messages with identical first lines retain distinguishing body text + distinct IDs.
   const sameHeadA = {
@@ -915,8 +915,8 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     at: 3001,
     turnId: 't-same',
   };
-  const rA = replyToBotMessage(sameHeadA, 'bot-session', 'Baka', 3002);
-  const rB = replyToBotMessage(sameHeadB, 'bot-session', 'Baka', 3003);
+  const rA = replyToBakaMessage(sameHeadA, 'baka-session', 'Baka', 3002);
+  const rB = replyToBakaMessage(sameHeadB, 'baka-session', 'Baka', 3003);
   assert.ok(rA && rB);
   assert.notEqual(rA.sourceMessageId, rB.sourceMessageId);
   assert.notEqual(rA.text, rB.text);
@@ -935,7 +935,7 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     at: 3004,
     turnId: 't-emoji',
   };
-  const replyEmoji = replyToBotMessage(emojiAtBoundary, 'bot-session', 'Baka', 3005);
+  const replyEmoji = replyToBakaMessage(emojiAtBoundary, 'baka-session', 'Baka', 3005);
   assert.ok(replyEmoji);
   assert.equal(replyEmoji.source?.truncated, true);
   assert.equal(replyEmoji.text.isWellFormed(), true);
@@ -947,7 +947,7 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
     sequence: 13,
     text: `${prefix.slice(0, 397)}🙂 tail`,
   };
-  const replyEmojiFits = replyToBotMessage(emojiBeforeBoundary, 'bot-session', 'Baka', 3006);
+  const replyEmojiFits = replyToBakaMessage(emojiBeforeBoundary, 'baka-session', 'Baka', 3006);
   assert.ok(replyEmojiFits);
   assert.equal(replyEmojiFits.text.isWellFormed(), true);
   assert.equal(replyEmojiFits.text, `${prefix.slice(0, 397)}🙂…`);

@@ -61,7 +61,7 @@ fn start_choice_pill_app_with_viewport(
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: manifest_dir
-            .join("tests/fixtures/bot-choice-pill.tsx")
+            .join("tests/fixtures/baka-choice-pill.tsx")
             .canonicalize()
             .unwrap(),
         minify: false,
@@ -367,7 +367,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
     app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
         .unwrap();
 
-    // Switching from a regular (non-Bot) session into the Bot session keeps Dismiss All available.
+    // Switching from a regular (non-Baka) session into the Baka session keeps Dismiss All available.
     app.press("role:button[Scenario regular-session]").unwrap();
     app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
         .unwrap();
@@ -398,7 +398,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
     app.wait_for_gone("text:Choices·2", Duration::from_secs(2))
         .unwrap();
 
-    // (f) All empty (no Prompt, no Worker, all choices visible): outer BotWorkerPills container unmounts completely.
+    // (f) All empty (no Prompt, no Worker, all choices visible): outer BakaWorkerPills container unmounts completely.
     app.press("role:button[Scenario all-visible]").unwrap();
     app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
         .unwrap();
@@ -575,7 +575,7 @@ fn worker_grid_keeps_fixed_bounds_and_short_status_across_dynamic_progress_updat
     app.wait_for("text:CI triage").unwrap();
 
     // Long file paths and verbose summary sentences stay out of pill text (reserved for hover tooltips).
-    assert!(!app.screen().shows("BotWorkerPills.tsx"));
+    assert!(!app.screen().shows("BakaWorkerPills.tsx"));
     assert!(!app.screen().shows("Comparing failure logs"));
     assert!(app.screen().shows("Thinking"));
     assert!(app.screen().shows("Working"));
@@ -632,7 +632,7 @@ fn worker_grid_keeps_fixed_bounds_and_short_status_across_dynamic_progress_updat
         app.wait_for(&format!("text:/ProgressStep: {expected_step}/"))
             .unwrap();
 
-        assert!(!app.screen().shows("BotWorkerPills.tsx"));
+        assert!(!app.screen().shows("BakaWorkerPills.tsx"));
         assert!(!app.screen().shows("Inspecting full-width layout metrics"));
         assert!(!app.screen().shows("Waiting for approval"));
         if expected_step == 3 {
@@ -683,7 +683,7 @@ fn worker_grid_keeps_fixed_bounds_and_short_status_across_dynamic_progress_updat
     app.hover("role:button[/UI polish/]").unwrap();
     app.wait_for("text:UI polish: stabilize pill row height")
         .unwrap();
-    app.wait_for("text:Editing products/maka/workbench/app/BotWorkerPills.tsx")
+    app.wait_for("text:Editing products/maka/workbench/app/BakaWorkerPills.tsx")
         .unwrap();
 
     app.hover("role:button[/CI triage/]").unwrap();

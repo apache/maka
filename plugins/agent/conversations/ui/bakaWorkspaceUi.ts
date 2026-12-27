@@ -18,7 +18,7 @@
  */
 
 export interface ConversationHeaderWorkspaceInput<Files, FilesOpener, Stage> {
-  isBotHeader: boolean;
+  isBakaHeader: boolean;
   isTerminal: boolean;
   empty: boolean;
   workspace: string;
@@ -35,7 +35,7 @@ export function resolveConversationHeaderWorkspace<Files, FilesOpener, Stage>(
   filesOpener: FilesOpener | undefined;
   stage: Stage | undefined;
 } {
-  if (input.isBotHeader) {
+  if (input.isBakaHeader) {
     return {
       workspace: undefined,
       files: undefined,
@@ -52,7 +52,7 @@ export function resolveConversationHeaderWorkspace<Files, FilesOpener, Stage>(
 }
 
 export function resolveSessionWorkspaceCommands(input: {
-  isBotSession: boolean;
+  isBakaSession: boolean;
   hasHandle: boolean;
   hasWorkspace: boolean;
   workspaceUnavailable: boolean;
@@ -63,16 +63,16 @@ export function resolveSessionWorkspaceCommands(input: {
   allowFilesCommand: boolean;
 } {
   return {
-    hideComposerWorkspace: input.isBotSession,
-    showWorkspaceUnavailableBanner: !input.isBotSession && input.workspaceUnavailable,
-    allowWorkspaceCommand: !input.isBotSession,
-    allowFilesCommand: !input.isBotSession && input.hasHandle && input.hasWorkspace,
+    hideComposerWorkspace: input.isBakaSession,
+    showWorkspaceUnavailableBanner: !input.isBakaSession && input.workspaceUnavailable,
+    allowWorkspaceCommand: !input.isBakaSession,
+    allowFilesCommand: !input.isBakaSession && input.hasHandle && input.hasWorkspace,
   };
 }
 
 export function shouldShowCurrentWorkspaceScope(
   selectedSessionId: string | null,
-  botSelected: boolean,
+  bakaSelected: boolean,
 ): boolean {
-  return Boolean(selectedSessionId) && !botSelected;
+  return Boolean(selectedSessionId) && !bakaSelected;
 }

@@ -24,7 +24,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   ComposerIntake,
-  QuickBotDraftInput,
+  QuickBakaDraftInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 
 export interface NavigationLease {
@@ -66,38 +66,38 @@ export function createNavigationGuard(): NavigationGuard {
   };
 }
 
-export interface BotIntakeStream {
+export interface BakaIntakeStream {
   next(): Promise<unknown>;
   close(): void;
 }
 
-export interface BotIntakeFailure {
+export interface BakaIntakeFailure {
   readonly name?: string | undefined;
   readonly error: string;
 }
 
-interface BotIntakeSummary {
+interface BakaIntakeSummary {
   readonly succeeded: number;
-  readonly failed: readonly BotIntakeFailure[];
+  readonly failed: readonly BakaIntakeFailure[];
   readonly textFallback?: string | undefined;
 }
 
-export interface BotDraftSnapshot {
+export interface BakaDraftSnapshot {
   readonly revision: number;
   readonly text: string;
   readonly attachments: ClientDraftAttachment[];
   readonly quotes?: QuoteRef[] | undefined;
 }
 
-export interface StageBotDraftDeps {
+export interface StageBakaDraftDeps {
   isActive(): boolean;
-  openBotSession(): Promise<string>;
+  openBakaSession(): Promise<string>;
   vacate(sessionId: string): Promise<boolean>;
-  loadDraft(sessionId: string): Promise<BotDraftSnapshot>;
+  loadDraft(sessionId: string): Promise<BakaDraftSnapshot>;
   saveDraft(sessionId: string, revision: number, edit: ClientDraftEdit): Promise<unknown>;
-  beginIntake(sessionId: string, input: ComposerIntake): BotIntakeStream;
+  beginIntake(sessionId: string, input: ComposerIntake): BakaIntakeStream;
   open(sessionId: string): boolean;
-  onPartialFailure?(failed: readonly BotIntakeFailure[]): void;
+  onPartialFailure?(failed: readonly BakaIntakeFailure[]): void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -110,9 +110,9 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  * Drains an entire intake stream to completion so partial multi-file uploads settle cleanly
  * without leaving unobserved background uploads in the session journal.
  */
-async function drainBotIntake(stream: BotIntakeStream): Promise<BotIntakeSummary> {
+async function drainBakaIntake(stream: BakaIntakeStream): Promise<BakaIntakeSummary> {
   let succeeded = 0;
-  const failed: BotIntakeFailure[] = [];
+  const failed: BakaIntakeFailure[] = [];
   let textFallback: string | undefined;
   try {
     while (true) {
@@ -145,7 +145,7 @@ async function drainBotIntake(stream: BotIntakeStream): Promise<BotIntakeSummary
 async function appendDraftText(
   sessionId: string,
   text: string,
-  deps: Pick<StageBotDraftDeps, 'isActive' | 'loadDraft' | 'saveDraft'>,
+  deps: Pick<StageBakaDraftDeps, 'isActive' | 'loadDraft' | 'saveDraft'>,
 ): Promise<boolean> {
   const saved = await deps.loadDraft(sessionId);
   if (!deps.isActive()) return false;
@@ -157,22 +157,22 @@ async function appendDraftText(
   return deps.isActive();
 }
 
-function formatIntakeFailures(failed: readonly BotIntakeFailure[]): string {
+function formatIntakeFailures(failed: readonly BakaIntakeFailure[]): string {
   return failed.map((item) => (item.name ? `${item.name}: ${item.error}` : item.error)).join('; ');
 }
 
 /**
- * Stages text, files, or binary attachments into Maka Bot's composer draft using the
- * root Host and opens Maka Bot in QuickLauncher without auto-sending to the LLM.
+ * Stages text, files, or binary attachments into Maka Baka's composer draft using the
+ * root Host and opens Maka Baka in QuickLauncher without auto-sending to the LLM.
  */
-export async function stageBotDraft(
-  draft: QuickBotDraftInput,
-  deps: StageBotDraftDeps,
+export async function stageBakaDraft(
+  draft: QuickBakaDraftInput,
+  deps: StageBakaDraftDeps,
 ): Promise<boolean> {
   if (draft.kind === 'text' && draft.text.trim().length === 0) return false;
   if (!deps.isActive()) return false;
 
-  const sessionId = await deps.openBotSession();
+  const sessionId = await deps.openBakaSession();
   if (!deps.isActive()) return false;
   if (!(await deps.vacate(sessionId))) return false;
   if (!deps.isActive()) return false;
@@ -190,7 +190,7 @@ export async function stageBotDraft(
           uris: [],
           files: [{ name: draft.name, mime: draft.mime, data: draft.data }],
         };
-  const summary = await drainBotIntake(deps.beginIntake(sessionId, intake));
+  const summary = await drainBakaIntake(deps.beginIntake(sessionId, intake));
   if (!deps.isActive()) return false;
 
   if (summary.textFallback !== undefined) {

@@ -19,26 +19,26 @@
 
 import { signal } from 'nsh';
 import type { createHost } from './host';
-import { createBotTranscriptCore } from './botTranscriptCore';
+import { createBakaTranscriptCore } from './bakaTranscriptCore';
 
-export type { BotOutboxStatus, BotTranscriptMessage } from './botTranscriptCore';
+export type { BakaOutboxStatus, BakaTranscriptMessage } from './bakaTranscriptCore';
 export {
-  botChatHidesRow,
-  resolveBotHiddenTailAnchorKey,
-  botTurnActivity,
-  botTurnEnding,
-  botTurnStartTimestamps,
-  parseBotMessageSequence,
-  replyToBotMessage,
+  bakaChatHidesRow,
+  resolveBakaHiddenTailAnchorKey,
+  bakaTurnActivity,
+  bakaTurnEnding,
+  bakaTurnStartTimestamps,
+  parseBakaMessageSequence,
+  replyToBakaMessage,
   reportedWorker,
   rowStartTimestamp,
-  summarizeBotReplyExcerpt,
+  summarizeBakaReplyExcerpt,
   summarizeTextExcerpt,
-} from './botTranscriptCore';
-export type { ActiveWorker } from './botTranscriptCore';
+} from './bakaTranscriptCore';
+export type { ActiveWorker } from './bakaTranscriptCore';
 
-/** Reactive view of the Bot's transcript; see `createBotTranscriptCore`. */
-export function createBotTranscript(
+/** Reactive view of the Baka's transcript; see `createBakaTranscriptCore`. */
+export function createBakaTranscript(
   host: Pick<ReturnType<typeof createHost>, 'query' | 'subscribe'>,
   sessionId: string,
   known: () => string | null | undefined = () => undefined,
@@ -46,8 +46,8 @@ export function createBotTranscript(
   const version = signal(0);
   const workerIdsVersion = signal(0);
   let lastWorkerIds: ReadonlySet<string> | null = null;
-  let core: ReturnType<typeof createBotTranscriptCore> | undefined;
-  core = createBotTranscriptCore(
+  let core: ReturnType<typeof createBakaTranscriptCore> | undefined;
+  core = createBakaTranscriptCore(
     host as never,
     sessionId,
     () => {
@@ -67,7 +67,7 @@ export function createBotTranscript(
   const bound = core;
   lastWorkerIds = bound.workerSessionIds();
   return {
-    isBot: () => (version(), known(), bound.isBot()),
+    isBaka: () => (version(), known(), bound.isBaka()),
     /** `unknown` until the Host answers; Chat must not treat unknown as ordinary. */
     identity: () => (version(), known(), bound.identity()),
     whenIdentified: bound.whenIdentified,

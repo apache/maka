@@ -20,10 +20,10 @@
 import { cleanup, signal } from 'nsh';
 import type { Host, Output } from './host';
 
-type Head = Output<'agent', 'watchBotOutbox'>;
+type Head = Output<'agent', 'watchBakaOutbox'>;
 
 /** A new connection establishes the cursor without replaying old alerts. */
-export function watchBotHead(host: Pick<Host, 'subscribe'>) {
+export function watchBakaHead(host: Pick<Host, 'subscribe'>) {
   const head = signal<Head | null>(null);
   let stopped = false;
   let stream: { next(): Promise<Head | null>; close(): Promise<void> } | undefined;
@@ -31,7 +31,7 @@ export function watchBotHead(host: Pick<Host, 'subscribe'>) {
   let delay = 250;
   const connect = async () => {
     try {
-      const opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
+      const opened = await host.subscribe('agent', 'watchBakaOutbox', { limit: 0 });
       if (stopped) return void (await opened.close());
       stream = opened;
       for (;;) {
@@ -41,7 +41,7 @@ export function watchBotHead(host: Pick<Host, 'subscribe'>) {
         head.set(next);
       }
     } catch (reason) {
-      if (!stopped) console.warn('Could not observe Bot notifications:', reason);
+      if (!stopped) console.warn('Could not observe Baka notifications:', reason);
     } finally {
       const opened = stream;
       stream = undefined;

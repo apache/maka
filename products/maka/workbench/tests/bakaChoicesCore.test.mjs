@@ -20,51 +20,51 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
-  BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
-  botChoiceEntryKey,
-  botChoiceItemKey,
+  BAKA_CHOICE_DISMISS_ALL_CONFIRM_MS,
+  BAKA_CHOICE_DOUBLE_CLICK_WINDOW_MS,
+  bakaChoiceEntryKey,
+  bakaChoiceItemKey,
   buildChoiceRespondInput,
   canSubmitChoice,
   classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
-  createBotChoiceDispatcher,
+  createBakaChoiceDispatcher,
   createChoiceDraft,
   createChoicePointerClickState,
-  deriveBotActionQueue,
-  deriveBotChoiceViewportStrip,
-  dismissAllBotChoices,
-  formatBotChoicePlainText,
-  formatBotMessagePlainText,
+  deriveBakaActionQueue,
+  deriveBakaChoiceViewportStrip,
+  dismissAllBakaChoices,
+  formatBakaChoicePlainText,
+  formatBakaMessagePlainText,
   formatChoiceOptionDisplayLabels,
   formatChoiceResolutionSummary,
-  handleBotChoiceOptionPress,
-  hasNewBotActionQueueItems,
+  handleBakaChoiceOptionPress,
+  hasNewBakaActionQueueItems,
   initialChoiceFocusIndex,
-  isBotChoiceDismissed,
+  isBakaChoiceDismissed,
   isChoiceCardRectVisible,
   isOpenChoiceVisibleInViewport,
   isSingleActionChoice,
-  mapBotChoiceErrorKey,
-  resolveBotChoiceNavPosition,
+  mapBakaChoiceErrorKey,
+  resolveBakaChoiceNavPosition,
   resolveOpenChoiceViewportPlacement,
   resolveChoiceSubmitDraft,
   setChoiceNote,
-  stepBotChoiceCyclic,
-  stepBotChoiceKeyboard,
+  stepBakaChoiceCyclic,
+  stepBakaChoiceKeyboard,
   toggleChoiceOption,
-} from '../app/botChoicesCore.ts';
+} from '../app/bakaChoicesCore.ts';
 import {
-  botTurnActivity,
-  botTurnEnding,
-  botTurnReply,
-  botTurnStartTimestamps,
-  createBotTranscriptCore,
+  bakaTurnActivity,
+  bakaTurnEnding,
+  bakaTurnReply,
+  bakaTurnStartTimestamps,
+  createBakaTranscriptCore,
   reportedImageSession,
   reportedWorker,
-} from '../app/botTranscriptCore.ts';
-import { exportMessageFromBotMessage } from '../app/messageExport.ts';
-import { isBotMessageExportable } from '../app/messageExportSelectionCore.ts';
+} from '../app/bakaTranscriptCore.ts';
+import { exportMessageFromBakaMessage } from '../app/messageExport.ts';
+import { isBakaMessageExportable } from '../app/messageExportSelectionCore.ts';
 
 const singlePrompt = {
   id: 'D12',
@@ -92,7 +92,7 @@ const multiPrompt = {
 test('single choice draft supports selection switch, optional deselect with allowOther, and note-only submit', () => {
   let draft = createChoiceDraft();
   assert.equal(canSubmitChoice(singlePrompt, draft), false);
-  assert.equal(buildChoiceRespondInput('s-bot', 12, singlePrompt, draft), null);
+  assert.equal(buildChoiceRespondInput('s-baka', 12, singlePrompt, draft), null);
 
   draft = toggleChoiceOption(singlePrompt, draft, 'canary');
   assert.deepEqual(draft.selectedIds, ['canary']);
@@ -107,8 +107,8 @@ test('single choice draft supports selection switch, optional deselect with allo
 
   draft = setChoiceNote(draft, '  Wait until tomorrow morning  ');
   assert.equal(canSubmitChoice(singlePrompt, draft), true);
-  assert.deepEqual(buildChoiceRespondInput('s-bot', 12, singlePrompt, draft), {
-    sessionId: 's-bot',
+  assert.deepEqual(buildChoiceRespondInput('s-baka', 12, singlePrompt, draft), {
+    sessionId: 's-baka',
     sequence: 12,
     choiceId: 'D12',
     selectedOptionIds: [],
@@ -129,8 +129,8 @@ test('multi choice draft toggles independently and ignores note when allowOther 
   assert.deepEqual(draft.selectedIds, ['unit', 'lint']);
   assert.equal(canSubmitChoice(multiPrompt, draft), true);
 
-  assert.deepEqual(buildChoiceRespondInput('s-bot', 5, multiPrompt, draft), {
-    sessionId: 's-bot',
+  assert.deepEqual(buildChoiceRespondInput('s-baka', 5, multiPrompt, draft), {
+    sessionId: 's-baka',
     sequence: 5,
     choiceId: 'qa_targets',
     selectedOptionIds: ['unit', 'lint'],
@@ -168,7 +168,7 @@ test('resolved prompt blocks further selection and formats compact summary', () 
 });
 
 test('plain-text export projection matches explicit D<seq> channel fallback and preserves settled resolution', () => {
-  const singleText = formatBotChoicePlainText(singlePrompt, 12);
+  const singleText = formatBakaChoicePlainText(singlePrompt, 12);
   assert.equal(
     singleText,
     [
@@ -179,7 +179,7 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
     ].join('\n'),
   );
 
-  const multiText = formatBotChoicePlainText(multiPrompt, 2);
+  const multiText = formatBakaChoicePlainText(multiPrompt, 2);
   assert.equal(
     multiText,
     [
@@ -191,21 +191,21 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
     ].join('\n'),
   );
 
-  const combined = formatBotMessagePlainText({
+  const combined = formatBakaMessagePlainText({
     sequence: 12,
     text: 'Checklist ready.',
     choices: singlePrompt,
   });
   assert.ok(combined.startsWith('Checklist ready.\n\n[Decision D12]'));
 
-  const choiceOnly = formatBotMessagePlainText({
+  const choiceOnly = formatBakaMessagePlainText({
     sequence: 2,
     text: '   ',
     choices: multiPrompt,
   });
   assert.ok(choiceOnly.startsWith('[Decision D2 / qa_targets]'));
 
-  const resolvedText = formatBotChoicePlainText(
+  const resolvedText = formatBakaChoicePlainText(
     {
       ...singlePrompt,
       resolution: {
@@ -230,13 +230,13 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
     at: 1700000000000,
     turnId: 't-1',
   };
-  assert.equal(isBotMessageExportable(msg), true);
-  assert.equal(botTurnReply([msg]), multiPrompt.prompt);
-  const exported = exportMessageFromBotMessage(msg);
+  assert.equal(isBakaMessageExportable(msg), true);
+  assert.equal(bakaTurnReply([msg]), multiPrompt.prompt);
+  const exported = exportMessageFromBakaMessage(msg);
   assert.equal(exported.markdown, multiText);
 
   // Embedded newlines in prompt/label/description are collapsed cleanly
-  const mlText = formatBotChoicePlainText(
+  const mlText = formatBakaChoicePlainText(
     {
       ...singlePrompt,
       prompt: 'How should we\nroll out v2?',
@@ -252,30 +252,30 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
   assert.ok(mlText.includes('1. Canary 10% — Bake 30 min'));
 });
 
-test('mapBotChoiceErrorKey maps known backend and rejection reasons cleanly', () => {
+test('mapBakaChoiceErrorKey maps known backend and rejection reasons cleanly', () => {
   assert.equal(
-    mapBotChoiceErrorKey('workspace_unavailable'),
+    mapBakaChoiceErrorKey('workspace_unavailable'),
     'Workspace is unavailable right now. Try again.',
   );
   assert.equal(
-    mapBotChoiceErrorKey({ reason: 'model_unavailable' }),
+    mapBakaChoiceErrorKey({ reason: 'model_unavailable' }),
     'Model is unavailable right now. Try again.',
   );
   assert.equal(
-    mapBotChoiceErrorKey(new Error('bot_choice_option_invalid')),
+    mapBakaChoiceErrorKey(new Error('baka_choice_option_invalid')),
     'That option is no longer valid.',
   );
   assert.equal(
-    mapBotChoiceErrorKey('bot_choice_note_too_long'),
+    mapBakaChoiceErrorKey('baka_choice_note_too_long'),
     'Your note is too long. Shorten it and try again.',
   );
   assert.equal(
-    mapBotChoiceErrorKey('unexpected_failure'),
+    mapBakaChoiceErrorKey('unexpected_failure'),
     'Could not submit your decision. Try again.',
   );
 });
 
-function createMockBotHost(initialMessages) {
+function createMockBakaHost(initialMessages) {
   let storedMessages = initialMessages.map((m) => structuredClone(m));
   let headResolution = null;
   let headResolutions = [];
@@ -286,8 +286,8 @@ function createMockBotHost(initialMessages) {
     async query(_ep, _method, input) {
       if (input.limit === 0) {
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through: storedMessages.length,
           choiceResolution: headResolution,
           choiceResolutions: headResolutions,
@@ -296,8 +296,8 @@ function createMockBotHost(initialMessages) {
       }
       pageQueries += 1;
       return {
-        sessionId: 'bot-1',
-        isBot: true,
+        sessionId: 'baka-1',
+        isBaka: true,
         through: storedMessages.length,
         choiceResolution: headResolution,
         choiceResolutions: headResolutions,
@@ -329,17 +329,17 @@ function createMockBotHost(initialMessages) {
       headResolutions = ring.map((u) => structuredClone(u));
       headResolution = headResolutions.at(-1) ?? null;
     },
-    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+    emit: () => emitWatch?.({ sessionId: 'baka-1' }),
   };
 }
 
 test('a single outbox update survives a failed page read without duplicating earlier replies', async (t) => {
   const first = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
   const second = { ...first, sequence: 2, messageId: 'm2', text: 'B', turnId: 't2' };
-  const mock = createMockBotHost([first]);
-  const core = createBotTranscriptCore(
+  const mock = createMockBakaHost([first]);
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     async () => {},
   );
@@ -360,7 +360,7 @@ test('a single outbox update survives a failed page read without duplicating ear
   assert.deepEqual(core.forTurn('t'), [first]);
   assert.deepEqual(core.forTurn('t2'), [second]);
   assert.equal(
-    botTurnEnding({
+    bakaTurnEnding({
       finished: true,
       outcome: 'completed',
       sent: core.forTurn('t2').length > 0,
@@ -372,7 +372,7 @@ test('a single outbox update survives a failed page read without duplicating ear
 
 test('a transport failure on an open stream reconnects and catches up without a wake-up', async (t) => {
   const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
-  const mock = createMockBotHost([]);
+  const mock = createMockBakaHost([]);
   const subscribe = mock.host.subscribe;
   mock.host.subscribe = async () => ({
     async next() {
@@ -384,9 +384,9 @@ test('a transport failure on an open stream reconnects and catches up without a 
     },
   });
   const delays = [];
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     async (ms) => {
       delays.push(ms);
@@ -400,7 +400,7 @@ test('a transport failure on an open stream reconnects and catches up without a 
 
 test('a cancelled outbox read replaces the invalid stream without waiting for read retries', async (t) => {
   const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
-  const mock = createMockBotHost([reply]);
+  const mock = createMockBakaHost([reply]);
   const query = mock.host.query;
   const subscribe = mock.host.subscribe;
   mock.host.subscribe = async () => {
@@ -418,9 +418,9 @@ test('a cancelled outbox read replaces the invalid stream without waiting for re
     };
   };
   const delays = [];
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     async (ms) => {
       delays.push(ms);
@@ -434,15 +434,15 @@ test('a cancelled outbox read replaces the invalid stream without waiting for re
 
 test('a failed subscription can recover and load existing replies without a new event', async (t) => {
   const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
-  const mock = createMockBotHost([reply]);
+  const mock = createMockBakaHost([reply]);
   const subscribe = mock.host.subscribe;
   mock.host.subscribe = async () => {
     mock.host.subscribe = subscribe;
     throw new Error('connection interrupted');
   };
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     async () => {},
   );
@@ -452,7 +452,7 @@ test('a failed subscription can recover and load existing replies without a new 
 });
 
 test('closing during read backoff leaves the transcript untouched', async () => {
-  const mock = createMockBotHost([
+  const mock = createMockBakaHost([
     { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' },
   ]);
   const query = mock.host.query;
@@ -461,12 +461,12 @@ test('closing during read backoff leaves the transcript untouched', async () => 
     throw new Error('connection interrupted');
   };
   const pause = Promise.withResolvers();
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     () => pause.promise,
-    () => 'bot-1',
+    () => 'baka-1',
   );
   await new Promise(setImmediate);
   core.close();
@@ -476,10 +476,10 @@ test('closing during read backoff leaves the transcript untouched', async () => 
   assert.equal(mock.getPageQueries(), 0);
 });
 
-test('botTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
+test('bakaTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
   const card2 = { ...singlePrompt, id: 'D2', resolution: null };
   const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
-  const mock = createMockBotHost([
+  const mock = createMockBakaHost([
     { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
     {
       sequence: 2,
@@ -501,7 +501,7 @@ test('botTranscriptCore applies coalesced multi-card ring buffer updates without
     },
   ]);
 
-  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
+  const core = createBakaTranscriptCore(mock.host, 'baka-1', () => {});
   await core.started;
   await new Promise((r) => setTimeout(r, 15));
 
@@ -545,7 +545,7 @@ test('botTranscriptCore applies coalesced multi-card ring buffer updates without
   core.close();
 });
 
-test('botTranscriptCore keeps watch/sync as SSOT so local AlreadyResolved never drops peer card resolution and overflow falls back to catchUp', async () => {
+test('bakaTranscriptCore keeps watch/sync as SSOT so local AlreadyResolved never drops peer card resolution and overflow falls back to catchUp', async () => {
   const card2 = { ...singlePrompt, id: 'D2', resolution: null };
   const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
   const initial = [
@@ -569,9 +569,9 @@ test('botTranscriptCore keeps watch/sync as SSOT so local AlreadyResolved never 
       turnId: 'turn-2',
     },
   ];
-  const mock = createMockBotHost(initial);
+  const mock = createMockBakaHost(initial);
 
-  const core = createBotTranscriptCore(mock.host, 'bot-1', () => {});
+  const core = createBakaTranscriptCore(mock.host, 'baka-1', () => {});
   await core.started;
   await new Promise((r) => setTimeout(r, 15));
   const queriesAfterBoot = mock.getPageQueries();
@@ -673,8 +673,8 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
     async query(_ep, _method, input) {
       if (input.limit === 0) {
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through: pageCallCount === 0 ? 1 : 2,
           choiceResolution: null,
           choiceResolutions: [],
@@ -684,8 +684,8 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
       pageCallCount += 1;
       if (pageCallCount === 1) {
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through: 1,
           nextAfter: null,
           messages: [
@@ -698,8 +698,8 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
         releaseDelayedPage = resolve;
       });
       return {
-        sessionId: 'bot-1',
-        isBot: true,
+        sessionId: 'baka-1',
+        isBaka: true,
         through: 2,
         nextAfter: null,
         messages: [
@@ -727,12 +727,12 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
     },
   };
 
-  const core = createBotTranscriptCore(host, 'bot-1', () => {});
+  const core = createBakaTranscriptCore(host, 'baka-1', () => {});
   await core.started;
   await new Promise((r) => setTimeout(r, 15));
 
   // Trigger a second catchUp page fetch and pause it in flight.
-  emitWatch({ sessionId: 'bot-1' });
+  emitWatch({ sessionId: 'baka-1' });
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(releaseDelayedPage, 'second page fetch should be in flight');
 
@@ -844,34 +844,34 @@ test('settled summary joins multi-select with middle dot and disambiguates dupli
 test('keyboard state machine enforces two-step Enter confirmation in single and multi modes', () => {
   // Single choice: up/down wraps, first Enter selects, second Enter confirms, moving resets to select-first.
   let state = { focusedIndex: -1, draft: createChoiceDraft() };
-  let step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  let step = stepBakaChoiceKeyboard(singlePrompt, state, 'down');
   assert.equal(step.focusedIndex, 0);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  step = stepBakaChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['canary']);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  step = stepBakaChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['canary']);
   assert.equal(step.submit, true);
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  step = stepBakaChoiceKeyboard(singlePrompt, state, 'down');
   assert.equal(step.focusedIndex, 1);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  step = stepBakaChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['full']);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  step = stepBakaChoiceKeyboard(singlePrompt, state, 'enter');
   assert.equal(step.submit, true);
 
   assert.equal(
-    stepBotChoiceKeyboard(singlePrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'up')
+    stepBakaChoiceKeyboard(singlePrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'up')
       .focusedIndex,
     1,
   );
@@ -879,25 +879,25 @@ test('keyboard state machine enforces two-step Enter confirmation in single and 
 
   // Multi choice: Space toggles independently; Enter submits existing selection without toggling focused item.
   let multiState = { focusedIndex: 0, draft: createChoiceDraft() };
-  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'space');
+  step = stepBakaChoiceKeyboard(multiPrompt, multiState, 'space');
   assert.deepEqual(step.draft.selectedIds, ['unit']);
   assert.equal(step.submit, false);
   multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'down');
+  step = stepBakaChoiceKeyboard(multiPrompt, multiState, 'down');
   multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
-  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'enter');
+  step = stepBakaChoiceKeyboard(multiPrompt, multiState, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['unit']);
   assert.equal(step.submit, true);
 
   // Multi choice pure Arrow+Enter: first Enter selects when nothing is selected, second Enter submits.
   let emptyMulti = { focusedIndex: 1, draft: createChoiceDraft() };
-  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  step = stepBakaChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['e2e']);
   assert.equal(step.submit, false);
   emptyMulti = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  step = stepBakaChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['e2e']);
   assert.equal(step.submit, true);
 
@@ -911,7 +911,7 @@ test('keyboard state machine enforces two-step Enter confirmation in single and 
     },
   };
   assert.equal(
-    stepBotChoiceKeyboard(
+    stepBakaChoiceKeyboard(
       settledPrompt,
       { focusedIndex: 0, draft: { selectedIds: ['canary'], note: '' } },
       'enter',
@@ -921,7 +921,7 @@ test('keyboard state machine enforces two-step Enter confirmation in single and 
 });
 
 test('single-choice double-click submits without allowOther deselect bug, blocks triple-click, and never fires in multi mode', () => {
-  const click1 = handleBotChoiceOptionPress(
+  const click1 = handleBakaChoiceOptionPress(
     singlePrompt,
     createChoiceDraft(),
     createChoicePointerClickState(),
@@ -931,18 +931,18 @@ test('single-choice double-click submits without allowOther deselect bug, blocks
   assert.deepEqual(click1.draft.selectedIds, ['canary']);
   assert.equal(click1.submit, false);
 
-  const click2 = handleBotChoiceOptionPress(
+  const click2 = handleBakaChoiceOptionPress(
     singlePrompt,
     click1.draft,
     click1.nextClickState,
     'canary',
-    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
+    1000 + BAKA_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
   );
   assert.deepEqual(click2.draft.selectedIds, ['canary']);
   assert.equal(click2.submit, true);
 
   // Immediate 3rd click cannot re-trigger a second double-click submit.
-  const click3 = handleBotChoiceOptionPress(
+  const click3 = handleBakaChoiceOptionPress(
     singlePrompt,
     click2.draft,
     click2.nextClickState,
@@ -952,17 +952,17 @@ test('single-choice double-click submits without allowOther deselect bug, blocks
   assert.equal(click3.submit, false);
 
   // Slow click (> window) deselects allowOther option; quick re-click reselects without auto-submitting.
-  const slowDeselect = handleBotChoiceOptionPress(
+  const slowDeselect = handleBakaChoiceOptionPress(
     singlePrompt,
     click1.draft,
     click1.nextClickState,
     'canary',
-    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
+    1000 + BAKA_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
   );
   assert.deepEqual(slowDeselect.draft.selectedIds, []);
   assert.equal(slowDeselect.submit, false);
 
-  const reselect = handleBotChoiceOptionPress(
+  const reselect = handleBakaChoiceOptionPress(
     singlePrompt,
     slowDeselect.draft,
     slowDeselect.nextClickState,
@@ -973,14 +973,14 @@ test('single-choice double-click submits without allowOther deselect bug, blocks
   assert.equal(reselect.submit, false);
 
   // Multi-choice double-click toggles without auto-submitting.
-  const m1 = handleBotChoiceOptionPress(
+  const m1 = handleBakaChoiceOptionPress(
     multiPrompt,
     createChoiceDraft(),
     createChoicePointerClickState(),
     'unit',
     1000,
   );
-  const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
+  const m2 = handleBakaChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
   assert.deepEqual(m2.draft.selectedIds, []);
   assert.equal(m2.submit, false);
 });
@@ -1000,43 +1000,43 @@ test('single-option CTA, dismissedBy formatting, action queue derivation, and cl
   const ctaWithOther = { ...ctaPrompt, allowOther: true };
   const noteDraft = setChoiceNote(createChoiceDraft(), '暂时无法完成');
   const noteOnlyPayload = buildChoiceRespondInput(
-    'bot-1',
+    'baka-1',
     3,
     ctaWithOther,
     resolveChoiceSubmitDraft(ctaWithOther, noteDraft, false),
   );
   assert.deepEqual(noteOnlyPayload, {
-    sessionId: 'bot-1',
+    sessionId: 'baka-1',
     sequence: 3,
     choiceId: 'dns_cutover',
     selectedOptionIds: [],
     note: '暂时无法完成',
   });
   const ctaPayload = buildChoiceRespondInput(
-    'bot-1',
+    'baka-1',
     3,
     ctaWithOther,
     resolveChoiceSubmitDraft(ctaWithOther, noteDraft, true),
   );
   assert.deepEqual(ctaPayload, {
-    sessionId: 'bot-1',
+    sessionId: 'baka-1',
     sequence: 3,
     choiceId: 'dns_cutover',
     selectedOptionIds: ['done'],
     note: '暂时无法完成',
   });
 
-  const dismissedByBot = {
+  const dismissedByBaka = {
     ...ctaPrompt,
     resolution: {
       selectedOptionIds: [],
       selectedLabels: [],
       note: 'Superseded by 10.0.0.9',
       resolvedAt: 1700000000000,
-      dismissedBy: 'bot',
+      dismissedBy: 'baka',
     },
   };
-  assert.equal(isBotChoiceDismissed(dismissedByBot.resolution), true);
+  assert.equal(isBakaChoiceDismissed(dismissedByBaka.resolution), true);
   const dismissedBySystem = {
     ...singlePrompt,
     id: 'D4',
@@ -1048,32 +1048,35 @@ test('single-option CTA, dismissedBy formatting, action queue derivation, and cl
       dismissedBy: 'system',
     },
   };
-  assert.equal(isBotChoiceDismissed(dismissedBySystem.resolution), true);
-  assert.match(formatBotChoicePlainText(dismissedBySystem, 4), /Closed: Expired after 24h/);
+  assert.equal(isBakaChoiceDismissed(dismissedBySystem.resolution), true);
+  assert.match(formatBakaChoicePlainText(dismissedBySystem, 4), /Closed: Expired after 24h/);
   assert.equal(
-    isBotChoiceDismissed({
+    isBakaChoiceDismissed({
       selectedOptionIds: ['done'],
       selectedLabels: ['Done'],
       resolvedAt: 1700000000001,
     }),
     false,
   );
-  assert.match(formatBotChoicePlainText(dismissedByBot, 3), /Closed: Superseded by 10\.0\.0\.9/);
+  assert.match(formatBakaChoicePlainText(dismissedByBaka, 3), /Closed: Superseded by 10\.0\.0\.9/);
   assert.match(
-    formatBotChoicePlainText(
+    formatBakaChoicePlainText(
       {
-        ...dismissedByBot,
-        resolution: { ...dismissedByBot.resolution, note: null, dismissedBy: 'user' },
+        ...dismissedByBaka,
+        resolution: { ...dismissedByBaka.resolution, note: null, dismissedBy: 'user' },
       },
       3,
     ),
     /Closed\./,
   );
-  assert.equal(mapBotChoiceErrorKey('bot_choice_already_resolved'), 'This item is already closed.');
+  assert.equal(
+    mapBakaChoiceErrorKey('baka_choice_already_resolved'),
+    'This item is already closed.',
+  );
 
-  const queue = deriveBotActionQueue(
+  const queue = deriveBakaActionQueue(
     [
-      { sequence: 2, at: 20, choices: dismissedByBot },
+      { sequence: 2, at: 20, choices: dismissedByBaka },
       { sequence: 3, at: 30, choices: ctaPrompt },
     ],
     [
@@ -1085,17 +1088,17 @@ test('single-option CTA, dismissedBy formatting, action queue derivation, and cl
   assert.equal(queue.isEmpty, false);
   assert.equal(queue.firstSummary, 'Switch DNS to 10.0.0.1');
   assert.deepEqual(queue.itemKeys, ['c:3:dns_cutover', 'w:w-wait']);
-  assert.equal(hasNewBotActionQueueItems(new Set(['c:3:dns_cutover']), queue.itemKeys), true);
+  assert.equal(hasNewBakaActionQueueItems(new Set(['c:3:dns_cutover']), queue.itemKeys), true);
   assert.equal(
-    hasNewBotActionQueueItems(new Set(['c:3:dns_cutover', 'w:w-wait']), queue.itemKeys),
+    hasNewBakaActionQueueItems(new Set(['c:3:dns_cutover', 'w:w-wait']), queue.itemKeys),
     false,
   );
 });
 
-test('createBotChoiceDispatcher runs distinct cards D1 and D2 concurrently without blocking', async () => {
+test('createBakaChoiceDispatcher runs distinct cards D1 and D2 concurrently without blocking', async () => {
   const resolvers = new Map();
   const calls = [];
-  const dispatcher = createBotChoiceDispatcher((method, input) => {
+  const dispatcher = createBakaChoiceDispatcher((method, input) => {
     calls.push(`${method}:${input.sequence}`);
     return new Promise((resolve) => {
       resolvers.set(input.sequence, resolve);
@@ -1103,34 +1106,34 @@ test('createBotChoiceDispatcher runs distinct cards D1 and D2 concurrently witho
   });
 
   const p1 = dispatcher.submit({
-    sessionId: 'bot-1',
+    sessionId: 'baka-1',
     sequence: 1,
     choiceId: 'deploy',
     selectedOptionIds: ['canary'],
   });
   const p2 = dispatcher.dismiss({
-    sessionId: 'bot-1',
+    sessionId: 'baka-1',
     sequence: 2,
     choiceId: 'dns_cutover',
   });
   // Duplicate concurrent click on the exact same card (seq 1) coalesces onto p1.
   const p1Dup = dispatcher.submit({
-    sessionId: 'bot-1',
+    sessionId: 'baka-1',
     sequence: 1,
     choiceId: 'deploy',
     selectedOptionIds: ['canary'],
   });
 
-  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+  assert.deepEqual(calls, ['respondBakaChoice:1', 'dismissBakaChoice:2']);
   assert.equal(p1Dup, p1);
 
   // Conflicting action on the same card (dismiss while submit is in flight) must reject,
   // never returning the submit promise typed as a dismiss result.
   await assert.rejects(
-    dispatcher.dismiss({ sessionId: 'bot-1', sequence: 1, choiceId: 'deploy' }),
-    /bot_choice_action_in_flight/,
+    dispatcher.dismiss({ sessionId: 'baka-1', sequence: 1, choiceId: 'deploy' }),
+    /baka_choice_action_in_flight/,
   );
-  assert.deepEqual(calls, ['respondBotChoice:1', 'dismissBotChoice:2']);
+  assert.deepEqual(calls, ['respondBakaChoice:1', 'dismissBakaChoice:2']);
 
   // Resolve D2 before D1 to prove both cards execute independently in parallel.
   resolvers.get(2)({
@@ -1248,27 +1251,27 @@ test('1/N cyclic card navigation hides on single or settled cards and wraps clea
   };
 
   // Single open card: no navigation controls.
-  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 10, 'D10'), null);
-  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 8, 'D8'), null);
-  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 9, 'D9'), null);
+  assert.equal(resolveBakaChoiceNavPosition([decided, c1, dismissed], 10, 'D10'), null);
+  assert.equal(resolveBakaChoiceNavPosition([decided, c1, dismissed], 8, 'D8'), null);
+  assert.equal(resolveBakaChoiceNavPosition([decided, c1, dismissed], 9, 'D9'), null);
 
   // Multiple open cards: decided/dismissed cards are excluded from count and cyclic order.
   const queue = [decided, c1, dismissed, c2, c3];
-  const nav1 = resolveBotChoiceNavPosition(queue, 10, 'D10');
+  const nav1 = resolveBakaChoiceNavPosition(queue, 10, 'D10');
   assert.ok(nav1);
   assert.equal(nav1.index, 1);
   assert.equal(nav1.total, 3);
   assert.equal(nav1.prev.sequence, 15);
   assert.equal(nav1.next.sequence, 12);
 
-  const nav2 = resolveBotChoiceNavPosition(queue, 12, 'D12');
+  const nav2 = resolveBakaChoiceNavPosition(queue, 12, 'D12');
   assert.ok(nav2);
   assert.equal(nav2.index, 2);
   assert.equal(nav2.total, 3);
   assert.equal(nav2.prev.sequence, 10);
   assert.equal(nav2.next.sequence, 15);
 
-  const nav3 = resolveBotChoiceNavPosition(queue, 15, 'D15');
+  const nav3 = resolveBakaChoiceNavPosition(queue, 15, 'D15');
   assert.ok(nav3);
   assert.equal(nav3.index, 3);
   assert.equal(nav3.total, 3);
@@ -1276,15 +1279,15 @@ test('1/N cyclic card navigation hides on single or settled cards and wraps clea
   assert.equal(nav3.next.sequence, 10);
 
   // Settled cards never get nav metadata even when openCount > 1.
-  assert.equal(resolveBotChoiceNavPosition(queue, 8, 'D8'), null);
-  assert.equal(resolveBotChoiceNavPosition(queue, 9, 'D9'), null);
+  assert.equal(resolveBakaChoiceNavPosition(queue, 8, 'D8'), null);
+  assert.equal(resolveBakaChoiceNavPosition(queue, 9, 'D9'), null);
 
   // Cyclic stepper helper handles null focus and wrap-around.
-  assert.equal(stepBotChoiceCyclic(queue, null, 1)?.sequence, 10);
-  assert.equal(stepBotChoiceCyclic(queue, null, -1)?.sequence, 15);
-  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(15, 'D15'), 1)?.sequence, 10);
-  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(10, 'D10'), -1)?.sequence, 15);
-  assert.equal(stepBotChoiceCyclic([decided, dismissed], null, 1), null);
+  assert.equal(stepBakaChoiceCyclic(queue, null, 1)?.sequence, 10);
+  assert.equal(stepBakaChoiceCyclic(queue, null, -1)?.sequence, 15);
+  assert.equal(stepBakaChoiceCyclic(queue, bakaChoiceItemKey(15, 'D15'), 1)?.sequence, 10);
+  assert.equal(stepBakaChoiceCyclic(queue, bakaChoiceItemKey(10, 'D10'), -1)?.sequence, 15);
+  assert.equal(stepBakaChoiceCyclic([decided, dismissed], null, 1), null);
 });
 
 test('isChoiceCardRectVisible requires meaningful overlap and rejects barely-peeking or off-screen cards', () => {
@@ -1352,7 +1355,7 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
         selectedOptionIds: [],
         selectedLabels: [],
         resolvedAt: 4100,
-        dismissedBy: 'bot',
+        dismissedBy: 'baka',
       },
     },
   };
@@ -1360,10 +1363,10 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   // 1. All open choices visible in viewport -> strip auto-hides (zero screen space).
   const allVisibleSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
   };
-  const hiddenStrip = deriveBotChoiceViewportStrip([c1, c2, settled, dismissed], allVisibleSnap);
+  const hiddenStrip = deriveBakaChoiceViewportStrip([c1, c2, settled, dismissed], allVisibleSnap);
   assert.equal(hiddenStrip.visible, false);
   assert.equal(hiddenStrip.openCount, 2);
   assert.equal(hiddenStrip.offViewportCount, 0);
@@ -1372,11 +1375,11 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   // 2. Partial scroll: turn-1 scrolled above viewport, turn-2 still visible -> strip shows.
   const partialSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
-    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')],
   };
-  const partialStrip = deriveBotChoiceViewportStrip([c1, c2, settled], partialSnap);
+  const partialStrip = deriveBakaChoiceViewportStrip([c1, c2, settled], partialSnap);
   assert.equal(partialStrip.visible, true);
   assert.equal(partialStrip.openCount, 2);
   assert.equal(partialStrip.offViewportCount, 1);
@@ -1391,13 +1394,13 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardPlacement says card is below viewport.
   const tallTurnSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1')]),
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-1')]),
-    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1')]),
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-1')]),
+    measuredCardPlacement: new Map([[bakaChoiceItemKey(10, 'D10'), 'below']]),
   };
   assert.equal(resolveOpenChoiceViewportPlacement(c1, tallTurnSnap), 'below');
   assert.equal(isOpenChoiceVisibleInViewport(c1, tallTurnSnap), false);
-  const tallStrip = deriveBotChoiceViewportStrip([c1], tallTurnSnap);
+  const tallStrip = deriveBakaChoiceViewportStrip([c1], tallTurnSnap);
   assert.equal(tallStrip.visible, true);
   assert.equal(tallStrip.activeChoice?.sequence, 10);
   assert.equal(tallStrip.prevTarget, null);
@@ -1406,27 +1409,27 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   // Once the card itself scrolls into view, strip hides.
   const tallVisibleSnap = {
     ...tallTurnSnap,
-    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
+    measuredCardPlacement: new Map([[bakaChoiceItemKey(10, 'D10'), 'visible']]),
   };
-  assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
+  assert.equal(deriveBakaChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
 
   // After a row leaves visibleRowKeys, rowRange takes precedence over any stale measuredCardPlacement ('visible', 'above', or 'below').
   const staleVisibleSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
-    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
-    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')],
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-2')]),
+    measuredCardPlacement: new Map([[bakaChoiceItemKey(10, 'D10'), 'visible']]),
   };
   assert.equal(resolveOpenChoiceViewportPlacement(c1, staleVisibleSnap), 'above');
   const staleBelowSnap = {
     ...staleVisibleSnap,
-    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
+    measuredCardPlacement: new Map([[bakaChoiceItemKey(10, 'D10'), 'below']]),
   };
   assert.equal(resolveOpenChoiceViewportPlacement(c1, staleBelowSnap), 'above');
 
   // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as above viewport even when loaded cards are visible.
-  const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
+  const coldStrip = deriveBakaChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
   assert.equal(coldStrip.visible, true);
   assert.equal(coldStrip.openCount, 3);
   assert.equal(coldStrip.offViewportCount, 1);
@@ -1437,10 +1440,10 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(coldStrip.prevTarget?.sequence, 2);
   assert.equal(coldStrip.nextTarget, null);
   // When user focused visible D12, ↑ steps to D10 (its predecessor) and ↓ hits bottom boundary (null).
-  const coldFocusedStrip = deriveBotChoiceViewportStrip(
+  const coldFocusedStrip = deriveBakaChoiceViewportStrip(
     [cold, c1, c2],
     allVisibleSnap,
-    botChoiceItemKey(12, 'D12'),
+    bakaChoiceItemKey(12, 'D12'),
   );
   assert.equal(coldFocusedStrip.prevTarget?.sequence, 10);
   assert.equal(coldFocusedStrip.nextTarget, null);
@@ -1449,18 +1452,18 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   const middleViewportSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([
-      botChoiceEntryKey('turn-1'),
-      botChoiceEntryKey('turn-mid'),
-      botChoiceEntryKey('turn-2'),
+      bakaChoiceEntryKey('turn-1'),
+      bakaChoiceEntryKey('turn-mid'),
+      bakaChoiceEntryKey('turn-2'),
     ]),
     orderedEntryKeys: [
-      botChoiceEntryKey('turn-1'),
-      botChoiceEntryKey('turn-mid'),
-      botChoiceEntryKey('turn-2'),
+      bakaChoiceEntryKey('turn-1'),
+      bakaChoiceEntryKey('turn-mid'),
+      bakaChoiceEntryKey('turn-2'),
     ],
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-mid')]),
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-mid')]),
   };
-  const middleStrip = deriveBotChoiceViewportStrip([cold, c1, c2], middleViewportSnap);
+  const middleStrip = deriveBakaChoiceViewportStrip([cold, c1, c2], middleViewportSnap);
   assert.equal(middleStrip.visible, true);
   assert.deepEqual(
     middleStrip.aboveChoices.map((item) => item.sequence),
@@ -1473,10 +1476,10 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(middleStrip.prevTarget?.sequence, 10);
   assert.equal(middleStrip.nextTarget?.sequence, 12);
   // Stale lastFocusedKey (off-viewport cold card) is ignored in favor of current viewport position.
-  const middleStaleFocusStrip = deriveBotChoiceViewportStrip(
+  const middleStaleFocusStrip = deriveBakaChoiceViewportStrip(
     [cold, c1, c2],
     middleViewportSnap,
-    botChoiceItemKey(2, 'D2'),
+    bakaChoiceItemKey(2, 'D2'),
   );
   assert.equal(middleStaleFocusStrip.prevTarget?.sequence, 10);
   assert.equal(middleStaleFocusStrip.nextTarget?.sequence, 12);
@@ -1484,10 +1487,10 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   // 6. All open choices above viewport (scrolled to bottom): ↑ jumps to nearest above (12), ↓ is disabled.
   const allOffSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
     visibleRowKeys: new Set(),
   };
-  const allOffStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allOffSnap);
+  const allOffStrip = deriveBakaChoiceViewportStrip([cold, c1, c2], allOffSnap);
   assert.equal(allOffStrip.visible, true);
   assert.equal(allOffStrip.offViewportCount, 3);
   assert.equal(allOffStrip.activeChoice?.sequence, 12);
@@ -1495,28 +1498,28 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(allOffStrip.nextTarget, null);
 
   // 7. Single open choice off-viewport: directional arrow toward card is enabled, opposite is disabled.
-  const singleAboveStrip = deriveBotChoiceViewportStrip([c1], {
+  const singleAboveStrip = deriveBakaChoiceViewportStrip([c1], {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')]),
-    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')],
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-tail')]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-tail')]),
+    orderedEntryKeys: [bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-tail')],
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-tail')]),
   });
   assert.equal(singleAboveStrip.visible, true);
   assert.equal(singleAboveStrip.prevTarget?.sequence, 10);
   assert.equal(singleAboveStrip.nextTarget, null);
 
-  const singleBelowStrip = deriveBotChoiceViewportStrip([c1], {
+  const singleBelowStrip = deriveBakaChoiceViewportStrip([c1], {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')]),
-    orderedEntryKeys: [botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')],
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-head')]),
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-head'), bakaChoiceEntryKey('turn-1')]),
+    orderedEntryKeys: [bakaChoiceEntryKey('turn-head'), bakaChoiceEntryKey('turn-1')],
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-head')]),
   });
   assert.equal(singleBelowStrip.visible, true);
   assert.equal(singleBelowStrip.prevTarget, null);
   assert.equal(singleBelowStrip.nextTarget?.sequence, 10);
 
   // Trajectory view treats all open choices as above/off-viewport.
-  const trajectoryStrip = deriveBotChoiceViewportStrip([c1], {
+  const trajectoryStrip = deriveBakaChoiceViewportStrip([c1], {
     ...allVisibleSnap,
     inChatView: false,
   });
@@ -1525,7 +1528,7 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(trajectoryStrip.nextTarget, null);
 
   // 8. All decided / dismissed -> strip hidden with openCount 0.
-  const emptyStrip = deriveBotChoiceViewportStrip([settled, dismissed], allOffSnap);
+  const emptyStrip = deriveBakaChoiceViewportStrip([settled, dismissed], allOffSnap);
   assert.equal(emptyStrip.visible, false);
   assert.equal(emptyStrip.openCount, 0);
 });
@@ -1539,8 +1542,8 @@ test('classifyChoiceCardViewportPlacement distinguishes above, visible, and belo
   assert.equal(classifyChoiceCardViewportPlacement({ top: 680, height: 100 }, viewport), 'below');
 });
 
-test('dismissAllBotChoices settles open choices concurrently and isolates partial failures', async () => {
-  assert.equal(BOT_CHOICE_DISMISS_ALL_CONFIRM_MS, 4000);
+test('dismissAllBakaChoices settles open choices concurrently and isolates partial failures', async () => {
+  assert.equal(BAKA_CHOICE_DISMISS_ALL_CONFIRM_MS, 4000);
   const openA = {
     sequence: 2,
     turnId: 'turn-cold',
@@ -1597,7 +1600,7 @@ test('dismissAllBotChoices settles open choices concurrently and isolates partia
             selectedOptionIds: [],
             selectedLabels: [],
             resolvedAt: 850,
-            dismissedBy: 'bot',
+            dismissedBy: 'baka',
           },
         };
       }
@@ -1605,8 +1608,8 @@ test('dismissAllBotChoices settles open choices concurrently and isolates partia
     },
   };
 
-  const result = await dismissAllBotChoices({
-    sessionId: 'bot-session-1',
+  const result = await dismissAllBakaChoices({
+    sessionId: 'baka-session-1',
     openChoices: [openA, openB, openC, alreadySettled],
     dispatcher,
     concurrency: 2,
@@ -1620,10 +1623,10 @@ test('dismissAllBotChoices settles open choices concurrently and isolates partia
   assert.equal(result.alreadyResolved, 1);
   assert.equal(result.failed, 1);
   assert.match(String(result.firstError), /network_timeout/);
-  assert.deepEqual(settledCallbacks.sort(), ['10:bot', '2:user']);
+  assert.deepEqual(settledCallbacks.sort(), ['10:baka', '2:user']);
 
-  const empty = await dismissAllBotChoices({
-    sessionId: 'bot-session-1',
+  const empty = await dismissAllBakaChoices({
+    sessionId: 'baka-session-1',
     openChoices: [alreadySettled],
     dispatcher,
   });
@@ -1657,7 +1660,7 @@ test('bidirectional history windows classify unloaded newer choices as below and
     choices: { ...singlePrompt, id: 'D95', prompt: 'Newer choice 2' },
   };
 
-  // Case A: Home jump to oldest page (before === null, after !== null) with no Bot turns loaded.
+  // Case A: Home jump to oldest page (before === null, after !== null) with no Baka turns loaded.
   const homeSnap = {
     inChatView: true,
     loadedEntryKeys: new Set(['row/r-1']),
@@ -1670,7 +1673,7 @@ test('bidirectional history windows classify unloaded newer choices as below and
     loadedSequenceRange: null,
     loadedTimeRange: [100, 200],
   };
-  const homeStrip = deriveBotChoiceViewportStrip([newer1, newer2], homeSnap);
+  const homeStrip = deriveBakaChoiceViewportStrip([newer1, newer2], homeSnap);
   assert.equal(homeStrip.visible, true);
   assert.deepEqual(homeStrip.aboveChoices, []);
   assert.deepEqual(
@@ -1693,7 +1696,7 @@ test('bidirectional history windows classify unloaded newer choices as below and
     loadedSequenceRange: null,
     loadedTimeRange: [4000, 4500],
   };
-  const middlePageStrip = deriveBotChoiceViewportStrip([older, newer1, newer2], middlePageSnap);
+  const middlePageStrip = deriveBakaChoiceViewportStrip([older, newer1, newer2], middlePageSnap);
   assert.deepEqual(
     middlePageStrip.aboveChoices.map((c) => c.sequence),
     [10],
@@ -1705,28 +1708,28 @@ test('bidirectional history windows classify unloaded newer choices as below and
   assert.equal(middlePageStrip.prevTarget?.sequence, 10);
   assert.equal(middlePageStrip.nextTarget?.sequence, 90);
 
-  // Case C: Middle page containing loaded Bot sequence range [40, 60] (including visible D50) with unloaded D10 above and D95 below.
-  const middleBotSnap = {
+  // Case C: Middle page containing loaded Baka sequence range [40, 60] (including visible D50) with unloaded D10 above and D95 below.
+  const middleBakaSnap = {
     inChatView: true,
-    loadedEntryKeys: new Set([botChoiceEntryKey('turn-50')]),
-    visibleRowKeys: new Set([botChoiceEntryKey('turn-50')]),
-    orderedEntryKeys: [botChoiceEntryKey('turn-50')],
+    loadedEntryKeys: new Set([bakaChoiceEntryKey('turn-50')]),
+    visibleRowKeys: new Set([bakaChoiceEntryKey('turn-50')]),
+    orderedEntryKeys: [bakaChoiceEntryKey('turn-50')],
     hasNewerHistory: true,
     hasOlderHistory: true,
     loadedSequenceRange: [40, 60],
     loadedTimeRange: [4000, 6000],
   };
-  const middleBotStrip = deriveBotChoiceViewportStrip([older, mid, newer2], middleBotSnap);
+  const middleBakaStrip = deriveBakaChoiceViewportStrip([older, mid, newer2], middleBakaSnap);
   assert.deepEqual(
-    middleBotStrip.aboveChoices.map((c) => c.sequence),
+    middleBakaStrip.aboveChoices.map((c) => c.sequence),
     [10],
   );
   assert.deepEqual(
-    middleBotStrip.belowChoices.map((c) => c.sequence),
+    middleBakaStrip.belowChoices.map((c) => c.sequence),
     [95],
   );
-  assert.equal(middleBotStrip.prevTarget?.sequence, 10);
-  assert.equal(middleBotStrip.nextTarget?.sequence, 95);
+  assert.equal(middleBakaStrip.prevTarget?.sequence, 10);
+  assert.equal(middleBakaStrip.nextTarget?.sequence, 95);
 });
 
 test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {
@@ -1812,7 +1815,7 @@ test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewpor
   );
 });
 
-function createPagedMockBotHost(initialMessages, pageSize = 100) {
+function createPagedMockBakaHost(initialMessages, pageSize = 100) {
   let stored = initialMessages.map((m) => structuredClone(m));
   const queries = [];
   let emitWatch = null;
@@ -1823,8 +1826,8 @@ function createPagedMockBotHost(initialMessages, pageSize = 100) {
       const through = stored.at(-1)?.sequence ?? 0;
       if (input.limit === 0) {
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through,
           messages: [],
         };
@@ -1836,8 +1839,8 @@ function createPagedMockBotHost(initialMessages, pageSize = 100) {
         const slice = eligible.slice(start).map((m) => structuredClone(m));
         const nextBefore = start > 0 && slice.length > 0 ? slice[0].sequence : null;
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through,
           nextAfter: null,
           nextBefore,
@@ -1849,8 +1852,8 @@ function createPagedMockBotHost(initialMessages, pageSize = 100) {
       const slice = eligible.slice(0, pageSize).map((m) => structuredClone(m));
       const nextAfter = eligible.length > pageSize ? slice.at(-1).sequence : null;
       return {
-        sessionId: 'bot-1',
-        isBot: true,
+        sessionId: 'baka-1',
+        isBaka: true,
         through,
         nextAfter,
         messages: slice,
@@ -1874,11 +1877,11 @@ function createPagedMockBotHost(initialMessages, pageSize = 100) {
     append: (msg) => {
       stored = [...stored, structuredClone(msg)];
     },
-    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+    emit: () => emitWatch?.({ sessionId: 'baka-1' }),
   };
 }
 
-test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes and backfills older pages on demand', async (t) => {
+test('bakaTranscriptCore loads the latest tail page in 1 RPC on large outboxes and backfills older pages on demand', async (t) => {
   const all = Array.from({ length: 851 }, (_, idx) => {
     const seq = idx + 1;
     return {
@@ -1890,16 +1893,16 @@ test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes an
       turnId: 'turn-' + seq,
     };
   });
-  const mock = createPagedMockBotHost(all, 100);
+  const mock = createPagedMockBakaHost(all, 100);
   let changes = 0;
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {
       changes += 1;
     },
     async () => {},
-    () => 'bot-1',
+    () => 'baka-1',
   );
   t.after(() => core.close());
 
@@ -1908,7 +1911,7 @@ test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes an
 
   // Initial mount must do a single tail RPC (zero after=0 full scans) and expose the latest reply immediately.
   assert.equal(mock.queries.length, 1);
-  assert.deepEqual(mock.queries[0], { tail: true, sessionId: 'bot-1' });
+  assert.deepEqual(mock.queries[0], { tail: true, sessionId: 'baka-1' });
   assert.equal(core.latest()?.sequence, 851);
   assert.equal(core.forTurn('turn-851')[0]?.text, 'Reply #851');
   assert.equal(core.forTurn('turn-752')[0]?.text, 'Reply #752');
@@ -1919,7 +1922,7 @@ test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes an
   // Scrolling up to turn-680 pulls only the single preceding page (652..751), never scanning back to seq 1.
   await core.ensureCoveredBefore(100_000 + 680 * 1000);
   assert.equal(mock.queries.length, 2);
-  assert.deepEqual(mock.queries[1], { before: 752, sessionId: 'bot-1' });
+  assert.deepEqual(mock.queries[1], { before: 752, sessionId: 'baka-1' });
   assert.equal(core.forTurn('turn-680')[0]?.text, 'Reply #680');
   assert.equal(core.latest()?.sequence, 851);
 
@@ -1946,10 +1949,10 @@ test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes an
   assert.equal(core.forTurn('turn-852')[0]?.text, 'Reply #852');
   assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
   const liveAfterQuery = mock.queries.slice(countBeforeLive).find((q) => q.after != null);
-  assert.deepEqual(liveAfterQuery, { after: 851, sessionId: 'bot-1' });
+  assert.deepEqual(liveAfterQuery, { after: 851, sessionId: 'baka-1' });
 });
 
-test('botTranscriptCore falls back cleanly to legacy after=0 paging on real jsonschema and agent_input_invalid rejections', async (t) => {
+test('bakaTranscriptCore falls back cleanly to legacy after=0 paging on real jsonschema and agent_input_invalid rejections', async (t) => {
   for (const rejection of [
     "Additional properties are not allowed ('tail' was unexpected)",
     'agent_input_invalid',
@@ -1965,7 +1968,7 @@ test('botTranscriptCore falls back cleanly to legacy after=0 paging on real json
         turnId: 'turn-' + seq,
       };
     });
-    const mock = createPagedMockBotHost(all, 100);
+    const mock = createPagedMockBakaHost(all, 100);
     const rawQuery = mock.host.query;
     mock.host.query = async (ep, method, input) => {
       if (input.tail || input.before != null) {
@@ -1973,12 +1976,12 @@ test('botTranscriptCore falls back cleanly to legacy after=0 paging on real json
       }
       return rawQuery(ep, method, input);
     };
-    const core = createBotTranscriptCore(
+    const core = createBakaTranscriptCore(
       mock.host,
-      'bot-1',
+      'baka-1',
       () => {},
       async () => {},
-      () => 'bot-1',
+      () => 'baka-1',
     );
     t.after(() => core.close());
 
@@ -1995,7 +1998,7 @@ test('botTranscriptCore falls back cleanly to legacy after=0 paging on real json
 
 test('reportedWorker resolves worker attribution from raw origin, WorkGroup, and FoldedWork', () => {
   assert.equal(
-    reportedWorker([{ turnId: 't1', origin: { kind: 'bot_worker', sessionId: 'w-raw' } }], 't1'),
+    reportedWorker([{ turnId: 't1', origin: { kind: 'baka_worker', sessionId: 'w-raw' } }], 't1'),
     'w-raw',
   );
   assert.equal(
@@ -2053,13 +2056,13 @@ test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancel
       turnId: seq === 150 || seq === 151 ? 'turn-split' : 'turn-' + seq,
     };
   });
-  const mock = createPagedMockBotHost(all, 100);
-  const core = createBotTranscriptCore(
+  const mock = createPagedMockBakaHost(all, 100);
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {},
     async () => {},
-    () => 'bot-1',
+    () => 'baka-1',
   );
   t.after(() => core.close());
 
@@ -2121,7 +2124,7 @@ test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancel
   assert.equal(mock.queries.length, queriesAfter);
 });
 
-test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox messages until each turn is covered', async (t) => {
+test('coversBefore suppresses premature baka/<turn>/note across 320 paged outbox messages until each turn is covered', async (t) => {
   // 320 outbox messages across 4 pages of 100: [221..320], [121..220], [21..120], [1..20].
   const all = Array.from({ length: 320 }, (_, idx) => {
     const seq = idx + 1;
@@ -2134,16 +2137,16 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
       turnId: 'turn-' + seq,
     };
   });
-  const mock = createPagedMockBotHost(all, 100);
+  const mock = createPagedMockBakaHost(all, 100);
   let changes = 0;
-  const core = createBotTranscriptCore(
+  const core = createBakaTranscriptCore(
     mock.host,
-    'bot-1',
+    'baka-1',
     () => {
       changes += 1;
     },
     async () => {},
-    () => 'bot-1',
+    () => 'baka-1',
   );
   t.after(() => core.close());
 
@@ -2167,22 +2170,22 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
     timing: { startedAt: spec.startAt, finished: { outcome: 'completed', at: spec.startAt + 500 } },
     ...(spec.slept ? { foldedWork: { slept: true } } : {}),
   }));
-  const activities = botTurnActivity(rows);
-  const starts = botTurnStartTimestamps(rows);
+  const activities = bakaTurnActivity(rows);
+  const starts = bakaTurnStartTimestamps(rows);
 
   const projectTurn = (turnId) => {
     const sent = core.forTurn(turnId).length > 0;
     const startAt = starts.get(turnId) ?? null;
     const note =
       core.coversBefore(startAt) &&
-      botTurnEnding({
+      bakaTurnEnding({
         finished: true,
         outcome: 'completed',
         sent,
         activity: activities.get(turnId),
       }) === 'unanswered';
-    if (sent) return `bot/${turnId}`;
-    if (note) return `bot/${turnId}/note`;
+    if (sent) return `baka/${turnId}`;
+    if (note) return `baka/${turnId}/note`;
     return null;
   };
 
@@ -2198,10 +2201,10 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
   assert.equal(core.outboxStatus(), 'ready');
   assert.equal(core.hasMoreBefore(), true);
 
-  assert.equal(projectTurn('turn-280'), 'bot/turn-280');
-  assert.equal(projectTurn('turn-unanswered-recent'), 'bot/turn-unanswered-recent/note');
+  assert.equal(projectTurn('turn-280'), 'baka/turn-280');
+  assert.equal(projectTurn('turn-unanswered-recent'), 'baka/turn-unanswered-recent/note');
   assert.equal(projectTurn('turn-slept-recent'), null);
-  // Boundary timestamp (=== earliestAt) and all older turns must NOT flash bot/<turn>/note.
+  // Boundary timestamp (=== earliestAt) and all older turns must NOT flash baka/<turn>/note.
   assert.equal(projectTurn('turn-boundary-221'), null);
   assert.equal(projectTurn('turn-150'), null);
   assert.equal(projectTurn('turn-unanswered-mid'), null);
@@ -2213,10 +2216,10 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
 
   // Page 2 (seq 121..220, earliestAt = 221_000, hasMoreBefore = true).
   assert.equal(await core.loadOlder(), true);
-  assert.equal(projectTurn('turn-boundary-221'), 'bot/turn-boundary-221/note');
-  assert.equal(projectTurn('turn-150'), 'bot/turn-150');
-  assert.equal(projectTurn('turn-unanswered-mid'), 'bot/turn-unanswered-mid/note');
-  // Still uncovered older turns must NOT flash bot/<turn>/note.
+  assert.equal(projectTurn('turn-boundary-221'), 'baka/turn-boundary-221/note');
+  assert.equal(projectTurn('turn-150'), 'baka/turn-150');
+  assert.equal(projectTurn('turn-unanswered-mid'), 'baka/turn-unanswered-mid/note');
+  // Still uncovered older turns must NOT flash baka/<turn>/note.
   assert.equal(projectTurn('turn-50'), null);
   assert.equal(projectTurn('turn-unanswered-old'), null);
   assert.equal(projectTurn('turn-10'), null);
@@ -2224,8 +2227,8 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
 
   // Page 3 (seq 21..120, earliestAt = 121_000, hasMoreBefore = true).
   assert.equal(await core.loadOlder(), true);
-  assert.equal(projectTurn('turn-50'), 'bot/turn-50');
-  assert.equal(projectTurn('turn-unanswered-old'), 'bot/turn-unanswered-old/note');
+  assert.equal(projectTurn('turn-50'), 'baka/turn-50');
+  assert.equal(projectTurn('turn-unanswered-old'), 'baka/turn-unanswered-old/note');
   assert.equal(projectTurn('turn-slept-old'), null);
   assert.equal(projectTurn('turn-10'), null);
   assert.equal(projectTurn('turn-pre-outbox'), null);
@@ -2233,9 +2236,9 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
   // Page 4 (final: seq 1..20, nextBefore = null, hasMoreBefore = false).
   assert.equal(await core.loadOlder(), true);
   assert.equal(core.hasMoreBefore(), false);
-  assert.equal(projectTurn('turn-10'), 'bot/turn-10');
+  assert.equal(projectTurn('turn-10'), 'baka/turn-10');
   // Turns predating the earliest outbox message (and null timestamps) are now covered.
-  assert.equal(projectTurn('turn-pre-outbox'), 'bot/turn-pre-outbox/note');
+  assert.equal(projectTurn('turn-pre-outbox'), 'baka/turn-pre-outbox/note');
   assert.equal(core.coversBefore(null), true);
 
   // An empty terminal older page clearing nextBefore must still notify subscribers so coversBefore updates.
@@ -2243,8 +2246,8 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
     query: async (_ep, _method, input) => {
       if (input.tail) {
         return {
-          sessionId: 'bot-1',
-          isBot: true,
+          sessionId: 'baka-1',
+          isBaka: true,
           through: 10,
           nextBefore: 10,
           messages: [
@@ -2260,9 +2263,9 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
         };
       }
       if (input.before === 10) {
-        return { sessionId: 'bot-1', isBot: true, through: 10, nextBefore: null, messages: [] };
+        return { sessionId: 'baka-1', isBaka: true, through: 10, nextBefore: null, messages: [] };
       }
-      return { sessionId: 'bot-1', isBot: true, through: 10, nextBefore: null, messages: [] };
+      return { sessionId: 'baka-1', isBaka: true, through: 10, nextBefore: null, messages: [] };
     },
     subscribe: async () => ({
       async next() {
@@ -2272,14 +2275,14 @@ test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox 
     }),
   };
   let emptyChanges = 0;
-  const emptyCore = createBotTranscriptCore(
+  const emptyCore = createBakaTranscriptCore(
     emptyTailHost,
-    'bot-1',
+    'baka-1',
     () => {
       emptyChanges += 1;
     },
     async () => {},
-    () => 'bot-1',
+    () => 'baka-1',
   );
   t.after(() => emptyCore.close());
   await emptyCore.started;

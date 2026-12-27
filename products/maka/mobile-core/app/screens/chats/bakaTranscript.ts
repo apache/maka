@@ -19,10 +19,10 @@
 
 import type { AgentHistoryChunk, ServiceMethods } from '../../bridge';
 
-export type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
-type Message = BotOutbox['messages'][number];
+export type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
+type Message = BakaOutbox['messages'][number];
 
-export function botRows(
+export function bakaRows(
   generation: number,
   messages: readonly Pick<Message, 'sequence' | 'turnId' | 'text' | 'choices' | 'attachments'>[],
 ) {
@@ -38,33 +38,33 @@ export function botRows(
       .join('\n');
     if (!text.trim()) continue;
     const rows = byTurn.get(message.turnId) ?? [];
-    rows.push({ key: botRowKey(generation, message.sequence), text });
+    rows.push({ key: bakaRowKey(generation, message.sequence), text });
     byTurn.set(message.turnId, rows);
   }
   return byTurn;
 }
 
 // A single turn can publish several messages, even while its history row stays visible.
-function botRowKey(generation: number, sequence: number) {
-  return `bot/${generation}/${sequence}`;
+function bakaRowKey(generation: number, sequence: number) {
+  return `baka/${generation}/${sequence}`;
 }
 
-export function visibleBotRead(
+export function visibleBakaRead(
   generation: number,
   sessionId: string,
-  outbox: Pick<BotOutbox, 'sessionId' | 'through' | 'readThrough'>,
+  outbox: Pick<BakaOutbox, 'sessionId' | 'through' | 'readThrough'>,
   visible: readonly { key: string }[],
 ) {
   if (
     outbox.sessionId === sessionId &&
     outbox.through > outbox.readThrough &&
-    visible.some(({ key }) => key === botRowKey(generation, outbox.through))
+    visible.some(({ key }) => key === bakaRowKey(generation, outbox.through))
   )
     return outbox.through;
 }
 
-export type BotWindow = Pick<
-  BotOutbox,
+export type BakaWindow = Pick<
+  BakaOutbox,
   'sessionId' | 'through' | 'readThrough' | 'messages' | 'nextBefore'
 >;
 
@@ -73,7 +73,7 @@ type HistoryAnchor = Pick<AgentHistoryChunk, 'timestamp' | 'turnId'> & {
   timing?: { startedAt: number } | null;
 };
 
-export function botBefore(page: BotWindow, history: readonly HistoryAnchor[]) {
+export function bakaBefore(page: BakaWindow, history: readonly HistoryAnchor[]) {
   const before = page.nextBefore;
   if (before == null) return;
   const edge = page.messages.find((message) => message.sequence === before)!;
@@ -88,17 +88,17 @@ export function botBefore(page: BotWindow, history: readonly HistoryAnchor[]) {
   }
 }
 
-export function watchBotTail(
-  previous: BotWindow | undefined,
-  tail: BotWindow,
+export function watchBakaTail(
+  previous: BakaWindow | undefined,
+  tail: BakaWindow,
   history: readonly HistoryAnchor[],
-): BotWindow {
+): BakaWindow {
   const first = tail.messages[0];
   if (
     !previous ||
     previous.sessionId !== tail.sessionId ||
     !first ||
-    botBefore(tail, history) == null
+    bakaBefore(tail, history) == null
   )
     return tail;
   const end = previous.messages.at(-1);
@@ -116,7 +116,11 @@ export function watchBotTail(
   };
 }
 
-export function prependBotPage(current: BotWindow, before: number, older: BotWindow): BotWindow {
+export function prependBakaPage(
+  current: BakaWindow,
+  before: number,
+  older: BakaWindow,
+): BakaWindow {
   if (current.sessionId !== older.sessionId || current.nextBefore !== before) return current;
   const first = older.messages[0];
   if (

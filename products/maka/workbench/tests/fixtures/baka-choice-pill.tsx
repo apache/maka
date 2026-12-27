@@ -18,14 +18,14 @@
  */
 
 import { mount, signal, Text, View } from 'nsh';
-import { BotWorkerPills } from '../../app/BotWorkerPills';
+import { BakaWorkerPills } from '../../app/BakaWorkerPills';
 import {
-  botChoiceEntryKey,
-  botChoiceItemKey,
-  type BotChoiceVisibilitySnapshot,
-  type BotOpenChoiceLike,
-} from '../../app/botChoicesCore';
-import type { ActiveWorker } from '../../app/botTranscriptCore';
+  bakaChoiceEntryKey,
+  bakaChoiceItemKey,
+  type BakaChoiceVisibilitySnapshot,
+  type BakaOpenChoiceLike,
+} from '../../app/bakaChoicesCore';
+import type { ActiveWorker } from '../../app/bakaTranscriptCore';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import type { PromptTemplate } from '../../app/promptTemplatesCore';
 import { Button } from '../../app/ui';
@@ -83,7 +83,7 @@ const DYNAMIC_PROGRESS_STEPS: readonly {
     progress: workerProgress(
       'worker-alpha',
       'edit',
-      'products/maka/workbench/app/BotWorkerPills.tsx',
+      'products/maka/workbench/app/BakaWorkerPills.tsx',
     ),
   },
   {
@@ -113,7 +113,7 @@ function threeWorkers(step: number): readonly ActiveWorker[] {
       progress: workerProgress(
         'worker-beta',
         'edit',
-        'products/maka/workbench/app/BotWorkerPills.tsx',
+        'products/maka/workbench/app/BakaWorkerPills.tsx',
       ),
     },
     {
@@ -140,7 +140,7 @@ const MANY_WORKERS: readonly ActiveWorker[] = [
     id: 'mw-2',
     title: 'UI polish: stabilize worker pill height across long dynamic updates',
     activity: 'working',
-    progress: workerProgress('mw-2', 'edit', 'BotWorkerPills.tsx'),
+    progress: workerProgress('mw-2', 'edit', 'BakaWorkerPills.tsx'),
   },
   {
     id: 'mw-3',
@@ -173,7 +173,7 @@ const MANY_WORKERS: readonly ActiveWorker[] = [
   },
 ];
 
-const CHOICE_1: BotOpenChoiceLike = {
+const CHOICE_1: BakaOpenChoiceLike = {
   sequence: 10,
   turnId: 'turn-1',
   at: 1000,
@@ -188,7 +188,7 @@ const CHOICE_1: BotOpenChoiceLike = {
   },
 };
 
-const CHOICE_2: BotOpenChoiceLike = {
+const CHOICE_2: BakaOpenChoiceLike = {
   sequence: 12,
   turnId: 'turn-2',
   at: 2000,
@@ -204,26 +204,26 @@ const CHOICE_2: BotOpenChoiceLike = {
 };
 
 const ORDERED_KEYS: readonly string[] = [
-  botChoiceEntryKey('turn-head'),
-  botChoiceEntryKey('turn-1'),
-  botChoiceEntryKey('turn-mid'),
-  botChoiceEntryKey('turn-2'),
-  botChoiceEntryKey('turn-tail'),
+  bakaChoiceEntryKey('turn-head'),
+  bakaChoiceEntryKey('turn-1'),
+  bakaChoiceEntryKey('turn-mid'),
+  bakaChoiceEntryKey('turn-2'),
+  bakaChoiceEntryKey('turn-tail'),
 ];
 
 const LOADED_KEYS: ReadonlySet<string> = new Set(ORDERED_KEYS);
 
-const ALL_VISIBLE_SNAPSHOT: BotChoiceVisibilitySnapshot = {
+const ALL_VISIBLE_SNAPSHOT: BakaChoiceVisibilitySnapshot = {
   inChatView: true,
   loadedEntryKeys: LOADED_KEYS,
   orderedEntryKeys: ORDERED_KEYS,
-  visibleRowKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+  visibleRowKeys: new Set([bakaChoiceEntryKey('turn-1'), bakaChoiceEntryKey('turn-2')]),
 };
 
 function initialViewportRow(next: Scenario): string {
-  if (next === 'single-choice') return botChoiceEntryKey('turn-tail');
-  if (next === 'single-choice-below') return botChoiceEntryKey('turn-head');
-  return botChoiceEntryKey('turn-mid');
+  if (next === 'single-choice') return bakaChoiceEntryKey('turn-tail');
+  if (next === 'single-choice-below') return bakaChoiceEntryKey('turn-head');
+  return bakaChoiceEntryKey('turn-mid');
 }
 
 mount(() => {
@@ -246,7 +246,7 @@ mount(() => {
     progressStep.set(0);
   };
 
-  const isBotSession = () => scenario() !== 'regular-session';
+  const isBakaSession = () => scenario() !== 'regular-session';
   const pinnedTemplates = () =>
     scenario() === 'all' ||
     scenario() === 'prompt-choice' ||
@@ -265,7 +265,7 @@ mount(() => {
   };
   const openChoices = () => {
     if (
-      !isBotSession() ||
+      !isBakaSession() ||
       dismissedAll() ||
       scenario() === 'three-workers' ||
       scenario() === 'five-workers'
@@ -275,8 +275,8 @@ mount(() => {
       ? [CHOICE_1]
       : [CHOICE_1, CHOICE_2];
   };
-  const visibility = (): BotChoiceVisibilitySnapshot | null => {
-    if (!isBotSession()) return null;
+  const visibility = (): BakaChoiceVisibilitySnapshot | null => {
+    if (!isBakaSession()) return null;
     if (scenario() === 'all-visible' || scenario() === 'prompt-worker-hidden-choice') {
       return ALL_VISIBLE_SNAPSHOT;
     }
@@ -365,7 +365,7 @@ mount(() => {
         </Button>
       </View>
       <Text>{`Jumped: ${lastJumped()} (#${jumpCount()}) | DismissedAll: #${dismissAllCount()} | ProgressStep: ${progressStep()}`}</Text>
-      <BotWorkerPills
+      <BakaWorkerPills
         workers={workers}
         pinnedTemplates={pinnedTemplates}
         choiceStrip={{
@@ -375,11 +375,11 @@ mount(() => {
           onJumpChoice: (choice) => {
             lastJumped.set(choice.choices.id);
             jumpCount.set(jumpCount() + 1);
-            lastFocusedKey.set(botChoiceItemKey(choice.sequence, choice.choices.id));
-            if (choice.turnId) viewportRow.set(botChoiceEntryKey(choice.turnId));
+            lastFocusedKey.set(bakaChoiceItemKey(choice.sequence, choice.choices.id));
+            if (choice.turnId) viewportRow.set(bakaChoiceEntryKey(choice.turnId));
           },
           onDismissAll: () => {
-            if (!isBotSession()) return;
+            if (!isBakaSession()) return;
             dismissAllCount.set(dismissAllCount() + 1);
             dismissedAll.set(true);
           },

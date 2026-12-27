@@ -17,42 +17,42 @@
  * under the License.
  */
 
-export type BotChoiceMode = 'single' | 'multi';
-export type BotChoiceDismissActor = 'bot' | 'user' | 'system';
+export type BakaChoiceMode = 'single' | 'multi';
+export type BakaChoiceDismissActor = 'baka' | 'user' | 'system';
 
-export interface BotChoiceOptionLike {
+export interface BakaChoiceOptionLike {
   readonly id: string;
   readonly label: string;
   readonly description?: string | null;
 }
 
-export interface BotChoiceResolutionLike {
+export interface BakaChoiceResolutionLike {
   readonly selectedOptionIds: readonly string[];
   readonly selectedLabels: readonly string[];
   readonly note?: string | null;
   readonly resolvedAt: number;
   readonly messageId?: string | null;
   readonly turnId?: string | null;
-  readonly dismissedBy?: BotChoiceDismissActor | null;
+  readonly dismissedBy?: BakaChoiceDismissActor | null;
 }
 
-export interface BotOpenChoiceLike {
+export interface BakaOpenChoiceLike {
   readonly sequence: number;
   readonly turnId?: string | null;
   readonly at: number;
-  readonly choices: BotChoicePromptLike;
+  readonly choices: BakaChoicePromptLike;
 }
 
-export interface BotChoicePromptLike {
+export interface BakaChoicePromptLike {
   readonly id: string;
   readonly prompt: string;
-  readonly mode: BotChoiceMode;
-  readonly options: readonly BotChoiceOptionLike[];
+  readonly mode: BakaChoiceMode;
+  readonly options: readonly BakaChoiceOptionLike[];
   readonly allowOther?: boolean;
-  readonly resolution?: BotChoiceResolutionLike | null;
+  readonly resolution?: BakaChoiceResolutionLike | null;
 }
 
-export interface BotChoiceRespondInput {
+export interface BakaChoiceRespondInput {
   sessionId: string;
   sequence: number;
   choiceId: string;
@@ -60,19 +60,19 @@ export interface BotChoiceRespondInput {
   note?: string;
 }
 
-export interface BotChoiceDismissInput {
+export interface BakaChoiceDismissInput {
   sessionId: string;
   sequence: number;
   choiceId: string;
   reason?: string;
 }
 
-export type BotChoiceRespondResultLike =
+export type BakaChoiceRespondResultLike =
   | {
       readonly kind: 'resolved';
       readonly sequence: number;
       readonly choiceId: string;
-      readonly resolution: BotChoiceResolutionLike;
+      readonly resolution: BakaChoiceResolutionLike;
       readonly messageId: string;
       readonly choiceResolutionRevision: number;
     }
@@ -80,7 +80,7 @@ export type BotChoiceRespondResultLike =
       readonly kind: 'already_resolved';
       readonly sequence: number;
       readonly choiceId: string;
-      readonly resolution: BotChoiceResolutionLike;
+      readonly resolution: BakaChoiceResolutionLike;
       readonly choiceResolutionRevision?: number | null;
     }
   | {
@@ -88,28 +88,28 @@ export type BotChoiceRespondResultLike =
       readonly reason: string;
     };
 
-export type BotChoiceDismissResultLike =
+export type BakaChoiceDismissResultLike =
   | {
       readonly kind: 'dismissed';
       readonly sequence: number;
       readonly choiceId: string;
-      readonly resolution: BotChoiceResolutionLike;
+      readonly resolution: BakaChoiceResolutionLike;
       readonly choiceResolutionRevision: number;
     }
   | {
       readonly kind: 'already_resolved';
       readonly sequence: number;
       readonly choiceId: string;
-      readonly resolution: BotChoiceResolutionLike;
+      readonly resolution: BakaChoiceResolutionLike;
       readonly choiceResolutionRevision?: number | null;
     };
 
-export interface BotChoiceDraft {
+export interface BakaChoiceDraft {
   readonly selectedIds: readonly string[];
   readonly note: string;
 }
 
-export type BotChoiceErrorMessageKey =
+export type BakaChoiceErrorMessageKey =
   | 'Workspace is unavailable right now. Try again.'
   | 'Model is unavailable right now. Try again.'
   | 'That option is no longer valid.'
@@ -117,40 +117,40 @@ export type BotChoiceErrorMessageKey =
   | 'This item is already closed.'
   | 'Could not submit your decision. Try again.';
 
-export function isBotChoiceDismissed(
-  resolution: BotChoiceResolutionLike | null | undefined,
+export function isBakaChoiceDismissed(
+  resolution: BakaChoiceResolutionLike | null | undefined,
 ): boolean {
   return (
-    resolution?.dismissedBy === 'bot' ||
+    resolution?.dismissedBy === 'baka' ||
     resolution?.dismissedBy === 'user' ||
     resolution?.dismissedBy === 'system'
   );
 }
 
-export function isSingleActionChoice(prompt: BotChoicePromptLike): boolean {
+export function isSingleActionChoice(prompt: BakaChoicePromptLike): boolean {
   return prompt.mode === 'single' && prompt.options.length === 1;
 }
 
 export function resolveChoiceSubmitDraft(
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
+  prompt: BakaChoicePromptLike,
+  draft: BakaChoiceDraft,
   selectSingleAction: boolean,
-): BotChoiceDraft {
+): BakaChoiceDraft {
   if (selectSingleAction && isSingleActionChoice(prompt)) {
     return { ...draft, selectedIds: [prompt.options[0]!.id] };
   }
   return draft;
 }
 
-export function createChoiceDraft(): BotChoiceDraft {
+export function createChoiceDraft(): BakaChoiceDraft {
   return { selectedIds: [], note: '' };
 }
 
 export function toggleChoiceOption(
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
+  prompt: BakaChoicePromptLike,
+  draft: BakaChoiceDraft,
   optionId: string,
-): BotChoiceDraft {
+): BakaChoiceDraft {
   if (prompt.resolution) return draft;
   if (!prompt.options.some((opt) => opt.id === optionId)) return draft;
   if (prompt.mode === 'single') {
@@ -166,11 +166,11 @@ export function toggleChoiceOption(
   return { ...draft, selectedIds: next };
 }
 
-export function setChoiceNote(draft: BotChoiceDraft, note: string): BotChoiceDraft {
+export function setChoiceNote(draft: BakaChoiceDraft, note: string): BakaChoiceDraft {
   return { ...draft, note };
 }
 
-export function canSubmitChoice(prompt: BotChoicePromptLike, draft: BotChoiceDraft): boolean {
+export function canSubmitChoice(prompt: BakaChoicePromptLike, draft: BakaChoiceDraft): boolean {
   if (prompt.resolution) return false;
   const validIds = new Set(prompt.options.map((opt) => opt.id));
   const selected = draft.selectedIds.filter((id) => validIds.has(id));
@@ -182,9 +182,9 @@ export function canSubmitChoice(prompt: BotChoicePromptLike, draft: BotChoiceDra
 export function buildChoiceRespondInput(
   sessionId: string,
   sequence: number,
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
-): BotChoiceRespondInput | null {
+  prompt: BakaChoicePromptLike,
+  draft: BakaChoiceDraft,
+): BakaChoiceRespondInput | null {
   if (!sessionId.trim() || !Number.isSafeInteger(sequence) || sequence < 1) return null;
   if (!canSubmitChoice(prompt, draft)) return null;
   const validIds = new Set(prompt.options.map((opt) => opt.id));
@@ -196,7 +196,7 @@ export function buildChoiceRespondInput(
     selectedOptionIds.push(id);
   }
   const trimmedNote = prompt.allowOther ? draft.note.trim() : '';
-  const input: BotChoiceRespondInput = {
+  const input: BakaChoiceRespondInput = {
     sessionId,
     sequence,
     choiceId: prompt.id,
@@ -217,15 +217,15 @@ function collapseSingleLine(value: string): string {
  * otherwise the entire group falls back to `id`.
  */
 export function formatChoiceOptionDisplayLabels(
-  resolution: Pick<BotChoiceResolutionLike, 'selectedOptionIds' | 'selectedLabels'>,
-  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+  resolution: Pick<BakaChoiceResolutionLike, 'selectedOptionIds' | 'selectedLabels'>,
+  prompt?: Pick<BakaChoicePromptLike, 'options'> | null,
 ): string[] {
   if (!prompt || prompt.options.length === 0 || resolution.selectedOptionIds.length === 0) {
     return resolution.selectedLabels.map(collapseSingleLine).filter((label) => label.length > 0);
   }
 
-  const groups = new Map<string, BotChoiceOptionLike[]>();
-  const byId = new Map<string, BotChoiceOptionLike>();
+  const groups = new Map<string, BakaChoiceOptionLike[]>();
+  const byId = new Map<string, BakaChoiceOptionLike>();
 
   for (const option of prompt.options) {
     const normLabel = collapseSingleLine(option.label);
@@ -277,8 +277,8 @@ export function formatChoiceOptionDisplayLabels(
 }
 
 export function formatChoiceResolutionSummary(
-  resolution: BotChoiceResolutionLike,
-  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+  resolution: BakaChoiceResolutionLike,
+  prompt?: Pick<BakaChoicePromptLike, 'options'> | null,
 ): string {
   const labels = formatChoiceOptionDisplayLabels(resolution, prompt);
   if (labels.length > 0) return labels.join(' · ');
@@ -291,7 +291,7 @@ export function formatChoiceResolutionSummary(
  * preserve the settled outcome.
  */
 function choiceAnchor(
-  prompt: BotChoicePromptLike,
+  prompt: BakaChoicePromptLike,
   sequence?: number,
 ): {
   anchor: string;
@@ -304,7 +304,7 @@ function choiceAnchor(
   return { anchor: prompt.id, code: prompt.id };
 }
 
-export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?: number): string {
+export function formatBakaChoicePlainText(prompt: BakaChoicePromptLike, sequence?: number): string {
   const modeHint = prompt.mode === 'single' ? 'Single choice' : 'Multiple choice';
   const { anchor, code } = choiceAnchor(prompt, sequence);
   const lines = [`[Decision ${anchor}] ${collapseSingleLine(prompt.prompt)} (${modeHint})`];
@@ -315,7 +315,7 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?:
     lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
   }
   if (prompt.resolution) {
-    if (isBotChoiceDismissed(prompt.resolution)) {
+    if (isBakaChoiceDismissed(prompt.resolution)) {
       const reason = prompt.resolution.note?.trim();
       lines.push(reason ? `Closed: ${reason}` : 'Closed.');
     } else {
@@ -342,18 +342,18 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?:
   return lines.join('\n');
 }
 
-export function formatBotMessagePlainText(message: {
+export function formatBakaMessagePlainText(message: {
   readonly sequence?: number;
   readonly text: string;
-  readonly choices?: BotChoicePromptLike | null;
+  readonly choices?: BakaChoicePromptLike | null;
 }): string {
   const trimmed = message.text.trim();
   if (!message.choices) return message.text;
-  const formattedChoices = formatBotChoicePlainText(message.choices, message.sequence);
+  const formattedChoices = formatBakaChoicePlainText(message.choices, message.sequence);
   return trimmed ? `${trimmed}\n\n${formattedChoices}` : formattedChoices;
 }
 
-export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
+export function mapBakaChoiceErrorKey(error: unknown): BakaChoiceErrorMessageKey {
   const raw =
     typeof error === 'string'
       ? error
@@ -370,32 +370,32 @@ export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
     return 'Model is unavailable right now. Try again.';
   }
   if (
-    code.includes('bot_choice_option_invalid') ||
-    code.includes('bot_choice_id_mismatch') ||
-    code.includes('bot_choice_single_mode_violation')
+    code.includes('baka_choice_option_invalid') ||
+    code.includes('baka_choice_id_mismatch') ||
+    code.includes('baka_choice_single_mode_violation')
   ) {
     return 'That option is no longer valid.';
   }
-  if (code.includes('bot_choice_note_too_long')) {
+  if (code.includes('baka_choice_note_too_long')) {
     return 'Your note is too long. Shorten it and try again.';
   }
-  if (code.includes('bot_choice_already_resolved') || code.includes('bot_choice_not_found')) {
+  if (code.includes('baka_choice_already_resolved') || code.includes('baka_choice_not_found')) {
     return 'This item is already closed.';
   }
   return 'Could not submit your decision. Try again.';
 }
 
-export type BotChoiceKeyboardKey = 'up' | 'down' | 'enter' | 'space';
+export type BakaChoiceKeyboardKey = 'up' | 'down' | 'enter' | 'space';
 
-export interface BotChoiceKeyboardState {
+export interface BakaChoiceKeyboardState {
   readonly focusedIndex: number;
-  readonly draft: BotChoiceDraft;
+  readonly draft: BakaChoiceDraft;
 }
 
-export interface BotChoiceKeyboardTransition {
+export interface BakaChoiceKeyboardTransition {
   readonly handled: boolean;
   readonly focusedIndex: number;
-  readonly draft: BotChoiceDraft;
+  readonly draft: BakaChoiceDraft;
   readonly submit: boolean;
 }
 
@@ -407,8 +407,8 @@ export function clampChoiceFocusIndex(optionCount: number, focusedIndex: number)
 }
 
 export function initialChoiceFocusIndex(
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
+  prompt: BakaChoicePromptLike,
+  draft: BakaChoiceDraft,
 ): number {
   if (prompt.options.length === 0) return -1;
   if (draft.selectedIds.length > 0) {
@@ -418,11 +418,11 @@ export function initialChoiceFocusIndex(
   return 0;
 }
 
-export function stepBotChoiceKeyboard(
-  prompt: BotChoicePromptLike,
-  state: BotChoiceKeyboardState,
-  key: BotChoiceKeyboardKey,
-): BotChoiceKeyboardTransition {
+export function stepBakaChoiceKeyboard(
+  prompt: BakaChoicePromptLike,
+  state: BakaChoiceKeyboardState,
+  key: BakaChoiceKeyboardKey,
+): BakaChoiceKeyboardTransition {
   const count = prompt.options.length;
   if (count === 0 || prompt.resolution) {
     return {
@@ -493,31 +493,31 @@ export function stepBotChoiceKeyboard(
   };
 }
 
-export const BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS = 400;
+export const BAKA_CHOICE_DOUBLE_CLICK_WINDOW_MS = 400;
 
-export interface BotChoicePointerClickState {
+export interface BakaChoicePointerClickState {
   readonly optionId: string | null;
   readonly atMs: number;
 }
 
-export interface BotChoiceOptionPressResult {
-  readonly draft: BotChoiceDraft;
-  readonly nextClickState: BotChoicePointerClickState;
+export interface BakaChoiceOptionPressResult {
+  readonly draft: BakaChoiceDraft;
+  readonly nextClickState: BakaChoicePointerClickState;
   readonly submit: boolean;
 }
 
-export function createChoicePointerClickState(): BotChoicePointerClickState {
+export function createChoicePointerClickState(): BakaChoicePointerClickState {
   return { optionId: null, atMs: 0 };
 }
 
-export function handleBotChoiceOptionPress(
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
-  clickState: BotChoicePointerClickState,
+export function handleBakaChoiceOptionPress(
+  prompt: BakaChoicePromptLike,
+  draft: BakaChoiceDraft,
+  clickState: BakaChoicePointerClickState,
   optionId: string,
   nowMs: number,
-  windowMs: number = BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
-): BotChoiceOptionPressResult {
+  windowMs: number = BAKA_CHOICE_DOUBLE_CLICK_WINDOW_MS,
+): BakaChoiceOptionPressResult {
   const resetState = createChoicePointerClickState();
   if (prompt.resolution || !prompt.options.some((opt) => opt.id === optionId)) {
     return { draft, nextClickState: resetState, submit: false };
@@ -531,7 +531,7 @@ export function handleBotChoiceOptionPress(
     nowMs - clickState.atMs <= windowMs;
 
   if (isSingleDoubleClick) {
-    const selectedDraft: BotChoiceDraft = { ...draft, selectedIds: [optionId] };
+    const selectedDraft: BakaChoiceDraft = { ...draft, selectedIds: [optionId] };
     return {
       draft: selectedDraft,
       nextClickState: resetState,
@@ -555,14 +555,14 @@ export function handleBotChoiceOptionPress(
   };
 }
 
-export interface WaitingBotWorkerLike {
+export interface WaitingBakaWorkerLike {
   readonly id: string;
   readonly title: string;
   readonly activity: string;
 }
 
-export interface BotActionQueueState<W extends WaitingBotWorkerLike = WaitingBotWorkerLike> {
-  readonly openChoices: readonly BotOpenChoiceLike[];
+export interface BakaActionQueueState<W extends WaitingBakaWorkerLike = WaitingBakaWorkerLike> {
+  readonly openChoices: readonly BakaOpenChoiceLike[];
   readonly waitingWorkers: readonly W[];
   readonly totalCount: number;
   readonly isEmpty: boolean;
@@ -570,10 +570,10 @@ export interface BotActionQueueState<W extends WaitingBotWorkerLike = WaitingBot
   readonly itemKeys: readonly string[];
 }
 
-export function deriveBotActionQueue<W extends WaitingBotWorkerLike>(
-  openChoices: readonly BotOpenChoiceLike[],
+export function deriveBakaActionQueue<W extends WaitingBakaWorkerLike>(
+  openChoices: readonly BakaOpenChoiceLike[],
   workers: readonly W[],
-): BotActionQueueState<W> {
+): BakaActionQueueState<W> {
   const open = openChoices.filter((item) => !item.choices.resolution);
   const waitingWorkers = workers.filter((worker) => worker.activity === 'waiting');
   const totalCount = open.length + waitingWorkers.length;
@@ -597,14 +597,14 @@ export function deriveBotActionQueue<W extends WaitingBotWorkerLike>(
   };
 }
 
-export function hasNewBotActionQueueItems(
+export function hasNewBakaActionQueueItems(
   previousKeys: ReadonlySet<string>,
   nextKeys: readonly string[],
 ): boolean {
   return nextKeys.some((key) => !previousKeys.has(key));
 }
 
-export interface BotChoiceOperationReplyLike {
+export interface BakaChoiceOperationReplyLike {
   readonly receipt?: {
     readonly kind?: string;
     readonly outcome?: {
@@ -617,41 +617,41 @@ export interface BotChoiceOperationReplyLike {
 }
 
 /**
- * Per-card (`sessionId:sequence`) dispatcher for `respondBotChoice` / `dismissBotChoice`.
+ * Per-card (`sessionId:sequence`) dispatcher for `respondBakaChoice` / `dismissBakaChoice`.
  * Distinct cards execute concurrently without blocking each other, while concurrent presses
  * on the exact same card coalesce onto the in-flight request.
  */
-export type BotChoiceMutationMethod = 'respondBotChoice' | 'dismissBotChoice';
+export type BakaChoiceMutationMethod = 'respondBakaChoice' | 'dismissBakaChoice';
 
-export function createBotChoiceDispatcher(
+export function createBakaChoiceDispatcher(
   invoke: (
-    method: BotChoiceMutationMethod,
-    input: BotChoiceRespondInput | BotChoiceDismissInput,
+    method: BakaChoiceMutationMethod,
+    input: BakaChoiceRespondInput | BakaChoiceDismissInput,
   ) => Promise<{ reply: unknown }>,
 ) {
   const inFlight = new Map<
     string,
-    { readonly method: BotChoiceMutationMethod; readonly promise: Promise<unknown> }
+    { readonly method: BakaChoiceMutationMethod; readonly promise: Promise<unknown> }
   >();
 
   const run = <T>(
-    method: BotChoiceMutationMethod,
-    input: BotChoiceRespondInput | BotChoiceDismissInput,
+    method: BakaChoiceMutationMethod,
+    input: BakaChoiceRespondInput | BakaChoiceDismissInput,
   ): Promise<T> => {
     const key = `${input.sessionId}:${input.sequence}`;
     const existing = inFlight.get(key);
     if (existing) {
       if (existing.method === method) return existing.promise as Promise<T>;
-      return Promise.reject(new Error('bot_choice_action_in_flight'));
+      return Promise.reject(new Error('baka_choice_action_in_flight'));
     }
     const promise = (async () => {
       const attempt = await invoke(method, input);
-      const reply = attempt.reply as BotChoiceOperationReplyLike | undefined;
+      const reply = attempt.reply as BakaChoiceOperationReplyLike | undefined;
       if (reply?.receipt?.kind !== 'recorded' || reply.receipt.outcome?.kind !== 'returned') {
-        throw new Error('bot_choice_outcome_unknown');
+        throw new Error('baka_choice_outcome_unknown');
       }
       const outcomeResult = reply.receipt.outcome.result;
-      if (!outcomeResult) throw new Error('bot_choice_outcome_unknown');
+      if (!outcomeResult) throw new Error('baka_choice_outcome_unknown');
       if (outcomeResult.kind === 'failure') {
         throw new Error(outcomeResult.diagnostic);
       }
@@ -664,19 +664,19 @@ export function createBotChoiceDispatcher(
   };
 
   return {
-    submit: (input: BotChoiceRespondInput) =>
-      run<BotChoiceRespondResultLike>('respondBotChoice', input),
-    dismiss: (input: BotChoiceDismissInput) =>
-      run<BotChoiceDismissResultLike>('dismissBotChoice', input),
+    submit: (input: BakaChoiceRespondInput) =>
+      run<BakaChoiceRespondResultLike>('respondBakaChoice', input),
+    dismiss: (input: BakaChoiceDismissInput) =>
+      run<BakaChoiceDismissResultLike>('dismissBakaChoice', input),
   };
 }
 
-export type BotChoiceDispatcher = ReturnType<typeof createBotChoiceDispatcher>;
+export type BakaChoiceDispatcher = ReturnType<typeof createBakaChoiceDispatcher>;
 
-export const BOT_CHOICE_DISMISS_ALL_CONFIRM_MS = 4000;
-const BOT_CHOICE_DISMISS_ALL_CONCURRENCY = 4;
+export const BAKA_CHOICE_DISMISS_ALL_CONFIRM_MS = 4000;
+const BAKA_CHOICE_DISMISS_ALL_CONCURRENCY = 4;
 
-export interface BotChoiceDismissAllResult {
+export interface BakaChoiceDismissAllResult {
   readonly total: number;
   readonly dismissed: number;
   readonly alreadyResolved: number;
@@ -684,13 +684,13 @@ export interface BotChoiceDismissAllResult {
   readonly firstError: unknown;
 }
 
-export async function dismissAllBotChoices(params: {
+export async function dismissAllBakaChoices(params: {
   sessionId: string;
-  openChoices: readonly BotOpenChoiceLike[];
-  dispatcher: Pick<BotChoiceDispatcher, 'dismiss'>;
+  openChoices: readonly BakaOpenChoiceLike[];
+  dispatcher: Pick<BakaChoiceDispatcher, 'dismiss'>;
   concurrency?: number;
-  onSettled?: (item: BotOpenChoiceLike, resolution: BotChoiceResolutionLike) => void;
-}): Promise<BotChoiceDismissAllResult> {
+  onSettled?: (item: BakaOpenChoiceLike, resolution: BakaChoiceResolutionLike) => void;
+}): Promise<BakaChoiceDismissAllResult> {
   const targets = params.openChoices.filter((item) => !item.choices.resolution);
   if (targets.length === 0 || !params.sessionId.trim()) {
     return {
@@ -703,7 +703,7 @@ export async function dismissAllBotChoices(params: {
   }
   const concurrency = Math.max(
     1,
-    Math.min(targets.length, Math.trunc(params.concurrency ?? BOT_CHOICE_DISMISS_ALL_CONCURRENCY)),
+    Math.min(targets.length, Math.trunc(params.concurrency ?? BAKA_CHOICE_DISMISS_ALL_CONCURRENCY)),
   );
   let cursor = 0;
   let dismissed = 0;
@@ -748,34 +748,34 @@ export async function dismissAllBotChoices(params: {
   };
 }
 
-export function botChoiceItemKey(sequence: number, choiceId: string): string {
+export function bakaChoiceItemKey(sequence: number, choiceId: string): string {
   return `${sequence}:${choiceId}`;
 }
 
-export function botChoiceEntryKey(turnId: string): string {
-  return `bot/${turnId}`;
+export function bakaChoiceEntryKey(turnId: string): string {
+  return `baka/${turnId}`;
 }
 
-export interface BotChoiceNavPosition {
+export interface BakaChoiceNavPosition {
   /** 1-based position among open choices in this conversation. */
   readonly index: number;
   /** Total count of open choices in this conversation. */
   readonly total: number;
   /** Previous open choice in cyclic order. */
-  readonly prev: BotOpenChoiceLike;
+  readonly prev: BakaOpenChoiceLike;
   /** Next open choice in cyclic order. */
-  readonly next: BotOpenChoiceLike;
+  readonly next: BakaOpenChoiceLike;
 }
 
 /**
  * Computes cyclic 1/N navigation metadata for an unresolved choice card.
  * Returns null when there are fewer than 2 open choices or when the card is already settled.
  */
-export function resolveBotChoiceNavPosition(
-  openChoices: readonly BotOpenChoiceLike[],
+export function resolveBakaChoiceNavPosition(
+  openChoices: readonly BakaOpenChoiceLike[],
   sequence: number,
   choiceId: string,
-): BotChoiceNavPosition | null {
+): BakaChoiceNavPosition | null {
   const open = openChoices.filter((item) => !item.choices.resolution);
   if (open.length <= 1) return null;
   const idx = open.findIndex((item) => item.sequence === sequence && item.choices.id === choiceId);
@@ -789,16 +789,16 @@ export function resolveBotChoiceNavPosition(
   };
 }
 
-export function stepBotChoiceCyclic(
-  openChoices: readonly BotOpenChoiceLike[],
+export function stepBakaChoiceCyclic(
+  openChoices: readonly BakaOpenChoiceLike[],
   currentKey: string | null,
   direction: -1 | 1,
-): BotOpenChoiceLike | null {
+): BakaOpenChoiceLike | null {
   const open = openChoices.filter((item) => !item.choices.resolution);
   if (open.length === 0) return null;
   if (currentKey !== null) {
     const idx = open.findIndex(
-      (item) => botChoiceItemKey(item.sequence, item.choices.id) === currentKey,
+      (item) => bakaChoiceItemKey(item.sequence, item.choices.id) === currentKey,
     );
     if (idx >= 0) {
       return open[(idx + direction + open.length) % open.length]!;
@@ -875,13 +875,13 @@ export function computeChoiceScrollOffset(input: ChoiceScrollOffsetInput): numbe
   return clampedLow;
 }
 
-export type BotChoiceViewportPlacement = 'above' | 'visible' | 'below';
+export type BakaChoiceViewportPlacement = 'above' | 'visible' | 'below';
 
 export function classifyChoiceCardViewportPlacement(
   card: VerticalRectLike,
   viewport: VerticalRectLike,
   minVisiblePx = 28,
-): BotChoiceViewportPlacement {
+): BakaChoiceViewportPlacement {
   if (isChoiceCardRectVisible(card, viewport, minVisiblePx)) return 'visible';
   if (
     !Number.isFinite(card.top) ||
@@ -896,10 +896,10 @@ export function classifyChoiceCardViewportPlacement(
   return cardCenter < viewportCenter ? 'above' : 'below';
 }
 
-export interface BotChoiceVisibilitySnapshot {
+export interface BakaChoiceVisibilitySnapshot {
   /** True when the Chat reading pane is active (false in Trajectory view). */
   readonly inChatView: boolean;
-  /** Row keys currently loaded in the active conversation window (e.g. `bot/<turnId>`). */
+  /** Row keys currently loaded in the active conversation window (e.g. `baka/<turnId>`). */
   readonly loadedEntryKeys: ReadonlySet<string>;
   /** Row keys currently viewable inside the conversation List viewport. */
   readonly visibleRowKeys: ReadonlySet<string>;
@@ -913,12 +913,12 @@ export interface BotChoiceVisibilitySnapshot {
   readonly orderedTurnKeys?: readonly string[];
   /** Turn keys present in the currently loaded window (matches `orderedTurnKeys`). */
   readonly loadedTurnKeys?: ReadonlySet<string>;
-  /** Inclusive `[min, max]` Bot outbox sequence range in the currently loaded window. */
+  /** Inclusive `[min, max]` Baka outbox sequence range in the currently loaded window. */
   readonly loadedSequenceRange?: readonly [number, number] | null;
   /** Inclusive `[min, max]` timestamp (ms) range of entries in the currently loaded window. */
   readonly loadedTimeRange?: readonly [number, number] | null;
   /** Per-card measured viewport placement (`sequence:choiceId` -> above/visible/below). */
-  readonly measuredCardPlacement?: ReadonlyMap<string, BotChoiceViewportPlacement>;
+  readonly measuredCardPlacement?: ReadonlyMap<string, BakaChoiceViewportPlacement>;
 }
 
 interface ViewportRowRange {
@@ -935,15 +935,15 @@ interface UnloadedWindowBounds {
 }
 
 function buildViewportRowRange(
-  open: readonly BotOpenChoiceLike[],
-  snapshot: BotChoiceVisibilitySnapshot,
+  open: readonly BakaOpenChoiceLike[],
+  snapshot: BakaChoiceVisibilitySnapshot,
 ): ViewportRowRange | null {
   const ordered = snapshot.orderedEntryKeys;
   if (!ordered || ordered.length === 0 || snapshot.visibleRowKeys.size === 0) return null;
   const needed = new Set<string>();
   for (const item of open) {
     const turnId = item.turnId?.trim();
-    if (turnId) needed.add(botChoiceEntryKey(turnId));
+    if (turnId) needed.add(bakaChoiceEntryKey(turnId));
   }
   let firstVisibleIdx = -1;
   let lastVisibleIdx = -1;
@@ -963,8 +963,8 @@ function buildViewportRowRange(
 }
 
 function buildUnloadedWindowBounds(
-  open: readonly BotOpenChoiceLike[],
-  snapshot: BotChoiceVisibilitySnapshot,
+  open: readonly BakaOpenChoiceLike[],
+  snapshot: BakaChoiceVisibilitySnapshot,
 ): UnloadedWindowBounds | null {
   if (!snapshot.hasNewerHistory) return null;
   let minLoadedOpenSeq = Infinity;
@@ -973,7 +973,7 @@ function buildUnloadedWindowBounds(
   for (const item of open) {
     const turnId = item.turnId?.trim();
     if (!turnId) continue;
-    if (snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnId))) {
+    if (snapshot.loadedEntryKeys.has(bakaChoiceEntryKey(turnId))) {
       if (item.sequence < minLoadedOpenSeq) minLoadedOpenSeq = item.sequence;
       if (item.sequence > maxLoadedOpenSeq) maxLoadedOpenSeq = item.sequence;
     } else {
@@ -989,7 +989,7 @@ function buildUnloadedWindowBounds(
       const turnKey = orderedTurns[i]!;
       if (
         snapshot.loadedTurnKeys?.has(turnKey) ||
-        snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnKey))
+        snapshot.loadedEntryKeys.has(bakaChoiceEntryKey(turnKey))
       ) {
         if (firstLoadedTurnIdx === -1) firstLoadedTurnIdx = i;
         lastLoadedTurnIdx = i;
@@ -1010,9 +1010,9 @@ function buildUnloadedWindowBounds(
 }
 
 function classifyUnloadedPlacement(
-  item: BotOpenChoiceLike,
+  item: BakaOpenChoiceLike,
   turnId: string,
-  snapshot: BotChoiceVisibilitySnapshot,
+  snapshot: BakaChoiceVisibilitySnapshot,
   unloadedBounds: UnloadedWindowBounds | null,
 ): 'above' | 'below' {
   if (!snapshot.hasNewerHistory) return 'above';
@@ -1043,20 +1043,20 @@ function classifyUnloadedPlacement(
 }
 
 function resolvePlacementWithRange(
-  item: BotOpenChoiceLike,
-  snapshot: BotChoiceVisibilitySnapshot,
+  item: BakaOpenChoiceLike,
+  snapshot: BakaChoiceVisibilitySnapshot,
   rowRange: ViewportRowRange | null,
   unloadedBounds: UnloadedWindowBounds | null,
-): BotChoiceViewportPlacement {
+): BakaChoiceViewportPlacement {
   if (item.choices.resolution) return 'visible';
   if (!snapshot.inChatView) return 'above';
   const turnId = item.turnId?.trim();
   if (!turnId) return 'above';
-  const entryKey = botChoiceEntryKey(turnId);
+  const entryKey = bakaChoiceEntryKey(turnId);
   if (!snapshot.loadedEntryKeys.has(entryKey)) {
     return classifyUnloadedPlacement(item, turnId, snapshot, unloadedBounds);
   }
-  const cardKey = botChoiceItemKey(item.sequence, item.choices.id);
+  const cardKey = bakaChoiceItemKey(item.sequence, item.choices.id);
   const measuredPlacement = snapshot.measuredCardPlacement?.get(cardKey);
   if (snapshot.visibleRowKeys.has(entryKey)) {
     return measuredPlacement ?? 'visible';
@@ -1076,9 +1076,9 @@ function resolvePlacementWithRange(
 }
 
 export function resolveOpenChoiceViewportPlacement(
-  item: BotOpenChoiceLike,
-  snapshot: BotChoiceVisibilitySnapshot,
-): BotChoiceViewportPlacement {
+  item: BakaOpenChoiceLike,
+  snapshot: BakaChoiceVisibilitySnapshot,
+): BakaChoiceViewportPlacement {
   const rowRange = buildViewportRowRange([item], snapshot);
   const unloadedBounds = buildUnloadedWindowBounds([item], snapshot);
   return resolvePlacementWithRange(item, snapshot, rowRange, unloadedBounds);
@@ -1089,33 +1089,33 @@ export function resolveOpenChoiceViewportPlacement(
  * Cold-history choices (not loaded in the current window) always return false (off-viewport).
  */
 export function isOpenChoiceVisibleInViewport(
-  item: BotOpenChoiceLike,
-  snapshot: BotChoiceVisibilitySnapshot,
+  item: BakaOpenChoiceLike,
+  snapshot: BakaChoiceVisibilitySnapshot,
 ): boolean {
   return resolveOpenChoiceViewportPlacement(item, snapshot) === 'visible';
 }
 
-export interface BotChoiceViewportStripState {
+export interface BakaChoiceViewportStripState {
   /** True iff at least one open choice is currently outside the conversation viewport. */
   readonly visible: boolean;
   /** Total count of open choices in this conversation. */
   readonly openCount: number;
   /** Open choices currently outside the viewport (including unloaded cold-history cards). */
-  readonly offViewportChoices: readonly BotOpenChoiceLike[];
+  readonly offViewportChoices: readonly BakaOpenChoiceLike[];
   /** Number of open choices currently outside the viewport. */
   readonly offViewportCount: number;
   /** Open choices positioned above the current viewport (timeline order; last is nearest). */
-  readonly aboveChoices: readonly BotOpenChoiceLike[];
+  readonly aboveChoices: readonly BakaOpenChoiceLike[];
   /** Open choices positioned below the current viewport (timeline order; first is nearest). */
-  readonly belowChoices: readonly BotOpenChoiceLike[];
+  readonly belowChoices: readonly BakaOpenChoiceLike[];
   /** Open choices currently visible inside the viewport (timeline order). */
-  readonly visibleChoices: readonly BotOpenChoiceLike[];
+  readonly visibleChoices: readonly BakaOpenChoiceLike[];
   /** Nearest target when stepping upward (↑), or null at the top boundary. */
-  readonly prevTarget: BotOpenChoiceLike | null;
+  readonly prevTarget: BakaOpenChoiceLike | null;
   /** Nearest target when stepping downward (↓), or null at the bottom boundary. */
-  readonly nextTarget: BotOpenChoiceLike | null;
+  readonly nextTarget: BakaOpenChoiceLike | null;
   /** Off-viewport choice highlighted in the strip summary and targeted on strip click. */
-  readonly activeChoice: BotOpenChoiceLike | null;
+  readonly activeChoice: BakaOpenChoiceLike | null;
   /** Collapsed single-line prompt summary for `activeChoice`. */
   readonly summary: string;
   /** True when `activeChoice` lives in an unloaded history page. */
@@ -1123,20 +1123,20 @@ export interface BotChoiceViewportStripState {
 }
 
 function resolveStripDirectionalTarget(
-  orderedOpen: readonly BotOpenChoiceLike[],
-  aboveChoices: readonly BotOpenChoiceLike[],
-  visibleChoices: readonly BotOpenChoiceLike[],
-  belowChoices: readonly BotOpenChoiceLike[],
+  orderedOpen: readonly BakaOpenChoiceLike[],
+  aboveChoices: readonly BakaOpenChoiceLike[],
+  visibleChoices: readonly BakaOpenChoiceLike[],
+  belowChoices: readonly BakaOpenChoiceLike[],
   focusedKey: string | null,
   direction: -1 | 1,
-): BotOpenChoiceLike | null {
+): BakaOpenChoiceLike | null {
   if (focusedKey !== null && visibleChoices.length > 0) {
     const isFocusedVisible = visibleChoices.some(
-      (item) => botChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
+      (item) => bakaChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
     );
     if (isFocusedVisible) {
       const idx = orderedOpen.findIndex(
-        (item) => botChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
+        (item) => bakaChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
       );
       if (idx >= 0) {
         const nextIdx = idx + direction;
@@ -1149,11 +1149,11 @@ function resolveStripDirectionalTarget(
     : (belowChoices[0] ?? null);
 }
 
-export function deriveBotChoiceViewportStrip(
-  openChoices: readonly BotOpenChoiceLike[],
-  snapshot: BotChoiceVisibilitySnapshot,
+export function deriveBakaChoiceViewportStrip(
+  openChoices: readonly BakaOpenChoiceLike[],
+  snapshot: BakaChoiceVisibilitySnapshot,
   preferredKey: string | null = null,
-): BotChoiceViewportStripState {
+): BakaChoiceViewportStripState {
   const open = openChoices
     .filter((item) => !item.choices.resolution)
     .sort((a, b) => a.sequence - b.sequence);
@@ -1175,10 +1175,10 @@ export function deriveBotChoiceViewportStrip(
   }
   const rowRange = buildViewportRowRange(open, snapshot);
   const unloadedBounds = buildUnloadedWindowBounds(open, snapshot);
-  const aboveChoices: BotOpenChoiceLike[] = [];
-  const visibleChoices: BotOpenChoiceLike[] = [];
-  const belowChoices: BotOpenChoiceLike[] = [];
-  const offViewportChoices: BotOpenChoiceLike[] = [];
+  const aboveChoices: BakaOpenChoiceLike[] = [];
+  const visibleChoices: BakaOpenChoiceLike[] = [];
+  const belowChoices: BakaOpenChoiceLike[] = [];
+  const offViewportChoices: BakaOpenChoiceLike[] = [];
   for (const item of open) {
     const placement = resolvePlacementWithRange(item, snapshot, rowRange, unloadedBounds);
     if (placement === 'visible') {
@@ -1208,13 +1208,13 @@ export function deriveBotChoiceViewportStrip(
   const preferred =
     preferredKey !== null
       ? (offViewportChoices.find(
-          (item) => botChoiceItemKey(item.sequence, item.choices.id) === preferredKey,
+          (item) => bakaChoiceItemKey(item.sequence, item.choices.id) === preferredKey,
         ) ?? null)
       : null;
   const activeChoice =
     preferred ?? aboveChoices[aboveChoices.length - 1] ?? belowChoices[0] ?? offViewportChoices[0]!;
   const turnId = activeChoice.turnId?.trim();
-  const activeIsColdHistory = !turnId || !snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnId));
+  const activeIsColdHistory = !turnId || !snapshot.loadedEntryKeys.has(bakaChoiceEntryKey(turnId));
   const prevTarget = resolveStripDirectionalTarget(
     open,
     aboveChoices,

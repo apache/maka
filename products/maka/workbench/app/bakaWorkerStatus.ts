@@ -19,7 +19,7 @@
 
 import { sessionInvocation } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 import type { tr as translate } from './locale';
-import type { ActiveWorker } from './botTranscriptCore';
+import type { ActiveWorker } from './bakaTranscriptCore';
 
 export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
 

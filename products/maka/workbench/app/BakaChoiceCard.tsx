@@ -37,25 +37,25 @@ import {
   createChoiceDraft,
   createChoicePointerClickState,
   formatChoiceResolutionSummary,
-  handleBotChoiceOptionPress,
+  handleBakaChoiceOptionPress,
   initialChoiceFocusIndex,
-  isBotChoiceDismissed,
+  isBakaChoiceDismissed,
   isSingleActionChoice,
-  mapBotChoiceErrorKey,
+  mapBakaChoiceErrorKey,
   resolveChoiceSubmitDraft,
   setChoiceNote,
-  stepBotChoiceKeyboard,
-  type BotChoiceDismissInput,
-  type BotChoiceDismissResultLike,
-  type BotChoiceDraft,
-  type BotChoiceKeyboardKey,
-  type BotChoiceNavPosition,
-  type BotChoicePointerClickState,
-  type BotChoicePromptLike,
-  type BotChoiceRespondInput,
-  type BotChoiceRespondResultLike,
-  type BotOpenChoiceLike,
-} from './botChoicesCore';
+  stepBakaChoiceKeyboard,
+  type BakaChoiceDismissInput,
+  type BakaChoiceDismissResultLike,
+  type BakaChoiceDraft,
+  type BakaChoiceKeyboardKey,
+  type BakaChoiceNavPosition,
+  type BakaChoicePointerClickState,
+  type BakaChoicePromptLike,
+  type BakaChoiceRespondInput,
+  type BakaChoiceRespondResultLike,
+  type BakaOpenChoiceLike,
+} from './bakaChoicesCore';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -84,37 +84,37 @@ import {
   textTooltip,
 } from './ui';
 
-export type BotChoiceSubmitHandler = (
-  input: BotChoiceRespondInput,
-) => Promise<BotChoiceRespondResultLike>;
+export type BakaChoiceSubmitHandler = (
+  input: BakaChoiceRespondInput,
+) => Promise<BakaChoiceRespondResultLike>;
 
-export type BotChoiceDismissHandler = (
-  input: BotChoiceDismissInput,
-) => Promise<BotChoiceDismissResultLike>;
+export type BakaChoiceDismissHandler = (
+  input: BakaChoiceDismissInput,
+) => Promise<BakaChoiceDismissResultLike>;
 
-export function BotChoiceCard(props: {
+export function BakaChoiceCard(props: {
   compact?: boolean;
   sessionId?: string;
   sequence: number;
-  choices: () => BotChoicePromptLike;
-  onSubmit?: BotChoiceSubmitHandler;
-  onDismiss?: BotChoiceDismissHandler;
-  navigation?: () => BotChoiceNavPosition | null;
-  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  choices: () => BakaChoicePromptLike;
+  onSubmit?: BakaChoiceSubmitHandler;
+  onDismiss?: BakaChoiceDismissHandler;
+  navigation?: () => BakaChoiceNavPosition | null;
+  onNavigateChoice?: (target: BakaOpenChoiceLike) => void;
   highlighted?: () => boolean;
   cardRef?: (node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
-  const draft = signal<BotChoiceDraft>(createChoiceDraft());
+  const draft = signal<BakaChoiceDraft>(createChoiceDraft());
   const submitting = signal(false);
   const dismissing = signal(false);
-  const errorKey = signal<ReturnType<typeof mapBotChoiceErrorKey> | null>(null);
+  const errorKey = signal<ReturnType<typeof mapBakaChoiceErrorKey> | null>(null);
   const optionListFocused = signal(false);
   const focusedIndex = signal(-1);
   const optionRefsVersion = signal(0);
 
   const optionRefs = new Map<string, ViewRef>();
   let optionListRef: ViewRef | null = null;
-  let pointerClickState: BotChoicePointerClickState = createChoicePointerClickState();
+  let pointerClickState: BakaChoicePointerClickState = createChoicePointerClickState();
   let noteComposing = false;
 
   const isTerminal = () => platform.idiom === 'terminal';
@@ -151,7 +151,7 @@ export function BotChoiceCard(props: {
     return option ? (optionRefs.get(option.id) ?? null) : null;
   };
 
-  const onConfirm = async (draftOverride?: BotChoiceDraft, selectSingleAction = false) => {
+  const onConfirm = async (draftOverride?: BakaChoiceDraft, selectSingleAction = false) => {
     if (busy() || readOnly() || resolution() || !props.sessionId || !props.onSubmit) return;
     const currentPrompt = props.choices();
     const activeDraft = resolveChoiceSubmitDraft(
@@ -172,10 +172,10 @@ export function BotChoiceCard(props: {
     try {
       const result = await props.onSubmit(payload);
       if (result.kind === 'rejected') {
-        errorKey.set(mapBotChoiceErrorKey(result.reason));
+        errorKey.set(mapBakaChoiceErrorKey(result.reason));
       }
     } catch (reason) {
-      errorKey.set(mapBotChoiceErrorKey(reason));
+      errorKey.set(mapBakaChoiceErrorKey(reason));
     } finally {
       submitting.set(false);
     }
@@ -193,7 +193,7 @@ export function BotChoiceCard(props: {
         choiceId: props.choices().id,
       });
     } catch (reason) {
-      errorKey.set(mapBotChoiceErrorKey(reason));
+      errorKey.set(mapBakaChoiceErrorKey(reason));
     } finally {
       dismissing.set(false);
     }
@@ -205,7 +205,7 @@ export function BotChoiceCard(props: {
     if (!untracked(optionListFocused)) {
       optionListRef?.focus();
     }
-    const outcome = handleBotChoiceOptionPress(
+    const outcome = handleBakaChoiceOptionPress(
       props.choices(),
       draft(),
       pointerClickState,
@@ -239,11 +239,11 @@ export function BotChoiceCard(props: {
     pointerClickState = createChoicePointerClickState();
   };
 
-  const dispatchOptionKey = (key: BotChoiceKeyboardKey) => {
+  const dispatchOptionKey = (key: BakaChoiceKeyboardKey) => {
     if (!optionListFocused() || controlsDisabled() || resolution()) return;
     pointerClickState = createChoicePointerClickState();
     const currentDraft = draft();
-    const transition = stepBotChoiceKeyboard(
+    const transition = stepBakaChoiceKeyboard(
       props.choices(),
       { focusedIndex: focusedIndex(), draft: currentDraft },
       key,
@@ -679,13 +679,13 @@ export function BotChoiceCard(props: {
     >
       {() => {
         const settled = resolution()!;
-        const dismissed = isBotChoiceDismissed(settled);
+        const dismissed = isBakaChoiceDismissed(settled);
         const hasSelectedLabels =
           !dismissed && settled.selectedLabels.some((label) => label.trim().length > 0);
         const summary = dismissed ? '' : formatChoiceResolutionSummary(settled, props.choices());
         const note = settled.dismissedBy === 'system' ? '' : (settled.note?.trim() ?? '');
         const settledLabel = dismissed
-          ? settled.dismissedBy === 'bot'
+          ? settled.dismissedBy === 'baka'
             ? tr('Dismissed by Baka')
             : settled.dismissedBy === 'system'
               ? tr('Expired')

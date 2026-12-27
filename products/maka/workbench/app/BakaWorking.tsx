@@ -20,7 +20,7 @@
 import { WaitIndicator, type AgentLoaderState } from './Loading';
 import { tr } from './locale';
 
-export function BotWorking(props: {
+export function BakaWorking(props: {
   detail: () => string;
   active?: () => boolean;
   state?: () => AgentLoaderState;

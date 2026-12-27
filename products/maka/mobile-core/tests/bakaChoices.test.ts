@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { activeChoices, botHead, choiceRequest, type Choice } from '../app/state/botChoices.ts';
+import { activeChoices, bakaHead, choiceRequest, type Choice } from '../app/state/bakaChoices.ts';
 
 const card: Choice = {
   sequence: 7,
@@ -37,7 +37,7 @@ const card: Choice = {
 };
 const outbox = {
   enabled: true,
-  isBot: true,
+  isBaka: true,
   sessionId: 'baka',
   activeSessionId: 'baka',
   through: 7,
@@ -48,7 +48,7 @@ const outbox = {
 };
 
 test('only a live active Baka head grants actions, even with an empty message page', () => {
-  const head = botHead(undefined, outbox, 4);
+  const head = bakaHead(undefined, outbox, 4);
   assert.equal(activeChoices(head, 'baka', 4).length, 1);
   assert.deepEqual(activeChoices(head, 'former', 4), []);
   assert.deepEqual(activeChoices(head, 'baka', 5), []);
@@ -56,10 +56,10 @@ test('only a live active Baka head grants actions, even with an empty message pa
 });
 
 test('in-place settlement survives replay while a later card with the same id stays actionable', () => {
-  const head = botHead(undefined, outbox, 4);
-  const closed = botHead(head, { ...outbox, openChoices: [] }, 4);
-  const older = botHead(closed, { ...outbox, through: 6, openChoices: [] }, 4);
-  const next = botHead(
+  const head = bakaHead(undefined, outbox, 4);
+  const closed = bakaHead(head, { ...outbox, openChoices: [] }, 4);
+  const older = bakaHead(closed, { ...outbox, through: 6, openChoices: [] }, 4);
+  const next = bakaHead(
     older,
     { ...outbox, through: 8, openChoices: [card, { ...card, sequence: 8 }] },
     4,
@@ -68,18 +68,18 @@ test('in-place settlement survives replay while a later card with the same id st
     activeChoices(next, 'baka', 4).map((c) => c.sequence),
     [8],
   );
-  const replacement = botHead(next, { ...outbox, sessionId: 'new', activeSessionId: 'new' }, 4);
+  const replacement = bakaHead(next, { ...outbox, sessionId: 'new', activeSessionId: 'new' }, 4);
   assert.equal(activeChoices(replacement, 'new', 4).length, 1);
 });
 
 test('submit carries the exact card identity and draft; dismiss never sends draft text', () => {
   const target = { sessionId: 'baka', sequence: 7, choiceId: 'plan' };
   assert.deepEqual(choiceRequest('baka', card, { selectedIds: ['b', 'a'], note: ' why ' }), {
-    method: 'respondBotChoice',
+    method: 'respondBakaChoice',
     input: { ...target, selectedOptionIds: ['b', 'a'], note: 'why' },
   });
   assert.deepEqual(choiceRequest('baka', card, 'dismiss'), {
-    method: 'dismissBotChoice',
+    method: 'dismissBakaChoice',
     input: target,
   });
   assert.equal(choiceRequest('baka', card, { selectedIds: [], note: ' ' }), undefined);

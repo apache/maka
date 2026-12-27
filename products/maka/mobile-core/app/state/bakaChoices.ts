@@ -20,22 +20,22 @@
 import type { ServiceMethods } from '../bridge';
 import {
   buildChoiceRespondInput,
-  type BotChoiceDraft,
-} from '../../../workbench/app/botChoicesCore.ts';
+  type BakaChoiceDraft,
+} from '../../../workbench/app/bakaChoicesCore.ts';
 
 type Agent = ServiceMethods['agent'];
-type Outbox = Agent['botOutbox']['output'];
-export type BotHead = Outbox & { generation: number };
+type Outbox = Agent['bakaOutbox']['output'];
+export type BakaHead = Outbox & { generation: number };
 export type Choice = NonNullable<Outbox['openChoices']>[number];
 export type ChoiceResult =
-  | Agent['respondBotChoice']['output']
-  | Agent['dismissBotChoice']['output'];
+  | Agent['respondBakaChoice']['output']
+  | Agent['dismissBakaChoice']['output'];
 
-export function botHead(
-  previous: BotHead | undefined,
+export function bakaHead(
+  previous: BakaHead | undefined,
   outbox: Outbox,
   generation: number,
-): BotHead {
+): BakaHead {
   const head = { ...outbox, generation };
   if (!previous || previous.generation !== generation || previous.sessionId !== head.sessionId)
     return head;
@@ -52,13 +52,13 @@ export function botHead(
 }
 
 export function activeChoices(
-  head: BotHead | undefined,
+  head: BakaHead | undefined,
   sessionId: string,
   generation: number | undefined,
 ) {
   if (
     !head?.enabled ||
-    !head.isBot ||
+    !head.isBaka ||
     head.generation !== generation ||
     head.activeSessionId !== sessionId ||
     head.sessionId !== sessionId
@@ -71,14 +71,14 @@ export function activeChoices(
   );
 }
 
-export function choiceRequest(sessionId: string, card: Choice, draft: BotChoiceDraft | 'dismiss') {
+export function choiceRequest(sessionId: string, card: Choice, draft: BakaChoiceDraft | 'dismiss') {
   const { sequence, choices } = card;
   if (choices.resolution) return;
   if (draft === 'dismiss')
     return {
-      method: 'dismissBotChoice' as const,
+      method: 'dismissBakaChoice' as const,
       input: { sessionId, sequence, choiceId: choices.id },
     };
   const input = buildChoiceRespondInput(sessionId, sequence, choices, draft);
-  if (input) return { method: 'respondBotChoice' as const, input };
+  if (input) return { method: 'respondBakaChoice' as const, input };
 }

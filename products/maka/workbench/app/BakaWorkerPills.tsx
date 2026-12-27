@@ -34,8 +34,11 @@ import {
 } from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { deriveBotChoiceViewportStrip, type BotChoiceViewportStripState } from './botChoicesCore';
-import type { ActiveWorker } from './botTranscriptCore';
+import {
+  deriveBakaChoiceViewportStrip,
+  type BakaChoiceViewportStripState,
+} from './bakaChoicesCore';
+import type { ActiveWorker } from './bakaTranscriptCore';
 import {
   buildWorkerGridRows,
   DEFAULT_VISIBLE_WORKER_PILLS,
@@ -45,8 +48,8 @@ import {
   workerLabel,
   workerPillStatus,
   workerStatus,
-} from './botWorkerStatus';
-import { BotChoiceViewportStrip, type BotChoiceViewportStripProps } from './ComposerDetails';
+} from './bakaWorkerStatus';
+import { BakaChoiceViewportStrip, type BakaChoiceViewportStripProps } from './ComposerDetails';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
 import { AgentLoader } from './Loading';
@@ -151,7 +154,7 @@ function WorkerPillEnter(props: { animate: boolean; children: JSX.Element }) {
   );
 }
 
-export function BotWorkerPills(props: {
+export function BakaWorkerPills(props: {
   workers: () => readonly ActiveWorker[];
   pinnedTemplates?: () => readonly PromptTemplate[];
   onActivatePinnedTemplate?(
@@ -166,7 +169,7 @@ export function BotWorkerPills(props: {
   canReference?(): boolean;
   measureDropTarget?(): Promise<ComposerDropBounds | null>;
   onDragOverTarget?(label: string | null): void;
-  choiceStrip?: BotChoiceViewportStripProps;
+  choiceStrip?: BakaChoiceViewportStripProps;
 }) {
   const expanded = signal(false);
   const containerWidth = signal(0);
@@ -280,9 +283,9 @@ export function BotWorkerPills(props: {
 
   const pinned = () => props.pinnedTemplates?.() ?? [];
   const choiceStripConfig = props.choiceStrip;
-  const choiceStripState = computed<BotChoiceViewportStripState>(() => {
+  const choiceStripState = computed<BakaChoiceViewportStripState>(() => {
     if (!choiceStripConfig) {
-      return deriveBotChoiceViewportStrip([], {
+      return deriveBakaChoiceViewportStrip([], {
         inChatView: true,
         loadedEntryKeys: new Set(),
         visibleRowKeys: new Set(),
@@ -290,13 +293,13 @@ export function BotWorkerPills(props: {
     }
     const snapshot = choiceStripConfig.visibility();
     if (!snapshot) {
-      return deriveBotChoiceViewportStrip([], {
+      return deriveBakaChoiceViewportStrip([], {
         inChatView: true,
         loadedEntryKeys: new Set(),
         visibleRowKeys: new Set(),
       });
     }
-    return deriveBotChoiceViewportStrip(
+    return deriveBakaChoiceViewportStrip(
       choiceStripConfig.openChoices(),
       snapshot,
       choiceStripConfig.lastFocusedKey?.() ?? null,
@@ -321,7 +324,7 @@ export function BotWorkerPills(props: {
     if (!hasPinned && !hasWorkers) return tr('Jump to pending choice');
     const parts: string[] = [];
     if (hasPinned) parts.push(tr('Pinned prompt shortcuts'));
-    parts.push(tr('botChoice.pendingCount', { count: choiceStripState().openCount }));
+    parts.push(tr('bakaChoice.pendingCount', { count: choiceStripState().openCount }));
     if (hasWorkers) parts.push(tr('Active Baka tasks'));
     return parts.join(' · ');
   };
@@ -561,7 +564,7 @@ export function BotWorkerPills(props: {
               </If>
             </If>
             {choiceStripConfig ? (
-              <BotChoiceViewportStrip
+              <BakaChoiceViewportStrip
                 strip={choiceStripState}
                 openChoices={() => choiceStripConfig.openChoices()}
                 visibility={() => choiceStripConfig.visibility()}

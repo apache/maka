@@ -22,26 +22,26 @@ import type {
   AgentSession,
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ObservedState } from './botTranscriptCore';
+import type { ObservedState } from './bakaTranscriptCore';
 import type { Host } from './host';
 import { trackWorkerProgress } from './workerProgress';
 import { createScopedCatalog } from './scopedCatalog';
 
 /**
- * The conversations a Bot created, kept current by the Host's catalog stream. The stream
+ * The conversations a Baka created, kept current by the Host's catalog stream. The stream
  * pushes when a worker is created, starts or ends a Turn, waits for the user, is renamed
  * or archived, so nothing is polled. Reads only while `enabled`.
  */
-export function createBotWorkers(
+export function createBakaWorkers(
   host: Pick<Host, 'query' | 'subscribe'>,
-  bot: () => string | null,
+  baka: () => string | null,
   enabled: () => boolean,
   selected?: () => string | null,
 ) {
   const activeSessions = createScopedCatalog(
     host,
     () => {
-      const id = bot();
+      const id = baka();
       return id && enabled() ? { kind: 'children', sessionId: id } : null;
     },
     { filter: 'active' },
@@ -52,9 +52,9 @@ export function createBotWorkers(
   const lastSeen = new Map<string, AgentSession>();
   let lookupToken = 0;
   effect(() => {
-    const botId = bot();
+    const bakaId = baka();
     const selectedId = selected?.() ?? null;
-    if (!enabled() || !botId || !selectedId || selectedId === botId) {
+    if (!enabled() || !bakaId || !selectedId || selectedId === bakaId) {
       selectedWorker.set(null);
       return;
     }
@@ -71,12 +71,12 @@ export function createBotWorkers(
         const meta = await host.query('agent', 'sessionMetadata', { sessionIds: [selectedId] });
         if (lookupToken !== token) return;
         const item = meta.sessions.find((row) => row.id === selectedId);
-        if (!item || item.archived || item.parentSessionId !== botId) return;
+        if (!item || item.archived || item.parentSessionId !== bakaId) return;
         const page = await host.query('agent', 'list', {
           kind: 'agent',
           filter: 'all',
           includeArchived: false,
-          scope: { kind: 'children', sessionId: botId },
+          scope: { kind: 'children', sessionId: bakaId },
           position: { kind: 'at', cursor: selectedId },
         });
         if (lookupToken !== token) return;
@@ -122,7 +122,7 @@ export function createBotWorkers(
     return [...byId.values()];
   };
   effect(() => {
-    const parentSessionId = bot();
+    const parentSessionId = baka();
     progress.set(new Map());
     if (!enabled() || !parentSessionId) return;
     let stopped = false;

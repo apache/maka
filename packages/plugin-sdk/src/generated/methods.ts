@@ -10086,7 +10086,7 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    */
   workerSessionId?: string | null;
   /**
-   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;
@@ -11326,7 +11326,7 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    */
   workerSessionId?: string | null;
   /**
-   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;
@@ -12775,7 +12775,7 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    */
   workerSessionId?: string | null;
   /**
-   * Optional user message ID in this Bot session that this message explicitly replies to.
+   * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
    */
   replyToMessageId?: string | null;

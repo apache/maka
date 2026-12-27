@@ -23,11 +23,11 @@ import {
   buildLogicalSessionGroups,
   buildSessionSubtitle,
   collectLogicalGroupUnreadTargets,
-  countBotOpenChoices,
+  countBakaOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
-  hasAnyBotUnread,
-  isAnyBotSelected,
+  hasAnyBakaUnread,
+  isAnyBakaSelected,
   mergeMultiComputerSidebar,
   projectHeaderComputer,
   remoteRowKey,
@@ -38,7 +38,7 @@ import {
 } from '../app/sidebarMultiComputer.ts';
 import {
   interleavePeerGroups,
-  matchesBotMentionQuery,
+  matchesBakaMentionQuery,
   sessionInvocation,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
@@ -470,85 +470,85 @@ test('Web Groups sort mode preserves active Host custom groups', () => {
   assert.deepEqual(merged.groups[1].sessions, [remoteRowKey(r2.ref)]);
 });
 
-test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cover local and remote Bots', () => {
+test('isAnyBakaSelected, hasAnyBakaUnread, and resolveMultiComputerTargetRoot cover local and remote Bakas', () => {
   const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
-  const botStates = new Map([
-    ['root-wsl', { sessionId: 'bot-wsl', unread: false, workers: [] }],
-    ['root-remote', { sessionId: 'bot-rem', unread: true, workers: [] }],
+  const bakaStates = new Map([
+    ['root-wsl', { sessionId: 'baka-wsl', unread: false, workers: [] }],
+    ['root-remote', { sessionId: 'baka-rem', unread: true, workers: [] }],
   ]);
 
   assert.equal(
-    isAnyBotSelected({
+    isAnyBakaSelected({
       automationsActive: false,
       localRootId: 'root-local',
-      localBotSessionId: 'bot-local',
+      localBakaSessionId: 'baka-local',
       localSelectedId: null,
-      selectedRef: { rootId: 'root-remote', sessionId: 'bot-rem', kind: 'agent' },
-      botStates,
+      selectedRef: { rootId: 'root-remote', sessionId: 'baka-rem', kind: 'agent' },
+      bakaStates,
     }),
     true,
   );
   assert.equal(
-    isAnyBotSelected({
+    isAnyBakaSelected({
       automationsActive: true,
       localRootId: 'root-local',
-      localBotSessionId: 'bot-local',
+      localBakaSessionId: 'baka-local',
       localSelectedId: null,
-      selectedRef: { rootId: 'root-remote', sessionId: 'bot-rem', kind: 'agent' },
-      botStates,
+      selectedRef: { rootId: 'root-remote', sessionId: 'baka-rem', kind: 'agent' },
+      bakaStates,
     }),
     false,
   );
 
   assert.equal(
-    hasAnyBotUnread({
+    hasAnyBakaUnread({
       localRootId: 'root-local',
-      localBotUnread: false,
+      localBakaUnread: false,
       roots: [localRoot, wslRoot, remoteOnline],
-      botStates,
+      bakaStates,
       computerFilter: null,
     }),
     true,
   );
   assert.equal(
-    hasAnyBotUnread({
+    hasAnyBakaUnread({
       localRootId: 'root-local',
-      localBotUnread: false,
+      localBakaUnread: false,
       roots: [localRoot, wslRoot, remoteOnline],
-      botStates,
+      bakaStates,
       computerFilter: null,
       excludeRootId: 'root-local',
     }),
     true,
   );
   assert.equal(
-    hasAnyBotUnread({
+    hasAnyBakaUnread({
       localRootId: 'root-local',
-      localBotUnread: false,
+      localBakaUnread: false,
       roots: [localRoot, wslRoot, remoteOnline],
-      botStates,
+      bakaStates,
       computerFilter: null,
       excludeRootId: 'root-remote',
     }),
     false,
   );
   assert.equal(
-    hasAnyBotUnread({
+    hasAnyBakaUnread({
       localRootId: 'root-local',
-      localBotUnread: false,
+      localBakaUnread: false,
       roots: [localRoot, wslRoot, remoteOnline],
-      botStates,
+      bakaStates,
       computerFilter: 'root-wsl',
     }),
     false,
   );
   // Offline remote root unread does not light up while disconnected.
   assert.equal(
-    hasAnyBotUnread({
+    hasAnyBakaUnread({
       localRootId: 'root-local',
-      localBotUnread: false,
+      localBakaUnread: false,
       roots: [localRoot, wslRoot, remoteRoot],
-      botStates,
+      bakaStates,
       computerFilter: null,
     }),
     false,
@@ -575,50 +575,50 @@ test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cove
   );
 });
 
-test('cross-computer Bot @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {
+test('cross-computer Baka @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {
   assert.equal(
     sessionInvocation({
-      id: 'bot-win',
+      id: 'baka-win',
       kind: 'agent',
-      title: 'Maka Bot',
+      title: 'Maka Baka',
       rootId: 'root-win',
       rootName: 'Windows PC',
-      isBot: true,
+      isBaka: true,
     }),
-    '[@Maka Bot (Windows PC)](maka://root/root-win/session/bot-win)',
+    '[@Maka Baka (Windows PC)](maka://root/root-win/session/baka-win)',
   );
   assert.equal(
     sessionInvocation({
-      id: 'bot-local',
+      id: 'baka-local',
       kind: 'agent',
-      title: 'Maka Bot',
-      isBot: true,
+      title: 'Maka Baka',
+      isBaka: true,
     }),
-    '[@Maka Bot](maka://session/bot-local)',
+    '[@Maka Baka](maka://session/baka-local)',
   );
 
-  assert.equal(matchesBotMentionQuery('', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('bot', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('makabot', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('windows', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('windowspc', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('baka', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('baka windows', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('maka bot windows', 'Windows PC'), true);
-  assert.equal(matchesBotMentionQuery('ubuntu', 'Windows PC'), false);
+  assert.equal(matchesBakaMentionQuery('', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('baka', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('makabaka', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('windows', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('windowspc', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('baka', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('baka windows', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('maka baka windows', 'Windows PC'), true);
+  assert.equal(matchesBakaMentionQuery('ubuntu', 'Windows PC'), false);
 
   const interleaved = interleavePeerGroups([['l1', 'l2', 'l3', 'l4'], ['w1', 'w2'], ['r1']], 5);
   assert.deepEqual(interleaved, ['l1', 'w1', 'r1', 'l2', 'w2']);
 });
 
-test('multi-computer mark-read collects remote sessions, remote Bots, pinned project rows, and honors computerFilter', () => {
+test('multi-computer mark-read collects remote sessions, remote Bakas, pinned project rows, and honors computerFilter', () => {
   const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
-  const botStates = new Map([
-    ['root-wsl', { sessionId: 'bot-wsl', unread: false, unreadThrough: null, workers: [] }],
+  const bakaStates = new Map([
+    ['root-wsl', { sessionId: 'baka-wsl', unread: false, unreadThrough: null, workers: [] }],
     [
       'root-remote',
       {
-        sessionId: 'bot-remote',
+        sessionId: 'baka-remote',
         unread: true,
         unreadThrough: 9,
         hasUnreadSessionRow: true,
@@ -637,25 +637,25 @@ test('multi-computer mark-read collects remote sessions, remote Bots, pinned pro
     pinned: true,
     workspace: { path: '/home/me/maka', projectId: 'p-wsl' },
   });
-  const wslWorker = row('root-wsl', 'wsl-worker', { parentSessionId: 'bot-wsl' });
+  const wslWorker = row('root-wsl', 'wsl-worker', { parentSessionId: 'baka-wsl' });
   const offlineRow = row('root-offline', 'off-1');
-  const emptyLocal = { sessions: [], bot: null, count: 0 };
+  const emptyLocal = { sessions: [], baka: null, count: 0 };
 
   const all = collectMultiComputerUnreadTargets({
     localRootId: 'root-local',
     localUnread: emptyLocal,
     roots: [localRoot, wslRoot, remoteOnline, { ...remoteRoot, rootId: 'root-offline' }],
     remoteUnreadRows: [wslUnread, wslWorker, offlineRow],
-    botStates,
+    bakaStates,
     computerFilter: null,
   });
   assert.equal(all.hasAny, true);
   assert.deepEqual(all.remoteTargets, [
     { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-1' },
     {
-      kind: 'bot',
+      kind: 'baka',
       rootId: 'root-remote',
-      sessionId: 'bot-remote',
+      sessionId: 'baka-remote',
       through: 9,
       markSessionRead: true,
     },
@@ -665,12 +665,12 @@ test('multi-computer mark-read collects remote sessions, remote Bots, pinned pro
     localRootId: 'root-local',
     localUnread: {
       sessions: [makeSession('l-1', { hasUnread: true, tailMessageId: 'm-l' })],
-      bot: { sessionId: 'b-l', through: 2 },
+      baka: { sessionId: 'b-l', through: 2 },
       count: 2,
     },
     roots: [localRoot, wslRoot, remoteOnline],
     remoteUnreadRows: [wslUnread],
-    botStates,
+    bakaStates,
     computerFilter: 'root-wsl',
   });
   assert.equal(wslOnly.includeLocal, false);
@@ -686,7 +686,7 @@ test('multi-computer mark-read collects remote sessions, remote Bots, pinned pro
     localRootId: 'root-local',
     roots: [localRoot, wslRoot],
     remoteRows: [wslUnread, wslPinned, wslWorker],
-    botStates,
+    bakaStates,
   });
   assert.deepEqual(projectTargets, [
     { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-1' },
@@ -694,13 +694,13 @@ test('multi-computer mark-read collects remote sessions, remote Bots, pinned pro
   ]);
 });
 
-test('countBotOpenChoices sums local count with connected remote open choices and waiting workers', () => {
+test('countBakaOpenChoices sums local count with connected remote open choices and waiting workers', () => {
   const roots = [localRoot, wslRoot, remoteRoot];
-  const botStates = new Map([
+  const bakaStates = new Map([
     [
       'root-wsl',
       {
-        sessionId: 'bot-wsl',
+        sessionId: 'baka-wsl',
         unread: false,
         openChoiceCount: 2,
         workers: [
@@ -710,34 +710,34 @@ test('countBotOpenChoices sums local count with connected remote open choices an
         ],
       },
     ],
-    ['root-remote', { sessionId: 'bot-off', unread: false, openChoiceCount: 5, workers: [] }],
+    ['root-remote', { sessionId: 'baka-off', unread: false, openChoiceCount: 5, workers: [] }],
   ]);
   assert.equal(
-    countBotOpenChoices({
+    countBakaOpenChoices({
       localRootId: 'root-local',
       localOpenChoiceCount: 1,
       roots,
-      botStates,
+      bakaStates,
       computerFilter: null,
     }),
     4,
   );
   assert.equal(
-    countBotOpenChoices({
+    countBakaOpenChoices({
       localRootId: 'root-local',
       localOpenChoiceCount: 1,
       roots,
-      botStates,
+      bakaStates,
       computerFilter: 'root-wsl',
     }),
     3,
   );
   assert.equal(
-    countBotOpenChoices({
+    countBakaOpenChoices({
       localRootId: null,
       localOpenChoiceCount: 2,
       roots,
-      botStates,
+      bakaStates,
       computerFilter: null,
     }),
     3,

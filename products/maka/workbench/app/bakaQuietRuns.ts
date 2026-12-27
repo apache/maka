@@ -23,30 +23,30 @@ export type TurnActivityTotals = {
   messages: number;
 };
 
-export type BotTurnBodyItem<TWork, TVisible> =
+export type BakaTurnBodyItem<TWork, TVisible> =
   | { kind: 'work'; item: TWork }
   | { kind: 'visible'; item: TVisible };
 
-export type BotQuietTurnSlice<TWork, TVisible> = {
+export type BakaQuietTurnSlice<TWork, TVisible> = {
   turnKey: string;
   leadingVisible: readonly TVisible[];
   hasSummary: boolean;
   foldable: boolean;
   running: boolean;
   /** Turn body entries kept in exact transcript order so interleaved input never reorders. */
-  bodyEntries: readonly BotTurnBodyItem<TWork, TVisible>[];
+  bodyEntries: readonly BakaTurnBodyItem<TWork, TVisible>[];
   trailingVisible: readonly TVisible[];
-  hasBotReply: boolean;
+  hasBakaReply: boolean;
 };
 
-export type BotGroupedChatItem<TWork, TVisible> =
+export type BakaGroupedChatItem<TWork, TVisible> =
   | { kind: 'visible'; item: TVisible }
   | { kind: 'summary'; key: string; turnKey: string }
   | {
       kind: 'quietSummary';
       key: string;
       turnKeys: readonly string[];
-      followedByBotTurnId?: string;
+      followedByBakaTurnId?: string;
       activePlaceholder?: boolean;
     }
   | {
@@ -59,7 +59,7 @@ export type BotGroupedChatItem<TWork, TVisible> =
       replied: boolean;
     }
   | { kind: 'work'; item: TWork; nested: boolean }
-  | { kind: 'botWorking'; key: 'bot/working' };
+  | { kind: 'bakaWorking'; key: 'baka/working' };
 
 /** Distinct key prefix from single-turn `turn/<key>` so NSH <Each> remounts on kind transitions. */
 export function quietGroupKey(anchorTurnKey: string): string {
@@ -67,20 +67,20 @@ export function quietGroupKey(anchorTurnKey: string): string {
 }
 
 /**
- * Collapse contiguous Bot background turns that have no visible messages between them
+ * Collapse contiguous Baka background turns that have no visible messages between them
  * into a single summary entry. When a SendUser reply follows immediately, the preceding
  * quiet turns merge into that reply's single pre-reply work row.
  */
-export function groupBotChatTurns<TWork, TVisible>(input: {
-  turns: readonly BotQuietTurnSlice<TWork, TVisible>[];
+export function groupBakaChatTurns<TWork, TVisible>(input: {
+  turns: readonly BakaQuietTurnSlice<TWork, TVisible>[];
   trailingWorkingPlaceholder: boolean;
   isGroupExpanded: (groupKey: string) => boolean;
   isSingleTurnExpanded: (turnKey: string) => boolean;
   isSubTurnExpanded: (turnKey: string) => boolean;
   previousQuietGroupKeys?: ReadonlySet<string> | readonly string[];
-}): BotGroupedChatItem<TWork, TVisible>[] {
-  const result: BotGroupedChatItem<TWork, TVisible>[] = [];
-  let pending: BotQuietTurnSlice<TWork, TVisible>[] = [];
+}): BakaGroupedChatItem<TWork, TVisible>[] {
+  const result: BakaGroupedChatItem<TWork, TVisible>[] = [];
+  let pending: BakaQuietTurnSlice<TWork, TVisible>[] = [];
   const previousGroupKeys = input.previousQuietGroupKeys
     ? input.previousQuietGroupKeys instanceof Set
       ? input.previousQuietGroupKeys
@@ -88,7 +88,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
     : undefined;
   const claimedGroupKeys = new Set<string>();
 
-  const resolveGroupKey = (batch: readonly BotQuietTurnSlice<TWork, TVisible>[]): string => {
+  const resolveGroupKey = (batch: readonly BakaQuietTurnSlice<TWork, TVisible>[]): string => {
     if (previousGroupKeys && previousGroupKeys.size > 0) {
       // Reuse the anchor closest to the tail so both prepending older pages and appending
       // live quiet turns keep the same NSH <Each> key; merges deterministically prefer the
@@ -112,14 +112,14 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
   };
 
   const flushPending = (options?: {
-    followedByBotTurnId?: string;
+    followedByBakaTurnId?: string;
     activePlaceholder?: boolean;
   }) => {
     if (pending.length === 0) return;
     const batch = pending;
     pending = [];
     const activePlaceholder = options?.activePlaceholder === true;
-    const followedByBotTurnId = options?.followedByBotTurnId;
+    const followedByBakaTurnId = options?.followedByBakaTurnId;
 
     if (batch.length === 1 && !activePlaceholder) {
       const only = batch[0]!;
@@ -143,7 +143,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
       kind: 'quietSummary',
       key: groupKey,
       turnKeys: batch.map((slice) => slice.turnKey),
-      ...(followedByBotTurnId !== undefined ? { followedByBotTurnId } : {}),
+      ...(followedByBakaTurnId !== undefined ? { followedByBakaTurnId } : {}),
       ...(activePlaceholder ? { activePlaceholder: true } : {}),
     });
 
@@ -158,7 +158,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
           turnKey: slice.turnKey,
           index,
           total,
-          replied: slice.hasBotReply,
+          replied: slice.hasBakaReply,
         });
         if (input.isSubTurnExpanded(slice.turnKey)) {
           for (const entry of slice.bodyEntries) {
@@ -205,7 +205,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
 
     if (slice.trailingVisible.length > 0) {
       flushPending({
-        ...(slice.hasBotReply ? { followedByBotTurnId: slice.turnKey } : {}),
+        ...(slice.hasBakaReply ? { followedByBakaTurnId: slice.turnKey } : {}),
       });
       for (const item of slice.trailingVisible) {
         result.push({ kind: 'visible', item });
@@ -217,7 +217,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
     if (pending.length > 0) {
       flushPending({ activePlaceholder: true });
     } else {
-      result.push({ kind: 'botWorking', key: 'bot/working' });
+      result.push({ kind: 'bakaWorking', key: 'baka/working' });
     }
   } else {
     flushPending();

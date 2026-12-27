@@ -23,7 +23,7 @@ import {
   resolveConversationHeaderWorkspace,
   resolveSessionWorkspaceCommands,
   shouldShowCurrentWorkspaceScope,
-} from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
+} from '../../../../plugins/agent/conversations/ui/bakaWorkspaceUi.ts';
 import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
   canOpenTerminalSection,
@@ -43,14 +43,14 @@ import {
   WORKSPACE_FILES_PACKAGE_ID,
 } from '../app/stage/launchpadCore.ts';
 
-test('Bot header hides workspace label and files button/menu while keeping desktop stage toggle', () => {
+test('Baka header hides workspace label and files button/menu while keeping desktop stage toggle', () => {
   const openFiles = () => {};
   const opener = () => {};
   const stage = { open: false, toggle: () => {} };
 
   assert.deepEqual(
     resolveConversationHeaderWorkspace({
-      isBotHeader: true,
+      isBakaHeader: true,
       isTerminal: false,
       empty: false,
       workspace: '/Users/alice',
@@ -66,10 +66,10 @@ test('Bot header hides workspace label and files button/menu while keeping deskt
     },
   );
 
-  // Bot is a permanent session; keep desktop Stage toggle available even when empty.
+  // Baka is a permanent session; keep desktop Stage toggle available even when empty.
   assert.deepEqual(
     resolveConversationHeaderWorkspace({
-      isBotHeader: true,
+      isBakaHeader: true,
       isTerminal: false,
       empty: true,
       workspace: '/Users/alice',
@@ -85,10 +85,10 @@ test('Bot header hides workspace label and files button/menu while keeping deskt
     },
   );
 
-  // Terminal TUI still hides Stage toggle for Bot.
+  // Terminal TUI still hides Stage toggle for Baka.
   assert.deepEqual(
     resolveConversationHeaderWorkspace({
-      isBotHeader: true,
+      isBakaHeader: true,
       isTerminal: true,
       empty: false,
       workspace: '/Users/alice',
@@ -106,7 +106,7 @@ test('Bot header hides workspace label and files button/menu while keeping deskt
 
   assert.deepEqual(
     resolveConversationHeaderWorkspace({
-      isBotHeader: false,
+      isBakaHeader: false,
       isTerminal: false,
       empty: false,
       workspace: '/Users/alice/project',
@@ -124,7 +124,7 @@ test('Bot header hides workspace label and files button/menu while keeping deskt
 
   assert.equal(
     resolveConversationHeaderWorkspace({
-      isBotHeader: false,
+      isBakaHeader: false,
       isTerminal: true,
       empty: false,
       workspace: '/Users/alice/project',
@@ -136,10 +136,10 @@ test('Bot header hides workspace label and files button/menu while keeping deskt
   );
 });
 
-test('Bot session hides composer workspace picker, unavailable banner, and workspace/files commands', () => {
+test('Baka session hides composer workspace picker, unavailable banner, and workspace/files commands', () => {
   assert.deepEqual(
     resolveSessionWorkspaceCommands({
-      isBotSession: true,
+      isBakaSession: true,
       hasHandle: true,
       hasWorkspace: true,
       workspaceUnavailable: true,
@@ -154,7 +154,7 @@ test('Bot session hides composer workspace picker, unavailable banner, and works
 
   assert.deepEqual(
     resolveSessionWorkspaceCommands({
-      isBotSession: false,
+      isBakaSession: false,
       hasHandle: true,
       hasWorkspace: true,
       workspaceUnavailable: true,
@@ -168,13 +168,13 @@ test('Bot session hides composer workspace picker, unavailable banner, and works
   );
 });
 
-test('Sidebar scope picker omits Current workspace when Bot is selected', () => {
-  assert.equal(shouldShowCurrentWorkspaceScope('bot-1', true), false);
+test('Sidebar scope picker omits Current workspace when Baka is selected', () => {
+  assert.equal(shouldShowCurrentWorkspaceScope('baka-1', true), false);
   assert.equal(shouldShowCurrentWorkspaceScope(null, false), false);
   assert.equal(shouldShowCurrentWorkspaceScope('session-1', false), true);
 });
 
-test('workspace_unavailable send failure instructs Bot users to check home or restart Bot', () => {
+test('workspace_unavailable send failure instructs Baka users to check home or restart Baka', () => {
   const receipt = {
     kind: 'recorded',
     outcome: {
@@ -185,20 +185,20 @@ test('workspace_unavailable send failure instructs Bot users to check home or re
       },
     },
   };
-  const botFailure = sendReceiptFailure(receipt, { isBot: true });
-  assert.equal(botFailure?.retryable, true);
+  const bakaFailure = sendReceiptFailure(receipt, { isBaka: true });
+  assert.equal(bakaFailure?.retryable, true);
   assert.equal(
-    botFailure?.detail.key,
+    bakaFailure?.detail.key,
     'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.',
   );
 
-  const regularFailure = sendReceiptFailure(receipt, { isBot: false });
+  const regularFailure = sendReceiptFailure(receipt, { isBaka: false });
   assert.equal(regularFailure?.retryable, true);
   assert.equal(regularFailure?.detail.key, 'Not sent. Choose a workspace, then retry.');
 });
 
-test('StageLaunchpad hides workspace/files/changes/terminals for Bot sessions while preserving plugin Stages', () => {
-  assert.equal(isLaunchpadWorkspaceAllowed('bot-session-1', true), false);
+test('StageLaunchpad hides workspace/files/changes/terminals for Baka sessions while preserving plugin Stages', () => {
+  assert.equal(isLaunchpadWorkspaceAllowed('baka-session-1', true), false);
   assert.equal(isLaunchpadWorkspaceAllowed(null, false), false);
   assert.equal(isLaunchpadWorkspaceAllowed('regular-session-1', false), true);
   assert.equal(isLaunchpadWorkspaceAllowed('regular-session-1'), true);
@@ -241,13 +241,13 @@ test('StageLaunchpad hides workspace/files/changes/terminals for Bot sessions wh
     },
   ];
 
-  // Bot session (hideWorkspaceTools = true) sees only plugin Stages, never workspace-files stages.
-  const botStages = filterLaunchpadStages(
+  // Baka session (hideWorkspaceTools = true) sees only plugin Stages, never workspace-files stages.
+  const bakaStages = filterLaunchpadStages(
     stages,
-    isLaunchpadWorkspaceAllowed('bot-session-1', true),
+    isLaunchpadWorkspaceAllowed('baka-session-1', true),
   );
   assert.deepEqual(
-    botStages.map((s) => s.id),
+    bakaStages.map((s) => s.id),
     ['notes', 'studio', 'artifacts'],
   );
 
@@ -263,20 +263,20 @@ test('StageLaunchpad hides workspace/files/changes/terminals for Bot sessions wh
 });
 
 test('workspace resource boundary and show-changes command guard block hidden-workspace sessions', () => {
-  const hideForBot = (sid) => sid === 'bot-session-1';
-  const sessions = ['bot-session-1', 'regular-session-1'];
+  const hideForBaka = (sid) => sid === 'baka-session-1';
+  const sessions = ['baka-session-1', 'regular-session-1'];
 
-  // createResources boundary helpers: Bot session is blocked, regular session is allowed.
-  assert.equal(canOpenWorkspaceResource('bot-session-1', hideForBot), false);
-  assert.equal(canOpenWorkspaceResource(null, hideForBot), false);
-  assert.equal(canOpenWorkspaceResource('regular-session-1', hideForBot), true);
+  // createResources boundary helpers: Baka session is blocked, regular session is allowed.
+  assert.equal(canOpenWorkspaceResource('baka-session-1', hideForBaka), false);
+  assert.equal(canOpenWorkspaceResource(null, hideForBaka), false);
+  assert.equal(canOpenWorkspaceResource('regular-session-1', hideForBaka), true);
   assert.equal(canOpenWorkspaceResource('regular-session-1'), true);
 
-  // Command palette show-changes enabled guard blocks Bot, null, and unadmitted sessions.
-  assert.equal(canShowWorkspaceChangesCommand('bot-session-1', sessions, hideForBot), false);
-  assert.equal(canShowWorkspaceChangesCommand(null, sessions, hideForBot), false);
-  assert.equal(canShowWorkspaceChangesCommand('unknown-session', sessions, hideForBot), false);
-  assert.equal(canShowWorkspaceChangesCommand('regular-session-1', sessions, hideForBot), true);
+  // Command palette show-changes enabled guard blocks Baka, null, and unadmitted sessions.
+  assert.equal(canShowWorkspaceChangesCommand('baka-session-1', sessions, hideForBaka), false);
+  assert.equal(canShowWorkspaceChangesCommand(null, sessions, hideForBaka), false);
+  assert.equal(canShowWorkspaceChangesCommand('unknown-session', sessions, hideForBaka), false);
+  assert.equal(canShowWorkspaceChangesCommand('regular-session-1', sessions, hideForBaka), true);
 
   // Workspace-owned Stage identification blocks workspace-files contributions only.
   assert.equal(
@@ -289,12 +289,12 @@ test('workspace resource boundary and show-changes command guard block hidden-wo
   );
 
   // Baka .md file links and Markdown attachments must bypass stageForExtension and open via openFileRaw.
-  assert.equal(shouldDispatchFileToExtensionStage(false, 'bot-session-1', hideForBot), false);
-  assert.equal(shouldDispatchFileToExtensionStage(false, null, hideForBot), false);
+  assert.equal(shouldDispatchFileToExtensionStage(false, 'baka-session-1', hideForBaka), false);
+  assert.equal(shouldDispatchFileToExtensionStage(false, null, hideForBaka), false);
   // Explicit line anchors always use the raw code viewer even for regular workspace sessions.
-  assert.equal(shouldDispatchFileToExtensionStage(true, 'regular-session-1', hideForBot), false);
+  assert.equal(shouldDispatchFileToExtensionStage(true, 'regular-session-1', hideForBaka), false);
   // Regular workspace sessions without anchors continue dispatching .md files to extension stages.
-  assert.equal(shouldDispatchFileToExtensionStage(false, 'regular-session-1', hideForBot), true);
+  assert.equal(shouldDispatchFileToExtensionStage(false, 'regular-session-1', hideForBaka), true);
 });
 
 test('parseStageUriTarget trims whitespace and lowercases URI scheme while preserving path and query case', () => {
@@ -319,27 +319,27 @@ test('parseStageUriTarget trims whitespace and lowercases URI scheme while prese
   assert.equal(parseStageUriTarget('123:invalid-scheme'), null);
 });
 
-test('root-scoped human quick terminal enables isolated terminal in Bot and root scopes without exposing workspace tools', () => {
-  const hideForBot = (sid) => sid === 'bot-session-1';
-  const sessions = ['regular-session-1', 'bot-session-1'];
+test('root-scoped human quick terminal enables isolated terminal in Baka and root scopes without exposing workspace tools', () => {
+  const hideForBaka = (sid) => sid === 'baka-session-1';
+  const sessions = ['regular-session-1', 'baka-session-1'];
 
-  assert.equal(isHumanOnlyTerminalScope('bot-session-1', true), true);
+  assert.equal(isHumanOnlyTerminalScope('baka-session-1', true), true);
   assert.equal(isHumanOnlyTerminalScope(null, false), true);
   assert.equal(isHumanOnlyTerminalScope('regular-session-1', false), false);
 
-  assert.equal(resolveTerminalBackingSession(null, sessions, hideForBot), 'bot-session-1');
-  // Production Root scope has sessions() = [] and resolves backing from explicit botSession.
+  assert.equal(resolveTerminalBackingSession(null, sessions, hideForBaka), 'baka-session-1');
+  // Production Root scope has sessions() = [] and resolves backing from explicit bakaSession.
   assert.equal(
-    resolveTerminalBackingSession(null, [], hideForBot, 'bot-session-1'),
-    'bot-session-1',
+    resolveTerminalBackingSession(null, [], hideForBaka, 'baka-session-1'),
+    'baka-session-1',
   );
-  // Root scope must never borrow a regular workspace session when no Bot session exists.
-  assert.equal(resolveTerminalBackingSession(null, ['regular-session-1'], hideForBot), null);
-  assert.equal(resolveTerminalBackingSession(null, [], hideForBot), null);
+  // Root scope must never borrow a regular workspace session when no Baka session exists.
+  assert.equal(resolveTerminalBackingSession(null, ['regular-session-1'], hideForBaka), null);
+  assert.equal(resolveTerminalBackingSession(null, [], hideForBaka), null);
   // Remote roots hide human-only Quick terminal while keeping regular workspace terminals available.
-  assert.equal(canOpenTerminalSection(null, 'bot-session-1', { localHost: false }), false);
+  assert.equal(canOpenTerminalSection(null, 'baka-session-1', { localHost: false }), false);
   assert.equal(
-    canOpenTerminalSection('bot-session-1', 'bot-session-1', {
+    canOpenTerminalSection('baka-session-1', 'baka-session-1', {
       hideWorkspaceTools: true,
       localHost: false,
     }),
@@ -353,21 +353,21 @@ test('root-scoped human quick terminal enables isolated terminal in Bot and root
     true,
   );
   assert.equal(
-    resolveTerminalBackingSession('bot-session-1', sessions, hideForBot),
-    'bot-session-1',
+    resolveTerminalBackingSession('baka-session-1', sessions, hideForBaka),
+    'baka-session-1',
   );
   assert.equal(
-    resolveTerminalBackingSession('regular-session-1', sessions, hideForBot),
+    resolveTerminalBackingSession('regular-session-1', sessions, hideForBaka),
     'regular-session-1',
   );
 
-  assert.equal(canOpenTerminalSection('bot-session-1', 'bot-session-1'), true);
-  assert.equal(canOpenTerminalSection(null, 'bot-session-1'), true);
+  assert.equal(canOpenTerminalSection('baka-session-1', 'baka-session-1'), true);
+  assert.equal(canOpenTerminalSection(null, 'baka-session-1'), true);
   assert.equal(canOpenTerminalSection(null, null), false);
   assert.equal(canOpenTerminalSection(null, ''), false);
 
-  assert.equal(canOpenWorkspaceResource('bot-session-1', hideForBot), false);
-  assert.equal(canOpenWorkspaceResource(null, hideForBot), false);
+  assert.equal(canOpenWorkspaceResource('baka-session-1', hideForBaka), false);
+  assert.equal(canOpenWorkspaceResource(null, hideForBaka), false);
 
   const userOnlyPty = {
     initiator: 'user',
@@ -399,24 +399,30 @@ test('root-scoped human quick terminal enables isolated terminal in Bot and root
 
 test('terminal inventories preserve human-only and workspace entries across session refreshes and match changed() lookup', () => {
   const inventories = new Map();
-  const botHuman = { sessionId: 'bot-session-1', tag: 'bot-human' };
-  const botWorkspace = { sessionId: 'bot-session-1', tag: 'bot-workspace' };
+  const bakaHuman = { sessionId: 'baka-session-1', tag: 'baka-human' };
+  const bakaWorkspace = { sessionId: 'baka-session-1', tag: 'baka-workspace' };
   const regularWorkspace = { sessionId: 'regular-session-1', tag: 'regular-workspace' };
   const removedWorkspace = { sessionId: 'deleted-session', tag: 'deleted-workspace' };
 
-  inventories.set(terminalInventoryKey('bot-session-1', true), botHuman);
-  inventories.set(terminalInventoryKey('bot-session-1', false), botWorkspace);
+  inventories.set(terminalInventoryKey('baka-session-1', true), bakaHuman);
+  inventories.set(terminalInventoryKey('baka-session-1', false), bakaWorkspace);
   inventories.set(terminalInventoryKey('regular-session-1', false), regularWorkspace);
   inventories.set(terminalInventoryKey('deleted-session', false), removedWorkspace);
 
-  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botHuman), true);
-  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botWorkspace), false);
-  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', false, botWorkspace), true);
+  assert.equal(isCurrentTerminalInventory(inventories, 'baka-session-1', true, bakaHuman), true);
+  assert.equal(
+    isCurrentTerminalInventory(inventories, 'baka-session-1', true, bakaWorkspace),
+    false,
+  );
+  assert.equal(
+    isCurrentTerminalInventory(inventories, 'baka-session-1', false, bakaWorkspace),
+    true,
+  );
 
-  pruneTerminalInventories(inventories, new Set(['bot-session-1', 'regular-session-1']));
-  assert.equal(inventories.has(terminalInventoryKey('bot-session-1', true)), true);
-  assert.equal(inventories.has(terminalInventoryKey('bot-session-1', false)), true);
+  pruneTerminalInventories(inventories, new Set(['baka-session-1', 'regular-session-1']));
+  assert.equal(inventories.has(terminalInventoryKey('baka-session-1', true)), true);
+  assert.equal(inventories.has(terminalInventoryKey('baka-session-1', false)), true);
   assert.equal(inventories.has(terminalInventoryKey('regular-session-1', false)), true);
   assert.equal(inventories.has(terminalInventoryKey('deleted-session', false)), false);
-  assert.equal(isCurrentTerminalInventory(inventories, 'bot-session-1', true, botHuman), true);
+  assert.equal(isCurrentTerminalInventory(inventories, 'baka-session-1', true, bakaHuman), true);
 });

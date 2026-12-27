@@ -39,19 +39,19 @@ import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
-  BotChoiceCard,
-  type BotChoiceDismissHandler,
-  type BotChoiceSubmitHandler,
-} from './BotChoiceCard';
+  BakaChoiceCard,
+  type BakaChoiceDismissHandler,
+  type BakaChoiceSubmitHandler,
+} from './BakaChoiceCard';
 import {
-  botChoiceItemKey,
-  formatBotMessagePlainText,
-  resolveBotChoiceNavPosition,
-  type BotOpenChoiceLike,
-} from './botChoicesCore';
+  bakaChoiceItemKey,
+  formatBakaMessagePlainText,
+  resolveBakaChoiceNavPosition,
+  type BakaOpenChoiceLike,
+} from './bakaChoicesCore';
 import { ThemeCard } from './ThemeCard';
-import { botPartPrefix, describeBotReplyMessages } from './botTranscriptCore';
-import type { BotTranscriptMessage } from './botTranscript';
+import { bakaPartPrefix, describeBakaReplyMessages } from './bakaTranscriptCore';
+import type { BakaTranscriptMessage } from './bakaTranscript';
 import { MessageTextView } from './LinkContextMenu';
 import { chatMarkdownBlockGap, chatMarkdownStyles } from './MarkdownBody';
 import { messageDateTime, messageTime } from './localDayClock';
@@ -61,7 +61,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 import { BakaStaticAvatar } from './BakaSidebarAvatar';
-export { BotWorking } from './BotWorking';
+export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
@@ -70,9 +70,9 @@ import {
   isMessageExportSupported,
   MessageExportButton,
   MessageExportSubmenu,
-  resolveBotExportMessages,
+  resolveBakaExportMessages,
 } from './MessageExportMenu';
-import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
+import { bakaSelectionId, isBakaMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { createMessageSelection } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
@@ -239,9 +239,9 @@ function BakaReplyHeader(props: {
   );
 }
 
-/** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
-export function BotReply(props: {
-  messages: () => BotTranscriptMessage[];
+/** Messages the Baka sent with `SendUser`, shown as its reply in the Chat view. */
+export function BakaReply(props: {
+  messages: () => BakaTranscriptMessage[];
   /** Desktop main-view Baka chat layout: per-group header attribution and top task source. */
   bakaChat?(): boolean;
   /** Current reading pane width (px) so narrow headers avoid a first-frame layout jump. */
@@ -249,7 +249,7 @@ export function BotReply(props: {
   retrySpec?: {
     canSend(): boolean;
     busy?(): boolean;
-    send(prompt: string, message: BotTranscriptMessage): boolean | Promise<boolean>;
+    send(prompt: string, message: BakaTranscriptMessage): boolean | Promise<boolean>;
   };
   bindToc?: BindTextViewToc;
   sessionId?: string;
@@ -257,22 +257,22 @@ export function BotReply(props: {
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
-  quote?(message: BotTranscriptMessage, text: string): boolean | void;
-  /** Reply to this specific Bot message (sets single-target reply bar in Composer). */
-  reply?(message: BotTranscriptMessage, workerTitle?: string): boolean | void;
-  comment?(message: BotTranscriptMessage, text: string): boolean | void;
-  /** Sequence of a specific Bot message currently highlighted via jump-to-reply. */
+  quote?(message: BakaTranscriptMessage, text: string): boolean | void;
+  /** Reply to this specific Baka message (sets single-target reply bar in Composer). */
+  reply?(message: BakaTranscriptMessage, workerTitle?: string): boolean | void;
+  comment?(message: BakaTranscriptMessage, text: string): boolean | void;
+  /** Sequence of a specific Baka message currently highlighted via jump-to-reply. */
   highlightedSequence?: () => number | null;
   /** Resolves a user messageId referenced by `message.replyToMessageId` into a display excerpt. */
   resolveReplyTarget?(messageId: string): { label: string; excerpt: string; available: boolean };
   /** Jumps the transcript to the user message referenced by `message.replyToMessageId`. */
   onJumpToUserMessage?(messageId: string): void;
   askBeside?(
-    message: BotTranscriptMessage,
+    message: BakaTranscriptMessage,
     text: string | null,
     anchorTop?: number,
   ): boolean | void;
-  sideMarks?(message: BotTranscriptMessage): readonly SideMark[];
+  sideMarks?(message: BakaTranscriptMessage): readonly SideMark[];
   openSide?(sessionId: string): void;
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
   scrollTick?(): number;
@@ -288,11 +288,11 @@ export function BotReply(props: {
   highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
-  onSubmitChoice?: BotChoiceSubmitHandler;
-  onDismissChoice?: BotChoiceDismissHandler;
-  openChoices?: () => readonly BotOpenChoiceLike[];
+  onSubmitChoice?: BakaChoiceSubmitHandler;
+  onDismissChoice?: BakaChoiceDismissHandler;
+  openChoices?: () => readonly BakaOpenChoiceLike[];
   highlightedChoiceKey?: () => string | null;
-  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  onNavigateChoice?: (target: BakaOpenChoiceLike) => void;
   registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
   registerMessageRef?: (sequence: number, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
@@ -309,14 +309,14 @@ export function BotReply(props: {
   };
   const formatRecordLabel = (title: string) =>
     title ? tr('View the record of {title}', { title }) : tr('View the record of the worker');
-  const isVisibleBotMessage = (message: BotTranscriptMessage) =>
-    isBotMessageExportable(message) ||
+  const isVisibleBakaMessage = (message: BakaTranscriptMessage) =>
+    isBakaMessageExportable(message) ||
     Boolean(props.sessionId && (message.attachments?.length ?? 0) > 0) ||
     Boolean(message.discovery) ||
     Boolean(message.choices);
   const useBakaHeader = () => Boolean(props.bakaChat?.()) && !props.metrics;
   const messageLayouts = computed(() =>
-    describeBotReplyMessages(props.messages(), isVisibleBotMessage),
+    describeBakaReplyMessages(props.messages(), isVisibleBakaMessage),
   );
   return (
     <View
@@ -360,8 +360,8 @@ export function BotReply(props: {
           const isSubsequentGroupStart = () =>
             Boolean(layout()?.isGroupStart) && (layout()?.groupIndex ?? 0) > 0;
           const segments = computed(() => splitSpecMarkdown(message().text));
-          const plainText = () => formatBotMessagePlainText(message());
-          const hasText = () => isBotMessageExportable(message());
+          const plainText = () => formatBakaMessagePlainText(message());
+          const hasText = () => isBakaMessageExportable(message());
           const hasAttachments = () =>
             Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
           const hasContent = () => hasText() || hasAttachments() || Boolean(message().discovery);
@@ -403,12 +403,12 @@ export function BotReply(props: {
           };
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
-          const selectionId = () => botSelectionId(message().sequence);
+          const selectionId = () => bakaSelectionId(message().sequence);
           const isSelecting = () => Boolean(props.multiSelect?.active() && canExport());
           const isSelected = () =>
             Boolean(isSelecting() && props.multiSelect?.isSelected(selectionId()));
           const exporter = createMessageExporter(
-            () => resolveBotExportMessages(message(), props.conversationTitle?.()),
+            () => resolveBakaExportMessages(message(), props.conversationTitle?.()),
             props.conversationTitle,
             props.multiSelect
               ? {
@@ -605,7 +605,7 @@ export function BotReply(props: {
                         const toc =
                           initialSeg.kind === 'markdown'
                             ? props.bindToc?.(
-                                `${botPartPrefix(message().sequence)}${initialSeg.key}`,
+                                `${bakaPartPrefix(message().sequence)}${initialSeg.key}`,
                                 message().sequence * 1e9 + initialSeg.start,
                               )
                             : undefined;
@@ -681,7 +681,7 @@ export function BotReply(props: {
                                       sourceId={(() => {
                                         const s = seg();
                                         return s.kind === 'markdown' && s.start === 0
-                                          ? `bot/${message().sequence}`
+                                          ? `baka/${message().sequence}`
                                           : undefined;
                                       })()}
                                       contentStyle={{
@@ -938,9 +938,9 @@ export function BotReply(props: {
                   <If when={Boolean(message().choices)}>
                     {() => {
                       const cardKey = () =>
-                        botChoiceItemKey(message().sequence, message().choices!.id);
+                        bakaChoiceItemKey(message().sequence, message().choices!.id);
                       return (
-                        <BotChoiceCard
+                        <BakaChoiceCard
                           sessionId={props.sessionId}
                           sequence={message().sequence}
                           choices={() => message().choices!}
@@ -949,7 +949,7 @@ export function BotReply(props: {
                           navigation={
                             props.openChoices
                               ? () =>
-                                  resolveBotChoiceNavPosition(
+                                  resolveBakaChoiceNavPosition(
                                     props.openChoices!(),
                                     message().sequence,
                                     message().choices!.id,
@@ -1228,7 +1228,7 @@ export function BotReply(props: {
 }
 
 /** Shown under a finished Turn that ended without a message and without going to sleep. */
-export function BotNote(props: { text: () => string }) {
+export function BakaNote(props: { text: () => string }) {
   return (
     <View style={{ paddingVertical: 8 }}>
       <Text style={{ ...captionTextStyle, color: C.muted }}>{props.text()}</Text>

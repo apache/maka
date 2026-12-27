@@ -26,11 +26,11 @@ import { Button, C, headerControlStyle, quietFocusStyle, stateLayer, textTooltip
 import { errorText, renderText } from './text';
 
 /**
- * Starts the Bot over, on purpose: it archives the current Bot and opens an empty new one.
- * It is not how a Bot gets newer tools; those are derived whenever work is admitted.
- * It asks first because the new Bot starts without the old one's checklist and schedule.
+ * Starts the Baka over, on purpose: it archives the current Baka and opens an empty new one.
+ * It is not how a Baka gets newer tools; those are derived whenever work is admitted.
+ * It asks first because the new Baka starts without the old one's checklist and schedule.
  */
-export function BotRestart(props: { restart(): Promise<void> }) {
+export function BakaRestart(props: { restart(): Promise<void> }) {
   const asking = signal(false);
   const pending = signal(false);
   const error = signal<unknown>(null);

@@ -23,20 +23,20 @@ import {
   canSubmitChoice,
   createChoiceDraft,
   formatChoiceResolutionSummary,
-  mapBotChoiceErrorKey,
+  mapBakaChoiceErrorKey,
   setChoiceNote,
   toggleChoiceOption,
-} from '../../../workbench/app/botChoicesCore';
+} from '../../../workbench/app/bakaChoicesCore';
 import { tr } from '../locale';
-import { choiceRequest, type Choice } from '../state/botChoices';
-import { settleBotChoice } from '../state/sessions';
+import { choiceRequest, type Choice } from '../state/bakaChoices';
+import { settleBakaChoice } from '../state/sessions';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
 import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 
-export function BotChoiceCard(props: {
+export function BakaChoiceCard(props: {
   rootId: string;
   sessionId: string;
   card: Choice & { generation: number };
@@ -49,7 +49,7 @@ export function BotChoiceCard(props: {
   const draft = signal(createChoiceDraft());
   const busy = signal(false);
   const composing = signal(false);
-  const error = signal<ReturnType<typeof mapBotChoiceErrorKey>>();
+  const error = signal<ReturnType<typeof mapBakaChoiceErrorKey>>();
   let mounted = true;
   cleanup(() => {
     mounted = false;
@@ -62,10 +62,10 @@ export function BotChoiceCard(props: {
     busy.set(true);
     error.set(undefined);
     try {
-      const result = await settleBotChoice(rootId, generation, request);
+      const result = await settleBakaChoice(rootId, generation, request);
       if (!result) return;
       if (result.kind === 'rejected') {
-        if (mounted) error.set(mapBotChoiceErrorKey(result));
+        if (mounted) error.set(mapBakaChoiceErrorKey(result));
         return;
       }
       const { resolution } = result;
@@ -79,7 +79,7 @@ export function BotChoiceCard(props: {
         !resolution.dismissedBy,
       );
     } catch (cause) {
-      if (mounted) error.set(mapBotChoiceErrorKey(cause));
+      if (mounted) error.set(mapBakaChoiceErrorKey(cause));
     } finally {
       if (mounted) busy.set(false);
     }

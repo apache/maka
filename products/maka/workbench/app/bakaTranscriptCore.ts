@@ -17,7 +17,7 @@
  * under the License.
  */
 
-/** What the Bot sent with `SendUser`, and what is known about each Turn's replies. */
+/** What the Baka sent with `SendUser`, and what is known about each Turn's replies. */
 import type {
   ServiceMethods,
   QuoteRef,
@@ -28,60 +28,79 @@ import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
   endpoint: 'agent',
-  method: 'botOutbox',
+  method: 'bakaOutbox',
   input: { after?: number; before?: number; tail?: boolean; limit?: number; sessionId?: string },
 ) => Promise<{
-  /** The current Bot, whichever Session was asked about. */
+  /** The current Baka, whichever Session was asked about. */
   sessionId?: string | null;
-  /** Whether the asked Session is, or once was, a Bot Session. */
-  isBot: boolean;
+  /** Whether the asked Session is, or once was, a Baka Session. */
+  isBaka: boolean;
   through: number;
-  discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
-  choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
-  choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
+  discoveryLink?: ServiceMethods['agent']['bakaOutbox']['output']['discoveryLink'];
+  choiceResolution?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolution'];
+  choiceResolutions?: ServiceMethods['agent']['bakaOutbox']['output']['choiceResolutions'];
   nextAfter?: number | null;
   nextBefore?: number | null;
-  messages: BotTranscriptMessage[];
+  messages: BakaTranscriptMessage[];
 }>;
 type Subscribe = (
   endpoint: 'agent',
-  method: 'watchBotOutbox',
+  method: 'watchBakaOutbox',
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
-export type BotHost = { query: Query; subscribe: Subscribe };
-export type BotTranscriptChoiceResolution = NonNullable<
+export type BakaHost = { query: Query; subscribe: Subscribe };
+export type BakaTranscriptChoiceResolution = NonNullable<
   NonNullable<
-    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
+    ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['choices']
   >['resolution']
 >;
-export type BotTranscriptMessage = {
-  discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
+export type BakaTranscriptMessage = {
+  discovery?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
   messageId: string;
   index: number;
   text: string;
-  attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
-  choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
+  attachments?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['attachments'];
+  choices?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
   /** Structured worker session id when this message reports a background worker. */
   workerSessionId?: string | null;
-  /** Optional user message id in this Bot session that this message explicitly replies to. */
+  /** Optional user message id in this Baka session that this message explicitly replies to. */
   replyToMessageId?: string | null;
 };
 
-export const botPartPrefix = (sequence: number) => `${sequence}:`;
+export const BAKA_TURN_ROW_PREFIX = 'baka/';
 
-export function botOutlineSources(messages: readonly BotTranscriptMessage[]) {
+export function bakaTurnRowKey(turnKey: string): string {
+  return `${BAKA_TURN_ROW_PREFIX}${turnKey}`;
+}
+
+export function parseBakaTurnRowKey(rowKey: string): string | null {
+  return rowKey.startsWith(BAKA_TURN_ROW_PREFIX) ? rowKey.slice(BAKA_TURN_ROW_PREFIX.length) : null;
+}
+
+export const bakaPartPrefix = (sequence: number) => `${sequence}:`;
+
+export function bakaOutlineSources(messages: readonly BakaTranscriptMessage[]) {
   return messages.map(({ sequence, text }) => ({
-    keyPrefix: botPartPrefix(sequence),
+    keyPrefix: bakaPartPrefix(sequence),
     text,
     streaming: false,
   }));
 }
 
+export function bakaRowOutputSources(
+  rowKey: string,
+  forTurn: (turnKey: string) => readonly BakaTranscriptMessage[],
+) {
+  const turnKey = parseBakaTurnRowKey(rowKey);
+  if (turnKey === null) return null;
+  return bakaOutlineSources(forTurn(turnKey));
+}
+
 /** The latest SendUser in transcript order supplies this turn's preview. */
-export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
+export function bakaTurnReply(messages: readonly BakaTranscriptMessage[]): string | undefined {
   const latest = messages.at(-1);
   if (!latest) return undefined;
   if (latest.text.trim()) return latest.text;
@@ -94,9 +113,9 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
 const REPLY_EXCERPT_MAX_CHARS = 120;
 const REPLY_CONTEXT_MAX_CHARS = 400;
 
-export function parseBotMessageSequence(sourceMessageId?: string | null): number | null {
+export function parseBakaMessageSequence(sourceMessageId?: string | null): number | null {
   if (!sourceMessageId) return null;
-  const match = /^bot\/(\d+)$/.exec(sourceMessageId.trim());
+  const match = /^baka\/(\d+)$/.exec(sourceMessageId.trim());
   if (!match) return null;
   const sequence = Number(match[1]);
   return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
@@ -149,7 +168,7 @@ export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_C
     : candidate;
 }
 
-export function summarizeBotReplyExcerpt(message: BotTranscriptMessage): string {
+export function summarizeBakaReplyExcerpt(message: BakaTranscriptMessage): string {
   const textSummary = summarizeTextExcerpt(message.text);
   if (textSummary) return textSummary;
   if (message.choices?.prompt?.trim()) {
@@ -162,8 +181,8 @@ export function summarizeBotReplyExcerpt(message: BotTranscriptMessage): string 
   return '';
 }
 
-export function quoteBotMessage(
-  message: BotTranscriptMessage,
+export function quoteBakaMessage(
+  message: BakaTranscriptMessage,
   sessionId: string,
   name: string,
   text: string,
@@ -172,20 +191,20 @@ export function quoteBotMessage(
   return {
     text,
     label: name,
-    sourceMessageId: `bot/${message.sequence}`,
+    sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     source: { sessionId, sessionName: name, capturedAt: at, truncated: false },
   };
 }
 
-export function replyToBotMessage(
-  message: BotTranscriptMessage,
+export function replyToBakaMessage(
+  message: BakaTranscriptMessage,
   sessionId: string,
   name: string,
   at: number,
   workerTitle?: string,
 ): QuoteRef | null {
-  const excerpt = summarizeBotReplyExcerpt(message);
+  const excerpt = summarizeBakaReplyExcerpt(message);
   if (!excerpt) return null;
   const fullText = message.text.trim() || excerpt;
   const truncated = fullText.length > REPLY_CONTEXT_MAX_CHARS;
@@ -196,7 +215,7 @@ export function replyToBotMessage(
   return {
     text,
     label,
-    sourceMessageId: `bot/${message.sequence}`,
+    sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     isReply: true,
     source: {
@@ -209,13 +228,13 @@ export function replyToBotMessage(
 }
 
 /**
- * What the Bot deliberately told its user, grouped by the Turn that sent it. Only the
- * Bot Session subscribes; other Sessions make one head lookup and stop. Chat shows
- * nothing but these messages from the Bot, so a Turn with none simply shows none.
+ * What the Baka deliberately told its user, grouped by the Turn that sent it. Only the
+ * Baka Session subscribes; other Sessions make one head lookup and stop. Chat shows
+ * nothing but these messages from the Baka, so a Turn with none simply shows none.
  */
-/** Whether this Session is the Bot is `unknown` until the Host has said so. */
-export type BotIdentity = 'unknown' | 'bot' | 'ordinary';
-export type BotOutboxStatus = 'loading' | 'ready' | 'failed';
+/** Whether this Session is the Baka is `unknown` until the Host has said so. */
+export type BakaIdentity = 'unknown' | 'baka' | 'ordinary';
+export type BakaOutboxStatus = 'loading' | 'ready' | 'failed';
 const RETRY_MS = [500, 1500, 4000, 10000];
 
 function isTailPagingUnsupportedError(reason: unknown): boolean {
@@ -227,21 +246,21 @@ function isTailPagingUnsupportedError(reason: unknown): boolean {
   );
 }
 
-export function createBotTranscriptCore(
-  host: BotHost,
+export function createBakaTranscriptCore(
+  host: BakaHost,
   sessionId: string,
   changed: () => void,
   wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  /** The Bot Session the application already knows: a string, `null` for none, `undefined` if unknown. */
+  /** The Baka Session the application already knows: a string, `null` for none, `undefined` if unknown. */
   known: () => string | null | undefined = () => undefined,
 ) {
-  // Only "this is the current Bot" is settled without asking: any other Session may be a
-  // Bot that was replaced, which only the Host's records can say.
-  const fromKnown = (): BotIdentity => (known() === sessionId ? 'bot' : 'unknown');
-  let identity: BotIdentity = fromKnown();
-  /** Whether this Session is the Bot now; a replaced Bot is read once and not watched. */
-  let current = identity === 'bot';
-  let byTurn: ReadonlyMap<string, BotTranscriptMessage[]> = new Map();
+  // Only "this is the current Baka" is settled without asking: any other Session may be a
+  // Baka that was replaced, which only the Host's records can say.
+  const fromKnown = (): BakaIdentity => (known() === sessionId ? 'baka' : 'unknown');
+  let identity: BakaIdentity = fromKnown();
+  /** Whether this Session is the Baka now; a replaced Baka is read once and not watched. */
+  let current = identity === 'baka';
+  let byTurn: ReadonlyMap<string, BakaTranscriptMessage[]> = new Map();
   let workerIds: ReadonlySet<string> = new Set();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
@@ -252,8 +271,8 @@ export function createBotTranscriptCore(
   let olderTask: Promise<boolean> | null = null;
   let linkRevision = 0;
   let choiceResolutionRevision = 0;
-  let latest: BotTranscriptMessage | null = null;
-  let outboxStatus: BotOutboxStatus = 'loading';
+  let latest: BakaTranscriptMessage | null = null;
+  let outboxStatus: BakaOutboxStatus = 'loading';
   let initialSynced = false;
   let resolveInitialSynced: () => void = () => {};
   const whenInitialSynced = new Promise<void>((resolve) => {
@@ -267,10 +286,10 @@ export function createBotTranscriptCore(
   };
   // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
   // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
-  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
+  const knownResolutions = new Map<string, BakaTranscriptChoiceResolution>();
   const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
 
-  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
+  const preserveKnownResolution = (message: BakaTranscriptMessage): BakaTranscriptMessage => {
     if (!message.choices) return message;
     const key = resolutionKey(message.sequence, message.choices.id);
     if (message.choices.resolution) {
@@ -284,11 +303,11 @@ export function createBotTranscriptCore(
   const patchChoiceResolution = (
     sequence: number,
     choiceId: string,
-    resolution: BotTranscriptChoiceResolution,
+    resolution: BakaTranscriptChoiceResolution,
     turnId?: string | null,
   ): boolean => {
     knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
-    const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
+    const updateMessage = (m: BakaTranscriptMessage): BakaTranscriptMessage => {
       if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
       return { ...m, choices: { ...m.choices, resolution } };
     };
@@ -320,7 +339,7 @@ export function createBotTranscriptCore(
     return updated;
   };
 
-  const recordWorkerIds = (messages: readonly BotTranscriptMessage[]) => {
+  const recordWorkerIds = (messages: readonly BakaTranscriptMessage[]) => {
     let next: Set<string> | null = null;
     for (const message of messages) {
       if (!message.turnId) continue;
@@ -332,7 +351,7 @@ export function createBotTranscriptCore(
     if (next !== null) workerIds = next;
   };
 
-  const rebuildWorkerIds = (turns: ReadonlyMap<string, BotTranscriptMessage[]>) => {
+  const rebuildWorkerIds = (turns: ReadonlyMap<string, BakaTranscriptMessage[]>) => {
     const next = new Set<string>();
     for (const list of turns.values()) {
       for (const message of list) {
@@ -346,11 +365,11 @@ export function createBotTranscriptCore(
   };
 
   const mergeMessages = (
-    baseTurns: ReadonlyMap<string, BotTranscriptMessage[]>,
-    baseLatest: BotTranscriptMessage | null,
-    messages: readonly BotTranscriptMessage[],
+    baseTurns: ReadonlyMap<string, BakaTranscriptMessage[]>,
+    baseLatest: BakaTranscriptMessage | null,
+    messages: readonly BakaTranscriptMessage[],
   ) => {
-    const next = new Map<string, BotTranscriptMessage[]>(baseTurns);
+    const next = new Map<string, BakaTranscriptMessage[]>(baseTurns);
     let last = baseLatest;
     let maxSequence = 0;
     let minAt: number | null = null;
@@ -378,7 +397,7 @@ export function createBotTranscriptCore(
     return { turns: next, latest: last, maxSequence, minAt };
   };
 
-  const applyKnownResolutions = (turns: Map<string, BotTranscriptMessage[]>) => {
+  const applyKnownResolutions = (turns: Map<string, BakaTranscriptMessage[]>) => {
     if (knownResolutions.size === 0) return;
     for (const [turnId, list] of turns) {
       let patched = false;
@@ -394,12 +413,12 @@ export function createBotTranscriptCore(
   const catchUp = async (through: number, rebuild = false) => {
     const rebuildStart = rebuild && nextBefore !== null ? Math.max(0, nextBefore - 1) : 0;
     let after = rebuild ? rebuildStart : cursor;
-    let turns = rebuild ? new Map<string, BotTranscriptMessage[]>() : byTurn;
+    let turns = rebuild ? new Map<string, BakaTranscriptMessage[]>() : byTurn;
     let last = rebuild ? null : latest;
     let rebuildMinAt: number | null = null;
     while (alive && after < through) {
-      const page = await host.query('agent', 'botOutbox', { after, sessionId });
-      if (!alive || !page.isBot || page.messages.length === 0) return false;
+      const page = await host.query('agent', 'bakaOutbox', { after, sessionId });
+      if (!alive || !page.isBaka || page.messages.length === 0) return false;
       // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
       // the page fetch are never overwritten by a stale local `turns` reference, without
       // rebuilding untouched historical turn arrays on every page.
@@ -466,8 +485,8 @@ export function createBotTranscriptCore(
   const sync = async (): Promise<void> => {
     if (cursor === 0 && tailPagingSupported) {
       try {
-        const page = await host.query('agent', 'botOutbox', { tail: true, sessionId });
-        if (!alive || !page.isBot) return;
+        const page = await host.query('agent', 'bakaOutbox', { tail: true, sessionId });
+        if (!alive || !page.isBaka) return;
         const link = page.discoveryLink;
         const { latestChoiceRev } = latestChoiceRevisionFrom(page);
         nextBefore = page.nextBefore ?? null;
@@ -499,8 +518,8 @@ export function createBotTranscriptCore(
       }
     }
 
-    const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
-    if (!alive || !head.isBot) return;
+    const head = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
+    if (!alive || !head.isBaka) return;
     const link = head.discoveryLink;
     const { ring, latestChoice, latestChoiceRev } = latestChoiceRevisionFrom(head);
 
@@ -544,7 +563,7 @@ export function createBotTranscriptCore(
     if (link && link.revision !== linkRevision) {
       const turn = link.turnId && byTurn.get(link.turnId);
       if (link.turnId && turn) {
-        const update = (m: BotTranscriptMessage) =>
+        const update = (m: BakaTranscriptMessage) =>
           m.messageId === link.messageId ? { ...m, discovery: link.discovery } : m;
         byTurn = new Map(byTurn).set(link.turnId, turn.map(update));
         if (latest) latest = update(latest);
@@ -573,8 +592,8 @@ export function createBotTranscriptCore(
     const beforeCursor = nextBefore;
     const task = (async () => {
       try {
-        const page = await host.query('agent', 'botOutbox', { before: beforeCursor, sessionId });
-        if (!alive || !page.isBot) return false;
+        const page = await host.query('agent', 'bakaOutbox', { before: beforeCursor, sessionId });
+        if (!alive || !page.isBaka) return false;
         const nextOlder = page.nextBefore ?? null;
         const updatedBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
         const cursorCleared = nextBefore !== null && updatedBefore === null;
@@ -670,7 +689,7 @@ export function createBotTranscriptCore(
   const whenIdentified = new Promise<void>((resolve) => {
     resolveIdentified = resolve;
   });
-  /** Ask who the Bot is, retrying a failed lookup; a failure never decides "ordinary". */
+  /** Ask who the Baka is, retrying a failed lookup; a failure never decides "ordinary". */
   const identify = async (): Promise<boolean> => {
     try {
       for (let attempt = 0; alive; attempt++) {
@@ -679,16 +698,16 @@ export function createBotTranscriptCore(
           identity = prior;
           current = true;
           changed();
-          return identity === 'bot';
+          return identity === 'baka';
         }
         try {
-          const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
+          const head = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
           if (!alive) return false;
-          // A replaced Bot still reads as a Bot, so its replies stay what the user saw.
-          identity = head.isBot ? 'bot' : 'ordinary';
+          // A replaced Baka still reads as a Baka, so its replies stay what the user saw.
+          identity = head.isBaka ? 'baka' : 'ordinary';
           current = head.sessionId === sessionId;
           changed();
-          return identity === 'bot';
+          return identity === 'baka';
         } catch {
           const delay = RETRY_MS[attempt];
           if (delay === undefined) return false;
@@ -700,7 +719,7 @@ export function createBotTranscriptCore(
       resolveIdentified();
     }
   };
-  // The watch starts once the Session is known to be the Bot. If every lookup failed
+  // The watch starts once the Session is known to be the Baka. If every lookup failed
   // it ends unstarted, and a later answer from the application starts it (`resume`).
   let running = false;
   let identified = false;
@@ -726,7 +745,7 @@ export function createBotTranscriptCore(
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
         let delay = 0;
         try {
-          opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
+          opened = await host.subscribe('agent', 'watchBakaOutbox', { limit: 0 });
           if (!alive) {
             await opened.close();
             return;
@@ -783,26 +802,26 @@ export function createBotTranscriptCore(
     }
   };
   const resume = () => {
-    if (alive && !running && !identified && fromKnown() === 'bot') void run();
+    if (alive && !running && !identified && fromKnown() === 'baka') void run();
   };
   void run();
 
   return {
     started,
     whenIdentified,
-    identity: (): BotIdentity => {
+    identity: (): BakaIdentity => {
       if (identity !== 'unknown') return identity;
       resume();
       return fromKnown();
     },
-    isBot: () => {
-      if (identity === 'bot') return true;
+    isBaka: () => {
+      if (identity === 'baka') return true;
       if (identity !== 'unknown') return false;
       resume();
-      return fromKnown() === 'bot';
+      return fromKnown() === 'baka';
     },
-    outboxStatus: (): BotOutboxStatus => outboxStatus,
-    forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
+    outboxStatus: (): BakaOutboxStatus => outboxStatus,
+    forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     workerSessionIds: (): ReadonlySet<string> => workerIds,
     latest: () => latest,
@@ -817,7 +836,7 @@ export function createBotTranscriptCore(
     applyChoiceResolution: (
       sequence: number,
       choiceId: string,
-      resolution: BotTranscriptChoiceResolution,
+      resolution: BakaTranscriptChoiceResolution,
       turnId?: string | null,
     ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
@@ -832,25 +851,25 @@ export function createBotTranscriptCore(
 }
 
 /**
- * How a finished Bot Turn ended, from what the user can see of it. Silence is a valid
+ * How a finished Baka Turn ended, from what the user can see of it. Silence is a valid
  * outcome and needs no marker: `quiet` is a Turn that chose to sleep without sending.
  * `unanswered` is a Turn that ended with neither a `SendUser` message nor a `sleep`,
  * so the user cannot tell it from a deliberate silence unless Chat says so.
  */
 /**
- * Bot Chat shows only what the user said and what the Bot published via `SendUser`.
+ * Baka Chat shows only what the user said and what the Baka published via `SendUser`.
  * Model replies and host-authored user turns (worker completions, scheduled runs) stay
  * in Trajectory.
  */
-export function botChatHidesRow(row: { role: string; origin?: { kind: string } | null }): boolean {
+export function bakaChatHidesRow(row: { role: string; origin?: { kind: string } | null }): boolean {
   return (
     row.role === 'assistant' ||
     (row.role === 'user' && row.origin != null && row.origin.kind !== 'session')
   );
 }
 
-export type BotReplyAckInput = {
-  readonly latest: Pick<BotTranscriptMessage, 'at' | 'turnId'>;
+export type BakaReplyAckInput = {
+  readonly latest: Pick<BakaTranscriptMessage, 'at' | 'turnId'>;
   readonly displayKeys: readonly string[];
   readonly visibleRows: ReadonlySet<string>;
   readonly reading: 'chat' | 'trajectory';
@@ -868,14 +887,14 @@ export type BotReplyAckInput = {
 };
 
 /**
- * Determines whether the user has read up to or past the latest Bot outbox reply.
- * Returns true once `bot/<turnId>` (or any display entry below it) is visible, or
+ * Determines whether the user has read up to or past the latest Baka outbox reply.
+ * Returns true once `baka/<turnId>` (or any display entry below it) is visible, or
  * when the user is at the bottom of the history tail and the reply sits above the
  * loaded history window (e.g. pushed up by subsequent quiet or Room turns).
  */
-export function shouldAcknowledgeBotReply(input: BotReplyAckInput): boolean {
+export function shouldAcknowledgeBakaReply(input: BakaReplyAckInput): boolean {
   if (input.reading !== 'chat') return false;
-  const targetKey = input.latest.turnId ? `bot/${input.latest.turnId}` : null;
+  const targetKey = input.latest.turnId ? `baka/${input.latest.turnId}` : null;
   if (targetKey !== null) {
     const targetIndex = input.displayKeys.indexOf(targetKey);
     if (targetIndex >= 0) {
@@ -908,7 +927,7 @@ export function shouldAcknowledgeBotReply(input: BotReplyAckInput): boolean {
   );
 }
 
-export type BotReadAnchorEntry = {
+export type BakaReadAnchorEntry = {
   readonly key: string;
   readonly turnKey?: string | null;
   readonly turnKeys?: readonly string[];
@@ -916,20 +935,20 @@ export type BotReadAnchorEntry = {
 };
 
 /**
- * Resolves the visible display-entry key that anchors read acknowledgement when Bot Chat
+ * Resolves the visible display-entry key that anchors read acknowledgement when Baka Chat
  * hides `tail` (e.g. a partial assistant reply produced before a turn failed). Prefers the
  * last visible entry of the same turn (such as the failure row or turn summary), falling
  * back to the last visible display entry overall.
  */
-export function resolveBotHiddenTailAnchorKey(
+export function resolveBakaHiddenTailAnchorKey(
   tail: {
     readonly role: string;
     readonly origin?: { readonly kind: string } | null;
     readonly turnId?: string;
   },
-  entries: readonly BotReadAnchorEntry[],
+  entries: readonly BakaReadAnchorEntry[],
 ): string | null {
-  if (!botChatHidesRow(tail)) return null;
+  if (!bakaChatHidesRow(tail)) return null;
   if (tail.turnId) {
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i]!;
@@ -945,7 +964,7 @@ export function resolveBotHiddenTailAnchorKey(
   return entries.length > 0 ? entries[entries.length - 1]!.key : null;
 }
 
-type BotActivity = 'awake' | 'slept';
+type BakaActivity = 'awake' | 'slept';
 
 export function rowStartTimestamp(row: Pick<Row, 'timestamp' | 'timing'>): number | null {
   const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
@@ -954,7 +973,7 @@ export function rowStartTimestamp(row: Pick<Row, 'timestamp' | 'timing'>): numbe
   return ts ?? started;
 }
 
-export function botTurnStartTimestamps(
+export function bakaTurnStartTimestamps(
   rows: Iterable<Pick<Row, 'position' | 'turnId' | 'importedTurn' | 'timestamp' | 'timing'>>,
 ): Map<string, number> {
   const starts = new Map<string, number>();
@@ -969,10 +988,10 @@ export function botTurnStartTimestamps(
   return starts;
 }
 
-export function botTurnActivity(
+export function bakaTurnActivity(
   rows: Iterable<Pick<Row, 'position' | 'turnId' | 'role' | 'tool' | 'work' | 'foldedWork'>>,
 ) {
-  const activity = new Map<string, BotActivity>();
+  const activity = new Map<string, BakaActivity>();
   for (const row of rows) {
     if (row.role === 'compaction') continue;
     const key = historyTurnKey(row);
@@ -983,15 +1002,15 @@ export function botTurnActivity(
   return activity;
 }
 
-export type BotTurnEnding = 'running' | 'replied' | 'quiet' | 'unanswered' | 'other';
-export function botTurnEnding(turn: {
+export type BakaTurnEnding = 'running' | 'replied' | 'quiet' | 'unanswered' | 'other';
+export function bakaTurnEnding(turn: {
   /** The Turn has finished and is not the one running now. */
   finished: boolean;
   /** `completed`, `failed`, `aborted`, ... or null while unknown. */
   outcome: string | null;
   sent: boolean;
-  activity: BotActivity | undefined;
-}): BotTurnEnding {
+  activity: BakaActivity | undefined;
+}): BakaTurnEnding {
   if (!turn.finished) return 'running';
   if (turn.sent) return 'replied';
   // A failure or a stop has its own row; only a completed Turn can be mistaken for silence.
@@ -1000,7 +1019,7 @@ export function botTurnEnding(turn: {
 }
 
 /**
- * The worker a Bot Turn reports, when the Bot started that Turn because the worker
+ * The worker a Baka Turn reports, when the Baka started that Turn because the worker
  * finished a run: the Host marks the Turn's opening message with the worker as its origin.
  */
 export function reportedWorker(
@@ -1015,7 +1034,7 @@ export function reportedWorker(
   for (const row of rows) {
     if (row.turnId !== turnId) continue;
     if (
-      row.origin?.kind === 'bot_worker' ||
+      row.origin?.kind === 'baka_worker' ||
       row.origin?.kind === 'discovery_report' ||
       row.origin?.kind === 'session_completion'
     )
@@ -1026,16 +1045,16 @@ export function reportedWorker(
   return undefined;
 }
 
-export type BotReplyMessageGroup = {
+export type BakaReplyMessageGroup = {
   /** Stable key anchored to the first message sequence in this group. */
   readonly key: string;
   /** Explicit structured worker session id for this group, or undefined for ordinary Baka / discovery. */
   readonly workerSessionId: string | undefined;
-  readonly messages: readonly BotTranscriptMessage[];
+  readonly messages: readonly BakaTranscriptMessage[];
 };
 
 /**
- * Splits one Bot Turn's `SendUser` messages into visual attribution groups.
+ * Splits one Baka Turn's `SendUser` messages into visual attribution groups.
  *
  * Explicit per-message `workerSessionId` is the single source of truth (so grouping
  * stays deterministic across pagination and never infers attribution from lossy folded
@@ -1044,15 +1063,15 @@ export type BotReplyMessageGroup = {
  * - Independent worker reports within the same `turnId` split into separate groups.
  * - Discovery messages stay unattributed to a worker header (they keep their own action button).
  */
-export function groupBotReplyMessages(
-  messages: readonly BotTranscriptMessage[],
-): BotReplyMessageGroup[] {
+export function groupBakaReplyMessages(
+  messages: readonly BakaTranscriptMessage[],
+): BakaReplyMessageGroup[] {
   if (messages.length === 0) return [];
   const groups: {
     key: string;
     workerSessionId: string | undefined;
     isDiscovery: boolean;
-    messages: BotTranscriptMessage[];
+    messages: BakaTranscriptMessage[];
   }[] = [];
 
   for (const message of messages) {
@@ -1078,7 +1097,7 @@ export function groupBotReplyMessages(
   }));
 }
 
-export type BotReplyMessageLayout = {
+export type BakaReplyMessageLayout = {
   /** Zero-based index of the attribution group containing this message. */
   readonly groupIndex: number;
   /** Explicit structured worker session id for this message's group, or undefined. */
@@ -1099,12 +1118,12 @@ export type BotReplyMessageLayout = {
  * Derives flat per-message attribution and spacing metadata keyed by `sequence` so UI lists
  * can stay mounted with a stable per-message `sequence` key across upward pagination.
  */
-export function describeBotReplyMessages(
-  messages: readonly BotTranscriptMessage[],
-  isVisible: (message: BotTranscriptMessage) => boolean,
-): Map<number, BotReplyMessageLayout> {
-  const groups = groupBotReplyMessages(messages);
-  const layout = new Map<number, BotReplyMessageLayout>();
+export function describeBakaReplyMessages(
+  messages: readonly BakaTranscriptMessage[],
+  isVisible: (message: BakaTranscriptMessage) => boolean,
+): Map<number, BakaReplyMessageLayout> {
+  const groups = groupBakaReplyMessages(messages);
+  const layout = new Map<number, BakaReplyMessageLayout>();
   for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
     const group = groups[groupIndex]!;
     const groupHasDiscovery = group.messages.some((message) => Boolean(message.discovery));
@@ -1158,7 +1177,7 @@ export function reportedImageSession(
         ? origin.execution.sessionId
         : origin.kind === 'session_completion' ||
             origin.kind === 'discovery_report' ||
-            origin.kind === 'bot_worker'
+            origin.kind === 'baka_worker'
           ? origin.sessionId
           : undefined;
     if (!sender) continue;
@@ -1214,8 +1233,8 @@ export type ActiveWorker = {
   progress?: AgentWorkerProgress;
 };
 /**
- * The conversations the Bot created that are running, or waiting for the user, now. Such a
- * conversation has not ended its run, so the Bot is not woken and says nothing about it.
+ * The conversations the Baka created that are running, or waiting for the user, now. Such a
+ * conversation has not ended its run, so the Baka is not woken and says nothing about it.
  */
 export function activeWorkers<
   T extends {
@@ -1227,14 +1246,14 @@ export function activeWorkers<
   },
 >(
   sessions: readonly T[],
-  bot: string | null | undefined,
+  baka: string | null | undefined,
   progress?: ReadonlyMap<string, AgentWorkerProgress>,
   receipts?: ReadonlyMap<string, ObservedState>,
 ): ActiveWorker[] {
-  if (!bot) return [];
+  if (!baka) return [];
   const found: ActiveWorker[] = [];
   for (const session of sessions) {
-    if (session.parentSessionId !== bot || session.archived) continue;
+    if (session.parentSessionId !== baka || session.archived) continue;
     const live = progress?.get(session.id);
     const receipt = receipts?.get(session.id);
     if (receipt && !live) {

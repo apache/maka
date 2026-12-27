@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { activeWorkers } from '../app/botTranscriptCore.ts';
+import { activeWorkers } from '../app/bakaTranscriptCore.ts';
 import { trackWorkerProgress } from '../app/workerProgress.ts';
 import {
   buildWorkerGridRows,
@@ -34,7 +34,7 @@ import {
   workerPillStatus,
   workerReferenceToken,
   workerStatus,
-} from '../app/botWorkerStatus.ts';
+} from '../app/bakaWorkerStatus.ts';
 
 function makeWorker(overrides = {}) {
   return {
@@ -285,7 +285,7 @@ test('insertWorkerReferenceDraft preserves untruncated short labels and deduplic
 });
 
 test('worker details follow live runs and ignore late receipts after replacement or dismissal', async (t) => {
-  const session = { id: 'child', title: 'Build', parentSessionId: 'bot', archived: false };
+  const session = { id: 'child', title: 'Build', parentSessionId: 'baka', archived: false };
   const run = { sessionId: session.id, runId: 'a', seq: 1, kind: 'command', detail: 'test' };
   let live;
   let receipts;
@@ -299,7 +299,7 @@ test('worker details follow live runs and ignore late receipts after replacement
   );
   t.after(() => tracker.reset());
   const label = (activity) => {
-    const [row] = activeWorkers([{ ...session, activity }], 'bot', live, receipts);
+    const [row] = activeWorkers([{ ...session, activity }], 'baka', live, receipts);
     return row && workerStatus(row, mockTr);
   };
   const remove = () => tracker.accept({ snapshot: false, upsert: [], remove: [session.id] });
@@ -335,8 +335,8 @@ test('workerPillStatus keeps pills on fixed short statuses while workerStatus re
     { kind: 'command', detail: 'test' },
     { kind: 'command', detail: 'build' },
     { kind: 'tool', detail: 'Shell' },
-    { kind: 'edit', detail: 'products/maka/workbench/app/BotWorkerPills.tsx' },
-    { kind: 'read', detail: 'products/maka/workbench/tests/bot_choice_pill.rs' },
+    { kind: 'edit', detail: 'products/maka/workbench/app/BakaWorkerPills.tsx' },
+    { kind: 'read', detail: 'products/maka/workbench/tests/baka_choice_pill.rs' },
     { kind: 'summary', detail: '我会从 `e94fc3dc` 取最新 **日志** 并核对所有回归测试' },
   ]) {
     assert.equal(
@@ -348,11 +348,11 @@ test('workerPillStatus keeps pills on fixed short statuses while workerStatus re
     workerStatus(
       makeWorker({
         activity: 'working',
-        progress: { kind: 'edit', detail: 'products/maka/workbench/app/BotWorkerPills.tsx' },
+        progress: { kind: 'edit', detail: 'products/maka/workbench/app/BakaWorkerPills.tsx' },
       }),
       mockTr,
     ),
-    'Editing products/maka/workbench/app/BotWorkerPills.tsx',
+    'Editing products/maka/workbench/app/BakaWorkerPills.tsx',
   );
   for (const worker of [
     makeWorker({ activity: 'waiting', progress: { kind: 'approval' } }),

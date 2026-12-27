@@ -181,7 +181,7 @@ import {
   resolveMultiComputerTargetRoot,
   resolveNewConversationRoute,
   resolveSidebarSearch,
-  selectBotOnRoot,
+  selectBakaOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
 import {
@@ -379,7 +379,7 @@ function App(
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
-  const botOpens = createRootWrites('openBot', mutateRoot, onWritesChanged);
+  const bakaOpens = createRootWrites('openBaka', mutateRoot, onWritesChanged);
   const writeLoads = signal(new Map<string, symbol | true>());
   const canWrite = (root: RootInfo) =>
     root.kind === 'local' || root.kind === 'wsl' || writeLoads().get(root.rootId) === true;
@@ -1543,30 +1543,30 @@ function App(
     workspace: AgentWorkspaceSelection;
     label?: string;
   } | null>(null);
-  type WslDestination = 'bot' | 'automations' | 'rooms';
+  type WslDestination = 'baka' | 'automations' | 'rooms';
   const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
   const activatingFor = (destination: WslDestination) => {
     const pending = pendingWsl();
     return pending?.destination === destination ? pending.distro : null;
   };
-  const pendingOpenBot = new Map<string, Promise<string | null>>();
+  const pendingOpenBaka = new Map<string, Promise<string | null>>();
 
-  const ensureBotSession = (targetRootId: string): Promise<string | null> => {
-    const inFlight = pendingOpenBot.get(targetRootId);
+  const ensureBakaSession = (targetRootId: string): Promise<string | null> => {
+    const inFlight = pendingOpenBaka.get(targetRootId);
     if (inFlight) return inFlight;
     const task = (async (): Promise<string | null> => {
       const mountedSession = activeViewOwner()?.rootId === targetRootId ? session() : null;
-      if (mountedSession?.openBot) {
-        return await mountedSession.openBot();
+      if (mountedSession?.openBaka) {
+        return await mountedSession.openBaka();
       }
       const targetRoot = roots().find((root) => root.rootId === targetRootId);
       const value =
         targetRoot?.kind === 'remote'
-          ? botOpens.get(targetRootId, 'openBot')
-            ? await botOpens.retry(targetRootId, 'openBot')
-            : await botOpens.start(targetRootId, 'openBot', {})
+          ? bakaOpens.get(targetRootId, 'openBaka')
+            ? await bakaOpens.retry(targetRootId, 'openBaka')
+            : await bakaOpens.start(targetRootId, 'openBaka', {})
           : await (async () => {
-              const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
+              const reply = await mutateRoot(rootWrite(targetRootId, 'openBaka', {}));
               if (reply.kind === 'rejected') throw new Error(reply.error);
               return reply.value;
             })();
@@ -1577,9 +1577,9 @@ function App(
       }
       return value.sessionId;
     })().finally(() => {
-      if (pendingOpenBot.get(targetRootId) === task) pendingOpenBot.delete(targetRootId);
+      if (pendingOpenBaka.get(targetRootId) === task) pendingOpenBaka.delete(targetRootId);
     });
-    pendingOpenBot.set(targetRootId, task);
+    pendingOpenBaka.set(targetRootId, task);
     return task;
   };
 
@@ -1802,7 +1802,7 @@ function App(
   });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
     explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
-  const openBotOn = (explicitRootId?: string | null) => {
+  const openBakaOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
@@ -1811,16 +1811,16 @@ function App(
     if (isCompactViewport()) setSidebarExpanded(false);
     void (async () => {
       try {
-        const opened = await selectBotOnRoot({
+        const opened = await selectBakaOnRoot({
           rootId: targetRootId,
           activeSessionId: () => {
-            const state = rootCatalog.botStates().get(targetRootId);
+            const state = rootCatalog.bakaStates().get(targetRootId);
             if (state) return state.activeSessionId;
             return activeViewOwner()?.rootId === targetRootId
-              ? (session()?.activeBotSessionId?.() ?? null)
+              ? (session()?.activeBakaSessionId?.() ?? null)
               : null;
           },
-          ensureBotSession,
+          ensureBakaSession,
           switchSelection,
           current,
         });
@@ -1883,8 +1883,8 @@ function App(
       void refreshRoots().catch(reportRoots);
       if (generation !== navigationGeneration) return;
       switch (destination) {
-        case 'bot':
-          return openBotOn(confirmed.rootId);
+        case 'baka':
+          return openBakaOn(confirmed.rootId);
         case 'automations':
           return openAutomationsOn(confirmed.rootId, null);
         case 'rooms':
@@ -1992,9 +1992,9 @@ function App(
         .retry(rootId, 'create')
         .then((result) => showCreated(rootId, result, navigation))
         .catch(report('Could not open the conversation.'));
-    const botOpen = botOpens.get(rootId, 'openBot');
-    if (botOpen && !botOpens.running(botOpen))
-      void botOpens.retry(rootId, 'openBot').catch(() => {});
+    const bakaOpen = bakaOpens.get(rootId, 'openBaka');
+    if (bakaOpen && !bakaOpens.running(bakaOpen))
+      void bakaOpens.retry(rootId, 'openBaka').catch(() => {});
   };
   async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
     const { rootId } = root;
@@ -2011,9 +2011,9 @@ function App(
             write.method === 'create' ? [{ scope: 'create', write }] : [],
           ),
         );
-        botOpens.restore(
+        bakaOpens.restore(
           writes.flatMap((write) =>
-            write.method === 'openBot' ? [{ scope: 'openBot', write }] : [],
+            write.method === 'openBaka' ? [{ scope: 'openBaka', write }] : [],
           ),
         );
         writeLoads.update((previous) => new Map(previous).set(rootId, true));
@@ -2322,9 +2322,9 @@ function App(
       if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       return opened;
     },
-    botSessionId: (targetRootId) => rootCatalog.botStates().get(targetRootId)?.sessionId ?? null,
-    openBot: (targetRootId) =>
-      ensureBotSession(targetRootId).catch((reason) => {
+    bakaSessionId: (targetRootId) => rootCatalog.bakaStates().get(targetRootId)?.sessionId ?? null,
+    openBaka: (targetRootId) =>
+      ensureBakaSession(targetRootId).catch((reason) => {
         if (alive) {
           toast.show({
             tone: 'danger',
@@ -2572,8 +2572,8 @@ function App(
       toggleLauncher: (options) => {
         trayLauncherControls?.toggle(options);
       },
-      openMakaBot: () => {
-        runTrayActionLeavingSettings(() => openBotOn(localRootId));
+      openMakaBaka: () => {
+        runTrayActionLeavingSettings(() => openBakaOn(localRootId));
       },
       openSettings: (page) => {
         shell.openSettings(undefined, page);
@@ -3056,9 +3056,9 @@ function App(
       openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
-    openBotOn,
-    activateWslForBot: (distro) => void activateWslFor('bot', distro),
-    activatingBotWsl: () => activatingFor('bot'),
+    openBakaOn,
+    activateWslForBaka: (distro) => void activateWslFor('baka', distro),
+    activatingBakaWsl: () => activatingFor('baka'),
     openAutomationsOn,
     activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
     activatingAutomationsWsl: () => activatingFor('automations'),
@@ -3128,17 +3128,17 @@ function App(
       let expandError: unknown = null;
       for (const targetRootId of expandRoots) {
         if (!alive) break;
-        const cachedBot = rootCatalog.botStates().get(targetRootId);
-        let botId = cachedBot?.sessionId ?? null;
-        let botUnread = Boolean(cachedBot?.unread);
-        let botThrough = cachedBot?.unreadThrough ?? null;
-        if (!cachedBot?.ready) {
+        const cachedBaka = rootCatalog.bakaStates().get(targetRootId);
+        let bakaId = cachedBaka?.sessionId ?? null;
+        let bakaUnread = Boolean(cachedBaka?.unread);
+        let bakaThrough = cachedBaka?.unreadThrough ?? null;
+        if (!cachedBaka?.ready) {
           try {
-            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            const head = await rootClient(targetRootId).query('agent', 'bakaOutbox', { limit: 0 });
             if (!alive) break;
-            botId = head.isBot ? (head.sessionId ?? null) : null;
-            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
-            botThrough = botUnread ? head.through : null;
+            bakaId = head.isBaka ? (head.sessionId ?? null) : null;
+            bakaUnread = Boolean(head.isBaka && bakaId && head.through > head.readThrough);
+            bakaThrough = bakaUnread ? head.through : null;
           } catch (reason) {
             if (expandError === null) expandError = reason;
             continue;
@@ -3150,7 +3150,7 @@ function App(
           const seenCursors = new Set<string>();
           const seenSessionIds = new Set<string>();
           const rootTargets: FleetMarkReadTarget[] = [];
-          let botRowUnread = false;
+          let bakaRowUnread = false;
           for (;;) {
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
@@ -3167,8 +3167,8 @@ function App(
             if (!alive) break;
             if (revision === undefined) revision = page.revision;
             const eligible = collectUnread(page.sessions, {
-              isBot: false,
-              sessionId: botId,
+              isBaka: false,
+              sessionId: bakaId,
               through: 0,
               readThrough: 0,
             }).sessions;
@@ -3178,26 +3178,26 @@ function App(
               rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
             }
             if (
-              botId &&
-              botUnread &&
-              !botRowUnread &&
+              bakaId &&
+              bakaUnread &&
+              !bakaRowUnread &&
               page.sessions.some(
-                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+                (s) => s.id === bakaId && !s.archived && s.hasUnread && s.tailMessageId,
               )
             ) {
-              botRowUnread = true;
+              bakaRowUnread = true;
             }
             if (!page.after || seenCursors.has(page.after)) break;
             seenCursors.add(page.after);
             after = page.after;
           }
-          if (botId && botUnread && botThrough != null) {
+          if (bakaId && bakaUnread && bakaThrough != null) {
             rootTargets.push({
-              kind: 'bot',
+              kind: 'baka',
               rootId: targetRootId,
-              sessionId: botId,
-              through: botThrough,
-              markSessionRead: botRowUnread,
+              sessionId: bakaId,
+              through: bakaThrough,
+              markSessionRead: bakaRowUnread,
             });
           }
           merged.push(...rootTargets);
@@ -3226,7 +3226,7 @@ function App(
         } else {
           tasks.push(async () => {
             const reply = await mutateRoot(
-              rootWrite(target.rootId, 'markBotRead', {
+              rootWrite(target.rootId, 'markBakaRead', {
                 sessionId: target.sessionId,
                 through: target.through,
               }),
