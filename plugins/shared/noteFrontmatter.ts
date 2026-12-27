@@ -558,28 +558,15 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
     let endIdx = i;
 
     if (!value) {
-      let j = i + 1;
-      while (j < lines.length) {
+      for (let j = i + 1; j < lines.length; j += 1) {
         const lineText = lines[j]!.text;
+        if (/^[ \t]*(?:#|$)/.test(lineText)) continue;
         const itemMatch = /^[ \t]*-[ \t]+(.*)$/.exec(lineText);
-        if (itemMatch) {
-          const itemVal = splitYamlInlineComment(itemMatch[1] ?? '').value;
-          const clean = unquoteYamlScalar(itemVal).trim();
-          if (clean) tags.push(clean);
-          endIdx = j;
-          j += 1;
-          continue;
-        }
-        if (lineText.trim() === '') {
-          let look = j + 1;
-          while (look < lines.length && lines[look]!.text.trim() === '') look += 1;
-          if (look < lines.length && /^[ \t]*-[ \t]+/.test(lines[look]!.text)) {
-            j += 1;
-            continue;
-          }
-          break;
-        }
-        break;
+        if (!itemMatch) break;
+        const itemVal = splitYamlInlineComment(itemMatch[1] ?? '').value;
+        const clean = unquoteYamlScalar(itemVal).trim();
+        if (clean) tags.push(clean);
+        endIdx = j;
       }
     } else if (value.startsWith('[') && value.endsWith(']')) {
       for (const part of splitYamlFlowListItems(value.slice(1, -1))) {
@@ -762,22 +749,38 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
     const lastSpan = spans[spans.length - 1]!;
     const dropSet = new Set<number>();
     for (const span of spans) {
-      if (unique.length > 0 && span === lastSpan) continue;
-      for (let idx = span.startIdx; idx <= span.endIdx; idx += 1) dropSet.add(idx);
+      if (unique.length === 0 || span !== lastSpan) dropSet.add(span.startIdx);
+      for (let idx = span.startIdx + 1; idx <= span.endIdx; idx += 1) {
+        if (!block.lines[idx]!.text.trimStart().startsWith('#')) dropSet.add(idx);
+      }
     }
 
     const nextLines: FrontmatterLine[] = [];
+    let afterRemoval = false;
     for (let i = 0; i < block.lines.length; i += 1) {
-      if (dropSet.has(i)) continue;
+      if (dropSet.has(i)) {
+        afterRemoval = true;
+        continue;
+      }
       if (unique.length > 0 && i === lastSpan.startIdx) {
         nextLines.push({
           text: `${lastSpan.keyName}: [${unique.map((t) => formatYamlScalar(t)).join(', ')}]${formatInlineComment(lastSpan.comment)}`,
-          eol: block.lines[lastSpan.endIdx]!.eol,
+          eol: block.lines[i]!.eol,
         });
-        i = lastSpan.endIdx;
         continue;
       }
-      nextLines.push({ ...block.lines[i]! });
+      const line = { ...block.lines[i]! };
+      if (afterRemoval && /^[ \t]+#/.test(line.text)) {
+        // YAML treats an indented comment immediately after a block scalar as part of its value.
+        let prev = nextLines.length - 1;
+        while (prev >= 0 && !/^\S/.test(nextLines[prev]!.text)) prev -= 1;
+        const { value } = splitYamlInlineComment(nextLines[prev]?.text ?? '');
+        if (YAML_BLOCK_SCALAR_RE.test(value.slice(value.indexOf(':') + 1).trim())) {
+          line.text = line.text.trimStart();
+        }
+      }
+      if (line.text.trim()) afterRemoval = false;
+      nextLines.push(line);
     }
 
     if (nextLines.length === 0) {
