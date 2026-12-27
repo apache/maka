@@ -18,12 +18,17 @@
  */
 
 use crate::owner::settings_test_support::*;
+use maka_agent_engine::{DriverExit, RunError};
+use maka_agent_facts::durable::{Fact, RunId, Terminal};
+use maka_event_log::StoreError;
+use maka_host_runtime::application::{NativeRequest, Subscription};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 fn codex_backend() -> Value {
@@ -174,13 +179,15 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
 
 #[tokio::test]
 async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contract() {
-    let hold_bot_started = Arc::new(AtomicUsize::new(0));
-    let release_bot = CancellationToken::new();
-    let (h, r) = (hold_bot_started.clone(), release_bot.clone());
+    let hold_baka_started = Arc::new(AtomicUsize::new(0));
+    let release_baka = CancellationToken::new();
+    let (h, r) = (hold_baka_started.clone(), release_baka.clone());
     let script = Arc::new(Script::default());
     let mock = mock_ai(script, move |_, request, n| {
         let (h, r) = (h.clone(), r.clone());
-        let text = last_user(&request).to_owned();
+        let text =
+            crate::owner::settings_test_support::strip_user_message_id_header(last_user(&request))
+                .to_owned();
         async move {
             if text.contains("spawn-watched-worker") && tools_after_last_user(&request) == 0 {
                 return tool_call(
@@ -193,7 +200,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
                     }),
                 );
             }
-            if text == "hold-bot" && !r.is_cancelled() {
+            if text == "hold-baka" && !r.is_cancelled() {
                 h.fetch_add(1, Ordering::SeqCst);
                 r.cancelled().await;
             }
@@ -205,25 +212,25 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
     let fx = Boundary::open(mock, true).await;
     let opened = fx
         .mutate(
-            "openBot",
+            "openBaka",
             json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
         )
         .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"]
+    let baka = opened["sessionId"]
         .as_str()
-        .expect("bot session id")
+        .expect("baka session id")
         .to_owned();
 
-    // Let the Bot create a watched child worker so worker run completions emit MessageOrigin::BotWorker.
+    // Let the Baka create a watched child worker so worker run completions emit MessageOrigin::BakaWorker.
     let spawn_sent = fx
         .send(
-            &bot,
+            &baka,
             json!({ "message": "spawn-watched-worker", "backend": fx.backend() }),
         )
         .await;
-    fx.wait_done(&bot, &spawn_sent).await;
-    fx.wait_idle(&bot).await;
+    fx.wait_done(&baka, &spawn_sent).await;
+    fx.wait_idle(&baka).await;
 
     let listed = fx
         .query(
@@ -241,47 +248,47 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         .expect("watched worker session")
         .to_owned();
 
-    // Hold the Bot on an active turn so subsequent queue entries stay pending.
-    let hold_sent = fx.send(&bot, json!("hold-bot")).await;
-    wait_for_condition("bot hold turn in flight", || async {
-        hold_bot_started.load(Ordering::SeqCst) >= 1
+    // Hold the Baka on an active turn so subsequent queue entries stay pending.
+    let hold_sent = fx.send(&baka, json!("hold-baka")).await;
+    wait_for_condition("baka hold turn in flight", || async {
+        hold_baka_started.load(Ordering::SeqCst) >= 1
     })
     .await;
 
     let u1 = fx
         .send(
-            &bot,
+            &baka,
             json!({ "message": "user-first", "delivery": "queue" }),
         )
         .await;
     let u2 = fx
         .send(
-            &bot,
+            &baka,
             json!({ "message": "user-second", "delivery": "queue" }),
         )
         .await;
 
-    // Trigger an independent worker turn; when it finishes, wake.rs enqueues a BotWorker notice on the busy Bot.
+    // Trigger an independent worker turn; when it finishes, wake.rs enqueues a BakaWorker notice on the busy Baka.
     let worker_sent = fx.send(&worker, json!("worker-finish")).await;
     fx.wait_done(&worker, &worker_sent).await;
 
-    wait_for_condition("bot_worker entry queued on busy bot", || async {
-        let q = fx.query("queue", json!({ "sessionId": bot })).await;
+    wait_for_condition("baka_worker entry queued on busy baka", || async {
+        let q = fx.query("queue", json!({ "sessionId": baka })).await;
         q["entries"]
             .as_array()
-            .is_some_and(|entries| entries.iter().any(|e| e["origin"]["kind"] == "bot_worker"))
+            .is_some_and(|entries| entries.iter().any(|e| e["origin"]["kind"] == "baka_worker"))
     })
     .await;
 
-    let q = fx.query("queue", json!({ "sessionId": bot })).await;
+    let q = fx.query("queue", json!({ "sessionId": baka })).await;
     let entries = q["entries"].as_array().expect("queue entries");
     let worker_entry = entries
         .iter()
-        .find(|e| e["origin"]["kind"] == "bot_worker")
-        .expect("bot_worker entry");
+        .find(|e| e["origin"]["kind"] == "baka_worker")
+        .expect("baka_worker entry");
     let worker_msg_id = worker_entry["messageId"]
         .as_str()
-        .expect("bot_worker messageId")
+        .expect("baka_worker messageId")
         .to_owned();
     let rev = q["revision"].as_u64().expect("revision");
 
@@ -295,7 +302,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
             .mutate(
                 "editQueue",
                 json!({
-                    "sessionId": bot,
+                    "sessionId": baka,
                     "expectedRevision": rev,
                     "edit": edit,
                 }),
@@ -305,7 +312,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         assert_eq!(res["reason"], "not_your_message", "{res}");
     }
 
-    // Reordering user follow-ups while keeping bot_worker in the complete followup lane still commits.
+    // Reordering user follow-ups while keeping baka_worker in the complete followup lane still commits.
     let reordered_ids: Vec<String> = vec![
         u2["messageId"].as_str().unwrap().to_owned(),
         u1["messageId"].as_str().unwrap().to_owned(),
@@ -315,7 +322,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         .mutate(
             "editQueue",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "expectedRevision": rev,
                 "edit": { "kind": "reorder", "messageIds": reordered_ids },
             }),
@@ -329,7 +336,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         .mutate(
             "editQueue",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "expectedRevision": rev,
                 "edit": {
                     "kind": "update",
@@ -346,7 +353,7 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         .mutate(
             "editQueue",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "expectedRevision": rev,
                 "edit": {
                     "kind": "retract",
@@ -357,9 +364,9 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
         .await;
     assert_eq!(retracted["kind"], "committed", "{retracted}");
 
-    release_bot.cancel();
-    fx.wait_done(&bot, &hold_sent).await;
-    fx.wait_idle(&bot).await;
+    release_baka.cancel();
+    fx.wait_done(&baka, &hold_sent).await;
+    fx.wait_idle(&baka).await;
 }
 
 async fn last_session_send_result(fx: &Boundary, session: &str) -> Value {
@@ -381,31 +388,31 @@ async fn last_session_send_result(fx: &Boundary, session: &str) -> Value {
 }
 
 #[tokio::test]
-async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_steers() {
-    let hold_bot_started = Arc::new(AtomicUsize::new(0));
+async fn session_send_to_baka_defaults_to_queue_without_completion_while_non_baka_steers() {
+    let hold_baka_started = Arc::new(AtomicUsize::new(0));
     let hold_peer_started = Arc::new(AtomicUsize::new(0));
-    let hold_disabled_bot_started = Arc::new(AtomicUsize::new(0));
+    let hold_disabled_baka_started = Arc::new(AtomicUsize::new(0));
     let peer_steered = Arc::new(AtomicUsize::new(0));
-    let disabled_bot_steered = Arc::new(AtomicUsize::new(0));
-    let bot_steered_during_hold = Arc::new(AtomicUsize::new(0));
-    let release_bot = CancellationToken::new();
+    let disabled_baka_steered = Arc::new(AtomicUsize::new(0));
+    let baka_steered_during_hold = Arc::new(AtomicUsize::new(0));
+    let release_baka = CancellationToken::new();
     let release_peer = CancellationToken::new();
-    let release_disabled_bot = CancellationToken::new();
+    let release_disabled_baka = CancellationToken::new();
 
-    let bot_target = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let baka_target = Arc::new(tokio::sync::Mutex::new(String::new()));
     let peer_target = Arc::new(tokio::sync::Mutex::new(String::new()));
 
     let (hb, hp, hdb, ps, dbs, bs, rb, rp, rdb, bt, pt) = (
-        hold_bot_started.clone(),
+        hold_baka_started.clone(),
         hold_peer_started.clone(),
-        hold_disabled_bot_started.clone(),
+        hold_disabled_baka_started.clone(),
         peer_steered.clone(),
-        disabled_bot_steered.clone(),
-        bot_steered_during_hold.clone(),
-        release_bot.clone(),
+        disabled_baka_steered.clone(),
+        baka_steered_during_hold.clone(),
+        release_baka.clone(),
         release_peer.clone(),
-        release_disabled_bot.clone(),
-        bot_target.clone(),
+        release_disabled_baka.clone(),
+        baka_target.clone(),
         peer_target.clone(),
     );
     let script = Arc::new(Script::default());
@@ -423,20 +430,22 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
             bt.clone(),
             pt.clone(),
         );
-        let text = last_user(&request).to_owned();
+        let text =
+            crate::owner::settings_test_support::strip_user_message_id_header(last_user(&request))
+                .to_owned();
         async move {
-            if text.contains("worker-report-to-bot") {
+            if text.contains("worker-report-to-baka") {
                 if !rb.is_cancelled() {
                     bs.fetch_add(1, Ordering::SeqCst);
                 }
-                return reply("bot-report-done");
+                return reply("baka-report-done");
             }
-            if text == "hold-bot" {
+            if text == "hold-baka" {
                 if !rb.is_cancelled() {
                     hb.fetch_add(1, Ordering::SeqCst);
                     rb.cancelled().await;
                 }
-                return reply("bot-hold-done");
+                return reply("baka-hold-done");
             }
             if text.contains("peer-report-steers") {
                 if !rp.is_cancelled() {
@@ -451,38 +460,38 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
                 }
                 return reply("peer-hold-done");
             }
-            if text.contains("disabled-bot-steers") {
+            if text.contains("disabled-baka-steers") {
                 if !rdb.is_cancelled() {
                     dbs.fetch_add(1, Ordering::SeqCst);
                 }
-                return reply("disabled-bot-got-steer");
+                return reply("disabled-baka-got-steer");
             }
-            if text == "hold-disabled-bot" {
+            if text == "hold-disabled-baka" {
                 if !rdb.is_cancelled() {
                     hdb.fetch_add(1, Ordering::SeqCst);
                     rdb.cancelled().await;
                 }
-                return reply("disabled-bot-hold-done");
+                return reply("disabled-baka-hold-done");
             }
-            if text == "send-to-bot-default" && tools_after_last_user(&request) == 0 {
+            if text == "send-to-baka-default" && tools_after_last_user(&request) == 0 {
                 let target = bt.lock().await.clone();
                 return tool_call(
-                    format!("send-bot-{n}"),
+                    format!("send-baka-{n}"),
                     "SessionSend",
                     json!({
                         "sessionId": target,
-                        "message": "worker-report-to-bot"
+                        "message": "worker-report-to-baka"
                     }),
                 );
             }
-            if text == "send-to-disabled-bot-default" && tools_after_last_user(&request) == 0 {
+            if text == "send-to-disabled-baka-default" && tools_after_last_user(&request) == 0 {
                 let target = bt.lock().await.clone();
                 return tool_call(
-                    format!("send-disabled-bot-{n}"),
+                    format!("send-disabled-baka-{n}"),
                     "SessionSend",
                     json!({
                         "sessionId": target,
-                        "message": "disabled-bot-steers"
+                        "message": "disabled-baka-steers"
                     }),
                 );
             }
@@ -522,19 +531,19 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
     .await;
     let opened = fx
         .mutate(
-            "openBot",
+            "openBaka",
             json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
         )
         .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"]
+    let baka = opened["sessionId"]
         .as_str()
-        .expect("bot session id")
+        .expect("baka session id")
         .to_owned();
-    *bot_target.lock().await = bot.clone();
+    *baka_target.lock().await = baka.clone();
 
-    let bot_caller = fx
-        .create_session_with_tools("worker-to-bot", &["SessionSend"])
+    let baka_caller = fx
+        .create_session_with_tools("worker-to-baka", &["SessionSend"])
         .await;
     let peer_session = fx
         .create_session_with_tools("peer-target", &["SessionCreate", "SessionSend"])
@@ -559,45 +568,47 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
         .to_owned();
     *peer_target.lock().await = peer_session.clone();
 
-    // 1. Target == active Bot (settings.bot == true): SessionSend with omitted delivery &
+    // 1. Target == active Baka (settings.baka == true): SessionSend with omitted delivery &
     //    onComplete queues as followup and registers no completion receipt.
-    let bot_hold = fx
+    let baka_hold = fx
         .send(
-            &bot,
-            json!({ "message": "hold-bot", "backend": fx.backend() }),
+            &baka,
+            json!({ "message": "hold-baka", "backend": fx.backend() }),
         )
         .await;
-    wait_for_condition("bot hold turn active", || async {
-        hold_bot_started.load(Ordering::SeqCst) >= 1
+    wait_for_condition("baka hold turn active", || async {
+        hold_baka_started.load(Ordering::SeqCst) >= 1
     })
     .await;
 
-    let bot_call = fx.send(&bot_caller, json!("send-to-bot-default")).await;
-    fx.wait_done(&bot_caller, &bot_call).await;
+    let baka_call = fx.send(&baka_caller, json!("send-to-baka-default")).await;
+    fx.wait_done(&baka_caller, &baka_call).await;
 
-    let bot_send_result = last_session_send_result(&fx, &bot_caller).await;
-    assert_eq!(bot_send_result["kind"], "queued", "{bot_send_result}");
+    let baka_send_result = last_session_send_result(&fx, &baka_caller).await;
+    assert_eq!(baka_send_result["kind"], "queued", "{baka_send_result}");
     assert!(
-        bot_send_result.get("completion").is_none() || bot_send_result["completion"].is_null(),
-        "Bot target must not register default on_complete receipt: {bot_send_result}"
+        baka_send_result.get("completion").is_none() || baka_send_result["completion"].is_null(),
+        "Baka target must not register default on_complete receipt: {baka_send_result}"
     );
 
-    let bot_queue = fx.query("queue", json!({ "sessionId": bot })).await;
-    let bot_entries = bot_queue["entries"].as_array().expect("bot queue entries");
-    assert_eq!(bot_entries.len(), 1, "{bot_queue}");
-    assert_eq!(bot_entries[0]["kind"], "followup", "{bot_queue}");
-    assert_eq!(bot_entries[0]["origin"]["kind"], "session", "{bot_queue}");
+    let baka_queue = fx.query("queue", json!({ "sessionId": baka })).await;
+    let baka_entries = baka_queue["entries"]
+        .as_array()
+        .expect("baka queue entries");
+    assert_eq!(baka_entries.len(), 1, "{baka_queue}");
+    assert_eq!(baka_entries[0]["kind"], "followup", "{baka_queue}");
+    assert_eq!(baka_entries[0]["origin"]["kind"], "session", "{baka_queue}");
 
-    release_bot.cancel();
-    fx.wait_done(&bot, &bot_hold).await;
-    fx.wait_idle(&bot).await;
+    release_baka.cancel();
+    fx.wait_done(&baka, &baka_hold).await;
+    fx.wait_idle(&baka).await;
     assert_eq!(
-        bot_steered_during_hold.load(Ordering::SeqCst),
+        baka_steered_during_hold.load(Ordering::SeqCst),
         0,
-        "worker-report-to-bot must run as a separate followup turn rather than steering hold-bot"
+        "worker-report-to-baka must run as a separate followup turn rather than steering hold-baka"
     );
 
-    // 2. Target == ordinary non-Bot session: SessionSend with omitted delivery & onComplete
+    // 2. Target == ordinary non-Baka session: SessionSend with omitted delivery & onComplete
     //    preserves Steer semantics and registers + delivers session_completion.
     let peer_hold = fx.send(&peer_session, json!("hold-peer")).await;
     wait_for_condition("peer hold turn active", || async {
@@ -613,10 +624,10 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
         peer_send_result
             .get("completion")
             .is_some_and(|value| !value.is_null()),
-        "non-Bot target must keep default on_complete receipt: {peer_send_result}"
+        "non-Baka target must keep default on_complete receipt: {peer_send_result}"
     );
 
-    wait_for_condition("non-Bot target steered in-flight run", || async {
+    wait_for_condition("non-Baka target steered in-flight run", || async {
         peer_steered.load(Ordering::SeqCst) >= 1
     })
     .await;
@@ -639,43 +650,43 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
     .await;
     fx.wait_idle(&peer_caller).await;
 
-    // 3. Persisted Bot registration exists, but Bot mode is disabled (settings.bot == false):
+    // 3. Persisted Baka registration exists, but Baka mode is disabled (settings.baka == false):
     //    SessionSend to that session must behave as an ordinary session (Steer + completion).
-    fx.reactivate_bot(false).await;
-    let disabled_hold = fx.send(&bot, json!("hold-disabled-bot")).await;
-    wait_for_condition("disabled-bot hold turn active", || async {
-        hold_disabled_bot_started.load(Ordering::SeqCst) >= 1
+    fx.reactivate_baka(false).await;
+    let disabled_hold = fx.send(&baka, json!("hold-disabled-baka")).await;
+    wait_for_condition("disabled-baka hold turn active", || async {
+        hold_disabled_baka_started.load(Ordering::SeqCst) >= 1
     })
     .await;
 
     let disabled_call = fx
-        .send(&bot_caller, json!("send-to-disabled-bot-default"))
+        .send(&baka_caller, json!("send-to-disabled-baka-default"))
         .await;
-    fx.wait_done(&bot_caller, &disabled_call).await;
+    fx.wait_done(&baka_caller, &disabled_call).await;
 
-    let disabled_send_result = last_session_send_result(&fx, &bot_caller).await;
+    let disabled_send_result = last_session_send_result(&fx, &baka_caller).await;
     assert!(
         disabled_send_result
             .get("completion")
             .is_some_and(|value| !value.is_null()),
-        "disabled Bot session must restore default on_complete receipt: {disabled_send_result}"
+        "disabled Baka session must restore default on_complete receipt: {disabled_send_result}"
     );
 
-    wait_for_condition("disabled Bot session steered in-flight run", || async {
-        disabled_bot_steered.load(Ordering::SeqCst) >= 1
+    wait_for_condition("disabled Baka session steered in-flight run", || async {
+        disabled_baka_steered.load(Ordering::SeqCst) >= 1
     })
     .await;
-    release_disabled_bot.cancel();
-    fx.wait_done(&bot, &disabled_hold).await;
-    fx.wait_idle(&bot).await;
+    release_disabled_baka.cancel();
+    fx.wait_done(&baka, &disabled_hold).await;
+    fx.wait_idle(&baka).await;
 
     wait_for_condition(
-        "bot_caller receives session_completion when Bot is disabled",
+        "baka_caller receives session_completion when Baka is disabled",
         || async {
             let h = fx
                 .query(
                     "history",
-                    json!({ "sessionId": bot_caller, "position": { "kind": "tail" } }),
+                    json!({ "sessionId": baka_caller, "position": { "kind": "tail" } }),
                 )
                 .await;
             h["chunks"].as_array().is_some_and(|rows| {
@@ -685,5 +696,435 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
         },
     )
     .await;
-    fx.wait_idle(&bot_caller).await;
+    fx.wait_idle(&baka_caller).await;
+}
+
+#[derive(PartialEq)]
+pub(in crate::owner) enum BusyRead {
+    Frontier,
+    RetryFrontier,
+    DriverSession,
+    CurrentAuthority,
+}
+
+struct Fault {
+    session: String,
+    read: BusyRead,
+    reserve_after: Option<CancellationToken>,
+    injected: oneshot::Sender<PendingRead>,
+}
+
+#[derive(Debug)]
+struct PendingRead {
+    release: oneshot::Sender<()>,
+    returned: oneshot::Receiver<Instant>,
+}
+
+impl PendingRead {
+    async fn fail(self) -> Instant {
+        self.release.send(()).expect("read still pending");
+        self.returned.await.expect("read failed")
+    }
+
+    async fn retry(self, session: &str, read: BusyRead, delay: Duration) -> Self {
+        let next = read.inject(session, None);
+        self.fail().await;
+        tokio::time::pause();
+        tokio::time::advance(delay).await;
+        tokio::time::resume();
+        next.await.expect("driver retry")
+    }
+}
+
+thread_local! {
+    static BUSY: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+    static RETIRED: std::cell::Cell<Option<RunId>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_driver_exit(result: &Result<DriverExit, RunError>) {
+    if let Ok(DriverExit::Retired { run }) = result {
+        RETIRED.set(Some(*run));
+    }
+}
+
+pub(super) async fn wait_for_reservation(session: &str) {
+    let gate = BUSY.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|fault| fault.session == session)
+            .and_then(|fault| fault.reserve_after.clone())
+    });
+    if let Some(gate) = gate {
+        gate.cancelled().await;
+    }
+}
+
+impl BusyRead {
+    fn inject(
+        self,
+        session: &str,
+        reserve_after: Option<CancellationToken>,
+    ) -> oneshot::Receiver<PendingRead> {
+        let (injected, pending) = oneshot::channel();
+        BUSY.set(Some(Fault {
+            session: session.into(),
+            read: self,
+            reserve_after,
+            injected,
+        }));
+        pending
+    }
+
+    pub(in crate::owner) async fn read<T, E>(
+        self,
+        session: &str,
+        read: impl Future<Output = Result<T, E>>,
+        error: impl FnOnce(StoreError) -> E,
+    ) -> Result<T, E> {
+        let fault = BUSY.with_borrow_mut(|slot| {
+            slot.take_if(|fault| fault.session == session && fault.read == self)
+        });
+        let Some(mut fault) = fault else {
+            return read.await;
+        };
+        if self == Self::DriverSession {
+            fault.read = Self::CurrentAuthority;
+            BUSY.set(Some(fault));
+        } else {
+            let (release, wait) = oneshot::channel();
+            let (failed, returned) = oneshot::channel();
+            fault
+                .injected
+                .send(PendingRead { release, returned })
+                .expect("read observed");
+            wait.await.expect("release read");
+            failed.send(Instant::now()).expect("failure observed");
+        }
+        Err(error(StoreError::WriterBusy))
+    }
+}
+
+#[derive(Default)]
+struct McpServer {
+    opening: CancellationToken,
+    publish: CancellationToken,
+    closing: CancellationToken,
+    release: CancellationToken,
+}
+
+impl McpServer {
+    async fn subscribe(&self, request: &NativeRequest, session: &str) -> Subscription {
+        use axum::{Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
+        let (opening, publish) = (self.opening.clone(), self.publish.clone());
+        let (closing, release) = (self.closing.clone(), self.release.clone());
+        let endpoint = post(move |body: Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "retry", "version": "1"}
+                }),
+                Some("tools/list") => {
+                    opening.cancel();
+                    publish.cancelled().await;
+                    json!({"tools": []})
+                }
+                _ if request.get("id").is_none() => return StatusCode::ACCEPTED.into_response(),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            (
+                [
+                    ("content-type", "application/json"),
+                    ("mcp-session-id", "retry"),
+                ],
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+            )
+                .into_response()
+        })
+        .delete(move || async move {
+            closing.cancel();
+            release.cancelled().await;
+            StatusCode::NO_CONTENT
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", endpoint))
+                .await
+                .unwrap();
+        });
+        let server = json!({"name": "retry", "transport": {"type": "streamable_http", "url": url}});
+        request
+            .subscribe(
+                "agent",
+                0,
+                "sessionMcp".into(),
+                json!({"sessionId": session, "servers": [server]}),
+                Default::default(),
+            )
+            .expect("subscribe")
+            .await
+            .expect("attach")
+    }
+}
+
+#[derive(PartialEq)]
+enum Withdrawal {
+    Resume,
+    RetryRead,
+    Stop,
+    ReconnectOpening,
+    ReconnectReady,
+}
+
+async fn withdraw_during_retry(read: BusyRead, scenario: Withdrawal) {
+    let stop = scenario == Withdrawal::Stop;
+    let reconnect = matches!(
+        scenario,
+        Withdrawal::ReconnectOpening | Withdrawal::ReconnectReady
+    );
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let request = fx.request();
+    let server = McpServer::default();
+    server.publish.cancel();
+    let mut client = server.subscribe(&request, &session).await;
+    if client.recv().await.is_none() {
+        panic!(
+            "MCP attachment failed: {:?}",
+            client.completion().await.result
+        );
+    }
+    let first = read.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let pending = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("read not reached")
+        .expect("read fault");
+    let work = json!({"sessionId": session, "target": {"kind": "message", "messageId": sent["messageId"]}});
+    let before = fx.query("work", work.clone()).await;
+    let run = &before["execution"]["runId"];
+    assert!(run.is_string(), "{before}");
+    if stop {
+        let stopped = fx
+            .mutate("stop", json!({"sessionId": session, "runId": run}))
+            .await;
+        assert_eq!(stopped["requested"], true);
+    }
+    if scenario == Withdrawal::RetryRead {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let retry = pending
+                .retry(
+                    &session,
+                    BusyRead::RetryFrontier,
+                    super::DRIVER_RETRY_DELAYS[0],
+                )
+                .await;
+            client.cancel();
+            server.closing.cancelled().await;
+            retry.fail().await;
+        })
+        .await
+        .expect("withdrawal during retry read");
+    } else {
+        let started = pending.fail().await;
+        client.cancel();
+        tokio::time::timeout_at(
+            started + super::DRIVER_RETRY_DELAYS[0],
+            server.closing.cancelled(),
+        )
+        .await
+        .expect("withdrawal must interrupt the retry");
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        if stop {
+            wait_for_condition("Stop during MCP withdrawal", || async {
+                fx.query("work", work.clone()).await["execution"]["state"]["kind"] == "cancelled"
+            })
+            .await;
+        } else if !reconnect {
+            let other = fx.create_session_with_tools("unrelated", &[]).await;
+            let turn = fx.send(&other, json!("wake")).await;
+            fx.wait_done(&other, &turn).await;
+            assert_eq!(fx.query("work", work.clone()).await, before);
+        }
+    })
+    .await
+    .expect("MCP teardown blocked progress");
+    let reserve = CancellationToken::new();
+    let retry = reconnect.then(|| BusyRead::DriverSession.inject(&session, Some(reserve.clone())));
+    server.release.cancel();
+    tokio::time::timeout(Duration::from_secs(5), client.completion())
+        .await
+        .expect("withdrawal did not settle")
+        .cleanup
+        .expect("client cleanup");
+    if let Some(retry) = retry {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let published = scenario == Withdrawal::ReconnectReady;
+            let next = McpServer::default();
+            let mut second = next.subscribe(&request, &session).await;
+            next.opening.cancelled().await;
+            if published {
+                next.publish.cancel();
+                second.recv().await.expect("second client ready");
+            }
+            reserve.cancel();
+            let started = retry.await.expect("second retry").fail().await;
+            next.release.cancel();
+            if published {
+                second.cancel();
+            } else {
+                next.publish.cancel();
+                assert!(second.recv().await.is_none());
+            }
+            let done = tokio::time::timeout_at(
+                started + super::DRIVER_RETRY_DELAYS[0],
+                second.completion(),
+            )
+            .await
+            .expect("second client cleanup during backoff");
+            assert!(next.closing.is_cancelled(), "expected HTTP DELETE");
+            done.cleanup.expect("second client cleanup");
+            if !published {
+                assert_eq!(done.result.unwrap_err(), "agent_session_busy");
+            }
+            let other = fx.create_session_with_tools("unrelated", &[]).await;
+            let third = McpServer::default();
+            third.publish.cancel();
+            third.release.cancel();
+            let mut client = third.subscribe(&request, &other).await;
+            client.recv().await.expect("unrelated session can attach");
+            client
+                .completion()
+                .await
+                .cleanup
+                .expect("unrelated cleanup");
+            assert!(third.closing.is_cancelled());
+        })
+        .await
+        .expect("MCP reconnect timed out");
+    }
+    if !stop {
+        tokio::time::timeout(Duration::from_secs(15), fx.wait_done(&session, &sent))
+            .await
+            .expect("Run did not resume after withdrawal");
+    }
+    let after = fx.query("work", work).await;
+    assert_eq!(&after["execution"]["runId"], run);
+    assert_eq!(
+        after["execution"]["state"]["kind"],
+        if stop { "cancelled" } else { "completed" }
+    );
+    let expected_calls = match scenario {
+        Withdrawal::Stop => 0,
+        Withdrawal::Resume | Withdrawal::RetryRead => 2,
+        Withdrawal::ReconnectOpening | Withdrawal::ReconnectReady => 1,
+    };
+    assert_eq!(script.calls.load(Ordering::SeqCst), expected_calls);
+}
+
+async fn exhaust_driver_retries(withdraw: bool) {
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let server = McpServer::default();
+    server.publish.cancel();
+    let request = fx.request();
+    let mut client = server.subscribe(&request, &session).await;
+    client.recv().await.expect("attached");
+    let first = BusyRead::DriverSession.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let mut pending = first.await.expect("initial attempt");
+    let (run, completion) = {
+        let runs = fx.owner.runs.state().await;
+        let preparing = &runs.preparing[&session];
+        (preparing.run, preparing.completion.clone())
+    };
+    let state = &fx.owner.durable;
+    let revision = state.frontier(run).await.unwrap().revision;
+    for delay in super::DRIVER_RETRY_DELAYS {
+        pending = pending
+            .retry(&session, BusyRead::DriverSession, delay)
+            .await;
+    }
+    if withdraw {
+        client.cancel();
+        server.closing.cancelled().await;
+    }
+    pending.fail().await;
+    assert_eq!(completion.await, super::OperationCleanup::Confirmed);
+    if withdraw {
+        assert_eq!(RETIRED.get(), Some(run));
+        let runs = fx.owner.runs.state().await;
+        assert!(!runs.failed_frontiers.contains_key(&session));
+        assert!(runs.can_probe(&session, run, revision));
+        drop(runs);
+        assert_eq!(state.frontier(run).await.unwrap().revision, revision);
+    } else {
+        let history = state.history(run, revision, 10).await.unwrap();
+        assert!(matches!(
+            &history.last().expect("terminal fact").fact,
+            Fact::RunTerminated { terminal: Terminal::Failed, diagnostic: Some(reason) }
+                if reason.contains(&StoreError::WriterBusy.to_string())
+        ));
+        client.cancel();
+    }
+    server.release.cancel();
+    client.completion().await.cleanup.expect("client cleanup");
+    if withdraw {
+        fx.wait_done(&session, &sent).await;
+        assert_eq!(
+            state.frontier(run).await.unwrap().terminal,
+            Some(Terminal::Completed)
+        );
+    }
+    assert_eq!(script.calls.load(Ordering::SeqCst), usize::from(withdraw));
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_on_last_driver_retry_retires_without_pinning() {
+    tokio::time::timeout(Duration::from_secs(40), exhaust_driver_retries(true))
+        .await
+        .expect("withdrawn run did not resume");
+}
+
+#[tokio::test]
+async fn mcp_last_driver_retry_without_withdrawal_preserves_error() {
+    tokio::time::timeout(Duration::from_secs(40), exhaust_driver_retries(false))
+        .await
+        .expect("driver did not exhaust retries");
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_probe_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::Resume).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_driver_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::Resume).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_failed_retry_read_resumes_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::RetryRead).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_retry_respects_stop() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::Stop).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_rejected_during_retry_does_not_block_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::ReconnectOpening).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_withdrawn_during_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::ReconnectReady).await;
 }

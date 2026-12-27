@@ -29,6 +29,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/workbench';
 import { createQuickTools, type QuickTools } from '../../app/QuickTools';
 import { Launcher } from '../../app/QuickLauncher';
+import { errorText } from '../../app/text';
 import { inlineScopeKeywords } from '../../app/quick-scope';
 import { toolStoragePath, type ToolEntry } from '../../app/QuickCommands';
 import { activate as activateLibrary } from '../../../../../plugins/application/quick-library/ui';
@@ -77,6 +78,7 @@ function Fixture() {
   const allTools = [linkTool, calcTool, jiraTool];
 
   const query = signal('');
+  const failure: Parameters<typeof Launcher>[0]['failure'] = signal(null);
   const selection: Parameters<typeof Launcher>[0]['selection'] = signal(null);
   const scope = signal<ToolEntry | null>(null);
   const page: Parameters<typeof Launcher>[0]['page'] = signal(null);
@@ -135,8 +137,8 @@ function Fixture() {
       const lead = entered.entry.keywords[0];
       return lead ? `${lead} ${query()}` : query();
     },
-    close: () => {},
-    report: () => {},
+    close: () => leaveScope(),
+    report: (reason) => failure.set(errorText(reason, 'Could not run {tool}.', { tool: tool.id })),
     attach: (handle: QuickToolHandle) => {
       base.handles.set(new Map(base.handles()).set(tool.key, handle));
     },
@@ -214,7 +216,7 @@ function Fixture() {
           page={page}
           selection={selection}
           scope={scope}
-          failure={signal(null)}
+          failure={failure}
           listenOnOpen={signal(null)}
           history={() => []}
           remember={() => {}}

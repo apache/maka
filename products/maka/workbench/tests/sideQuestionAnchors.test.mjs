@@ -23,7 +23,7 @@ import {
   hasSettledSideAnswer,
   isRunningQuote,
   mergeLoadedSideQuotes,
-  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForBakaMessage,
   pendingSideQuotesForRow,
   positionOfQuote,
   positionOfTurn,
@@ -87,62 +87,62 @@ test('turnHasPosition resolves live and snapshot turns via historyTurnKey withou
 });
 
 test('positionOfQuote and quoteFromSession reject cross-session collisions', () => {
-  const rows = [{ position: live(10), field: 'body', turnId: 't1', messageId: 'bot/1' }];
+  const rows = [{ position: live(10), field: 'body', turnId: 't1', messageId: 'baka/1' }];
   const foreign = {
     text: 'hello',
-    sourceMessageId: 'bot/1',
+    sourceMessageId: 'baka/1',
     sourceTurnId: 't1',
     source: { sessionId: 'other-session', sessionName: 'Other', capturedAt: 1, truncated: false },
   };
   const local = {
     text: 'hello',
-    sourceMessageId: 'bot/1',
+    sourceMessageId: 'baka/1',
     sourceTurnId: 't1',
-    source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 1, truncated: false },
+    source: { sessionId: 'baka-a', sessionName: 'Baka', capturedAt: 1, truncated: false },
   };
 
-  assert.equal(quoteFromSession(foreign, 'bot-a'), false);
-  assert.equal(positionOfQuote(foreign, 'bot-a', rows, null), null);
-  assert.equal(quoteFromSession(local, 'bot-a'), true);
-  assert.deepEqual(positionOfQuote(local, 'bot-a', rows, null), live(10));
+  assert.equal(quoteFromSession(foreign, 'baka-a'), false);
+  assert.equal(positionOfQuote(foreign, 'baka-a', rows, null), null);
+  assert.equal(quoteFromSession(local, 'baka-a'), true);
+  assert.deepEqual(positionOfQuote(local, 'baka-a', rows, null), live(10));
 });
 
-test('active Bot turn quote is detected as running and resolves only after turn finishes', () => {
+test('active Baka turn quote is detected as running and resolves only after turn finishes', () => {
   const rows = [
     { position: live(1), field: 'body', turnId: 't0', messageId: 'u0' },
     { position: live(2), field: 'tool_result', turnId: 't0', messageId: 'tr0' },
     { position: live(3), field: 'body', turnId: 't1', messageId: 'u1' },
     { position: live(4), field: 'tool_call', turnId: 't1', messageId: 'tc1' },
   ];
-  const runningBotQuote = {
-    text: 'partial Bot reply',
-    sourceMessageId: 'bot/1',
+  const runningBakaQuote = {
+    text: 'partial Baka reply',
+    sourceMessageId: 'baka/1',
     sourceTurnId: 't1',
-    source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 100, truncated: false },
+    source: { sessionId: 'baka-a', sessionName: 'Baka', capturedAt: 100, truncated: false },
   };
   const runningMessageQuote = {
     text: 'tool output',
     sourceMessageId: 'tc1',
-    source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 100, truncated: false },
+    source: { sessionId: 'baka-a', sessionName: 'Baka', capturedAt: 100, truncated: false },
   };
   const finishedQuote = {
     text: 'previous reply',
-    sourceMessageId: 'bot/0',
+    sourceMessageId: 'baka/0',
     sourceTurnId: 't0',
-    source: { sessionId: 'bot-a', sessionName: 'Bot', capturedAt: 50, truncated: false },
+    source: { sessionId: 'baka-a', sessionName: 'Baka', capturedAt: 50, truncated: false },
   };
 
-  assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, 't1'), true);
-  assert.equal(isRunningQuote(runningMessageQuote, 'bot-a', rows, 't1'), true);
-  assert.equal(isRunningQuote(finishedQuote, 'bot-a', rows, 't1'), false);
-  assert.equal(isRunningQuote(runningBotQuote, 'other-session', rows, 't1'), false);
+  assert.equal(isRunningQuote(runningBakaQuote, 'baka-a', rows, 't1'), true);
+  assert.equal(isRunningQuote(runningMessageQuote, 'baka-a', rows, 't1'), true);
+  assert.equal(isRunningQuote(finishedQuote, 'baka-a', rows, 't1'), false);
+  assert.equal(isRunningQuote(runningBakaQuote, 'other-session', rows, 't1'), false);
 
-  assert.equal(positionOfQuote(runningBotQuote, 'bot-a', rows, 't1'), null);
-  assert.equal(positionOfQuote(runningMessageQuote, 'bot-a', rows, 't1'), null);
+  assert.equal(positionOfQuote(runningBakaQuote, 'baka-a', rows, 't1'), null);
+  assert.equal(positionOfQuote(runningMessageQuote, 'baka-a', rows, 't1'), null);
 
-  assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, null), false);
-  assert.deepEqual(positionOfQuote(runningBotQuote, 'bot-a', rows, null), live(3));
-  assert.deepEqual(positionOfQuote(runningMessageQuote, 'bot-a', rows, null), live(4));
+  assert.equal(isRunningQuote(runningBakaQuote, 'baka-a', rows, null), false);
+  assert.deepEqual(positionOfQuote(runningBakaQuote, 'baka-a', rows, null), live(3));
+  assert.deepEqual(positionOfQuote(runningMessageQuote, 'baka-a', rows, null), live(4));
 });
 
 test('hasSettledSideAnswer requires an own assistant text reply and ignores thinking, tool, work, and citation rows', () => {
@@ -215,7 +215,7 @@ test('mergeLoadedSideQuotes preserves in-memory fork quotes and skips caching un
   ]);
 });
 
-test('pendingSideQuotes helpers match active draft side-card quotes to the exact row or Bot message', () => {
+test('pendingSideQuotes helpers match active draft side-card quotes to the exact row or Baka message', () => {
   const pending = [
     {
       text: 'agent passage',
@@ -224,9 +224,9 @@ test('pendingSideQuotes helpers match active draft side-card quotes to the exact
       source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 1, truncated: false },
     },
     {
-      text: 'bot passage',
-      sourceMessageId: 'bot/3',
-      sourceTurnId: 't-bot',
+      text: 'baka passage',
+      sourceMessageId: 'baka/3',
+      sourceTurnId: 't-baka',
       source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 2, truncated: false },
     },
     {
@@ -245,8 +245,10 @@ test('pendingSideQuotes helpers match active draft side-card quotes to the exact
     pendingSideQuotesForRow(pending, 'main-1', { messageId: 'm-body-1', turnId: 't2' }),
     [],
   );
-  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 3), ['bot passage']);
-  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 2), []);
+  assert.deepEqual(pendingSideQuotesForBakaMessage(pending, 'main-1', 't-baka', 3), [
+    'baka passage',
+  ]);
+  assert.deepEqual(pendingSideQuotesForBakaMessage(pending, 'main-1', 't-baka', 2), []);
 });
 
 test('sideQuotesFromHistory preserves source provenance, filters foreign sessions, and handles truncation', () => {

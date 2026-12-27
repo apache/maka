@@ -1399,6 +1399,176 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
     env.assert_host_retired(true);
 }
 
+#[tokio::test]
+async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
+    let env = IsolatedEnv::new(true);
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let last_report = Arc::new(Mutex::new(String::new()));
+    let worker_calls_cb = Arc::clone(&worker_calls);
+    let last_report_cb = Arc::clone(&last_report);
+    let mock_server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("deepseek-chat")],
+            ..Default::default()
+        })
+        .handler_async(move |req: NormalizedRequest, _ctx: TurnContext| {
+            let worker_calls = Arc::clone(&worker_calls_cb);
+            let last_report = Arc::clone(&last_report_cb);
+            async move {
+                let is_baka = req
+                    .system_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("You are Baka"))
+                    || req.tools.iter().any(|tool| tool.name == "sleep");
+
+                if is_baka {
+                    let calls = worker_calls.load(Ordering::SeqCst);
+                    let report = last_report.lock().unwrap().clone();
+                    let text = if calls == 4 || calls == 8 {
+                        format!(
+                            "{report} The Riverside Photography Exhibition is still open this weekend."
+                        )
+                    } else {
+                        report
+                    };
+                    return Some(
+                        TurnPlan::new()
+                            .push_tool_call(
+                                format!("sleep-{calls}"),
+                                "sleep",
+                                json!({
+                                    "reply": {
+                                        "messageId": format!("message-{calls}"),
+                                        "messages": [{ "text": text }],
+                                    }
+                                }),
+                            )
+                            .with_usage(usage_with_cache(50, 10, None))
+                            .finish(FinishReason::ToolCalls),
+                    );
+                }
+                let step = worker_calls.fetch_add(1, Ordering::SeqCst);
+                let round = step / 2;
+                if step % 2 == 0 {
+                    let workspace = req
+                        .messages
+                        .iter()
+                        .rev()
+                        .find_map(|message| {
+                            let index = message.text.find("Workspace: ")?;
+                            let rest = &message.text[index + "Workspace: ".len()..];
+                            let end = rest
+                                .find(|c: char| c.is_whitespace())
+                                .unwrap_or(rest.len());
+                            Some(rest[..end].to_owned())
+                        })
+                        .expect("worker prompt workspace");
+                    let path = format!("{workspace}/README.md");
+                    let code = format!(
+                        "const r = await tools.Read({{ path: {} }}); text(JSON.stringify(r));",
+                        serde_json::to_string(&path).unwrap()
+                    );
+                    return Some(
+                        TurnPlan::new()
+                            .push_tool_call(
+                                format!("read-{round}"),
+                                "exec",
+                                json!({"code": code}),
+                            )
+                            .with_usage(usage_with_cache(100, 20, Some(10)))
+                            .finish(FinishReason::ToolCalls),
+                    );
+                }
+                let request = match round {
+                    0 => {
+                        let text = "The Riverside Photography Exhibition opens this weekend.".to_owned();
+                        *last_report.lock().unwrap() = text.clone();
+                        json!({"request": {"kind": "report", "text": text}})
+                    }
+                    1 => {
+                        let text = "The visa supporting documents are due next Friday. The Riverside Photography Exhibition also opens this weekend.".to_owned();
+                        *last_report.lock().unwrap() = text.clone();
+                        json!({"request": {"kind": "report", "text": text}})
+                    }
+                    2 => {
+                        last_report.lock().unwrap().clear();
+                        json!({"request": {"kind": "no_report", "note": "nothing new"}})
+                    }
+                    _ => {
+                        let text = "A passport renewal appointment is available.".to_owned();
+                        *last_report.lock().unwrap() = text.clone();
+                        json!({"request": {"kind": "report", "text": text}})
+                    }
+                };
+                Some(
+                    TurnPlan::new()
+                        .push_tool_call(
+                            format!("complete-{round}"),
+                            "DiscoveryComplete",
+                            request,
+                        )
+                        .with_usage(usage_with_cache(100, 20, Some(10)))
+                        .finish(FinishReason::ToolCalls),
+                )
+            }
+        })
+        .start()
+        .await
+        .expect("start mock-ai server");
+
+    let out_dir = env.tmp.join("discovery-out");
+    let long_tmp = env
+        .tmp
+        .join("long-temporary-directory-name-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    std::fs::create_dir_all(&long_tmp).unwrap();
+    let mut cmd = env.eval_command();
+    cmd.env("EVAL_API_KEY", "sk-eval-key")
+        .env("TMPDIR", &long_tmp)
+        .env("TMP", &long_tmp)
+        .env("TEMP", &long_tmp)
+        .args(["discovery", "--out"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+            "--api-key-env",
+            "EVAL_API_KEY",
+            "--base-url",
+            &mock_server.base_url(),
+            "--timeout-ms",
+            "60000",
+        ]);
+    let out = tokio::process::Command::from(cmd)
+        .output()
+        .await
+        .expect("run discovery eval");
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = read_json(&out_dir.join("discovery-report.json"));
+    assert_eq!(report["scenario"], "seeded-inbox");
+    assert_eq!(report["misses"], json!([]));
+    assert_eq!(report["repeats"].as_array().unwrap().len(), 2);
+    assert_eq!(report["told"].as_array().unwrap().len(), 5);
+    assert_eq!(report["latencyMs"]["perRound"].as_array().unwrap().len(), 4);
+    assert!(report["latencyMs"]["totalMs"].as_u64().unwrap() > 0);
+    assert!(report["cost"]["calls"].as_u64().unwrap() >= 7);
+    assert!(report["cost"]["input"]["known"].as_u64().unwrap() > 0);
+    assert!(report["cost"]["output"]["known"].as_u64().unwrap() > 0);
+    assert!(report["cost"]["cost"]["knownUsd"].as_f64().unwrap() > 0.0);
+    assert_eq!(report["rounds"][2]["notified"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        report["rounds"][0]["notified"][0]["text"],
+        "The Riverside Photography Exhibition opens this weekend."
+    );
+    assert_eq!(env.retire_live_hosts().await, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn guest_run_recovers_host_stderr_and_real_exit_status_on_cold_start_failures() {

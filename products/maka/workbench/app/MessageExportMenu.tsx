@@ -21,7 +21,7 @@ import { cleanup, platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem, MenuSeparator, Submenu, TextView } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { appearance } from './appearance';
-import type { BotTranscriptMessage } from './botTranscript';
+import type { BakaTranscriptMessage } from './bakaTranscript';
 import {
   exportMermaidTheme,
   resolveExportImageTheme,
@@ -37,7 +37,7 @@ import { readOriginal, type OriginalMessage } from './MessageCopy';
 import {
   buildMessageExportHtml,
   buildSuggestedExportTitle,
-  exportMessageFromBotMessage,
+  exportMessageFromBakaMessage,
   exportMessageFromHistoryRow,
   exportMessageFromRoomMessage,
   formatMessagesAsMarkdown,
@@ -190,13 +190,13 @@ export async function resolveHistoryExportMessages(
   return resolved ? [resolved] : null;
 }
 
-export function resolveBotExportMessages(
-  message: BotTranscriptMessage,
+export function resolveBakaExportMessages(
+  message: BakaTranscriptMessage,
   conversationTitle?: string,
 ): ExportMessage[] {
   return [
-    exportMessageFromBotMessage(message, {
-      botLabel: 'Baka',
+    exportMessageFromBakaMessage(message, {
+      bakaLabel: 'Baka',
       conversationTitle,
     }),
   ];

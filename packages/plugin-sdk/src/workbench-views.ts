@@ -20,6 +20,7 @@
 import type {
   AgentSession,
   AgentSessionKind,
+  AgentWorkspaceSelection,
   InstanceId,
   ModelSelection,
   QuoteRef,
@@ -40,10 +41,14 @@ export interface RoomDirectory {
     endpoints: readonly string[];
   }[];
   searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  mentionWindow(rootId: string): Promise<{
+    recent: readonly AgentSession[];
+    mounted: Iterable<AgentSession>;
+  }>;
   observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
-  botSessionId?(rootId: string): string | null;
-  openBot?(rootId: string): Promise<string | null>;
+  bakaSessionId?(rootId: string): string | null;
+  openBaka?(rootId: string): Promise<string | null>;
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -120,15 +125,19 @@ export interface ConversationSessionHandle {
   revealConversation?(): void;
   searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
-  activeBotSessionId?(): string | null;
+  activeBakaSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
-  openBot(): Promise<string>;
+  openBaka(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
   openAutomations?(sessionFilter?: string | null): void;
   /** Closes Automations inside this Root's surface without changing the selected session. */
   closeAutomations?(): void;
   /** True while Automations is currently open inside this Root's surface. */
   automationsOpen?(): boolean;
+  /** Opens a pending conversation draft for workspace inside this Root's surface. */
+  openDraft?(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
+  /** True while a pending conversation draft is open inside this Root's surface. */
+  draftOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */
@@ -312,7 +321,7 @@ export interface QuickOpenSessionOptions {
   readonly preserveDraft?: boolean | undefined;
 }
 
-export type QuickBotDraftInput =
+export type QuickBakaDraftInput =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'files'; readonly paths: readonly string[] }
   | {
@@ -348,7 +357,7 @@ export interface QuickToolInput {
    * Stage text, files, or binary attachments into Baka's composer draft and open
    * Baka in the launcher without auto-sending.
    */
-  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
+  stageBakaDraft?(draft: QuickBakaDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */

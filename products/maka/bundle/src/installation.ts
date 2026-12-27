@@ -256,7 +256,7 @@ export function installation(
     [
       'respond',
       'SessionRespond',
-      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Bot), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
+      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Baka), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
     ],
     [
       'sessionStop',
@@ -297,8 +297,8 @@ export function installation(
     recall: true,
     scheduledTasks: true,
     todo: true,
-    // Registers SendUser for the Bot Session only; nothing runs until the user opens the Bot.
-    bot: true,
+    // Registers SendUser for the Baka Session only; nothing runs until the user opens the Baka.
+    baka: true,
     goals: true,
     automaticTitles: true,
     tools,

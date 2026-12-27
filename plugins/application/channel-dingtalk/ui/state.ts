@@ -71,14 +71,14 @@ export interface DingTalkChannelAccount {
   readonly pairings: readonly DingTalkPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly DingTalkChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -212,7 +212,7 @@ export function createDingTalkSettingsStore(
   host?: Pick<UiHost, 'settingsMutation'> | undefined,
 ) {
   const accounts = signal<readonly DingTalkChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const loading = signal(true);
   const busy = signal(false);
   const testingId = signal<string | null>(null);

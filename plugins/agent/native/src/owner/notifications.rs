@@ -94,7 +94,7 @@ impl NotificationBackend {
 
 pub(crate) struct ReturnRoute {
     pub(super) backend: NotificationBackend,
-    model: Option<crate::model::AcceptedModel>,
+    pub(super) model: Option<crate::model::AcceptedModel>,
     pub(crate) workspace: Workspace,
     pub(crate) binding: maka_sandbox::workspace::BindingStamp,
 }
@@ -241,24 +241,17 @@ impl Owner {
         render: impl FnOnce(Language) -> String,
         origin: MessageOrigin,
     ) -> Result<Option<PreparedRequest>, String> {
-        self.prepare_notification_at(
-            source,
-            route,
-            identity,
-            render,
-            origin,
-            UnixMillis(now() as i64),
-        )
-        .await
+        self.prepare_notification_with_effort(source, route, identity, render, origin, None)
+            .await
     }
-    pub(super) async fn prepare_notification_at(
+    pub(super) async fn prepare_notification_with_effort(
         &self,
         source: &ExecutionIdentity,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
         origin: MessageOrigin,
-        at: UnixMillis,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
     ) -> Result<Option<PreparedRequest>, String> {
         let placement = if matches!(origin, MessageOrigin::SessionCompletion { .. })
             || matches!(&origin, MessageOrigin::Session { execution, .. } if execution == source && identity == super::external_recovery::recovery_request_id(source.run_id))
@@ -277,7 +270,8 @@ impl Owner {
             origin,
             placement,
             None,
-            at,
+            effort,
+            UnixMillis(now() as i64),
         )
         .await
         .map_err(String::from)
@@ -292,6 +286,7 @@ impl Owner {
         origin: MessageOrigin,
         placement: QueuePlacement,
         boundary: Option<&ScheduledTarget>,
+        effort: Option<&decisions::ClassifiedNotificationEffort>,
         at: UnixMillis,
     ) -> Result<Option<PreparedRequest>, send::CaptureError> {
         if let Some(original) = self
@@ -343,15 +338,37 @@ impl Owner {
             }
             basis.model = Some(model.clone());
         }
-        let message: MessageInput = render(basis.language).into();
+        let mut message: MessageInput = render(basis.language).into();
+        let unprepared_content = message.clone();
+        let submitted_content_digest = unprepared_content
+            .content_digest()
+            .map_err(|e| e.to_string())?;
+        if let Some(classified) = effort
+            && let Some(model) = basis.model.as_ref()
+            && Self::model_supports_dynamic_effort(model)
+            && model.same_execution_route(&classified.model)
+            && model.thinking_level == classified.model.thinking_level
+            && model.ephemeral_effort == classified.model.ephemeral_effort
+            && model.declared_thinking_levels() == classified.model.declared_thinking_levels()
+        {
+            let recommendations = message.turn_recommendations.get_or_insert_with(|| {
+                maka_agent_facts::input::TurnRecommendations {
+                    tools: Vec::new(),
+                    skills: Vec::new(),
+                    skill_load_tool_declaration: None,
+                    thinking_level: None,
+                }
+            });
+            recommendations.thinking_level = Some(classified.level);
+        }
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin: Some(origin),
                 message_id: format!("m_{identity}"),
-                submitted_content_digest: message.content_digest().map_err(|e| e.to_string())?,
-                content: message.clone(),
+                submitted_content_digest,
+                content: message,
             },
-            unprepared_content: message,
+            unprepared_content,
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::TurnStarted,
             submitted_intent: None,

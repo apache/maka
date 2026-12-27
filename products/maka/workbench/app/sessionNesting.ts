@@ -68,7 +68,7 @@ export function descendsFrom(
   return false;
 }
 
-/** The desktop's ordinary list puts Bot workers under its own entry; inbox and archive keep them. */
+/** The desktop's ordinary list puts Baka workers under its own entry; inbox and archive keep them. */
 export function workspaceSessions<T extends Nestable>(
   sessions: readonly T[],
   ancestor: string | null,

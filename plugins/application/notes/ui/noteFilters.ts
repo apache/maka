@@ -113,11 +113,20 @@ export function matchesNoteMetadataFilters(
   return true;
 }
 
+export function createNoteTitleComparator() {
+  let compare: Intl.Collator['compare'] | undefined;
+  return (a: string, b: string) => {
+    compare ??= new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
+    return compare(a, b);
+  };
+}
+
 export function sortNotes<T extends FilterableNote>(notes: readonly T[], sortBy: NoteSortBy): T[] {
   const copy = [...notes];
+  const compareTitles = createNoteTitleComparator();
   if (sortBy === 'title') {
     copy.sort((a, b) => {
-      const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      const cmp = compareTitles(a.title, b.title);
       if (cmp !== 0) return cmp;
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
       return a.id.localeCompare(b.id);
@@ -129,14 +138,14 @@ export function sortNotes<T extends FilterableNote>(notes: readonly T[], sortBy:
       const rankDiff = prioritySortRank(a.priority) - prioritySortRank(b.priority);
       if (rankDiff !== 0) return rankDiff;
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-      const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      const cmp = compareTitles(a.title, b.title);
       return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
     });
     return copy;
   }
   copy.sort((a, b) => {
     if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-    const cmp = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    const cmp = compareTitles(a.title, b.title);
     return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
   });
   return copy;

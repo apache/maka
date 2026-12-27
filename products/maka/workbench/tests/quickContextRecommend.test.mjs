@@ -334,7 +334,7 @@ test('unread Baka entry is promoted ahead of frequent tools and restores frecenc
 
   // Without unread messages, an unused Baka entry is not forced into Recommended.
   const readBaka = {
-    key: 'quick-chat-ui/tool/bot',
+    key: 'quick-chat-ui/tool/baka',
     remembered: true,
     recommendedAt: entryRecommendedAt({ unread: false, recommendedAt: undefined }),
   };
@@ -350,7 +350,7 @@ test('unread Baka entry is promoted ahead of frequent tools and restores frecenc
     recommendedAt: now - 30_000,
   };
   const newerBakaUnread = {
-    key: 'quick-chat-ui/tool/bot',
+    key: 'quick-chat-ui/tool/baka',
     remembered: true,
     recommendedAt: entryRecommendedAt({ unread: true, recommendedAt: now - 5_000 }),
   };
@@ -358,7 +358,7 @@ test('unread Baka entry is promoted ahead of frequent tools and restores frecenc
     recommended([olderSessionUnread, ...frequentEntries, newerBakaUnread], usage, { now }).map(
       (row) => row.key,
     ),
-    ['quick-chat-ui/tool/bot', 'quick-chat-ui/tool/session-1', 'apps', 'clipboard'],
+    ['quick-chat-ui/tool/baka', 'quick-chat-ui/tool/session-1', 'apps', 'clipboard'],
   );
 
   // Backward-compatible fallback: unread: true without recommendedAt still promotes above frecency.
