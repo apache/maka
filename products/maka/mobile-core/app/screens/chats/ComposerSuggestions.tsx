@@ -73,7 +73,7 @@ export function createSuggestions(options: {
   input: () => InputRef | undefined;
   display: () => ReturnType<typeof sessionMentions>;
   source: () => string;
-  insert: (range: Selection, text: string) => void;
+  insert: (range: Selection, text: string) => string | undefined;
   backend: () => AgentBackendPreference | null;
   commands: () => Command[];
   history: () => string[];
@@ -103,36 +103,26 @@ export function createSuggestions(options: {
     validSelection(text(), selection());
   const canRecall = () => active() && options.empty();
   const close = () => mode.set(null);
-  let inserted: string | undefined;
   const replace = (edit: Selection & { text: string }, suggest?: 'marker' | 'directory') => {
-    const editor = input();
-    if (!editor) return;
-    inserted =
-      text().slice(0, edit.start) +
-      sessionMentions(edit.text).text.replace(/\r\n?/g, '\n') +
-      text().slice(edit.end);
+    const source = options.insert(edit, edit.text);
+    if (source === undefined) return;
     if (suggest) {
       cursor.set(null);
-      mode.set({ source: inserted, fileStart: suggest === 'directory' ? edit.start : undefined });
+      mode.set({ source, fileStart: suggest === 'directory' ? edit.start : undefined });
     } else close();
-    options.insert(edit, edit.text);
   };
   const changed = (value: string) => {
-    if (value !== inserted) {
-      cursor.set(null);
-      const previous = mode();
-      const fileStart = previous && previous !== 'history' ? previous.fileStart : undefined;
-      mode.set(
-        ready()
-          ? {
-              source: value,
-              fileStart:
-                fileStart !== undefined && value[fileStart] === '@' ? fileStart : undefined,
-            }
-          : null,
-      );
-    }
-    inserted = undefined;
+    cursor.set(null);
+    const previous = mode();
+    const fileStart = previous && previous !== 'history' ? previous.fileStart : undefined;
+    mode.set(
+      ready()
+        ? {
+            source: value,
+            fileStart: fileStart !== undefined && value[fileStart] === '@' ? fileStart : undefined,
+          }
+        : null,
+    );
   };
   const select = (range: Selection) => {
     const old = caret();
@@ -140,7 +130,7 @@ export function createSuggestions(options: {
     caret.set(range);
     const current = cursor();
     if (current && current.text === options.source())
-      cursor.set(touchPromptHistoryCursor(current, options.source(), range));
+      cursor.set(touchPromptHistoryCursor(current, options.source(), range, text()));
   };
   const trigger = (marker: Marker) => {
     if (!canTrigger()) return;
@@ -225,7 +215,6 @@ export function createSuggestions(options: {
   }
   const reset = () => {
     cursor.set(null);
-    inserted = undefined;
     sources = undefined;
     close();
   };
@@ -331,7 +320,7 @@ export function createSuggestions(options: {
       (!cursor() && !options.empty())
     )
       return null;
-    return promptHistoryDirections(options.history(), cursor(), options.source(), range);
+    return promptHistoryDirections(options.history(), cursor(), options.source(), range, text());
   };
   const step = (delta: -1 | 1) => {
     if (!directions()?.[delta < 0 ? 'up' : 'down']) return;

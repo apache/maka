@@ -228,7 +228,7 @@ import { PromptTemplateSheet } from './PromptTemplateSheet';
 import {
   draftCompletion,
   editMentionText,
-  replaceMentionText,
+  insertMentionText,
   sessionMentions,
 } from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
@@ -1029,17 +1029,21 @@ export function ChatScreen(
   const composerSource = () => (sideDraft ? sideDraft.text() : draft().input.text);
   const display = computed(() => sessionMentions(composerSource()));
   const composerText = () => display().text;
-  let insertion: { value: string; source: string } | undefined;
-  const insertComposer = (range: Selection, text: string) => {
-    if (!inputRef) return;
-    const insert = text.replace(/\r\n?/g, '\n');
-    const source = replaceMentionText(display(), range, insert);
-    insertion = { source, value: sessionMentions(source).text };
-    inputRef.setSelection(range.start, range.end);
-    inputRef.insertText(sessionMentions(insert).text);
-  };
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+  let insertion: ReturnType<typeof insertMentionText>;
+  const insertComposer = (range: Selection, text: string) => {
+    if (!inputRef) return;
+    const current = display();
+    insertion = insertMentionText(current, range, text, editComposer);
+    if (!insertion) {
+      inputRef.setSelection(range.end, range.end);
+      return current.text;
+    }
+    inputRef.setSelection(range.start, range.end);
+    inputRef.insertText(insertion.insert);
+    return insertion.value;
+  };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
@@ -5084,12 +5088,13 @@ export function ChatScreen(
                   }}
                   onChange={({ value }) =>
                     batch(() => {
-                      const source =
-                        insertion?.value === value
-                          ? insertion.source
-                          : editMentionText(display(), value, suggestions.selection());
+                      const pending = insertion;
                       insertion = undefined;
-                      editComposer(source);
+                      if (pending?.value === value) {
+                        editComposer(pending.source);
+                        return;
+                      }
+                      editComposer(editMentionText(display(), value, suggestions.selection()));
                       suggestions.changed(value);
                     })
                   }

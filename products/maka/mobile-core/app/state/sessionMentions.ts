@@ -79,6 +79,23 @@ export function replaceMentionText({ text, links }: Display, range: Range, inser
   return before + insert + after;
 }
 
+export function insertMentionText(
+  display: Display,
+  range: Range,
+  text: string,
+  commit: (source: string) => void,
+) {
+  const insert = text.replace(/\r\n?/g, '\n');
+  const source = replaceMentionText(display, range, insert);
+  const value = sessionMentions(source).text;
+  // Native inputs suppress onChange when only the link destination changes.
+  if (value === display.text) {
+    commit(source);
+    return;
+  }
+  return { source, value, insert: sessionMentions(insert).text };
+}
+
 export function editMentionText(display: Display, next: string, selection: Range) {
   if (!display.links.length) return next;
   const { text } = display;
