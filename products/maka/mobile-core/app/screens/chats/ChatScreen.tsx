@@ -4251,14 +4251,12 @@ export function ChatScreen(
     const showPins = () =>
       canShowBakaBar() &&
       composerAvailable() &&
-      !session().archived &&
+      canSendTemplate() &&
       !hasInteractions() &&
       !showLatest() &&
       !bakaTasks().length &&
-      !isRunning() &&
       !hasContent() &&
-      !predictionVisible() &&
-      !ctrl.sending();
+      !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
     const showPending = () => canShowBakaBar() && showLatest() && pendingCount() > 0;
     const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
@@ -5050,15 +5048,12 @@ export function ChatScreen(
                 rootId={rootId}
                 generation={generation()}
                 visible={showPins()}
-                canSend={canSendTemplate()}
                 onInsert={(text) => {
                   if (!inputRef || pickerBlocked() || composerText()) return;
                   inputRef.focus();
                   insertComposer({ start: 0, end: 0 }, text);
                 }}
-                onSend={(text) => {
-                  if (canSendTemplate()) deliverTemplate(text);
-                }}
+                onSend={deliverTemplate}
               />
             </If>
             <PredictionRow

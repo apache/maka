@@ -18,6 +18,7 @@
  */
 
 import { sessionMentions } from './sessionMentions';
+import { currentObservation, templateDelivery } from './chatObservation';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -887,12 +888,10 @@ export function createConversationController(
 ) {
   const sessionId = initialSession.id;
   const observed = signal<{ generation: number; value: AgentObservation } | null>(null);
-  const observation = () => {
-    const snapshot = observed();
-    return snapshot && snapshot.generation === activeHostInfo(rootId)?.generation
-      ? snapshot.value
-      : null;
-  };
+  const watchObserveTip = signal<{ generation: number; through: number }>();
+  const observation = () => currentObservation(observed(), activeHostInfo(rootId)?.generation);
+  const settledObservation = () =>
+    currentObservation(observed(), activeHostInfo(rootId)?.generation, watchObserveTip());
   const selectedBackend = () => {
     const current = observation();
     return current?.session.backend ?? current?.rememberedBackend ?? null;
@@ -2242,11 +2241,14 @@ export function createConversationController(
     const snapshot = captureDraft(rootId, sessionId);
     return snapshot ? submit(snapshot, delivery) : false;
   };
-  const canSendTemplate = () =>
-    active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
+  const availableTemplateDelivery = () =>
+    active() && !isRoom() && !sending() && !runControlBusy()
+      ? templateDelivery(settledObservation())
+      : null;
   const sendTemplate = async (text: string) => {
-    if (!canSendTemplate()) return false;
-    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, 'steer');
+    const delivery = availableTemplateDelivery();
+    if (!delivery) return false;
+    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, delivery);
   };
   const failedSend = (id: number) =>
     composerSends().find(
@@ -2370,18 +2372,7 @@ export function createConversationController(
     }
   };
 
-  const watchObserveTip = signal<{ generation: number; through: number }>();
   const completedEventTurn = signal<string | null>(null);
-  const predictionObservation = () => {
-    const obs = observation();
-    const tip = watchObserveTip();
-    return obs &&
-      tip &&
-      tip.generation === activeHostInfo(rootId)?.generation &&
-      obs.through < tip.through
-      ? null
-      : obs;
-  };
   const predictionDismissed = (turnId: string) => {
     const turn = predictionTurns.get(key);
     return turn?.turnId === turnId && turn.kind === 'dismissed';
@@ -3039,7 +3030,7 @@ export function createConversationController(
     forking,
     observation,
     lastObservation,
-    predictionObservation,
+    settledObservation,
     completedEventTurn,
     predictionDismissed,
     dismissPrediction,
@@ -3102,7 +3093,7 @@ export function createConversationController(
     historyFence,
     readHistoryDetail,
     sendMessage,
-    canSendTemplate,
+    canSendTemplate: () => availableTemplateDelivery() !== null,
     sendTemplate,
     runTarget,
     stoppingTarget,
