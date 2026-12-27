@@ -104,7 +104,7 @@ export function JoinedRoomScreen(props: {
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
   const byId = computed(() => new Map(messages().map((message, index) => [message.id, index])));
   const reply = signal<RoomReply | undefined>(undefined);
-  const draft = () => getDraft(rootId, draftSessionId).input.text;
+  const draft = () => getDraft(rootId, draftSessionId).input;
   let list: ListRef | undefined;
   let opened = false;
   effect(() => {
@@ -238,16 +238,16 @@ export function JoinedRoomScreen(props: {
   };
   const post = () =>
     work.run(async () => {
-      const text = draft();
+      const submitted = draft();
       const result = await rpc.mutate('agent', 'roomPost', {
         sessionId,
-        text,
+        text: submitted.text,
         replyTo: reply()?.id,
       });
       if (result.kind !== 'posted')
         throw new Error(tr('Could not send the message.'), { cause: result });
+      if (draft() === submitted) setDraft(rootId, draftSessionId, '');
       if (!work.canWrite()) return;
-      if (draft() === text) setDraft(rootId, draftSessionId, '');
       reply.set(undefined);
       list?.scrollToEnd({ animated: false });
     });
@@ -461,7 +461,7 @@ export function JoinedRoomScreen(props: {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <Input
                       multiline
-                      value={draft()}
+                      value={draft().text}
                       placeholder={tr('Message…')}
                       accessibilityLabel={tr('Message composer')}
                       disabled={work.busy()}
@@ -484,7 +484,7 @@ export function JoinedRoomScreen(props: {
                       compact
                       minHeight={44}
                       title={tr('Send')}
-                      disabled={!draft().trim() || generation() === undefined || work.busy()}
+                      disabled={!draft().text.trim() || generation() === undefined || work.busy()}
                       onPress={() => void post()}
                     />
                   </View>
