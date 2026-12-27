@@ -162,6 +162,24 @@ impl TestHarness {
         custom_source_messages: Option<Vec<RootSourceMessage>>,
         memory_admission: maka_agent_facts::memory::MemoryAdmission,
     ) -> (RunId, Head) {
+        self.admit_message_with_tool_selection(
+            session,
+            text,
+            custom_source_messages,
+            memory_admission,
+            None,
+        )
+        .await
+    }
+
+    async fn admit_message_with_tool_selection(
+        &mut self,
+        session: &str,
+        text: &str,
+        custom_source_messages: Option<Vec<RootSourceMessage>>,
+        memory_admission: maka_agent_facts::memory::MemoryAdmission,
+        tool_selection_blob: Option<ContentBlob>,
+    ) -> (RunId, Head) {
         let content: MessageInput = text.into();
         let msg_id = format!("msg-{}", self.ts);
         let source_messages = custom_source_messages.unwrap_or_else(|| {
@@ -231,7 +249,10 @@ impl TestHarness {
             memory_admission,
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),
-            tool_selection: dummy_ref,
+            tool_selection: tool_selection_blob
+                .as_ref()
+                .map(|blob| blob.reference().clone())
+                .unwrap_or(dummy_ref),
             input: input.reference().clone(),
             budget: Budget {
                 tokens: None,
@@ -242,13 +263,17 @@ impl TestHarness {
         };
         let run = RunId::new();
         self.ts += 10;
+        let mut blobs = vec![self.dummy.clone(), input];
+        if let Some(blob) = tool_selection_blob {
+            blobs.push(blob);
+        }
         let head = self
             .store
             .admit(Admission::with_identity(
                 run,
                 spec,
                 UnixMillis(self.ts),
-                vec![self.dummy.clone(), input],
+                blobs,
             ))
             .await
             .unwrap()
@@ -4085,10 +4110,16 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
     let bot_session = "ctx-bot-user-msg-ids";
     let ordinary_session = "ctx-ordinary-user-msg-ids";
 
+    enum SendUserMode {
+        CodeModeContracts,
+        CodeModeToolSelection,
+        OrdinaryCodeMode,
+    }
+
     async fn build_reconstructed(
         h: &mut TestHarness,
         session: &str,
-        has_send_user: bool,
+        mode: SendUserMode,
     ) -> (String, String, String, String) {
         let direct_id = format!("msg-direct-{session}");
         let origin_id = format!("msg-origin-{session}");
@@ -4135,12 +4166,33 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
                 from_channel: false,
             },
         ];
+        let tool_selection_blob = matches!(mode, SendUserMode::CodeModeToolSelection).then(|| {
+            ContentBlob::json(&json!({
+                "definitions": [
+                    {
+                        "name": "exec",
+                        "description": "Execute code",
+                        "inputSchema": {"type": "object"}
+                    },
+                    {
+                        "name": "SendUser",
+                        "description": "Send a message to the user",
+                        "inputSchema": {"type": "object"}
+                    }
+                ],
+                "directOnly": [],
+                "services": [],
+                "internalBindings": {}
+            }))
+            .unwrap()
+        });
         let (run, head) = h
-            .admit_message_with_options(
+            .admit_message_with_tool_selection(
                 session,
                 "Direct user prompt",
                 Some(sources),
                 maka_agent_facts::memory::MemoryAdmission::default(),
+                tool_selection_blob,
             )
             .await;
         let claim = h.store.claim(run).await.unwrap();
@@ -4167,17 +4219,43 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
 
         let step = StepId::new();
         let attempt = ModelAttemptId::new();
-        let tools = if has_send_user {
-            vec![Arc::new(ToolDefinition {
-                name: "SendUser".into(),
-                description: "Send a message to the user".into(),
+        // Default Code Mode exposes only top-level `exec` and `wait` in `surface.tools`;
+        // `SendUser` is nestable and recorded in `tool_contracts` / `tool_selection`.
+        let tools = vec![
+            Arc::new(ToolDefinition {
+                name: "exec".into(),
+                description: "Execute code".into(),
                 input_schema: json!({"type": "object"}),
                 output_schema: None,
                 freeform: None,
                 provider: None,
-            })]
-        } else {
-            Vec::new()
+            }),
+            Arc::new(ToolDefinition {
+                name: "wait".into(),
+                description: "Wait for tasks".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                provider: None,
+            }),
+        ];
+        let tool_contracts_blob = match mode {
+            SendUserMode::CodeModeContracts => Some(
+                ContentBlob::json(&BTreeMap::from([
+                    ("exec".to_owned(), "sha256:exec".to_owned()),
+                    ("wait".to_owned(), "sha256:wait".to_owned()),
+                    ("SendUser".to_owned(), "sha256:send-user".to_owned()),
+                ]))
+                .unwrap(),
+            ),
+            SendUserMode::CodeModeToolSelection => None,
+            SendUserMode::OrdinaryCodeMode => Some(
+                ContentBlob::json(&BTreeMap::from([
+                    ("exec".to_owned(), "sha256:exec".to_owned()),
+                    ("wait".to_owned(), "sha256:wait".to_owned()),
+                ]))
+                .unwrap(),
+            ),
         };
         let surface = ContentBlob::json(&CompositionSurface {
             system_prompt: Some("System prompt".into()),
@@ -4221,7 +4299,9 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
             source_digest: cut_start.digest.clone(),
             effective_source_digest: cut_start.digest.clone(),
             provenance: prov.reference().clone(),
-            tool_contracts: None,
+            tool_contracts: tool_contracts_blob
+                .as_ref()
+                .map(|blob| blob.reference().clone()),
             projection: None,
             adjudications: Vec::new(),
             steering: vec![steering_blob.reference().clone()],
@@ -4243,6 +4323,11 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
             },
         })
         .unwrap();
+        let spec_ref = spec.reference().clone();
+        let mut step_blobs = vec![surface, prov, src, spec, steering_blob];
+        if let Some(blob) = tool_contracts_blob {
+            step_blobs.push(blob);
+        }
         let _head = h
             .append(
                 &claim,
@@ -4250,12 +4335,12 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
                 vec![
                     Fact::StepPrepared {
                         step,
-                        request: spec.reference().clone(),
+                        request: spec_ref,
                         adjudications: Vec::new(),
                     },
                     Fact::ModelAttemptPrepared { step, attempt },
                 ],
-                vec![surface, prov, src, spec, steering_blob],
+                step_blobs,
             )
             .await;
 
@@ -4290,22 +4375,41 @@ async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_stee
     }
 
     let (bot_json, bot_direct_id, bot_origin_id, bot_steering_id) =
-        build_reconstructed(&mut h, bot_session, true).await;
+        build_reconstructed(&mut h, bot_session, SendUserMode::CodeModeContracts).await;
     assert!(
         bot_json.contains(&format!("[userMessageId: {bot_direct_id}]")),
-        "Bot session direct user message must include userMessageId: {bot_json}"
+        "Code Mode Bot session (via tool_contracts) direct user message must include userMessageId: {bot_json}"
     );
     assert!(
         bot_json.contains(&format!("[userMessageId: {bot_steering_id}]")),
-        "Bot session steering user message must include userMessageId: {bot_json}"
+        "Code Mode Bot session (via tool_contracts) steering user message must include userMessageId: {bot_json}"
     );
     assert!(
         !bot_json.contains(&format!("[userMessageId: {bot_origin_id}]")),
         "Originated message must not include userMessageId: {bot_json}"
     );
 
+    let (sel_json, sel_direct_id, sel_origin_id, sel_steering_id) = build_reconstructed(
+        &mut h,
+        "ctx-bot-code-mode-selection",
+        SendUserMode::CodeModeToolSelection,
+    )
+    .await;
+    assert!(
+        sel_json.contains(&format!("[userMessageId: {sel_direct_id}]")),
+        "Code Mode Bot session (via RunSpec.tool_selection) direct user message must include userMessageId: {sel_json}"
+    );
+    assert!(
+        sel_json.contains(&format!("[userMessageId: {sel_steering_id}]")),
+        "Code Mode Bot session (via RunSpec.tool_selection) steering user message must include userMessageId: {sel_json}"
+    );
+    assert!(
+        !sel_json.contains(&format!("[userMessageId: {sel_origin_id}]")),
+        "Originated message must not include userMessageId: {sel_json}"
+    );
+
     let (ord_json, ord_direct_id, _ord_origin_id, ord_steering_id) =
-        build_reconstructed(&mut h, ordinary_session, false).await;
+        build_reconstructed(&mut h, ordinary_session, SendUserMode::OrdinaryCodeMode).await;
     assert!(
         !ord_json.contains(&format!("[userMessageId: {ord_direct_id}]")),
         "Ordinary session direct user message must not include userMessageId: {ord_json}"

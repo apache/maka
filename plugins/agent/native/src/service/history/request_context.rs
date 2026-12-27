@@ -739,6 +739,40 @@ enum ReconstructedEntry {
     Inspected(InspectedMessage),
 }
 
+/// Matches live prompt assembly (`catalog.contains("SendUser")`), including default Code Mode
+/// where `SendUser` is nestable and omitted from top-level `surface.tools`.
+async fn request_includes_send_user(
+    data: &data::DataSource,
+    target_run: RunId,
+    spec: &RequestSpec,
+    tool_selection: &ContentRef,
+    surface: &CompositionSurface,
+) -> bool {
+    if let Some(reference) = &spec.tool_contracts
+        && let Ok(contracts) =
+            data::content::<BTreeMap<String, String>>(data, target_run, reference).await
+    {
+        return contracts.contains_key("SendUser");
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolSelectionEntry {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolSelectionNames {
+        definitions: Vec<ToolSelectionEntry>,
+    }
+    if let Ok(selection) =
+        data::content::<ToolSelectionNames>(data, target_run, tool_selection).await
+    {
+        return selection
+            .definitions
+            .iter()
+            .any(|tool| tool.name == "SendUser");
+    }
+    surface.tools.iter().any(|tool| tool.name == "SendUser")
+}
+
 #[derive(Clone, Copy)]
 struct ReconstructConfig {
     exclude_memory_tools: bool,
@@ -774,7 +808,6 @@ async fn reconstruct_messages_offline(
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
     let video_view_available = surface.tools.iter().any(|tool| tool.name == "VideoView");
-    let include_user_message_ids = surface.tools.iter().any(|tool| tool.name == "SendUser");
     let media_projection = MediaProjection::new(modalities, video_view_available);
 
     let reader = match data {
@@ -805,6 +838,14 @@ async fn reconstruct_messages_offline(
         .view(target_run)
         .await
         .map_err(|error| error.to_string())?;
+    let include_user_message_ids = request_includes_send_user(
+        data,
+        target_run,
+        spec,
+        &target_view.spec.tool_selection,
+        surface,
+    )
+    .await;
     let exclude_memory_tools = !is_baka_memory_session
         || target_view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded;
     let config = ReconstructConfig {
