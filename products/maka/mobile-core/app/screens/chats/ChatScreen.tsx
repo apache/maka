@@ -221,7 +221,12 @@ import {
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
-import { editMentionText, replaceMentionText, sessionMentions } from '../../state/sessionMentions';
+import {
+  draftCompletion,
+  editMentionText,
+  replaceMentionText,
+  sessionMentions,
+} from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   exceedsQuoteLimit,
@@ -2304,7 +2309,7 @@ export function ChatScreen(
       !familyOpen() &&
       !goalOpen(),
     input: () => inputRef,
-    text: composerText,
+    display,
     source: composerSource,
     insert: insertComposer,
     backend: ctrl.selectedBackend,
@@ -2323,9 +2328,10 @@ export function ChatScreen(
       composerSheet()
     )
       return null;
-    const text = composerText();
     const range = suggestions.caret();
-    return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
+    return range && validSelection(composerText(), range)
+      ? draftCompletion(display(), range, roomMentionAt)
+      : null;
   });
   const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {

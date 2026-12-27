@@ -19,10 +19,15 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatInlineMention } from '../../workbench/app/roomMessage.ts';
+import {
+  completionToken,
+  referenceEdit,
+} from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
+import { formatInlineMention, roomMentionAt } from '../../workbench/app/roomMessage.ts';
 import { userMessagePreview } from '../../../../plugins/shared/userMessagePreview.ts';
 import { roomAddress } from '../app/state/roomDraft.ts';
 import {
+  draftCompletion,
   editMentionText,
   mentionContent,
   replaceMentionText,
@@ -62,6 +67,45 @@ test('editing before a reference keeps its destination; changing its label drops
     editMentionText(draft, draft.text + 'ok', { start: draft.text.length, end: draft.text.length }),
     remote + local + 'ok',
   );
+});
+
+const studio = formatInlineMention('shared', '发布');
+const air = formatInlineMention(target, 'Air · 发布');
+const caret = (start: number) => ({ start, end: start });
+
+test('removing the space between mentions does not reopen either linked label for completion', () => {
+  const pair = sessionMentions(studio + air);
+  const joined = editMentionText(pair, '@发布@Air · 发布 ', caret(3));
+  assert.equal(joined, studio.trimEnd() + air);
+  const draft = sessionMentions(joined);
+  for (const at of [3, 4]) {
+    assert.equal(draftCompletion(draft, caret(at), completionToken), null);
+    assert.equal(draftCompletion(draft, caret(at), roomMentionAt), null);
+  }
+});
+
+test('composing and committing text between mentions keeps both destinations and closes suggestions', () => {
+  let source = studio.trimEnd() + air;
+  for (const input of ['he', 'h', 'he', '和']) {
+    source = editMentionText(
+      sessionMentions(source),
+      '@发布' + input + '@Air · 发布 ',
+      caret(3 + input.length),
+    );
+    assert.equal(source, studio.trimEnd() + input + air);
+  }
+  assert.equal(draftCompletion(sessionMentions(source), caret(4), completionToken), null);
+});
+
+test('completing an edited name at the cursor leaves the adjacent remote mention intact', () => {
+  const pair = sessionMentions(studio.trimEnd() + air);
+  const draft = sessionMentions(editMentionText(pair, '@发@Air · 发布 ', caret(2)));
+  const token = draftCompletion(draft, caret(2), completionToken);
+  assert.equal(token?.query, '发');
+  const edit = referenceEdit(draft.text, caret(2), token, studio.trimEnd());
+  const source = replaceMentionText(draft, edit, edit.text);
+  assert.equal(source, studio + air);
+  assert.deepEqual(roomAddress('room', source, undefined, []).mentions, ['shared', target]);
 });
 
 test('room references stay links without addressing a local agent', () => {
