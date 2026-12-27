@@ -336,7 +336,7 @@ fn user(
     row.chunk.recommendations = content
         .turn_recommendations
         .as_ref()
-        .filter(|rec| !rec.is_empty())
+        .filter(|rec| rec.has_prompt_recommendations())
         .map(|rec| wire::HistoryTurnRecommendations {
             tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
             skills: rec

@@ -197,6 +197,34 @@ pub enum Answer {
     },
     Refusal,
 }
+impl Answer {
+    pub fn choice_str(&self) -> Option<&str> {
+        match self {
+            Self::Choice {
+                choice: ChoiceValue::Text(value),
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Raw probability assigned to the selected choice (`probabilities[choice]`),
+    /// independent of vendor-specific `confidence` formulas such as normalized margins.
+    pub fn choice_probability(&self) -> Option<f64> {
+        match self {
+            Self::Choice {
+                choice,
+                probabilities,
+                ..
+            } => probabilities
+                .iter()
+                .find(|entry| &entry.value == choice)
+                .map(|entry| entry.probability)
+                .filter(|value| value.is_finite()),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DecisionsChoiceProbability")]
@@ -260,7 +288,7 @@ fn decode(
     input: &Evaluation,
 ) -> Result<EvaluationResult, Error> {
     let result = match protocol {
-        Protocol::Jev => jev::decode(bytes, input)?,
+        Protocol::Jev => jev::decode(model, bytes, input)?,
         Protocol::OpenAiDecisions => openai::decode(bytes, input)?,
         Protocol::GeminiDecisions => gemini::decode(model, bytes, input)?,
     };
@@ -844,6 +872,191 @@ mod tests {
         assert!(matches!(
             res.answers.get("confirm"),
             Some(Answer::Predicate { probability }) if (*probability - 0.96).abs() < 1e-6
+        ));
+    }
+
+    #[tokio::test]
+    async fn jev_decodes_systemone_response_and_reads_raw_choice_probability() {
+        let scope = test_scope();
+        let settings = Settings {
+            protocol: Protocol::Jev,
+            enabled: true,
+            url: "https://example.invalid/v1/systemone".into(),
+            model: "decision-model".into(),
+            timeout_ms: 8000,
+        };
+        let eval = Evaluation {
+            input: json!({ "user_message": "Fix a typo in README.md line 10" }),
+            questions: BTreeMap::from([
+                (
+                    "effort_tier".into(),
+                    Question::Choice {
+                        instructions: Value::String("Select reasoning effort tier".into()),
+                        choices: vec![
+                            Choice {
+                                value: ChoiceValue::Text("low".into()),
+                                description: Some(Value::String("Simple typo".into())),
+                            },
+                            Choice {
+                                value: ChoiceValue::Text("medium".into()),
+                                description: Some(Value::String("Standard edit".into())),
+                            },
+                            Choice {
+                                value: ChoiceValue::Text("high".into()),
+                                description: Some(Value::String("Complex debugging".into())),
+                            },
+                        ],
+                    },
+                ),
+                (
+                    "needs_deep".into(),
+                    Question::Predicate {
+                        instructions: Value::String("Needs deep reasoning?".into()),
+                        criteria: None,
+                    },
+                ),
+                (
+                    "complexity".into(),
+                    Question::Score {
+                        instructions: Value::String("Rate complexity".into()),
+                        levels: vec![
+                            Level {
+                                label: "trivial".into(),
+                                description: None,
+                            },
+                            Level {
+                                label: "standard".into(),
+                                description: None,
+                            },
+                            Level {
+                                label: "complex".into(),
+                                description: None,
+                            },
+                        ],
+                    },
+                ),
+            ]),
+        };
+
+        // Bailian /v1/systemone returns normalized margin confidence alongside raw probabilities,
+        // plus extra top-level metadata (`request_id`, `latency_ms`, `usage.total_tokens`).
+        let (api, _) = test_api(
+            settings.clone(),
+            Some("sk-systemone"),
+            Duration::ZERO,
+            json!({
+                "model": "decision-model",
+                "answers": {
+                    "effort_tier": {
+                        "type": "choice",
+                        "choice": "low",
+                        "confidence": 0.9109,
+                        "probabilities": {
+                            "low": 0.9406,
+                            "medium": 0.0588,
+                            "high": 0.0006
+                        },
+                        "margin": 0.8818
+                    },
+                    "needs_deep": {
+                        "type": "noul",
+                        "noul": 0.0015,
+                        "confidence": 0.997
+                    },
+                    "complexity": {
+                        "type": "score",
+                        "score": 0.034,
+                        "confidence": 0.966,
+                        "legend": { "0": "trivial", "1": "standard", "2": "complex" },
+                        "probabilities": { "0": 0.966, "1": 0.034, "2": 0.0 }
+                    }
+                },
+                "usage": { "input_tokens": 305, "output_tokens": 0, "total_tokens": 305 },
+                "request_id": "req-systemone-1",
+                "latency_ms": 150.0
+            }),
+        );
+        let res = api
+            .configured(&scope, eval.clone(), settings.clone())
+            .await
+            .expect("systemone eval");
+        let effort = res.answers.get("effort_tier").expect("effort answer");
+        assert_eq!(effort.choice_str(), Some("low"));
+        assert!((effort.choice_probability().unwrap() - 0.9406).abs() < 1e-6);
+
+        // Omitted `model`, `output_tokens`, `confidence`, and `legend` fall back cleanly.
+        let (api_minimal, _) = test_api(
+            settings.clone(),
+            Some("sk-systemone"),
+            Duration::ZERO,
+            json!({
+                "answers": {
+                    "effort_tier": {
+                        "type": "choice",
+                        "choice": "medium",
+                        "probabilities": {
+                            "low": 0.1,
+                            "medium": 0.8,
+                            "high": 0.1
+                        }
+                    },
+                    "needs_deep": {
+                        "type": "refusal"
+                    },
+                    "complexity": {
+                        "type": "score",
+                        "score": 1.0,
+                        "probabilities": { "0": 0.0, "1": 1.0, "2": 0.0 }
+                    }
+                },
+                "usage": { "input_tokens": 200 }
+            }),
+        );
+        let res_min = api_minimal
+            .configured(&scope, eval.clone(), settings.clone())
+            .await
+            .expect("minimal jev eval");
+        assert_eq!(res_min.model, "decision-model");
+        assert_eq!(res_min.usage.output_tokens, 0);
+        let effort_min = res_min.answers.get("effort_tier").expect("effort");
+        assert_eq!(effort_min.choice_str(), Some("medium"));
+        assert!((effort_min.choice_probability().unwrap() - 0.8).abs() < 1e-6);
+        assert!(matches!(
+            res_min.answers.get("needs_deep"),
+            Some(Answer::Refusal)
+        ));
+        assert!(matches!(
+            res_min.answers.get("complexity"),
+            Some(Answer::Score { confidence, legend, .. })
+                if (*confidence - 1.0).abs() < 1e-6 && legend.len() == 3
+        ));
+
+        // Cross-variant fields remain rejected.
+        let (api_bad, _) = test_api(
+            settings.clone(),
+            Some("sk-systemone"),
+            Duration::ZERO,
+            json!({
+                "answers": {
+                    "effort_tier": {
+                        "type": "choice",
+                        "choice": "low",
+                        "noul": 0.5,
+                        "probabilities": { "low": 0.8, "medium": 0.1, "high": 0.1 }
+                    },
+                    "needs_deep": { "type": "noul", "noul": 0.1 },
+                    "complexity": {
+                        "type": "score",
+                        "score": 0.0,
+                        "probabilities": { "0": 1.0, "1": 0.0, "2": 0.0 }
+                    }
+                },
+                "usage": { "input_tokens": 100 }
+            }),
+        );
+        assert!(matches!(
+            api_bad.configured(&scope, eval, settings).await,
+            Err(Error::Response)
         ));
     }
 }

@@ -485,11 +485,17 @@ pub struct TurnRecommendations {
     pub skills: Vec<RecommendedSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_load_tool_declaration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<crate::execution::ThinkingLevel>,
 }
 
 impl TurnRecommendations {
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.skills.is_empty()
+        !self.has_prompt_recommendations() && self.thinking_level.is_none()
+    }
+
+    pub fn has_prompt_recommendations(&self) -> bool {
+        !self.tools.is_empty() || !self.skills.is_empty()
     }
 
     pub fn text_bytes(&self) -> usize {
@@ -525,7 +531,7 @@ fn push_escaped_declaration(declaration: &str, out: &mut String) {
 }
 
 pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Option<String> {
-    if recommendations.is_empty() {
+    if !recommendations.has_prompt_recommendations() {
         return None;
     }
     let mut sections = Vec::new();

@@ -137,3 +137,141 @@ pub fn project(mut messages: Vec<Message>, provider: &ProviderKind) -> Vec<Messa
     );
     messages
 }
+
+fn responses_effort_str(level: maka_agent_facts::execution::ThinkingLevel) -> &'static str {
+    use maka_agent_facts::execution::ThinkingLevel;
+    match level {
+        ThinkingLevel::Off => "none",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+        ThinkingLevel::Ultra => "ultra",
+    }
+}
+
+fn anthropic_effort_str(level: maka_agent_facts::execution::ThinkingLevel) -> Option<&'static str> {
+    use maka_agent_facts::execution::ThinkingLevel;
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Xhigh => Some("xhigh"),
+        ThinkingLevel::Max | ThinkingLevel::Ultra => Some("max"),
+    }
+}
+
+/// Build an ephemeral mid-conversation effort directive message for protocols
+/// that support cache-safe effort changes without mutating top-level options.
+/// Returns `None` when the protocol lacks mid-conversation effort support or
+/// when `level` already matches the top-level anchor in `options`.
+pub fn ephemeral_effort_directive(
+    kind: &ProviderKind,
+    options: &Value,
+    level: maka_agent_facts::execution::ThinkingLevel,
+) -> Option<Message> {
+    match kind {
+        ProviderKind::OpenaiResponses => {
+            let effort = responses_effort_str(level);
+            if options["openai"]["reasoningEffort"].as_str() == Some(effort) {
+                return None;
+            }
+            Some(Message::System {
+                content: String::new(),
+                provider_options: Some(json!({ "openai": { "reasoningEffort": effort } })),
+            })
+        }
+        ProviderKind::OpenResponses(_) => {
+            let effort = responses_effort_str(level);
+            if options["openResponses"]["reasoningEffort"].as_str() == Some(effort) {
+                return None;
+            }
+            Some(Message::System {
+                content: String::new(),
+                provider_options: Some(json!({ "openResponses": { "reasoningEffort": effort } })),
+            })
+        }
+        ProviderKind::Anthropic => {
+            let effort = anthropic_effort_str(level)?;
+            if options["anthropic"]["effort"].as_str() == Some(effort) {
+                return None;
+            }
+            Some(Message::System {
+                content: String::new(),
+                provider_options: Some(json!({ "anthropic": { "effort": effort } })),
+            })
+        }
+        ProviderKind::OpenaiChatCompletions | ProviderKind::OpenaiCompatible { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::execution::ThinkingLevel;
+
+    #[test]
+    fn builds_cache_safe_ephemeral_effort_directives() {
+        let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
+        assert!(
+            ephemeral_effort_directive(
+                &ProviderKind::OpenaiResponses,
+                &openai_high,
+                ThinkingLevel::High
+            )
+            .is_none()
+        );
+        let low = ephemeral_effort_directive(
+            &ProviderKind::OpenaiResponses,
+            &openai_high,
+            ThinkingLevel::Low,
+        )
+        .expect("responses low directive");
+        assert!(matches!(
+            low,
+            Message::System { content, provider_options: Some(opts) }
+                if content.is_empty() && opts == json!({ "openai": { "reasoningEffort": "low" } })
+        ));
+
+        let anthropic_high = json!({ "anthropic": { "effort": "high" } });
+        assert!(
+            ephemeral_effort_directive(
+                &ProviderKind::Anthropic,
+                &anthropic_high,
+                ThinkingLevel::High
+            )
+            .is_none()
+        );
+        assert!(
+            ephemeral_effort_directive(
+                &ProviderKind::Anthropic,
+                &anthropic_high,
+                ThinkingLevel::Off
+            )
+            .is_none()
+        );
+        let anthropic_low = ephemeral_effort_directive(
+            &ProviderKind::Anthropic,
+            &anthropic_high,
+            ThinkingLevel::Minimal,
+        )
+        .expect("anthropic low directive");
+        assert!(matches!(
+            anthropic_low,
+            Message::System { content, provider_options: Some(opts) }
+                if content.is_empty() && opts == json!({ "anthropic": { "effort": "low" } })
+        ));
+
+        assert!(
+            ephemeral_effort_directive(
+                &ProviderKind::OpenaiChatCompletions,
+                &openai_high,
+                ThinkingLevel::Low
+            )
+            .is_none()
+        );
+    }
+}

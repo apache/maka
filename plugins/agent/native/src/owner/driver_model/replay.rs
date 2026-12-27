@@ -559,11 +559,13 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
         let cells = self.recorded.cells.values().cloned().collect();
+        let has_steering = !self.recorded.steering.is_empty();
         Ok((
             ReplayedTail {
                 cells,
                 compaction_request: self.compaction_request,
                 last_emitted_attempt: self.assistant.last_emitted_attempt,
+                has_steering,
             },
             self.recorded,
             self.allowed_attempts,

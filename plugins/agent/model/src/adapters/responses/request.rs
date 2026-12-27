@@ -33,7 +33,7 @@ use maka_agent_facts::{
 };
 use maka_provider_protocol::responses::{
     self as wire, ItemMetadata, ReasoningMode, Replay,
-    request::{Content, Input, Reasoning, SearchKind, Tool},
+    request::{Content, Input, PromptCacheBreakpoint, Reasoning, SearchKind, Tool},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -83,6 +83,42 @@ fn field(options: &Option<Value>, namespace: &str, key: &str) -> Option<String> 
         .as_str()
         .map(str::to_owned)
 }
+fn system_reasoning_effort(options: &Option<Value>, namespace: &str) -> Result<Option<String>> {
+    let Some(space) = options.as_ref().and_then(|value| value.get(namespace)) else {
+        return Ok(None);
+    };
+    let Some(value) = space
+        .get("reasoningEffort")
+        .or_else(|| space.get("reasoning_effort"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some(effort) if !effort.is_empty() => Ok(Some(effort.to_owned())),
+        _ => Err(Error::Invalid(
+            "Responses reasoningEffort must be a non-empty string".into(),
+        )),
+    }
+}
+fn cache_breakpoint(
+    options: &Option<Value>,
+    namespace: &str,
+) -> Result<Option<PromptCacheBreakpoint>> {
+    let Some(space) = options.as_ref().and_then(|value| value.get(namespace)) else {
+        return Ok(None);
+    };
+    let Some(value) = space
+        .get("promptCacheBreakpoint")
+        .or_else(|| space.get("prompt_cache_breakpoint"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    PromptCacheBreakpoint::from_value(value)
+        .map(Some)
+        .map_err(Error::from)
+}
 fn replay(options: &Option<Value>) -> Result<Option<Replay>> {
     options
         .as_ref()
@@ -102,8 +138,11 @@ fn item_metadata(options: &Option<Value>, namespace: &str) -> Result<Option<Item
         }),
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn content_parts(
     parts: &[ContentPart],
+    namespace: &str,
+    trailing_cache_breakpoint: Option<PromptCacheBreakpoint>,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
     message_index: usize,
@@ -111,7 +150,8 @@ fn content_parts(
 ) -> Result<Vec<Content>> {
     let mut out = Vec::with_capacity(parts.len());
     let mut media_ord = 0usize;
-    for part in parts {
+    let total = parts.len();
+    for (index, part) in parts.iter().enumerate() {
         let staged_id = if matches!(part, ContentPart::File { .. }) {
             let ord = media_ord;
             media_ord += 1;
@@ -119,17 +159,35 @@ fn content_parts(
         } else {
             None
         };
-        out.push(content(part, media_transport, staged_id)?);
+        let fallback_breakpoint = (index + 1 == total)
+            .then_some(trailing_cache_breakpoint)
+            .flatten();
+        out.push(content(
+            part,
+            namespace,
+            fallback_breakpoint,
+            media_transport,
+            staged_id,
+        )?);
     }
     Ok(out)
 }
 fn content(
     part: &ContentPart,
+    namespace: &str,
+    fallback_breakpoint: Option<PromptCacheBreakpoint>,
     media_transport: MediaTransportCapabilities,
     staged_file_id: Option<&str>,
 ) -> Result<Content> {
     Ok(match part {
-        ContentPart::Text { text, .. } => Content::Text(text.clone()),
+        ContentPart::Text {
+            text,
+            provider_options,
+        } => Content::Text {
+            text: text.clone(),
+            cache_breakpoint: cache_breakpoint(provider_options, namespace)?
+                .or(fallback_breakpoint),
+        },
         ContentPart::File {
             data,
             media_type,
@@ -195,6 +253,7 @@ fn content(
 }
 fn output(
     value: &ToolOutput,
+    namespace: &str,
     media_transport: MediaTransportCapabilities,
     staged: Option<&StagedFiles>,
     message_index: usize,
@@ -209,6 +268,8 @@ fn output(
         }
         ToolOutput::Content(parts) => wire::request::ToolOutput::Content(content_parts(
             parts,
+            namespace,
+            None,
             media_transport,
             staged,
             message_index,
@@ -252,16 +313,38 @@ fn project_at(
     let mut input = Vec::new();
     let namespace = namespace(plaintext);
     match message {
-        Message::System { content, .. } => input.push(Input::System(content.clone())),
-        Message::User { content: parts, .. } => input.push(Input::User(content_parts(
+        Message::System {
+            content,
+            provider_options,
+        } => {
+            if let Some(reasoning_effort) = system_reasoning_effort(provider_options, namespace)? {
+                if !content.is_empty() {
+                    input.push(Input::System(content.clone()));
+                }
+                input.push(Input::ConfigurationUpdate { reasoning_effort });
+            } else {
+                input.push(Input::System(content.clone()));
+            }
+        }
+        Message::User {
+            content: parts,
+            provider_options,
+        } => input.push(Input::User(content_parts(
             parts,
+            namespace,
+            cache_breakpoint(provider_options, namespace)?,
             media_transport,
             staged,
             message_index,
             user_sub_index,
         )?)),
-        Message::Assistant { content, .. } => {
-            for part in content {
+        Message::Assistant {
+            content,
+            provider_options: message_options,
+        } => {
+            let message_breakpoint = cache_breakpoint(message_options, namespace)?;
+            for (index, part) in content.iter().enumerate() {
+                let is_last = index + 1 == content.len();
                 match part {
                     AssistantPart::Text {
                         text,
@@ -273,6 +356,8 @@ fn project_at(
                         } else {
                             None
                         },
+                        cache_breakpoint: cache_breakpoint(provider_options, namespace)?
+                            .or_else(|| is_last.then_some(message_breakpoint).flatten()),
                     }),
                     AssistantPart::CodexCompaction { item } => {
                         input.push(Input::CodexCompaction(item.clone()))
@@ -380,9 +465,15 @@ fn project_at(
                 }
             }
         }
-        Message::Tool { content, .. } => {
+        Message::Tool {
+            content,
+            provider_options: message_options,
+        } => {
+            let message_breakpoint = cache_breakpoint(message_options, namespace)?;
+            let total = content.len();
             for (sub_index, result) in content.iter().enumerate() {
                 let custom = result.is_custom();
+                let is_last = sub_index + 1 == total;
                 if result.is_notification() {
                     for message in crate::prompt::notification_fallback(
                         vec![Message::Tool {
@@ -409,11 +500,14 @@ fn project_at(
                     custom,
                     output: output(
                         &result.output,
+                        namespace,
                         media_transport,
                         staged,
                         message_index,
                         sub_index,
                     )?,
+                    cache_breakpoint: cache_breakpoint(&result.provider_options, namespace)?
+                        .or_else(|| is_last.then_some(message_breakpoint).flatten()),
                 });
             }
         }
@@ -551,4 +645,118 @@ pub fn wire_codec(
         payload["mediaTransport"] = json!(media_transport);
     }
     payload.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ModelPreparationResources, PreparationPolicy, ProviderAuth, ProviderConfig, ProviderKind,
+        WireEncoding,
+    };
+    use maka_agent_facts::model::prompt_source::source::generated::GeneratedMessages;
+
+    #[tokio::test]
+    async fn static_and_streaming_responses_encoders_match_for_config_update_and_breakpoints() {
+        let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+        let mut tool_msg = Message::tool("call_1", "Shell", ToolOutput::Text("clean".into()));
+        if let Message::Tool {
+            provider_options, ..
+        } = &mut tool_msg
+        {
+            *provider_options = Some(json!({
+                "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+            }));
+        }
+        let messages = vec![
+            Message::System {
+                content: "Base instructions".into(),
+                provider_options: None,
+            },
+            Message::User {
+                content: vec![
+                    ContentPart::Text {
+                        text: "part-1".into(),
+                        provider_options: None,
+                    },
+                    ContentPart::Text {
+                        text: "part-2".into(),
+                        provider_options: None,
+                    },
+                ],
+                provider_options: Some(json!({
+                    "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+                })),
+            },
+            Message::Assistant {
+                content: vec![AssistantPart::Text {
+                    text: "Checking status.".into(),
+                    provider_options: Some(json!({
+                        "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+                    })),
+                }],
+                provider_options: None,
+            },
+            tool_msg,
+            Message::System {
+                content: String::new(),
+                provider_options: Some(json!({ "openai": { "reasoningEffort": "low" } })),
+            },
+        ];
+
+        let static_body = Request {
+            language: Language::EN,
+            model: "gpt-6.1-sol",
+            prompt: &messages,
+            tools: &[],
+            tool_choice: ToolChoiceMode::Auto,
+            options: &options,
+            max_output_tokens: None,
+            plaintext: None,
+        }
+        .encode()
+        .expect("static responses encode");
+
+        let provider = ProviderConfig {
+            remote: None,
+            image_input: None,
+            adapter: None,
+            connection_id: None,
+            capabilities: Default::default(),
+            kind: ProviderKind::OpenaiResponses,
+            model: "gpt-6.1-sol".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            auth: ProviderAuth::ApiKey("test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
+        };
+        let encoding = WireEncoding::new(Language::EN, &provider, &options, &[]).unwrap();
+        let res = ModelPreparationResources::new(PreparationPolicy::default()).unwrap();
+        let recipes = Arc::new(GeneratedMessages::new(&messages));
+        let wire = encoding.prepare_source(recipes, res).await.unwrap();
+        let mut cursor = wire.source.open(0);
+        let mut streamed = Vec::new();
+        let mut buf: Option<Vec<u8>> = None;
+        while let Some(chunk) = cursor.next().await.unwrap() {
+            if chunk.item_start {
+                buf = Some(Vec::new());
+            }
+            if let Some(current) = buf.as_mut() {
+                current.extend_from_slice(&chunk.bytes);
+            }
+            if chunk.item_end
+                && let Some(bytes) = buf.take()
+                && !bytes.is_empty()
+            {
+                streamed.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            }
+        }
+
+        assert_eq!(static_body["reasoning"]["effort"], "high");
+        assert_eq!(static_body["input"], Value::Array(streamed));
+    }
 }
