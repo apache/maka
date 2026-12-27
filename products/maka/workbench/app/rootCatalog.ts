@@ -78,11 +78,12 @@ export type RootBotState = {
 };
 
 type Window = {
-  headRevision: string;
   page: { after: string | null };
-  sessions: Map<string, CatalogSession>;
   headCount: number;
-};
+} & (
+  | { headRevision: string; sessions: Map<string, AgentSession> }
+  | { headRevision: null; sessions: Map<string, CatalogSession> }
+);
 type RootRead = {
   root: RootInfo;
   filter: AgentSessionFilter;
@@ -112,6 +113,7 @@ type RootRead = {
   botReceiptReset?: () => void;
   botWorkerReceipts?: ReadonlyMap<string, ObservedState>;
   window?: Window;
+  recentMentions?: Promise<AgentSession[]>;
   mirrorCursor?: unknown | null;
   mirrorSyncedAt?: number;
   mirrorProjectNames?: Map<string, string>;
@@ -153,7 +155,7 @@ export function createRootCatalog(
   },
 ) {
   const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
-  const localSessions = signal<readonly CatalogSession[]>([]);
+  const localSessions = signal<readonly AgentSession[]>([]);
   const filter = signal<AgentSessionFilter>('all');
   const groupedConsumers = new Set<symbol>();
   const groupedSessionsActive = signal(false);
@@ -330,7 +332,7 @@ export function createRootCatalog(
       }
       if (result.reply.kind !== 'ready') {
         read.window = {
-          headRevision: 'mirror',
+          headRevision: null,
           page: { after: null },
           sessions: new Map(),
           headCount: 0,
@@ -344,7 +346,7 @@ export function createRootCatalog(
       read.mirrorCursor = value.nextCursor;
       const sessions = toMirroredSessions(read, value.sessions, 0);
       read.window = {
-        headRevision: 'mirror',
+        headRevision: null,
         page: { after: value.nextCursor != null ? 'mirror' : null },
         sessions: new Map(sessions.map((session) => [session.id, session])),
         headCount: sessions.length,
@@ -381,6 +383,7 @@ export function createRootCatalog(
             }
             reconnects = 0;
             if (read.window?.headRevision === page.revision) continue;
+            read.recentMentions = undefined;
             // Reassemble the currently visible page range before replacing the mounted
             // window, re-checking the live window count after every await so an in-flight
             // extension on the previous window cannot cause a shrink on swap.
@@ -441,6 +444,7 @@ export function createRootCatalog(
         } finally {
           if (stream && read.stream === stream) {
             read.stream = undefined;
+            read.recentMentions = undefined;
             await close(stream);
           }
         }
@@ -977,7 +981,7 @@ export function createRootCatalog(
     if (!previous?.page.after || read.extending === previous) return;
     read.extending = previous;
     const current = () => owns(read) && read.window === previous;
-    if (read.mirrored) {
+    if (previous.headRevision === null) {
       try {
         const { reply, restarted } = await mirrorPage(readMirror, {
           kind: 'sessions',
@@ -988,7 +992,7 @@ export function createRootCatalog(
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
           read.window = {
-            headRevision: 'mirror',
+            headRevision: null,
             page: { after: null },
             sessions: previous.sessions,
             headCount: previous.headCount,
@@ -1001,7 +1005,7 @@ export function createRootCatalog(
         for (const session of toMirroredSessions(read, value.sessions, sessions.size))
           sessions.set(session.id, session);
         read.window = {
-          headRevision: 'mirror',
+          headRevision: null,
           page: { after: value.nextCursor != null ? 'mirror' : null },
           sessions,
           headCount: restarted ? sessions.size : previous.headCount,
@@ -1044,6 +1048,23 @@ export function createRootCatalog(
     } finally {
       if (read.extending === previous) read.extending = undefined;
       if (owns(read)) publish();
+    }
+  };
+
+  const recentMentions = async (rootId: string) => {
+    const client = rootClient(rootId);
+    const input = { ...listInput('all'), rootsOnly: false, titleQuery: '' };
+    const head = await client.query('agent', 'list', input);
+    if (!head.after) return head.sessions;
+    try {
+      const next = await client.query('agent', 'list', {
+        ...input,
+        position: { kind: 'after', cursor: head.after, revision: head.revision },
+      });
+      return head.sessions.concat(next.sessions);
+    } catch (reason) {
+      console.warn('Could not extend conversation references:', rootId, reason);
+      return head.sessions;
     }
   };
 
@@ -1332,7 +1353,32 @@ export function createRootCatalog(
     more() {
       if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);
     },
-    setLocalSessions(sessions: readonly CatalogSession[]) {
+    async mentionWindow(rootId: string) {
+      const read = sources.get(rootId);
+      if (!read) return { recent: await recentMentions(rootId), mounted: [] };
+      if (read.mirrored) return { recent: [], mounted: [] };
+      const local = rootId === excludedCatalogRootId();
+      const pending = read.recentMentions ?? recentMentions(rootId);
+      if (read.stream || local) read.recentMentions = pending;
+      try {
+        const recent = await pending;
+        if (!owns(read)) return { recent: [], mounted: [] };
+        if (read.filter !== 'all') return { recent, mounted: [] };
+        if (local) return { recent, mounted: localSessions() };
+        const window = read.window;
+        return {
+          recent,
+          mounted: window && window.headRevision !== null ? window.sessions.values() : [],
+        };
+      } catch (reason) {
+        if (read.recentMentions === pending) read.recentMentions = undefined;
+        throw reason;
+      }
+    },
+    setLocalSessions(sessions: readonly AgentSession[]) {
+      const id = excludedCatalogRootId();
+      const local = id && sources.get(id);
+      if (local) local.recentMentions = undefined;
       localSessions.set(sessions);
     },
     repoIdentity(rootId: string, path: string): string | null {

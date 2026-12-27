@@ -610,6 +610,27 @@ test('peer mentions match literal Host title substrings but ignore case for comp
   assert.deepEqual(matches(''), ['upper', 'lower']);
 });
 
+test('peer mentions search the loaded window before limiting results, keeping fresh titles and scoped IDs', () => {
+  const head = Array.from({ length: 32 }, (_, i) => makeSession(String(i)));
+  head[1].title = 'Alpha New';
+  const older = makeSession('32', { title: 'Alpha Shared' });
+  const mounted = new Map([
+    ['0', makeSession('0', { title: 'Alpha stale' })],
+    ['1', head[1]],
+    [older.id, older],
+    ['97', makeSession('97', { title: 'Alpha Deep' })],
+  ]);
+  const matches = peerSessionMentions(head, remoteRoot, 'Alpha', undefined, mounted.values());
+  assert.deepEqual(
+    matches.map((session) => [session.id, session.rootId, session.title]),
+    [
+      ['1', remoteRoot.rootId, 'Alpha New'],
+      ['32', remoteRoot.rootId, 'Alpha Shared'],
+      ['97', remoteRoot.rootId, 'Alpha Deep'],
+    ],
+  );
+});
+
 test('cross-computer Bot @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {
   assert.equal(
     sessionInvocation({

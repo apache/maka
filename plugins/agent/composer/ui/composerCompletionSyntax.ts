@@ -290,17 +290,29 @@ export function matchesBotMentionQuery(rawQuery: string, computerName?: string):
   );
 }
 
+export const PEER_MENTION_LIMIT = 12;
+
 export function peerSessionMentions(
   sessions: readonly AgentSession[],
   root: { rootId: string; name: string },
   query: string,
   botId?: string,
+  mounted: Iterable<AgentSession> = [],
 ) {
   const nameQuery = query.trim().toLowerCase();
   const matchesComputer = nameQuery !== '' && root.name.toLowerCase().includes(nameQuery);
-  return sessions
-    .filter((session) => session.id !== botId && (matchesComputer || session.title.includes(query)))
-    .map((session) => ({ ...session, rootId: root.rootId, rootName: root.name }));
+  const matches = (session: AgentSession) =>
+    session.id !== botId && (matchesComputer || session.title.includes(query));
+  const found = sessions.filter(matches).slice(0, PEER_MENTION_LIMIT);
+  if (found.length < PEER_MENTION_LIMIT) {
+    const seen = new Set(sessions.map((session) => session.id));
+    for (const session of mounted) {
+      if (seen.has(session.id) || !matches(session)) continue;
+      found.push(session);
+      if (found.length === PEER_MENTION_LIMIT) break;
+    }
+  }
+  return found.map((session) => ({ ...session, rootId: root.rootId, rootName: root.name }));
 }
 
 export function sessionMentionGroups<T extends { rootId?: string; isBot?: boolean; kind: string }>(

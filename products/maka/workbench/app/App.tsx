@@ -2215,6 +2215,7 @@ function App(
   const roomDirectory: RoomDirectory = {
     rootId,
     roots,
+    mentionWindow: rootCatalog.mentionWindow,
     async searchAgents(rootId, query) {
       const page = await rootClient(rootId).query('agent', 'list', {
         kind: 'agent',

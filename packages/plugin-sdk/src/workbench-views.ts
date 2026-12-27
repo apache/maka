@@ -40,6 +40,10 @@ export interface RoomDirectory {
     endpoints: readonly string[];
   }[];
   searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
+  mentionWindow?(rootId: string): Promise<{
+    recent: readonly AgentSession[];
+    mounted: Iterable<AgentSession>;
+  }>;
   observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
   botSessionId?(rootId: string): string | null;

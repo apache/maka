@@ -69,6 +69,7 @@ import {
   fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
+  PEER_MENTION_LIMIT,
   peerSessionMentions,
   sessionInvocation,
   stripSessionReference,
@@ -6151,8 +6152,15 @@ function projectComposerCompletion(
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
-            const found = await directory!.searchAgents(root.rootId, '');
-            return peerSessionMentions(found, root, query, peerBotIds.get(root.rootId));
+            const window = await directory!.mentionWindow?.(root.rootId);
+            const recent = window ? window.recent : await directory!.searchAgents(root.rootId, '');
+            return peerSessionMentions(
+              recent,
+              root,
+              query,
+              peerBotIds.get(root.rootId),
+              window?.mounted,
+            );
           } catch (reason) {
             console.warn('Could not list conversation references:', root.rootId, reason);
             return [];
@@ -6166,7 +6174,7 @@ function projectComposerCompletion(
         ...botCandidates,
         ...rooms,
         ...filteredLocalConversations,
-        ...interleavePeerGroups(peerLists, 12),
+        ...interleavePeerGroups(peerLists, PEER_MENTION_LIMIT),
       ];
     },
     async notes(query) {
