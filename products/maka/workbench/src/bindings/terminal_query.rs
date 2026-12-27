@@ -409,21 +409,23 @@ fn is_cjk_path_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '\u{3099}' | '\u{309a}')
 }
 
-fn trim_url_punctuation(url: &str) -> &str {
+fn excess_closers(text: &str, open: char, close: char) -> usize {
+    text.matches(close)
+        .count()
+        .saturating_sub(text.matches(open).count())
+}
+
+fn trim_link_punctuation(link: &str) -> &str {
     // Count each delimiter pair at most once, even on a long wrapped line.
     let mut parens = None;
     let mut brackets = None;
-    url.trim_end_matches(|close| {
+    link.trim_end_matches(|close| {
         let (open, excess) = match close {
             ')' => ('(', &mut parens),
             ']' => ('[', &mut brackets),
             _ => return matches!(close, '.' | ',' | ';' | ':' | '}' | '!' | '?'),
         };
-        let remaining = excess.get_or_insert_with(|| {
-            url.matches(close)
-                .count()
-                .saturating_sub(url.matches(open).count())
-        });
+        let remaining = excess.get_or_insert_with(|| excess_closers(link, open, close));
         if *remaining == 0 {
             return false;
         }
@@ -457,7 +459,7 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
                         || (is_cjk(c) && (scheme != "file://" || !is_cjk_path_char(c)))
                 })
                 .map_or(text.len(), |e| start + e);
-            let url = trim_url_punctuation(&text[start..end]);
+            let url = trim_link_punctuation(&text[start..end]);
             if at >= start && at < start + url.len() && url.len() > scheme.len() {
                 best = Some((start, start + url.len(), url.to_owned()));
             }
@@ -569,24 +571,24 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
         }
         end += c.len_utf8();
     }
-    let mut raw = &text[start..end];
-    while let Some(first) = raw.chars().next() {
-        if matches!(first, '(' | ':' | '!') || raw.starts_with("):") {
-            start += first.len_utf8();
-            raw = &raw[first.len_utf8()..];
+    let mut leading_parens = 0;
+    while start < end {
+        let raw = &text[start..end];
+        if raw.starts_with('(') {
+            leading_parens += 1;
+        } else if raw.starts_with([':', '!']) || raw.starts_with("):") {
+            leading_parens = 0;
         } else {
             break;
         }
+        start += 1;
     }
-    while let Some(last) = raw.chars().next_back() {
-        if matches!(last, '.' | ':' | '!' | '?') {
-            raw = &raw[..raw.len() - last.len_utf8()];
-        } else if last == ')' && !raw.contains('(') {
-            raw = &raw[..raw.len() - 1];
-        } else {
-            break;
-        }
+    if leading_parens > 0
+        && let Some((first, _)) = text[start..end].split_once(['/', '\\'])
+    {
+        start -= leading_parens.min(excess_closers(first, '(', ')'));
     }
+    let raw = trim_link_punctuation(&text[start..end]);
     (start, start + raw.len())
 }
 
@@ -1073,6 +1075,12 @@ mod tests {
             ("", r"C:\src\[id]\main.ts", ":12:3", ""),
             ("[", "src/[...slug]/page.ts", ":12:3", "]."),
             ("\"see ", "src/app.ts", ":12:3", "\""),
+            ("at Page (", "/repo/app/shop/page.tsx", ":12:3", ")"),
+            ("at Page (", "/repo/app/(shop)/page.tsx", ":12:3", ")"),
+            ("", "(shop)/page.tsx", ":12:3", ""),
+            ("", "(shop)/page.tsx", ":12:3", ":fn main() {"),
+            ("((", "(shop)/[id]/page.tsx", ":12:3", "))."),
+            ("(", r"C:\src\(shop)\main.ts", "(12,3)", "):"),
             ("", "src/[id].tsx", ":12:3", ""),
             ("", "[id]/page.ts", ":12:3", ""),
             ("at \"", r"C:\src\a bc\main.ts", ":12:3", "\" end"),
