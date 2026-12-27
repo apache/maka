@@ -59,7 +59,6 @@ import {
   type AgentHistoryPage,
   type AgentInteractionRecord,
   type AgentInteractionResult,
-  type AgentModelChoice,
   type AgentMetadataResult,
   type AgentQueueAction,
   type AgentQueueEntry,
@@ -148,6 +147,7 @@ import {
 } from './attachments';
 
 import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
 export { compareHistoryRows, conversationKey, historyAddressKey };
@@ -157,6 +157,7 @@ export const backendKey = (backend: AgentBackendPreference) =>
     backend.kind === 'model'
       ? [
           'model',
+          backend.hostRootId ?? null,
           backend.connectionId,
           backend.modelId,
           backend.serviceTier ?? null,
@@ -164,6 +165,7 @@ export const backendKey = (backend: AgentBackendPreference) =>
         ]
       : [
           'executor',
+          backend.selection.hostRootId ?? null,
           backend.selection.executor,
           backend.selection.settings?.runtime ?? null,
           backend.selection.settings?.model ?? null,
@@ -173,9 +175,10 @@ export const backendKey = (backend: AgentBackendPreference) =>
 
 export const displayModelKey = (backend: AgentBackendPreference) =>
   backend.kind === 'model'
-    ? JSON.stringify(['model', backend.connectionId, backend.modelId])
+    ? JSON.stringify(['model', backend.hostRootId ?? null, backend.connectionId, backend.modelId])
     : JSON.stringify([
         'executor',
+        backend.selection.hostRootId ?? null,
         backend.selection.executor,
         backend.selection.settings.runtime ?? null,
         backend.selection.settings.model ?? null,
@@ -1070,7 +1073,7 @@ export function createConversationController(
     responding: null,
   });
   const pendingInteractions = computed(() => interactions().rows);
-  const models = signal<AgentModelChoice[]>([]);
+  const models = signal<ModelChoice[]>([]);
   const responding = () => interactions().responding;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {

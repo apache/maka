@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
 import { Sheet } from 'nsh/base';
 import type {
   AgentModelChoice,
@@ -31,6 +31,7 @@ import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/g
 import { watchHost } from '../../bridge';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
+import { modelOption, type ModelChoice } from '../../state/modelMenu';
 import { listHostModels } from '../../state/sessions';
 import {
   loadModelCatalog,
@@ -292,7 +293,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const original = signal<RoleDetail | null>(null);
-  const choices = signal<AgentModelChoice[]>([]);
+  const choices = signal<ModelChoice[]>([]);
   const draft = signal<RoleDraft | null>(null);
   const skillCatalog = signal<SkillLibraryEntry[]>([]);
   const skillsLoading = signal(false);
@@ -583,12 +584,18 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     return selected.join(', ');
   };
 
-  const currentChoice = () => {
+  const currentChoice = computed(() => {
     const backend = draft()?.backend;
     if (!backend) return undefined;
     const key = roleBackendKey(backend, props.rootId);
     const direct = choices().find((choice) => choiceBackendKey(choice, props.rootId) === key);
     if (direct) return direct;
+    const aliased = choices().find((choice) =>
+      choice.aliases?.some(
+        (selection) => choiceBackendKey({ ...choice, selection }, props.rootId) === key,
+      ),
+    );
+    if (aliased) return aliased;
     const originalBackend = original()?.summary.backend;
     const resolved = original()?.summary.backendDisplay?.backend;
     const backendHost =
@@ -616,6 +623,12 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       return choices().find((choice) => choiceBackendKey(choice, props.rootId) === resolvedKey);
     }
     return undefined;
+  });
+  const currentChoiceId = () => {
+    const choice = currentChoice();
+    return choice
+      ? choiceBackendKey(choice, props.rootId)
+      : roleBackendKey(draft()!.backend, props.rootId);
   };
 
   const fallbackBackendLabel = () => {
@@ -756,7 +769,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingChoice
           title={tr('Model')}
-          value={roleBackendKey(draft()!.backend, props.rootId)}
+          value={currentChoiceId()}
           options={[
             { id: '', label: tr('Follow default') },
             ...(!currentChoice() && draft()!.backend
@@ -767,10 +780,9 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
                   },
                 ]
               : []),
-            ...choices().map((choice) => ({
-              id: choiceBackendKey(choice, props.rootId),
-              label: choice.label,
-            })),
+            ...choices().map((choice) =>
+              modelOption(choice, choiceBackendKey(choice, props.rootId)),
+            ),
           ]}
           disabled={work.busy()}
           divider={Boolean(currentChoice()?.thinkingLevels.length)}
@@ -779,7 +791,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
               edit({ backend: null });
               return;
             }
-            if (id === roleBackendKey(draft()!.backend, props.rootId)) return;
+            if (id === currentChoiceId()) return;
             const matched = choices().find(
               (choice) => choiceBackendKey(choice, props.rootId) === id,
             );

@@ -108,6 +108,7 @@ import {
   type HistoryFence,
   type SendDelivery,
 } from '../../state/chat';
+import { choiceMenuItems, modelOption } from '../../state/modelMenu';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -1624,6 +1625,7 @@ export function ChatScreen(
   const currentModelLabel = () => {
     const selected = backend();
     return (
+      selectedModel()?.displayLabel ??
       selectedModel()?.label ??
       (selected?.kind === 'model'
         ? selected.modelId
@@ -1655,13 +1657,13 @@ export function ChatScreen(
       ? metrics
       : null;
   });
-  const modelMenuItems = (): MenuButtonItem[] =>
-    ctrl.models().map((model) => ({
-      id: backendKey(model.selection),
-      label: model.label,
-      checked: model === selectedModel(),
-      singleSelection: true,
-    }));
+  const modelMenuItems = () => {
+    const selected = selectedModel();
+    return choiceMenuItems(
+      ctrl.models().map((model) => modelOption(model, backendKey(model.selection))),
+      selected && backendKey(selected.selection),
+    );
+  };
   const handleSelectModel = async (id: string) => {
     if (!props.active() || ctrl.isRoom() || modelLocked()) return;
     const match = ctrl.models().find((model) => backendKey(model.selection) === id);
