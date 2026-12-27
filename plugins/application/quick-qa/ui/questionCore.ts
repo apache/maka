@@ -214,7 +214,7 @@ export interface CreateQuickQuestionControllerDeps {
   getUiLocale?: () => string | null | undefined;
   formatPrompt: (question: string, quote: QuickThreadQuote | null) => string;
   normalizeSelection: (raw: string) => QuickThreadQuote | null;
-  openBot: () => Promise<string>;
+  openBaka: () => Promise<string>;
   beginSample?: (input: unknown) => Promise<UiMutation>;
   isPromoted?: (threadId: string) => boolean;
   newId?: () => string;
@@ -236,7 +236,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     getUiLocale,
     formatPrompt,
     normalizeSelection,
-    openBot,
+    openBaka,
     beginSample,
     isPromoted,
     newId = () => globalThis.crypto.randomUUID(),
@@ -249,7 +249,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
   let runId = 0;
   let activeRun: ActiveRunState | undefined;
 
-  const prefix = async () => QUICK_HISTORY_PREFIX + (await openBot()) + '.';
+  const prefix = async () => QUICK_HISTORY_PREFIX + (await openBaka()) + '.';
   const save = (runScope: string, value: QuickThread) =>
     storage.setItem(runScope + value.id, JSON.stringify(value));
   const list = async (): Promise<QuickThread[]> => {
@@ -329,7 +329,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     };
     thread.set(value);
     try {
-      const sessionId = await openBot();
+      const sessionId = await openBaka();
       if (!isCurrent() || runState.stopped) return;
       runScope = QUICK_HISTORY_PREFIX + sessionId + '.';
       await save(runScope, value);

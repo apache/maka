@@ -25,6 +25,7 @@ import {
   Keyboard,
   platform,
   safeArea,
+  Scroll,
   signal,
   Text,
   token,
@@ -46,7 +47,7 @@ import {
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, Icon } from '../../ui';
-import { ChatSheet } from './ChatSheet';
+import { ConversationSheet } from './ChatSheet';
 
 type Edit =
   | { kind: 'create'; expected: AgentGoalDetail | null }
@@ -266,38 +267,33 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
   };
 
   return (
-    <ChatSheet
+    <ConversationSheet
       title={title()}
-      scrollId="chat-goal-sheet-scroll"
-      scrollRef={(ref) => (scroll = ref)}
-      ownHeader
-      detent={{ fraction: 0.9 }}
-      editing={dirty() || confirming()}
+      formAction={{
+        title: form() ? tr('Cancel') : tr('Done'),
+        testID: 'goal-close',
+        onPress: rejectEdit,
+      }}
+      busy={closeDisabled()}
+      preventDismiss={dirty()}
+      onCancel={() => {
+        if (dirty()) void rejectEdit();
+      }}
       onClose={props.onClose}
     >
-      <View style={{ gap: spacing.sectionGap, paddingVertical: 8 }}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <Text role="header" style={{ ...type.title2, color: token('foreground'), flexShrink: 1 }}>
-            {title()}
-          </Text>
-          <ActionButton
-            title={form() ? tr('Cancel Editing') : tr('Done')}
-            variant="glassQuiet"
-            testID="goal-close"
-            compact
-            minHeight={spacing.rowMinHeight}
-            disabled={closeDisabled()}
-            onPress={() => void rejectEdit()}
-          />
-        </View>
+      <Scroll
+        ref={(ref) => (scroll = ref)}
+        testID="chat-goal-sheet-scroll"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{
+          gap: spacing.sectionGap,
+          paddingHorizontal: spacing.pageX,
+          paddingTop: 8,
+          paddingBottom: 'calc(env(safe-area-inset-bottom) + 16px)',
+        }}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+      >
         <If when={!goal.synced()}>
           <View style={{ gap: 8, alignItems: 'flex-start' }}>
             <GoalHint>{tr('Last synced · Read-only')}</GoalHint>
@@ -538,8 +534,8 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
             </If>
           </View>
         </If>
-      </View>
-    </ChatSheet>
+      </Scroll>
+    </ConversationSheet>
   );
 }
 
@@ -579,7 +575,16 @@ function GoalField(props: {
 }) {
   return (
     <View style={{ gap: 6 }}>
-      <Text style={{ ...type.footnote, color: token('foreground') }}>{props.label}</Text>
+      <Text
+        style={{
+          ...type.footnote,
+          fontWeight: '500',
+          paddingHorizontal: 16,
+          color: token('muted-foreground'),
+        }}
+      >
+        {props.label}
+      </Text>
       <Input
         testID={props.testID}
         accessibilityLabel={props.label}
@@ -596,10 +601,12 @@ function GoalField(props: {
           minHeight: props.multiline ? spacing.rowMinHeight * 2 : spacing.rowMinHeight,
           maxHeight: props.multiline ? spacing.rowMinHeight * 3 : undefined,
           minWidth: spacing.rowMinHeight,
-          backgroundColor: token('surface'),
+          backgroundColor: token('surface-elevated'),
+          placeholderColor: token('glass-muted'),
           color: token('foreground'),
-          borderRadius: spacing.controlRadius,
-          paddingHorizontal: 12,
+          borderRadius: spacing.groupRadius,
+          borderCurve: 'continuous',
+          paddingHorizontal: 16,
           paddingVertical: 10,
         }}
       />
@@ -611,8 +618,8 @@ function GoalHint(props: { children?: string | null; alert?: boolean }) {
   return (
     <Text
       style={{
-        ...type.subheadline,
-        color: token(props.alert ? 'glass-destructive' : 'foreground'),
+        ...type.footnote,
+        color: token(props.alert ? 'glass-destructive' : 'muted-foreground'),
       }}
     >
       {props.children}

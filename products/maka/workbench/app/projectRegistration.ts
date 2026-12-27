@@ -238,9 +238,9 @@ export async function archiveProject(
 }
 
 /**
- * Lists all active, unpinned non-Bot conversations under a sidebar project or workspace path group.
- * Always reads the authoritative Bot session id from the Host after collecting the session snapshot
- * so a Bot (or its workers) opened in another client is never swept into project removal.
+ * Lists all active, unpinned non-Baka conversations under a sidebar project or workspace path group.
+ * Always reads the authoritative Baka session id from the Host after collecting the session snapshot
+ * so a Baka (or its workers) opened in another client is never swept into project removal.
  */
 export async function listActiveGroupSessions(
   host: Pick<Host, 'query'>,
@@ -287,11 +287,11 @@ export async function listActiveGroupSessions(
     position = { kind: 'after', revision, cursor: page.after };
   }
   if (byId.size === 0) return [];
-  const resolvedBotId = (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
-  // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
-  // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
-  const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
-  return nonBot.filter((session) => {
+  const resolvedBakaId = (await host.query('agent', 'bakaOutbox', { limit: 0 })).sessionId ?? null;
+  // Reuse the sidebar's Baka-descendant exclusion over the full group before dropping
+  // archived/pinned rows so multi-hop Baka chains still resolve when parents are filtered.
+  const nonBaka = workspaceSessions([...byId.values()], resolvedBakaId, 'all', true);
+  return nonBaka.filter((session) => {
     if (session.archived || session.pinned) return false;
     // Workspace scope matches every conversation at the same path; keep unregistered path
     // removal scoped strictly to conversations outside any registered project.

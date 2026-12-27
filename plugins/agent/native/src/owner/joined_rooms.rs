@@ -153,6 +153,20 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         agent_title: Option<String>,
         at: i64,
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
+    /// Synchronize a default-seat unbind triggered by local session removal.
+    /// Implementations must re-check under the room binding lock that the
+    /// default seat has not been rebound before mutating remote or local state.
+    fn sync_unbound_guest_agent<'a>(
+        &'a self,
+        id: &'a str,
+        at: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.update_guest_agent(id, None, None, at)
+                .await
+                .map(|_| ())
+        })
+    }
     fn delegated_space_connect<'a>(
         &'a self,
         _room: &'a str,
@@ -499,7 +513,8 @@ impl RoomReceiver {
             "maka://root/{}/session/{}",
             binding.home.root_id, binding.room_id
         );
-        let members = ProjectedMemberIndex::new(&page.members);
+        let members =
+            ProjectedMemberIndex::with_historical(&page.members, &page.historical_members);
         let message = rooms::guest_envelope(&room, &page, &post, &members, &guest_agent_id(id));
         let origin = MessageOrigin::Room {
             root_id: Some(binding.home.root_id.clone()),
@@ -553,7 +568,14 @@ pub(super) struct ProjectedMemberIndex<'a> {
 
 impl<'a> ProjectedMemberIndex<'a> {
     pub(super) fn new(members: &'a [ProjectedMember]) -> Self {
-        let mut by_id = std::collections::HashMap::with_capacity(members.len());
+        Self::with_historical(members, &[])
+    }
+
+    pub(super) fn with_historical(
+        members: &'a [ProjectedMember],
+        historical: &'a [ProjectedMember],
+    ) -> Self {
+        let mut by_id = std::collections::HashMap::with_capacity(members.len() + historical.len());
         let mut guest_humans = std::collections::HashMap::new();
         for member in members {
             by_id.insert(member.id.as_str(), member);
@@ -561,6 +583,15 @@ impl<'a> ProjectedMemberIndex<'a> {
                 let name = member.name.trim();
                 if !name.is_empty() {
                     guest_humans.insert(id, name);
+                }
+            }
+        }
+        for member in historical {
+            by_id.entry(member.id.as_str()).or_insert(member);
+            if let Some(id) = member.id.strip_prefix("guest_human_") {
+                let name = member.name.trim();
+                if !name.is_empty() {
+                    guest_humans.entry(id).or_insert(name);
                 }
             }
         }
@@ -631,8 +662,9 @@ fn projected_messages(
     root: &str,
     items: Vec<ProjectedMessage>,
     members: &[ProjectedMember],
+    historical: &[ProjectedMember],
 ) -> Vec<RoomMessage> {
-    let index = ProjectedMemberIndex::new(members);
+    let index = ProjectedMemberIndex::with_historical(members, historical);
     items
         .into_iter()
         .map(|m| {
@@ -1115,7 +1147,7 @@ impl Owner {
         let bundle = self.attachment_bundle(&sources, true).await?;
         let session_id = input.session_id;
         let landmark = caller
-            .filter(|c| self.bot.is(&c.session_id))
+            .filter(|c| self.baka.is(&c.session_id))
             .map(|_| reply_label(&binding.title, &input.text));
         let post = Publication {
             operation: operation.operation,
@@ -1197,7 +1229,12 @@ impl Owner {
             }
         }
         Ok(RoomHistoryPage {
-            items: projected_messages(&binding.root, page.items, &page.members),
+            items: projected_messages(
+                &binding.root,
+                page.items,
+                &page.members,
+                &page.historical_members,
+            ),
             participants,
             through: page.through,
             before: page.before,
@@ -1524,7 +1561,12 @@ impl Owner {
             topic: page.topic,
             owner_display_name,
             owner_avatar_id,
-            pinned: projected_messages(&binding.root, page.pinned, &page.members),
+            pinned: projected_messages(
+                &binding.root,
+                page.pinned,
+                &page.members,
+                &page.historical_members,
+            ),
             members: projected_members(&page.members),
         })
     }
@@ -1542,7 +1584,8 @@ impl Owner {
         let transcript = if status_only {
             None
         } else {
-            let member_index = ProjectedMemberIndex::new(&page.members);
+            let member_index =
+                ProjectedMemberIndex::with_historical(&page.members, &page.historical_members);
             let items = std::mem::take(&mut page.items)
                 .into_iter()
                 .map(|m| {
@@ -1696,7 +1739,8 @@ impl Owner {
                     "# {} ({uri})\nScope: room-only\n{}\n",
                     page.title, page.topic
                 );
-                let member_index = ProjectedMemberIndex::new(&page.members);
+                let member_index =
+                    ProjectedMemberIndex::with_historical(&page.members, &page.historical_members);
                 for m in &page.members {
                     let display = member_index.member_display_name(m);
                     markdown.push_str(&format!("Member {} {:?}\n", m.id, display));
@@ -1747,5 +1791,60 @@ impl Owner {
             }
             _ => Err("Only messages and attachments are visible in a joined Room".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_member_index_resolves_archived_host_agent_from_historical_members() {
+        let active_human = ProjectedMember {
+            id: "human".into(),
+            name: "Owner".into(),
+            owner_name: None,
+            avatar_id: None,
+        };
+        let archived_host = ProjectedMember {
+            id: "agent_deadbeef".into(),
+            name: "Room Nick".into(),
+            owner_name: None,
+            avatar_id: Some("a".repeat(64)),
+        };
+        let page = RoomProjection {
+            members: vec![active_human],
+            historical_members: vec![archived_host],
+            ..RoomProjection::default()
+        };
+        let index = ProjectedMemberIndex::with_historical(&page.members, &page.historical_members);
+        let msg = ProjectedMessage {
+            id: "m_1".into(),
+            sequence: 1,
+            at: 10,
+            author: "agent_deadbeef".into(),
+            author_name: None,
+            author_owner_name: None,
+            author_avatar_id: Some("a".repeat(64)),
+            text: "hi".into(),
+            reply_to: None,
+            edited_at: None,
+            deleted_at: None,
+            mentions: Vec::new(),
+            deliveries: Vec::new(),
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            pinned: false,
+        };
+        assert_eq!(
+            index.message_author_label(&msg).as_deref(),
+            Some("Room Nick")
+        );
+        assert!(
+            projected_members(&page.members)
+                .iter()
+                .all(|m| m.session_id != "agent_deadbeef"),
+            "active projected_members must remain free of historical archived members"
+        );
     }
 }

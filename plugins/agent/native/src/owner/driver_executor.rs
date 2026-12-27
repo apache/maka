@@ -44,6 +44,20 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+pub(super) fn external_conversation_key(
+    session_id: &str,
+    isolate_excluded_conversation: bool,
+    admission: maka_agent_facts::memory::MemoryAdmission,
+) -> String {
+    if isolate_excluded_conversation
+        && admission == maka_agent_facts::memory::MemoryAdmission::Excluded
+    {
+        format!("{session_id}:memory_excluded")
+    } else {
+        session_id.to_owned()
+    }
+}
+
 pub(super) struct DriverExecutor {
     pub state: Store,
     pub state_root: std::path::PathBuf,
@@ -51,6 +65,8 @@ pub(super) struct DriverExecutor {
     pub access: Arc<super::access::RunAccess>,
     pub inputs: Arc<dyn Inputs>,
     pub instructions: Option<String>,
+    pub isolate_excluded_conversation: bool,
+    pub include_user_message_ids: bool,
     pub cancellation: CancellationToken,
     pub root_observation: CancellationToken,
     pub prepared_private: Mutex<Option<PrivateLaunch>>,
@@ -1121,13 +1137,25 @@ impl ExternalPorts for DriverExecutor {
                     "external runtime requires original message input".into(),
                 ));
             };
-            let mut content = if source_messages
-                .iter()
-                .any(|source| source.message.origin.is_some())
-            {
+            let mut content = if source_messages.iter().any(|source| {
+                source.message.origin.is_some()
+                    || (self.include_user_message_ids && source.message.origin.is_none())
+            }) {
                 let attributed: Vec<_> = source_messages
                     .into_iter()
-                    .map(|source| source.into_attributed_input(view.spec.language))
+                    .map(|source| {
+                        let tag_id = (self.include_user_message_ids
+                            && source.message.origin.is_none())
+                        .then(|| source.message.message_id.clone());
+                        let mut input = source.into_attributed_input(view.spec.language);
+                        if let Some(id) = tag_id {
+                            input.display_text.get_or_insert_with(|| input.text.clone());
+                            input
+                                .text
+                                .insert_str(0, &format!("[userMessageId: {id}]\n"));
+                        }
+                        input
+                    })
                     .collect();
                 aggregate(&attributed)
             } else {
@@ -1145,11 +1173,16 @@ impl ExternalPorts for DriverExecutor {
                 content.text.push_str(&note);
             }
             let live_workspace = self.backend.service_binding().is_none();
+            let conversation_key = external_conversation_key(
+                &view.spec.session_id,
+                self.isolate_excluded_conversation,
+                view.spec.memory_admission,
+            );
             let request = Request {
                 task_id: task,
                 language: view.spec.language,
                 execution: self.access.execution().clone(),
-                conversation_key: view.spec.session_id.clone(),
+                conversation_key,
                 content,
                 cwd: view.spec.workspace.clone(),
                 instructions,

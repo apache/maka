@@ -569,15 +569,15 @@ export function createComposerCompletion(options: Options) {
     const sessions = (await read.owner.completion.sessions(read.inputQuery)).filter(
       (session) => session.rootId !== undefined || session.id === '' || session.id !== activeId,
     );
-    const bots = sessions.filter((session) => session.isBot);
+    const bakas = sessions.filter((session) => session.isBaka);
     const rooms = sessions
-      .filter((session) => !session.isBot && session.kind === 'room')
+      .filter((session) => !session.isBaka && session.kind === 'room')
       .slice(0, 8);
     const conversations = sessions
-      .filter((session) => !session.isBot && session.kind === 'agent')
+      .filter((session) => !session.isBaka && session.kind === 'agent')
       .slice(0, 12);
     const groups = [
-      { kind: 'bot' as const, items: bots },
+      { kind: 'baka' as const, items: bakas },
       { kind: 'room' as const, items: rooms },
       { kind: 'conversation' as const, items: conversations },
     ].filter((group) => group.items.length > 0);
@@ -585,12 +585,12 @@ export function createComposerCompletion(options: Options) {
       read,
       groups.flatMap((group, groupIndex) =>
         group.items.map((session, index) => {
-          if (group.kind === 'bot') {
-            const botId = session.id;
+          if (group.kind === 'baka') {
+            const bakaId = session.id;
             const resolve = session.resolveSessionId;
             return row(read, {
-              id: `bot:${session.rootId ?? 'local'}:${botId || 'pending'}`,
-              ...(botId
+              id: `baka:${session.rootId ?? 'local'}:${bakaId || 'pending'}`,
+              ...(bakaId
                 ? { kind: 'insert' as const, insert: sessionInvocation(session) }
                 : {
                     kind: 'lazy-insert' as const,
@@ -1633,7 +1633,7 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'baka',
+  baka: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',

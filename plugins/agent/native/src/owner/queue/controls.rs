@@ -335,24 +335,7 @@ impl Owner {
                     return rejected(QueueRejection::ExecutionChanged);
                 }
                 let mut request = entry.request.clone();
-                request.spec.automatic_memory_epoch = match self
-                    .edited_automatic_memory_epoch(
-                        &input.session_id,
-                        &configuration,
-                        request.enqueue_memory_epoch,
-                    )
-                    .await
-                {
-                    Ok(epoch) => epoch,
-                    Err(error) => {
-                        tracing::warn!(
-                            session = %input.session_id,
-                            %error,
-                            "Automatic memory capture unavailable during queue edit"
-                        );
-                        None
-                    }
-                };
+                request.spec.automatic_memory_epoch = None;
                 let frozen_model = match &entry.request.spec.backend {
                     BackendSpec::Model { descriptor, .. } => self
                         .durable
@@ -419,6 +402,16 @@ impl Owner {
                             tool_discovery: entry.request.spec.tool_discovery,
                             deferred_tools,
                             available_skills: available_skills.as_ref(),
+                            surface: if self.baka.is(&input.session_id) {
+                                decisions::effort::EffortSurface::Baka
+                            } else {
+                                decisions::effort::EffortSurface::Chat
+                            },
+                            protocol: &model.route.protocol,
+                            ephemeral_effort: model.ephemeral_effort,
+                            anchor_thinking_level: model.thinking_level,
+                            supported_thinking_levels: model.declared_thinking_levels(),
+                            origin: source.message.origin.as_ref(),
                         },
                         &mut message,
                         parent,

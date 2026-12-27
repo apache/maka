@@ -18,7 +18,7 @@
  */
 
 use crate::run::{format_rejection, mutate, query, resolve_workspace, write_stdout};
-use maka_agent_api::contract::{BotOpened, Created};
+use maka_agent_api::contract::{BakaOpened, Created};
 use maka_host_runtime::{HostError, application::host::Client};
 use serde_json::{Value, json};
 use std::{num::NonZeroU32, path::PathBuf};
@@ -54,7 +54,7 @@ enum Command {
         name: Option<String>,
         /// Let Room members wake your Baka with its existing conversation and tools.
         #[arg(long, group = "binding")]
-        bot: bool,
+        baka: bool,
         /// Bring an existing local Agent session.
         #[arg(long, group = "binding", value_name = "id")]
         session: Option<String>,
@@ -113,11 +113,11 @@ impl Command {
             Self::Join {
                 uri,
                 name,
-                bot,
+                baka,
                 session,
                 new_role,
             } => {
-                if bot || session.is_some() || new_role.is_some() {
+                if baka || session.is_some() || new_role.is_some() {
                     let preview: Value =
                         query(host, "agent", "previewRoomInvite", json!({"uri": uri})).await?;
                     if let Some(id) = preview.get("sessionId") {
@@ -144,10 +144,10 @@ impl Command {
                     }
                 }
                 let name = name.unwrap_or_else(maka_remote_pairing::default_host_name);
-                let session = if bot {
-                    match mutate(host, "agent", "openBot", json!({})).await? {
-                        BotOpened::Opened { session_id, .. } => Some(session_id),
-                        BotOpened::Rejected { reason } => {
+                let session = if baka {
+                    match mutate(host, "agent", "openBaka", json!({})).await? {
+                        BakaOpened::Opened { session_id, .. } => Some(session_id),
+                        BakaOpened::Rejected { reason } => {
                             return Err(format!("Baka unavailable: {reason:?}").into());
                         }
                     }
