@@ -24,6 +24,7 @@ import {
   fontScale,
   keyboardFrame,
   List,
+  platform,
   reduceMotion,
   Scroll,
   signal,
@@ -61,6 +62,8 @@ import {
 import { sheetInsets } from '../../ui/SheetHeader';
 import { familyDetent, familyRows } from './familyRows';
 
+const taskTarget = platform.os === 'android' ? 48 : spacing.rowMinHeight;
+
 export function BakaTaskButton(props: { rows: AgentSession[]; onPress: () => void }) {
   const first = () => props.rows[0]?.title ?? '';
   const waiting = () => props.rows.filter((s) => s.activity === 'waiting').length;
@@ -72,7 +75,8 @@ export function BakaTaskButton(props: { rows: AgentSession[]; onPress: () => voi
     ]
       .filter(Boolean)
       .join(' · ');
-  const title = () => parseWorkerPillTitle(first()).shortLabel;
+  const title = () =>
+    [tr('Subagents'), parseWorkerPillTitle(first()).shortLabel].filter(Boolean).join(' · ');
   return (
     <Button
       testID="baka-tasks"
@@ -82,7 +86,7 @@ export function BakaTaskButton(props: { rows: AgentSession[]; onPress: () => voi
         ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
         flexDirection: 'row',
         alignItems: 'center',
-        minHeight: spacing.rowMinHeight,
+        minHeight: taskTarget,
         paddingHorizontal: 14,
         gap: 8,
         marginBottom: 6,
@@ -98,7 +102,7 @@ export function BakaTaskButton(props: { rows: AgentSession[]; onPress: () => voi
           textOverflow: 'ellipsis',
         }}
       >
-        {title() || tr('Subagents')}
+        {title()}
       </Text>
       <Text
         style={{
@@ -194,7 +198,7 @@ function FamilyDestination(props: {
       .join(' · ');
   return (
     <View>
-      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Button
           testID={'family-row:' + props.session.id}
           accessibilityLabel={[props.relation, title(), status(), props.session.appliedRole?.name]
@@ -206,7 +210,7 @@ function FamilyDestination(props: {
             minWidth: 0,
             minHeight: spacing.rowMinHeight,
             paddingLeft: spacing.pageX,
-            paddingRight: props.onReference ? 0 : spacing.pageX,
+            paddingRight: props.onReference ? 4 : spacing.pageX,
             paddingVertical: 11,
             flexDirection: 'row',
             alignItems: 'center',
@@ -245,24 +249,26 @@ function FamilyDestination(props: {
           <If when={activity() === 'working'}>
             <StatusDot kind="working" />
           </If>
-          <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
+          <If when={!props.onReference}>
+            <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
+          </If>
         </Button>
         <If when={props.onReference}>
           <Button
             testID={'baka-reference:' + props.session.id}
-            accessibilityLabel={tr('Insert into input') + ' · ' + title()}
+            accessibilityLabel={tr('Add a reference') + ' · ' + title()}
+            accessibilityHint={tr('Insert into input')}
+            pressScale="icon"
             onPress={() => props.onReference?.(props.session)}
             style={{
-              minHeight: spacing.rowMinHeight,
-              minWidth: spacing.rowMinHeight,
+              height: taskTarget,
+              width: taskTarget,
               alignItems: 'center',
               justifyContent: 'center',
-              paddingHorizontal: 12,
+              marginRight: 4,
             }}
           >
-            <Text style={{ ...type.subheadlineMedium, color: token('primary') }}>
-              {tr('Insert')}
-            </Text>
+            <Text style={{ ...type.headline, color: token('muted-foreground') }}>@</Text>
           </Button>
         </If>
       </View>
@@ -290,11 +296,12 @@ function FamilySection(props: {
     const { rows, waiting, running } = group();
     if (!rows.length) {
       if (props.catalog.error()) return null;
-      if (!props.catalog.sessions()) return props.title + ' · ' + tr('Loading…');
+      if (!props.catalog.sessions())
+        return props.activeRows ? tr('Loading…') : props.title + ' · ' + tr('Loading…');
       return props.showEmpty ? tr('No subagents') : null;
     }
     return [
-      props.title + ' (' + formatCount(rows.length) + ')',
+      !props.activeRows && props.title + ' (' + formatCount(rows.length) + ')',
       waiting && tr('{count} waiting', { count: waiting }),
       running && tr('{count} running', { count: running }),
     ]
@@ -482,18 +489,20 @@ function FamilyContents(
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
         keyboardShouldPersistTaps="handled"
       >
-        <Text
-          style={{
-            ...type.subheadline,
-            color: token('muted-foreground'),
-            paddingHorizontal: spacing.pageX,
-            paddingBottom: 16,
-            numberOfLines: 2,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {tr('Current conversation: {title}', { title: props.session.title })}
-        </Text>
+        <If when={!props.tasks}>
+          <Text
+            style={{
+              ...type.subheadline,
+              color: token('muted-foreground'),
+              paddingHorizontal: spacing.pageX,
+              paddingBottom: 16,
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {tr('Current conversation: {title}', { title: props.session.title })}
+          </Text>
+        </If>
         <If when={props.tasks ? null : props.session.parentSessionId}>
           {(id) => (
             <InsetGroup elevated>

@@ -74,7 +74,7 @@ import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { BotChoiceCard } from '../../ui/BotChoiceCard';
-import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
+import { ApprovalDeck, type ApprovalReceipt, type PendingCardAnchor } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
@@ -4244,8 +4244,50 @@ export function ChatScreen(
       !suggestions.visible() &&
       !dropHint();
     const pendingCount = () => choices().length + inlineInteractions().length;
-    const showPending = () => canShowBakaBar() && showLatest() && pendingCount() > 0;
+    const choiceAnchor = signal<PendingCardAnchor>();
+    const deckAnchor = signal<PendingCardAnchor>();
+    const footerHeight = signal(0);
+    const contentHeight = signal(0);
+    const scrollY = signal(0);
+    const firstPending = () => (choices().length ? choiceAnchor() : deckAnchor());
+    // Footer children report positions relative to the footer, not to the List.
+    const footerTop = () => contentHeight() - transcriptBottom() - tailGap() - footerHeight();
+    const pendingDirection = computed(() => {
+      if (!canShowBakaBar() || !pendingCount()) return;
+      const anchor = firstPending();
+      if (!anchor) return;
+      const top = footerTop() + anchor.top - scrollY();
+      if (top < transcriptTop() - 1) return 'up';
+      if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
+    });
+    const showPending = () => !!pendingDirection();
     const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
+    const pendingLabel = () =>
+      tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
+    const jumpToPending = () => {
+      const list = transcriptRef();
+      const anchor = firstPending();
+      if (!list || !anchor || !showPending()) return;
+      pagingDrag = undefined;
+      cancelJump();
+      clearSections();
+      followLatest.set(false);
+      const animated = !reduceMotion() && !screenReaderEnabled();
+      const index = transcript().length - 1;
+      // Pin to the last row's trailing edge so measuring virtual rows can't move the target.
+      if (index >= 0) {
+        list.scrollToIndex({
+          index,
+          viewPosition: 1,
+          viewOffset: transcriptTop() - pageHeight() - transcriptGap - anchor.top,
+          animated,
+        });
+      } else {
+        list.scrollToOffset({ offset: footerTop() + anchor.top - transcriptTop(), animated });
+      }
+      const heading = anchor.heading();
+      if (heading && screenReaderEnabled()) setAccessibilityFocus(heading);
+    };
     function BottomDock(dock: { children?: JSX.Element }) {
       return (
         <View
@@ -4359,6 +4401,7 @@ export function ChatScreen(
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
+            if (props.bakaHome) contentHeight.set(size.height);
             folded.set(reading.contentHeight(folded(), size.height));
           }}
           onScrollDragStart={({ offset }) => {
@@ -4377,6 +4420,7 @@ export function ChatScreen(
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
             if (ctrl.isRoom() && !openedTranscript) return;
+            if (props.bakaHome) scrollY.set(offset.y);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -4526,7 +4570,12 @@ export function ChatScreen(
             </View>
           }
           footer={
-            <View style={{ gap: 16 }}>
+            <View
+              onLayout={
+                props.bakaHome ? ({ bounds }) => footerHeight.set(bounds.size.height) : undefined
+              }
+              style={{ gap: 16 }}
+            >
               <If when={ctrl.roomWindow()?.page.after}>
                 {(id) => (
                   <ActionButton
@@ -4591,8 +4640,9 @@ export function ChatScreen(
                 of={choices()}
                 key={(card) => card.generation + ':' + card.sequence + ':' + card.choices.id}
               >
-                {(card) => (
+                {(card, index) => (
                   <BotChoiceCard
+                    onAnchor={props.bakaHome && index() === 0 ? choiceAnchor.set : undefined}
                     rootId={rootId}
                     sessionId={sessionId}
                     card={card()}
@@ -4612,6 +4662,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
@@ -5007,11 +5058,12 @@ export function ChatScreen(
           <If when={showPending()}>
             <Button
               testID="baka-pending"
-              accessibilityLabel={tr('Waiting for your response')}
-              onPress={jumpToLatest}
+              accessibilityLabel={pendingLabel()}
+              onPress={jumpToPending}
               style={{
                 ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
-                minHeight: spacing.rowMinHeight,
+                minHeight: platform.os === 'android' ? 48 : spacing.rowMinHeight,
+                paddingHorizontal: 14,
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -5019,10 +5071,20 @@ export function ChatScreen(
                 marginBottom: 6,
               }}
             >
-              <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
-                {tr('{count} waiting', { count: formatCount(pendingCount()) })}
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  flexShrink: 1,
+                  color: token('glass-foreground'),
+                }}
+              >
+                {pendingLabel()}
               </Text>
-              <Icon name="arrowDown" size={15} color={token('glass-muted')} />
+              <View
+                style={{ transform: [{ rotate: pendingDirection() === 'up' ? '180deg' : '0deg' }] }}
+              >
+                <Icon name="arrowDown" size={15} color={token('glass-muted')} />
+              </View>
             </Button>
           </If>
           <If when={showTasks()}>

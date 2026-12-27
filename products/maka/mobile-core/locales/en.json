@@ -768,6 +768,7 @@
   "{count} running": "{count} running",
   "{count} s": "{count} s",
   "{count} tokens": "{count} tokens",
+  "This chat: {count} awaiting your reply": "This chat: {count} awaiting your reply",
   "{count} waiting": "{count} waiting",
   "{count}d": "{count}d",
   "{count}h": "{count}h",

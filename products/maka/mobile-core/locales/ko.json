@@ -768,6 +768,7 @@
   "{count} running": "{count}개 실행 중",
   "{count} s": "{count}초",
   "{count} tokens": "{count}토큰",
+  "This chat: {count} awaiting your reply": "이 대화에서 답변 대기 중: {count}개",
   "{count} waiting": "{count}개 대기 중",
   "{count}d": "{count}일 전",
   "{count}h": "{count}시간 전",
