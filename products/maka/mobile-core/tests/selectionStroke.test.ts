@@ -21,7 +21,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileQuote } from '../app/draftQuotes.ts';
 import { selectFiles } from '../app/state/fileQuotes.ts';
-import { scrollingSelectionStroke, scrollViewport } from '../app/screens/chats/selectionStroke.ts';
 import {
   catalogInsets,
   catalogKeyWindow,
@@ -199,116 +198,6 @@ test('a stroke before the first scroll event uses the measured content position 
   );
 });
 
-const view = (y: number, height: number) => ({
-  measure: async () => ({
-    pagePosition: { x: 0, y },
-    bounds: { origin: { x: 0, y: 0 }, size: { width: 360, height } },
-  }),
-});
-
-test('a sweep checks rows while dragging; cancellation discards only a selection it started', async () => {
-  for (const mode of ['start', 'extend', 'cancel', 'cancel-extend']) {
-    const previous = mode.endsWith('extend') ? ['earlier'] : [];
-    const selected = [...previous];
-    const stroke = scrollingSelectionStroke(
-      pair(100),
-      360,
-      scrollViewport(
-        { ...view(0, 500), scrollTo: () => assert.fail('away from the edge') },
-        () => 0,
-        () => inset,
-      ),
-      () => ['a', 'b', 'c'].map((key, i) => ({ key, view: view(60 + i * 60, 60) })),
-      () => true,
-      (keys) => {
-        const starting = !selected.length;
-        selected.push(...keys);
-        if (starting)
-          return () => {
-            selected.length = 0;
-          };
-      },
-    )!;
-    stroke.move(pair(105));
-    assert.deepEqual(selected, previous);
-    await new Promise((resolve) => setImmediate(resolve));
-    stroke.move(pair(110));
-    assert.deepEqual(selected, previous);
-    stroke.move(pair(160));
-    assert.deepEqual(selected, [...previous, 'a', 'b']);
-    await new Promise((resolve) => setImmediate(resolve));
-    stroke.move(pair(210));
-    assert.deepEqual(selected, [...previous, 'a', 'b', 'c']);
-    if (mode.startsWith('cancel')) stroke.cancel();
-    stroke.finish();
-    assert.deepEqual(selected, mode === 'cancel' ? [] : [...previous, 'a', 'b', 'c']);
-  }
-});
-
-for (const when of ['during', 'after']) {
-  test(`lift includes the newly mounted edge row when scrolling ${when} selection layout`, async () => {
-    let offset = 0;
-    const selected: string[] = [];
-    const stroke = scrollingSelectionStroke(
-      pair(60),
-      360,
-      scrollViewport(
-        { ...view(0, 300), scrollTo: () => assert.fail('manual scroll') },
-        () => offset,
-        () => ({ top: 0, bottom: 0 }),
-      ),
-      () =>
-        Array.from({ length: 7 }, (_, i) => {
-          const key = Math.floor(offset / 40) + i;
-          return { key: String(key), view: view(key * 40 - offset, 40) };
-        }),
-      () => true,
-      (keys) => {
-        selected.push(...keys);
-      },
-    )!;
-    const flush = () => new Promise((resolve) => setImmediate(resolve));
-    await flush();
-    stroke.move(pair(243));
-    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6']);
-    if (when === 'after') await flush();
-    offset = 40;
-    stroke.scroll(offset);
-    await flush();
-    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
-    stroke.finish();
-    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
-  });
-}
-
-test('the first drag stops at the remaining file slots before release', async () => {
-  const quotes = [fileQuote('already.ts')];
-  let selected: string[] = [];
-  const stroke = scrollingSelectionStroke(
-    pair(60),
-    360,
-    scrollViewport(
-      { ...view(0, 300), scrollTo: () => assert.fail('file quota exhausted') },
-      () => 0,
-      () => ({ top: 0, bottom: 0 }),
-    ),
-    () =>
-      ['a.ts', undefined, 'already.ts', 'b.ts', 'c.ts'].map((key, i) => ({
-        key,
-        view: view(40 + i * 50, 50),
-      })),
-    () => selected.length + quotes.length < 3,
-    (paths) => {
-      selected = selectFiles(selected, paths, quotes, 3);
-    },
-  )!;
-  await new Promise((resolve) => setImmediate(resolve));
-  stroke.move(pair(310));
-  assert.deepEqual(selected, ['a.ts', 'b.ts']);
-  stroke.finish();
-  assert.deepEqual(selected, ['a.ts', 'b.ts']);
-});
-
 test('a continuous edge sweep selects the next catalog page without retoggling', () => {
   let keys = Array.from({ length: 10 }, (_, i) => String(i));
   const window = catalogKeyWindow(1, () => keys);
@@ -352,4 +241,66 @@ test('a catalog update keeps the focused key when rows are inserted ahead of it'
     ['a', 'b', 'c'],
   );
   assert.equal(window.key(window.center(focus)), 'b');
+});
+
+test('a stroke reports crossed messages before release and stops selecting after cancellation', () => {
+  const model = sweep(100, 0);
+  const rows = ['a', 'b', 'c'].map((key, i) => ({
+    key,
+    top: 60 + i * 60,
+    bottom: 120 + i * 60,
+  }));
+  const none = { top: 0, bottom: 0 };
+  model.move(pair(110));
+  assert.deepEqual(model.select(rows, 0, 500, none).keys, []);
+  model.move(pair(160));
+  assert.deepEqual(model.select(rows, 0, 500, none).keys, ['a', 'b']);
+  model.move(pair(210));
+  assert.deepEqual(model.select(rows, 0, 500, none).keys, ['c']);
+  model.cancel();
+  model.move(pair(280));
+  assert.deepEqual(
+    model.select([...rows, { key: 'd', top: 240, bottom: 300 }], 0, 500, none).keys,
+    [],
+  );
+});
+
+test('an edge sweep includes the next visible row as content scrolls', () => {
+  const model = sweep(60, 0);
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    key: String(i),
+    top: i * 40,
+    bottom: (i + 1) * 40,
+  }));
+  const none = { top: 0, bottom: 0 };
+  model.move(pair(243));
+  assert.deepEqual(model.select(rows.slice(0, 7), 0, 300, none).keys, [
+    '1',
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+  ]);
+  model.scroll(40);
+  assert.deepEqual(model.select(rows.slice(1), 0, 300, none).keys, ['7']);
+  assert.deepEqual(model.select(rows.slice(1), 0, 300, none).keys, []);
+});
+
+test('an edge sweep fills only remaining distinct file slots before stopping', () => {
+  const model = sweep(60, 0);
+  const frames = ['a.ts', undefined, 'already.ts', 'b.ts', 'c.ts'].map((key, i) => ({
+    key,
+    top: 40 + i * 50,
+    bottom: 90 + i * 50,
+  }));
+  const quotes = [fileQuote('already.ts')];
+  model.move(pair(310));
+  const keys = model.select(frames, 0, 300, { top: 0, bottom: 0 }).keys;
+  const selected = selectFiles([], keys, quotes, 3);
+  assert.deepEqual(selected, ['a.ts', 'b.ts']);
+  assert.equal(
+    model.next(model.speed(0, 300, { top: 0, bottom: 0 }), selected.length + quotes.length < 3),
+    'stop',
+  );
 });
