@@ -745,7 +745,11 @@ export function ChatScreen(
   props: {
     item: ScopedSession;
     backToChat?: boolean;
-    bakaHome?: { switchComputer: (rootId: string) => void; pending: () => void };
+    bakaHome?: {
+      settings: () => void;
+      switchComputer: (rootId: string) => void;
+      pending: () => void;
+    };
     zoomSource?: string;
     active: Accessor<boolean>;
     covered?: boolean;
@@ -897,6 +901,7 @@ export function ChatScreen(
         (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
       ),
   );
+  const assistantName = () => (isBot() ? 'Baka' : 'Maka');
   const subtitleLine = () =>
     resolveChatSubtitleLine({
       forking: ctrl.forking(),
@@ -1435,7 +1440,7 @@ export function ChatScreen(
     );
   };
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
-    const reference = historyQuote(row, text);
+    const reference = historyQuote(row, text, assistantName());
     const anchor = combined
       ? combined.every(rowAnchor)
         ? replyAnchor(combined)
@@ -1494,7 +1499,9 @@ export function ChatScreen(
           anchor,
           preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
         },
-        selection ? draftQuote(row.key, historyQuote(row, selection), anchor) : undefined,
+        selection
+          ? draftQuote(row.key, historyQuote(row, selection, assistantName()), anchor)
+          : undefined,
       )
     );
   };
@@ -2636,7 +2643,7 @@ export function ChatScreen(
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
-              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              sender={props.turn.role === 'user' ? tr('You') : assistantName()}
               position={selection.index(key)! + 1}
               selected={selection.selected(message())}
               disabled={selection.busy()}
@@ -2707,6 +2714,7 @@ export function ChatScreen(
             style={{ width: '100%', gap: 4 }}
           >
             <ReplyActions
+              sender={assistantName()}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
                 hasReply: props.hasReply,
@@ -2891,6 +2899,16 @@ export function ChatScreen(
       const actions = runActions();
       const previewAction = computerAction();
       return [
+        ...(!pending && platform.os === 'ios'
+          ? [
+              {
+                id: 'new-chat',
+                label: tr('New Chat'),
+                icon: 'square.and.pencil',
+                disabled: !hostOnline(),
+              },
+            ]
+          : []),
         {
           id: 'search',
           label: tr('Search in Chat'),
@@ -2993,6 +3011,10 @@ export function ChatScreen(
   );
   const selectNavigationAction = (id: string, zoomSource?: string) => {
     if (!props.active() || selection.active()) return;
+    if (id === 'new-chat' && !props.pendingSide && hostOnline()) {
+      inputRef?.blur();
+      return props.onNewChat();
+    }
     if (id === 'search') {
       if (dictation.active()) return;
       openedTranscript = true;
@@ -3237,10 +3259,11 @@ export function ChatScreen(
       title={headerTitle()}
       headerBackTitle={backTitle()}
       headerTitle={
-        props.bakaHome && savedHosts().length > 1 && !dropHint() && !selection.active() ? (
+        props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
+            settings={props.bakaHome.settings}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
         ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
@@ -3278,6 +3301,7 @@ export function ChatScreen(
       headerBackVisible={!selection.active() && !sideDraft?.busy()}
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
+      animation={props.bakaHome ? 'none' : undefined}
       hidesBottomBarWhenPushed={!props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
