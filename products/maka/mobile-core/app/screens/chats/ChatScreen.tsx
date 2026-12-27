@@ -123,7 +123,7 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
-import { BakaTitle } from './BakaHome';
+import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
@@ -3009,7 +3009,10 @@ export function ChatScreen(
     closeSearch();
     if (id.startsWith('child:')) {
       const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
-      if (familyAvailable() && child?.activity === 'working') {
+      if (
+        familyAvailable() &&
+        (child?.activity === 'working' || (props.bakaHome && child?.activity === 'waiting'))
+      ) {
         props.onFamily!({ kind: 'session', session: child }, zoomSource);
       }
       return;
@@ -3068,6 +3071,8 @@ export function ChatScreen(
   };
   const titleStatus = computed(() => {
     if (!hostOnline()) return hostStatusText(rootId);
+    if (props.bakaHome && (choices().length || inlineInteractions().length))
+      return tr('Waiting for your response');
     const run = ctrl.runTarget();
     if (!run) return null;
     return ctrl.pendingInteractions().some(({ execution }) => execution.runId === run.runId)
@@ -3082,20 +3087,14 @@ export function ChatScreen(
   const nativeHeader = computed(() => ({
     zoomTransition: reduceMotion() ? undefined : props.zoomSource,
     headerLeftItems:
-      props.bakaHome && !selection.active()
-        ? [
-            {
-              key: 'pending',
-              symbol: 'tray',
-              label: tr('Pending'),
-              onPress: props.bakaHome.pending,
-            },
-          ]
+      props.bakaHome && !props.pendingSide && !selection.active()
+        ? [chatsButton(props.onShowChats)]
         : undefined,
     headerRightItems:
       sideDraft || selection.active()
         ? []
         : [
+            ...(props.bakaHome ? [pendingButton(props.bakaHome.pending)] : []),
             ...(ctrl.isRoom()
               ? [
                   {
@@ -3317,7 +3316,16 @@ export function ChatScreen(
         let waiting = 0;
         const running: AgentSession[] = [];
         for (const child of children) {
-          if (child.activity === 'waiting') waiting++;
+          if (child.activity === 'waiting') {
+            waiting++;
+            if (props.bakaHome)
+              items.push({
+                id: `child:${child.id}`,
+                zoomSource: familySource,
+                title: tr('Waiting for your response'),
+                detail: child.title,
+              });
+          }
           if (child.activity === 'working') running.push(child);
         }
         working = running.length;
@@ -3830,7 +3838,7 @@ export function ChatScreen(
       if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
         composerSheet.set('pending');
     });
-    const bottomGap = () => (compact() ? 6 : props.bakaHome && !keyboardHeight() ? 14 : 8);
+    const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();

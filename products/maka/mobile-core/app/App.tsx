@@ -848,6 +848,7 @@ function MainTabShell() {
             !chatsCovered() &&
             !currentDeepLink()
           }
+          chats={() => openRootLink('chats')}
           choose={switchComputer}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
@@ -1351,7 +1352,11 @@ function MainTabShell() {
   if (nativeTabs) {
     const placement = signal<TabAccessoryPlacement>('none');
     const accessoryVisible = computed(
-      () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
+      () =>
+        activeTab() !== homeTab &&
+        runningChats().length > 0 &&
+        !keyboardFrame().height &&
+        !isPairingModalOpen(),
     );
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
@@ -1377,7 +1382,7 @@ function MainTabShell() {
           style={{ flex: 1, backgroundColor: token('grouped-bg') }}
           items={tabItems()}
           selectedIndex={activeTab()}
-          tabBarHidden={selectingChats()}
+          tabBarHidden={selectingChats() || activeTab() === homeTab}
           minimizeBehavior="onScrollDown"
           onChange={({ index }) => handleTabChange(index)}
           onReselect={({ index }) => handleTabChange(index)}
