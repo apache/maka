@@ -558,7 +558,7 @@ function CollapsibleActivity(props: {
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
-            minHeight: 32,
+            minHeight: canExpand() ? spacing.rowMinHeight : 32,
             paddingHorizontal: 10,
             paddingVertical: 5,
             borderRadius: 8,
@@ -742,6 +742,7 @@ export function ChatScreen(
   props: {
     item: ScopedSession;
     backToChat?: boolean;
+    bakaHome?: { switchComputer: (rootId: string) => void; pending: () => void };
     zoomSource?: string;
     active: Accessor<boolean>;
     covered?: boolean;
@@ -881,6 +882,8 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
+    if (props.bakaHome)
+      return savedHosts().length > 1 ? tr('{name} Baka', { name: hostName() }) : 'Baka';
     return side() && showContext() ? resolvedTitle() : backTitle();
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
@@ -3062,6 +3065,32 @@ export function ChatScreen(
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
     zoomTransition: reduceMotion() ? undefined : props.zoomSource,
+    headerLeftItems:
+      props.bakaHome && !selection.active()
+        ? [
+            {
+              key: 'pending',
+              symbol: 'tray',
+              label: tr('Pending'),
+              onPress: props.bakaHome.pending,
+            },
+            ...(savedHosts().length > 1
+              ? [
+                  {
+                    key: 'computer',
+                    symbol: 'desktopcomputer',
+                    label: tr('Computer'),
+                    menu: savedHosts().map((host) => ({
+                      label: host.hostName + ' · ' + hostStatusText(host.rootId),
+                      symbol: host.rootId === rootId ? 'checkmark' : 'desktopcomputer',
+                      disabled: host.rootId === rootId,
+                      onSelect: () => props.bakaHome?.switchComputer(host.rootId),
+                    })),
+                  },
+                ]
+              : []),
+          ]
+        : undefined,
     headerRightItems:
       sideDraft || selection.active()
         ? []
@@ -3243,7 +3272,7 @@ export function ChatScreen(
       headerBackVisible={!selection.active() && !sideDraft?.busy()}
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
-      hidesBottomBarWhenPushed
+      hidesBottomBarWhenPushed={!props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
