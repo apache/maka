@@ -1316,15 +1316,18 @@ type FileDraftNote = {
 function sourceLineEndings(previous: string, edited: string): string {
   if (!previous.includes('\r')) return edited;
   const endings = previous.match(/\r\n|[\r\n]/g)!;
-  const before = previous.split(/\r\n|[\r\n]/);
+  if (!endings.includes('\n') && !endings.includes('\r')) return edited.replaceAll('\n', '\r\n');
   const after = edited.split('\n');
+  const delta = after.length - 1 - endings.length;
   let tail = 0;
-  while (
-    tail < Math.min(before.length, after.length) &&
-    before[before.length - 1 - tail] === after[after.length - 1 - tail]
-  )
-    tail++;
-  const delta = after.length - before.length;
+  if (delta !== 0) {
+    const before = previous.split(/\r\n|[\r\n]/);
+    while (
+      tail < Math.min(before.length, after.length) &&
+      before[before.length - 1 - tail] === after[after.length - 1 - tail]
+    )
+      tail++;
+  }
   const changedEnd = after.length - tail;
   return after
     .map((line, i) => {
