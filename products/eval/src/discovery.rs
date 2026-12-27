@@ -451,12 +451,28 @@ fn read_api_key(opts: &DiscoveryCliOptions) -> Result<String, String> {
     Ok(api_key)
 }
 
-fn scratch_root() -> PathBuf {
+async fn create_run_dir() -> Result<PathBuf, String> {
+    let name = format!("md-{}", Uuid::new_v4().simple());
     #[cfg(unix)]
-    if Path::new("/tmp").is_dir() {
-        return PathBuf::from("/tmp");
+    let candidates = [
+        Path::new("/tmp").join(&name),
+        std::env::temp_dir().join(&name),
+    ];
+    #[cfg(not(unix))]
+    let candidates = [std::env::temp_dir().join(&name)];
+    let mut last_error = None;
+    for candidate in candidates {
+        match tokio::fs::create_dir_all(&candidate).await {
+            Ok(()) => return Ok(candidate),
+            Err(error) => last_error = Some((candidate, error)),
+        }
     }
-    std::env::temp_dir()
+    match last_error {
+        Some((candidate, error)) => {
+            Err(format!("failed to create {}: {error}", candidate.display()))
+        }
+        None => Err("no discovery scratch directory candidate".into()),
+    }
 }
 
 pub(crate) async fn run(opts: DiscoveryCliOptions) -> Result<(), String> {
@@ -468,10 +484,7 @@ pub(crate) async fn run(opts: DiscoveryCliOptions) -> Result<(), String> {
         NonZeroU64::new(DEFAULT_TIMEOUT_MS).expect("default timeout is non-zero")
     });
     let budget = Budget::from_timeout_ms(Some(timeout))?;
-    let run_dir = scratch_root().join(format!("md-{}", Uuid::new_v4().simple()));
-    tokio::fs::create_dir_all(&run_dir)
-        .await
-        .map_err(|error| format!("failed to create {}: {error}", run_dir.display()))?;
+    let run_dir = create_run_dir().await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
