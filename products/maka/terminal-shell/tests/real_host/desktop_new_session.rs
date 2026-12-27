@@ -2165,9 +2165,19 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
     desktop.control("Add to draft · NSH real Agent").await;
     desktop.control("Add to draft · Implementation").await;
     forward_dialog_artifact(&desktop, "forward-messages-picker").await;
-    let selector = desktop.control("Project").await;
+    desktop.control("Project").await;
     let previous = desktop.platform.text_input_target();
-    desktop.press_at(point(selector.right() + px(35.), selector.center().y));
+    for _ in 0..8 {
+        desktop.key("tab", false);
+        desktop.pump();
+        if desktop
+            .platform
+            .text_input_target()
+            .is_some_and(|target| Some(target) != previous)
+        {
+            break;
+        }
+    }
     desktop.target_after(previous).await;
     desktop.replace_text("NSH").await;
     desktop
@@ -2183,8 +2193,14 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
     desktop.press("Project").await;
     forward_dialog_artifact(&desktop, "forward-messages-projects").await;
     desktop.press("Reports").await;
-    desktop.control("Add to draft · Implementation").await;
-    assert!(desktop.controls("Add to draft · NSH real Agent").is_empty());
+    desktop.control("New conversation in Reports").await;
+    desktop
+        .until("project filter should narrow the conversation list", || {
+            (desktop.controls("Add to draft · NSH real Agent").is_empty()
+                && desktop.controls("Add to draft · Implementation").len() == 1)
+                .then_some(())
+        })
+        .await;
     desktop.press("Add to draft · Implementation").await;
     desktop.control("Remove quote").await;
     desktop.control("Expand 2 messages").await;

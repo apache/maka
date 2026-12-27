@@ -1790,6 +1790,63 @@ fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
         "unexpected mass view teardown on sibling catalog update: {delete_count} deletes",
     );
 
+    // Open the row actions menu, begin a press on "Open to the side", tick an
+    // unrelated sibling session, and verify the same menu item NodeId stays
+    // mounted and completes activation.
+    app.hover(row_a).unwrap();
+    app.wait_until(
+        "row A actions return on hover",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .view_style(actions_a)
+                .ok()
+                .flatten()
+                .is_some_and(|style| style.opacity > 0.5)
+        },
+    )
+    .unwrap();
+    app.press(actions_a).unwrap();
+    let open_beside = "role:menuitem[Open to the side]";
+    app.wait_for(open_beside).unwrap();
+    let item_id = app.screen().press_target(open_beside).unwrap().unwrap();
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::PressDown,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+
+    app.send_host_event(
+        "catalog-tick",
+        serde_json::json!({
+            "id": "s-working",
+            "activity": "working",
+            "title": "Working review (active again)"
+        }),
+    )
+    .unwrap();
+    app.wait_for("text:Working review (active again)").unwrap();
+
+    assert_eq!(
+        app.screen().press_target(open_beside).unwrap(),
+        Some(item_id),
+        "open session menu item NodeId changed across sibling catalog update",
+    );
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::PressUp,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+    app.wait_for("text:beside:s-alpha").unwrap();
+
     app.press(row_a).unwrap();
     app.wait_for("text:selected:s-alpha").unwrap();
 }
