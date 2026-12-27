@@ -457,6 +457,24 @@ test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and m
   );
 });
 
+test('editing quoted property keys updates the existing entry without adding a duplicate', () => {
+  const note =
+    '\uFEFF---\r\n"status": todo # keep\r\n' +
+    "'priority': low\r\n" +
+    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n...\r\n# Body\r\n';
+  assert.equal(updateFrontmatterStatus(note, 'done'), note.replace('todo', 'done'));
+  assert.equal(updateFrontmatterPriority(note, 'medium'), note.replace('low', 'medium'));
+  assert.equal(updateFrontmatterTags(note, ['ux', 'new']), note.replace('[ux]', '[ux, new]'));
+  assert.equal(extractFrontmatterStatus(note), 'todo');
+  const meta = parseFrontmatterMeta(note);
+  assert.equal(meta.priority, 'low');
+  assert.deepEqual(meta.tags, ['ux']);
+
+  const duplicate = "---\nstatus: todo\n'status': done\n---\n";
+  assert.equal(updateFrontmatterStatus(duplicate, 'draft'), "---\n'status': draft\n---\n");
+  assert.equal(updateFrontmatterStatus(duplicate, null), '---\n---\n');
+});
+
 test('extractFrontmatterStatus and updateFrontmatterStatus handle YAML null, indented comments, duplicates, and spaced colons', () => {
   // Unquoted null / ~ are treated as absent, while quoted literals stay explicit strings
   assert.equal(extractFrontmatterStatus('---\nstatus: null\n---\n# Body'), null);

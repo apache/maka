@@ -2817,7 +2817,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             title = Some(clean.to_owned());
                         }
                     }
-                    "status" => {
+                    "status" | "'status'" | "\"status\"" => {
                         let raw_val = val.trim();
                         let first_byte = raw_val.as_bytes().first().copied();
                         if matches!(first_byte, Some(b'"' | b'\'')) {
@@ -2947,7 +2947,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             }
                         }
                     }
-                    "priority" => {
+                    "priority" | "'priority'" | "\"priority\"" => {
                         let (clean, was_quoted) = unquote_yaml_scalar(v);
                         let clean = clean.trim();
                         if !clean.is_empty()
@@ -2959,7 +2959,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             priority = None;
                         }
                     }
-                    "tags" => {
+                    "tags" | "'tags'" | "\"tags\"" => {
                         if v.is_empty() {
                             in_tags = true;
                         } else if let Some(inner) =
@@ -3618,6 +3618,16 @@ mod tests {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
         }
+    }
+
+    #[test]
+    fn parse_frontmatter_reads_quoted_property_keys() {
+        let parsed = parse_frontmatter(
+            "---\n\"status\": todo # keep\n'priority': low\n\"Tags\": [ux]\nmeta:\n  \"status\": nested\n---\n",
+        );
+        assert_eq!(parsed.status, "todo");
+        assert_eq!(parsed.priority.as_deref(), Some("low"));
+        assert_eq!(parsed.tags, ["ux"]);
     }
 
     #[test]
