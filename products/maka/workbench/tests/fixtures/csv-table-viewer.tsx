@@ -79,6 +79,7 @@ function makeCsvModel(
   opts?: {
     anchor?: WorkspaceFileAnchor;
     rawSource?: boolean;
+    onSave?(): void;
     bytesOverride?: number;
     captured?: CapturedFile;
     external?: 'available' | 'probeFailed' | 'swapped';
@@ -145,6 +146,7 @@ function makeCsvModel(
       if (!conflict) {
         version += 1;
         overwrite(text);
+        opts?.onSave?.();
       }
       const value = conflict ? { kind: 'conflict' } : { kind: 'saved', version: fileVersion() };
       const outcome = { kind: 'returned', result: { kind: 'success', value } };
@@ -208,8 +210,9 @@ mount(() => {
   const anchoredFixture = makeCsvModel('anchored.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n', {
     anchor: { line: 1 },
   });
-  const rawFixture = makeCsvModel('raw.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n', {
+  const rawFixture = makeCsvModel('raw.csv', 'Region,Revenue\r\nAPAC,1250\nEU,980\r\n', {
     rawSource: true,
+    onSave: () => receipt.set('Saved raw CSV'),
   });
   const emptyFixture = makeCsvModel('empty.csv', '');
   const wideFixture = makeCsvModel('wide.csv', `${wideHeader}\n${wideRow}\n`);
@@ -352,7 +355,7 @@ mount(() => {
           <Text>Edit CSV</Text>
         </View>
       </View>
-      <Text>{receipt()}</Text>
+      <Text>{rawFixture.model.dirty() ? 'Modified raw CSV' : receipt()}</Text>
       <Each of={stage.shown() ? [] : [scenario()]} key={(name) => name}>
         {(name) => {
           const model = fixtures[name()].model;

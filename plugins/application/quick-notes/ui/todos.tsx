@@ -367,9 +367,9 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
-  const sendDraftToBot = (draftText: string) => {
-    if (!input.stageBotDraft) return;
-    void input.stageBotDraft({ kind: 'text', text: draftText }).catch(input.report);
+  const sendDraftToBaka = (draftText: string) => {
+    if (!input.stageBakaDraft) return;
+    void input.stageBakaDraft({ kind: 'text', text: draftText }).catch(input.report);
   };
 
   const resolveTaskTextOrReport = async (task: AggregatedCheckboxTask): Promise<string | null> => {
@@ -400,11 +400,11 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     await Clipboard.writeText(fullText).then(input.close, input.report);
   };
 
-  const sendCheckboxTaskToBot = async (task: AggregatedCheckboxTask) => {
-    if (!input.stageBotDraft) return;
+  const sendCheckboxTaskToBaka = async (task: AggregatedCheckboxTask) => {
+    if (!input.stageBakaDraft) return;
     const fullText = await resolveTaskTextOrReport(task);
     if (fullText === null || !alive) return;
-    sendDraftToBot(
+    sendDraftToBaka(
       tr(
         'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
         { task: fullText, title: task.noteTitle, uri: task.noteUri },
@@ -631,14 +631,14 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
           shortcut: 'mod+shift+t',
           run: () => void openTodayNote(),
         },
-        ...(input.stageBotDraft
+        ...(input.stageBakaDraft
           ? [
               {
                 icon: 'baka' as const,
                 startsGroup: true,
                 title: tr('Send to Baka'),
                 shortcut: 'mod+shift+enter',
-                run: () => void sendCheckboxTaskToBot(task),
+                run: () => void sendCheckboxTaskToBaka(task),
               },
             ]
           : []),
@@ -696,7 +696,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
             shortcut: 'mod+shift+t',
             run: () => void openTodayNote(),
           },
-          ...(input.stageBotDraft
+          ...(input.stageBakaDraft
             ? [
                 {
                   icon: 'baka' as const,
@@ -704,7 +704,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
                   title: tr('Send to Baka'),
                   shortcut: 'mod+shift+enter',
                   run: () =>
-                    sendDraftToBot(
+                    sendDraftToBaka(
                       tr(
                         'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
                         { title: note.title, uri: note.uri },

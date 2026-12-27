@@ -120,7 +120,7 @@ export function unreadAfter<E>(
 }
 
 /**
- * Bot Chat: the first entry of the earliest Turn with an unread reply, skipping the user's own
+ * Baka Chat: the first entry of the earliest Turn with an unread reply, skipping the user's own
  * prompt. Unread replies are the newest, so the walk runs backward and stops at a read one.
  */
 export function unreadReplyTurn<E>(

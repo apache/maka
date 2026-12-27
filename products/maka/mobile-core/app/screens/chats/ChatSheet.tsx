@@ -18,6 +18,7 @@
  */
 
 import {
+  fontScale,
   keyboardFrame,
   reduceMotion,
   safeArea,
@@ -106,6 +107,7 @@ export function ConversationSheet(props: {
   preventDismiss?: boolean;
   onCancel?: () => void;
 }) {
+  const stacked = () => fontScale() > 1.2;
   const dismissible = () => !props.busy && !props.preventDismiss;
   return (
     <Dialog
@@ -145,7 +147,8 @@ export function ConversationSheet(props: {
       >
         <View
           style={{
-            flexDirection: 'row',
+            display: 'grid',
+            gridTemplateColumns: stacked() ? 'repeat(2, minmax(0, 1fr))' : '28% minmax(0, 1fr) 28%',
             alignItems: 'center',
             paddingHorizontal: spacing.pageX,
             paddingVertical: 6,
@@ -153,10 +156,11 @@ export function ConversationSheet(props: {
             gap: 4,
           }}
         >
-          <View style={{ width: '28%', alignItems: 'flex-start' }}>
+          <View style={{ alignItems: 'flex-start' }}>
             <ActionButton
               title={props.formAction!.title}
               testID={props.formAction!.testID}
+              fitTitle
               variant="quiet"
               compact
               pill
@@ -169,7 +173,8 @@ export function ConversationSheet(props: {
             role="header"
             style={{
               ...type.headline,
-              flex: 1,
+              gridRow: stacked() ? 2 : 1,
+              gridColumn: stacked() ? '1 / -1' : 2,
               minWidth: 0,
               textAlign: 'center',
               color: token('foreground'),
@@ -177,12 +182,13 @@ export function ConversationSheet(props: {
           >
             {props.title}
           </Text>
-          <View style={{ width: '28%', alignItems: 'flex-end' }}>
+          <View style={{ alignItems: 'flex-end' }}>
             <If when={props.confirm}>
               <ActionButton
                 title={props.confirm!.title}
                 accessibilityLabel={props.confirm!.accessibilityLabel}
                 testID={props.confirm!.testID}
+                fitTitle
                 variant="glassPrimary"
                 compact
                 pill

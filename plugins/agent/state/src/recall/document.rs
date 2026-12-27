@@ -95,7 +95,11 @@ pub(crate) fn rule(fact: &Fact) -> Option<Rule<'_>> {
 pub(crate) fn rule_for_existing_position(fact: &Fact) -> Option<Rule<'_>> {
     Some(match fact {
         Fact::RunAdmitted { .. } => Rule::Admission,
-        Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. } => Rule::QueueSources,
+        Fact::StepPrepared { .. }
+        | Fact::ExternalTaskPrepared { .. }
+        | Fact::ExternalSteering {
+            event: maka_agent_facts::external_steering::ExternalSteeringEvent::Admitted { .. },
+        } => Rule::QueueSources,
         Fact::ModelObserved { part, .. } => Rule::Model(part),
         Fact::LocalToolReturned { result, .. } => Rule::Returned {
             result,

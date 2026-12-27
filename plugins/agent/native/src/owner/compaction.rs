@@ -84,13 +84,13 @@ impl Owner {
         prompt: Option<&str>,
         snapshot: &RuntimePolicySnapshot,
         language: Language,
-        is_bot: bool,
+        is_baka: bool,
     ) -> String {
         prompt
             .or(snapshot.policy.compaction_prompt.as_deref())
             .unwrap_or_else(|| {
-                if is_bot {
-                    maka_agent_facts::context::default_bot_compaction_prompt(language)
+                if is_baka {
+                    maka_agent_facts::context::default_baka_compaction_prompt(language)
                 } else {
                     maka_agent_facts::context::default_compaction_prompt(language)
                 }
@@ -106,7 +106,7 @@ impl Owner {
             .await
             .map_err(|_| "agent_configuration_unavailable")?;
         let language = self.resolve_language(&snapshot);
-        let is_bot = self.is_baka_memory_session(&input.session_id);
+        let is_baka = self.is_baka_memory_session(&input.session_id);
         Ok(CompactionPrompt {
             revision: session.revision,
             prompt: session.configuration.compaction_prompt.clone(),
@@ -114,10 +114,10 @@ impl Owner {
                 session.configuration.compaction_prompt.as_deref(),
                 &snapshot,
                 language,
-                is_bot,
+                is_baka,
             ),
             default_compaction_prompt: self
-                .effective_compaction_prompt(None, &snapshot, language, is_bot),
+                .effective_compaction_prompt(None, &snapshot, language, is_baka),
         })
     }
 

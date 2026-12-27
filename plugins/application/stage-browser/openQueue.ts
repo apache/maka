@@ -17,19 +17,24 @@
  * under the License.
  */
 
-import type { BrowserOpenRequest, BrowserPollOutput, BrowserSnapshotOutput } from './contract.ts';
+import type { BrowserOpenEvent, BrowserOpenRequest, BrowserSnapshotOutput } from './contract.ts';
 import { type UrlRejectReason, validateStrictHttpUrl } from './urlSecurity.ts';
 
 export const MAX_OPEN_QUEUE_SIZE = 32;
-export const MAX_OPEN_QUEUE_WAITERS = 16;
 export const MAX_SESSION_ID_LENGTH = 256;
-export const MAX_POLL_TIMEOUT_MS = 25_000;
-export const DEFAULT_POLL_TIMEOUT_MS = 20_000;
 
-interface PendingWaiter {
-  readonly afterSeq: number;
-  readonly resolve: (value: BrowserPollOutput) => void;
-  readonly timer: ReturnType<typeof setTimeout> | null;
+interface ActiveSubscriber {
+  cursor: number;
+  readonly wake: () => void;
+  readonly onClose: () => void;
+}
+
+export interface BrowserOpenSubscription {
+  readonly active: boolean;
+  hasPending(): boolean;
+  nextEvent(): BrowserOpenEvent;
+  acknowledge(event: BrowserOpenEvent): void;
+  unsubscribe(): void;
 }
 
 export type EnqueueOpenResult =
@@ -54,15 +59,16 @@ export function sanitizeSessionId(raw: unknown): string {
 }
 
 /**
- * Bounded in-memory queue bridging Agent `BrowserOpen` tool calls to the Stage Browser UI
- * via long-poll queries with zero polling spin, bounded waiter count, and deterministic shutdown cleanup.
+ * Single bounded in-memory ring buffer bridging Agent `BrowserOpen` tool calls to active
+ * desktop Stage Browser UI subscribers. Subscribers track only an acknowledged seq cursor;
+ * entries are drained only after successful emit acknowledgement.
  */
 export class BrowserOpenQueue {
   readonly bootId: string;
   private seq = 0;
   private closed = false;
   private readonly requests: BrowserOpenRequest[] = [];
-  private readonly waiters = new Set<PendingWaiter>();
+  private readonly subscribers = new Set<ActiveSubscriber>();
 
   constructor(options?: { readonly bootId?: string }) {
     const custom = options?.bootId?.trim();
@@ -102,7 +108,11 @@ export class BrowserOpenQueue {
       this.requests.splice(0, this.requests.length - MAX_OPEN_QUEUE_SIZE);
     }
 
-    const deliveredToActiveUi = this.notifyWaiters() > 0;
+    const deliveredToActiveUi = this.subscribers.size > 0;
+    for (const subscriber of [...this.subscribers]) {
+      subscriber.wake();
+    }
+
     return { ok: true, request, deliveredToActiveUi };
   }
 
@@ -114,98 +124,93 @@ export class BrowserOpenQueue {
     };
   }
 
-  get waiterCount(): number {
-    return this.waiters.size;
+  get subscriberCount(): number {
+    return this.subscribers.size;
   }
 
-  poll(
-    afterSeq: number,
-    timeoutMs = DEFAULT_POLL_TIMEOUT_MS,
-    clientBootId?: string,
-  ): Promise<BrowserPollOutput> {
-    if (
-      typeof clientBootId === 'string' &&
-      clientBootId.length > 0 &&
-      clientBootId !== this.bootId
-    ) {
-      return Promise.resolve({
+  subscribe(options: {
+    readonly afterSeq?: number;
+    readonly bootId?: string;
+    readonly wake: () => void;
+    readonly onClose: () => void;
+  }): BrowserOpenSubscription {
+    const bootMismatch =
+      typeof options.bootId === 'string' &&
+      options.bootId.length > 0 &&
+      options.bootId !== this.bootId;
+    const initialCursor =
+      !bootMismatch &&
+      typeof options.afterSeq === 'number' &&
+      Number.isFinite(options.afterSeq) &&
+      options.afterSeq >= 0
+        ? Math.floor(options.afterSeq)
+        : 0;
+
+    const subscriber: ActiveSubscriber = {
+      cursor: initialCursor,
+      wake: options.wake,
+      onClose: options.onClose,
+    };
+
+    const active = !this.closed;
+    if (active) {
+      this.subscribers.add(subscriber);
+      this.drainConfirmed();
+    }
+
+    return {
+      active,
+      hasPending: () => {
+        const last = this.requests[this.requests.length - 1];
+        return last !== undefined && last.seq > subscriber.cursor;
+      },
+      nextEvent: () => ({
         bootId: this.bootId,
         seq: this.seq,
-        requests: [...this.requests],
-      });
-    }
-
-    const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
-    // Acknowledge and drain requests already consumed by an active client on this boot epoch,
-    // so reloading the workbench never replays previously delivered BrowserOpen entries.
-    if (safeAfter > 0) {
-      this.drainUpTo(safeAfter);
-    }
-    const immediate = this.requestsSince(safeAfter);
-    if (immediate.length > 0 || this.closed) {
-      return Promise.resolve({
-        bootId: this.bootId,
-        seq: this.seq,
-        requests: immediate,
-      });
-    }
-
-    const boundedTimeout = Math.max(
-      0,
-      Math.min(
-        MAX_POLL_TIMEOUT_MS,
-        Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_POLL_TIMEOUT_MS,
-      ),
-    );
-    if (boundedTimeout === 0) {
-      return Promise.resolve({ bootId: this.bootId, seq: this.seq, requests: [] });
-    }
-
-    // Evict oldest waiter if concurrent waiters exceed MAX_OPEN_QUEUE_WAITERS.
-    while (this.waiters.size >= MAX_OPEN_QUEUE_WAITERS) {
-      const oldest = this.waiters.values().next().value;
-      if (!oldest) break;
-      this.waiters.delete(oldest);
-      if (oldest.timer !== null) clearTimeout(oldest.timer);
-      oldest.resolve({
-        bootId: this.bootId,
-        seq: this.seq,
-        requests: this.requestsSince(oldest.afterSeq),
-      });
-    }
-
-    return new Promise<BrowserPollOutput>((resolve) => {
-      const waiter: PendingWaiter = {
-        afterSeq: safeAfter,
-        resolve,
-        timer: setTimeout(() => {
-          this.waiters.delete(waiter);
-          resolve({
-            bootId: this.bootId,
-            seq: this.seq,
-            requests: this.requestsSince(safeAfter),
-          });
-        }, boundedTimeout),
-      };
-      this.waiters.add(waiter);
-    });
+        requests: this.requestsSince(subscriber.cursor),
+      }),
+      acknowledge: (event) => {
+        const acknowledgedSeq = Math.max(
+          event.seq,
+          event.requests[event.requests.length - 1]?.seq ?? 0,
+        );
+        if (acknowledgedSeq > subscriber.cursor) {
+          subscriber.cursor = acknowledgedSeq;
+        }
+        this.drainConfirmed();
+      },
+      unsubscribe: () => {
+        if (this.subscribers.delete(subscriber)) {
+          this.drainConfirmed();
+        }
+      },
+    };
   }
 
   close(): void {
     this.closed = true;
-    for (const waiter of this.waiters) {
-      if (waiter.timer !== null) clearTimeout(waiter.timer);
-      waiter.resolve({
-        bootId: this.bootId,
-        seq: this.seq,
-        requests: this.requestsSince(waiter.afterSeq),
-      });
+    const active = [...this.subscribers];
+    this.subscribers.clear();
+    for (const subscriber of active) {
+      subscriber.onClose();
     }
-    this.waiters.clear();
   }
 
   private requestsSince(afterSeq: number): BrowserOpenRequest[] {
     return this.requests.filter((item) => item.seq > afterSeq);
+  }
+
+  private drainConfirmed(): void {
+    if (this.subscribers.size === 0 || this.requests.length === 0) return;
+    let minCursor = Number.POSITIVE_INFINITY;
+    for (const subscriber of this.subscribers) {
+      if (subscriber.cursor < minCursor) {
+        minCursor = subscriber.cursor;
+      }
+    }
+    if (minCursor > 0 && Number.isFinite(minCursor)) {
+      this.drainUpTo(minCursor);
+    }
   }
 
   private drainUpTo(seq: number): void {
@@ -217,30 +222,5 @@ export class BrowserOpenQueue {
     if (firstRemaining > 0) {
       this.requests.splice(0, firstRemaining);
     }
-  }
-
-  private notifyWaiters(): number {
-    let notified = 0;
-    let maxDeliveredSeq = 0;
-    for (const waiter of [...this.waiters]) {
-      const pending = this.requestsSince(waiter.afterSeq);
-      if (pending.length === 0) continue;
-      this.waiters.delete(waiter);
-      if (waiter.timer !== null) clearTimeout(waiter.timer);
-      const last = pending[pending.length - 1];
-      if (last && last.seq > maxDeliveredSeq) {
-        maxDeliveredSeq = last.seq;
-      }
-      waiter.resolve({
-        bootId: this.bootId,
-        seq: this.seq,
-        requests: pending,
-      });
-      notified += 1;
-    }
-    if (maxDeliveredSeq > 0) {
-      this.drainUpTo(maxDeliveredSeq);
-    }
-    return notified;
   }
 }

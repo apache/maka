@@ -33,8 +33,8 @@ import {
   windowSize,
 } from 'nsh';
 import { Dialog } from 'nsh/base';
-import { activeWorkers, type ObservedState } from '../../../../workbench/app/botTranscriptCore';
-import { workerStatus } from '../../../../workbench/app/botWorkerStatus';
+import { activeWorkers, type ObservedState } from '../../../../workbench/app/bakaTranscriptCore';
+import { workerStatus } from '../../../../workbench/app/bakaWorkerStatus';
 import { trackWorkerProgress } from '../../../../workbench/app/workerProgress';
 import {
   hostQuery,
@@ -45,7 +45,7 @@ import {
 } from '../../bridge';
 import { formatCount, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
-import { isHostBotSession, watchRelatedSessions } from '../../state/sessions';
+import { isHostBakaSession, watchRelatedSessions } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
   BannerNotice,
@@ -69,11 +69,11 @@ type Catalog = ReturnType<typeof watchRelatedSessions>;
 type Frame = ServiceMethods['agent']['watchWorkerProgress']['output'];
 let workerWatchId = 0;
 
-function watchBotWorkers(rootId: string, parentSessionId: string) {
+function watchBakaWorkers(rootId: string, parentSessionId: string) {
   const progress = signal<ReadonlyMap<string, Frame['upsert'][number]>>(new Map());
   const receipts = signal<ReadonlyMap<string, ObservedState>>(new Map());
   const connection = computed(() =>
-    isHostBotSession(rootId, parentSessionId) ? activeHostInfo(rootId)?.generation : undefined,
+    isHostBakaSession(rootId, parentSessionId) ? activeHostInfo(rootId)?.generation : undefined,
   );
   effect(() => {
     const generation = connection();
@@ -86,7 +86,7 @@ function watchBotWorkers(rootId: string, parentSessionId: string) {
     const stop = watchHost<Frame>(
       rootId,
       generation,
-      'botWorkers:' + ++workerWatchId,
+      'bakaWorkers:' + ++workerWatchId,
       'watchWorkerProgress',
       { parentSessionId },
       tracker.accept,
@@ -111,7 +111,7 @@ function watchBotWorkers(rootId: string, parentSessionId: string) {
 
 function FamilyDestination(props: {
   session: AgentSession;
-  worker?: ReturnType<typeof watchBotWorkers>;
+  worker?: ReturnType<typeof watchBakaWorkers>;
   relation: string;
   ordinal?: number;
   divider: boolean;
@@ -198,7 +198,7 @@ function FamilySection(props: {
   title: string;
   catalog: Catalog;
   currentId: string;
-  worker?: ReturnType<typeof watchBotWorkers>;
+  worker?: ReturnType<typeof watchBakaWorkers>;
   showEmpty?: boolean;
   onSelect: (session: AgentSession) => void;
 }) {
@@ -312,7 +312,7 @@ export function ChatFamily(props: FamilyProps) {
 }
 
 function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
-  const worker = watchBotWorkers(props.rootId, props.session.id);
+  const worker = watchBakaWorkers(props.rootId, props.session.id);
   const layout = sheetInsets();
   const select = (session: AgentSession) => {
     props.onClose();

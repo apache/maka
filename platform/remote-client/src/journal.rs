@@ -54,6 +54,10 @@ pub struct PendingOperation {
     /// Whether cleanup succeeded, when the recorded result establishes it.
     pub cleanup_confirmed: Option<bool>,
     pub receipt_json: Option<String>,
+    /// True when this unsettled operation bound a pre-upgrade RecoveryRef on a
+    /// retired contract/method, so reconcile may only check the original receipt
+    /// and must never prepare/replay under a new RecoveryRef on NotRecorded.
+    pub replay_blocked: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -249,7 +253,7 @@ impl Drop for JournalDatabase {
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
     CREATE TABLE pending_operations (
         op_id TEXT PRIMARY KEY NOT NULL,
@@ -264,6 +268,7 @@ const SCHEMA: &str = "
         receipt_json TEXT,
         unconfirmed_receipt_json TEXT CHECK (unconfirmed_receipt_json IS NULL OR state = 1),
         cleanup_confirmed INTEGER CHECK (cleanup_confirmed IN (0, 1)),
+        replay_blocked INTEGER NOT NULL DEFAULT 0 CHECK (replay_blocked IN (0, 1)),
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         CHECK ((state IN (2, 3)) = (receipt_json IS NOT NULL))
@@ -274,7 +279,7 @@ const SCHEMA: &str = "
 
 const OPERATION_COLUMNS: &str = "op_id, root_id, scope, endpoint, method, request_digest,
     payload_json, state, reference_json, receipt_json, created_at_ms, updated_at_ms,
-    unconfirmed_receipt_json, cleanup_confirmed";
+    unconfirmed_receipt_json, cleanup_confirmed, replay_blocked";
 
 impl PendingOperationJournal {
     /// Open the journal at an explicit path in application-owned storage.
@@ -302,9 +307,16 @@ impl PendingOperationJournal {
             }
             connection.pragma_update(None, "synchronous", "FULL")?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if check_schema(&tx)? == 0 {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            match check_schema(&tx)? {
+                0 => {
+                    tx.execute_batch(SCHEMA)?;
+                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                }
+                1 => {
+                    migrate_v1_to_v2(&tx)?;
+                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                }
+                _ => {}
             }
             tx.commit()?;
             Ok(Self {
@@ -587,6 +599,7 @@ fn decode_operation(row: &Row<'_>) -> rusqlite::Result<PendingOperation> {
         state: decode_state(row, 7)?,
         unconfirmed_receipt_json: row.get(12)?,
         cleanup_confirmed: row.get(13)?,
+        replay_blocked: row.get::<_, i64>(14)? != 0,
         reference_json: row.get(8)?,
         receipt_json: row.get(9)?,
         created_at_ms: row.get(10)?,
@@ -601,5 +614,613 @@ fn decode_state(row: &Row<'_>, column: usize) -> rusqlite::Result<OperationState
         2 => Ok(OperationState::Settled),
         3 => Ok(OperationState::Failed),
         state => Err(rusqlite::Error::IntegralValueOutOfRange(column, state)),
+    }
+}
+
+fn rename_legacy_agent_method(method: &str) -> Option<&'static str> {
+    match method {
+        "openBot" => Some("openBaka"),
+        "markBotRead" => Some("markBakaRead"),
+        "respondBotChoice" => Some("respondBakaChoice"),
+        "dismissBotChoice" => Some("dismissBakaChoice"),
+        "botOutbox" => Some("bakaOutbox"),
+        "watchBotOutbox" => Some("watchBakaOutbox"),
+        _ => None,
+    }
+}
+
+fn rewrite_legacy_bot_quote_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("bot/")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("baka/{rest}"))
+    } else {
+        None
+    }
+}
+
+fn transform_remote_structured_payload(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            if map.get("kind").and_then(Value::as_str) == Some("bot_choice_auto_expire") {
+                map.insert(
+                    "kind".to_owned(),
+                    Value::String("baka_choice_auto_expire".to_owned()),
+                );
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("bot_worker")
+                && map.contains_key("sessionId")
+            {
+                map.insert("kind".to_owned(), Value::String("baka_worker".to_owned()));
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("unavailable")
+                && map.get("reason").and_then(Value::as_str) == Some("bot")
+            {
+                map.insert("reason".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("dismissedBy").and_then(Value::as_str) == Some("bot") {
+                map.insert("dismissedBy".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("pauseSource").and_then(Value::as_str) == Some("bot") {
+                map.insert("pauseSource".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if let Some(Value::String(id)) = map.get("sourceMessageId")
+                && let Some(next) = rewrite_legacy_bot_quote_id(id)
+            {
+                map.insert("sourceMessageId".to_owned(), Value::String(next));
+                changed = true;
+            }
+            for (old_k, new_k) in [
+                ("isBot", "isBaka"),
+                ("botChoiceAutoExpire", "bakaChoiceAutoExpire"),
+                ("botOutboxSequence", "bakaOutboxSequence"),
+                ("botOpenChoicesDigest", "bakaOpenChoicesDigest"),
+            ] {
+                if let Some(v) = map.remove(old_k) {
+                    map.entry(new_k.to_owned()).or_insert(v);
+                    changed = true;
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "text" | "body" | "markdown" | "prompt" | "summary" | "diagnostic"
+                ) {
+                    continue;
+                }
+                changed |= transform_remote_structured_payload(v);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= transform_remote_structured_payload(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn should_transform_remote_payload(endpoint: &str, method: &str) -> bool {
+    match endpoint {
+        "settings" => method == "updateAssistantPreferences",
+        "agent" => matches!(
+            method,
+            "send"
+                | "edit"
+                | "queue"
+                | "steer"
+                | "forward"
+                | "openBaka"
+                | "markBakaRead"
+                | "respondBakaChoice"
+                | "dismissBakaChoice"
+                | "updateSession"
+                | "createSession"
+        ),
+        _ => false,
+    }
+}
+
+fn transform_receipt_json(endpoint: &str, raw: &str) -> Result<Option<String>, RemoteClientError> {
+    if !matches!(endpoint, "agent" | "settings") {
+        return Ok(None);
+    }
+    // Preserve RecoveryRef inside Cleanup* receipts verbatim so Host recovery matches
+    // the original immutable contract_digest and fingerprint; only upgrade returned Baka payloads.
+    let mut receipt: OperationReceipt = serde_json::from_str(raw)?;
+    let changed = match &mut receipt {
+        OperationReceipt::Success(val) => transform_remote_structured_payload(val),
+        OperationReceipt::Cleanup {
+            result: Ok(val), ..
+        }
+        | OperationReceipt::CleanupUnconfirmed {
+            result: Ok(val), ..
+        } => transform_remote_structured_payload(val),
+        OperationReceipt::Cleanup { result: Err(_), .. }
+        | OperationReceipt::CleanupUnconfirmed { result: Err(_), .. }
+        | OperationReceipt::CleanupNotExecuted { .. }
+        | OperationReceipt::CleanupUnconfirmedNotExecuted { .. }
+        | OperationReceipt::Rejected(_)
+        | OperationReceipt::NotExecuted => false,
+    };
+    if changed {
+        Ok(Some(serde_json::to_string(&receipt)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn migrate_v1_to_v2(db: &Connection) -> Result<(), RemoteClientError> {
+    let has_replay_blocked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_operations') WHERE name = 'replay_blocked')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_replay_blocked {
+        db.execute(
+            "ALTER TABLE pending_operations
+             ADD COLUMN replay_blocked INTEGER NOT NULL DEFAULT 0 CHECK (replay_blocked IN (0, 1))",
+            [],
+        )?;
+    }
+
+    let mut select = db.prepare(
+        "SELECT rowid, op_id, root_id, scope, endpoint, method, request_digest, payload_json,
+                reference_json, receipt_json, unconfirmed_receipt_json, state
+         FROM pending_operations
+         WHERE rowid > ?1
+         ORDER BY rowid LIMIT 1",
+    )?;
+    let mut update = db.prepare(
+        "UPDATE pending_operations
+         SET method = ?1, request_digest = ?2, payload_json = ?3,
+             reference_json = ?4, receipt_json = ?5, unconfirmed_receipt_json = ?6,
+             state = ?7, replay_blocked = ?8
+         WHERE rowid = ?9",
+    )?;
+
+    let mut after = 0i64;
+    while let Some(row) = select.query([after])?.next()? {
+        after = row.get(0)?;
+        let op_id_s: String = row.get(1)?;
+        let root_id_s: String = row.get(2)?;
+        let scope: String = row.get(3)?;
+        let endpoint: String = row.get(4)?;
+        let old_method: String = row.get(5)?;
+        let old_digest: String = row.get(6)?;
+        let old_payload: String = row.get(7)?;
+        let old_ref: Option<String> = row.get(8)?;
+        let old_rec: Option<String> = row.get(9)?;
+        let old_unconf: Option<String> = row.get(10)?;
+        let old_state: i64 = row.get(11)?;
+
+        let mut changed = false;
+        let next_method = if endpoint == "agent" {
+            match rename_legacy_agent_method(&old_method) {
+                Some(m) => {
+                    changed = true;
+                    m.to_owned()
+                }
+                None => old_method.clone(),
+            }
+        } else {
+            old_method.clone()
+        };
+
+        let mut params_val: Value = serde_json::from_str(&old_payload)?;
+        let payload_changed = if should_transform_remote_payload(&endpoint, &next_method) {
+            transform_remote_structured_payload(&mut params_val)
+        } else {
+            false
+        };
+        let next_payload = if payload_changed {
+            changed = true;
+            params_val.sort_all_objects();
+            serde_json::to_string(&params_val)?
+        } else {
+            old_payload
+        };
+
+        let next_digest = if changed {
+            let op_id: Uuid = op_id_s
+                .parse()
+                .map_err(|e| RemoteClientError::Protocol(format!("invalid journal op_id: {e}")))?;
+            let root_id: RootId = root_id_s.parse().map_err(|e| {
+                RemoteClientError::Protocol(format!("invalid journal root_id: {e}"))
+            })?;
+            let req = OperationRequest {
+                op_id,
+                root_id,
+                scope,
+                endpoint: endpoint.clone(),
+                method: next_method.clone(),
+                params: params_val,
+            };
+            req.digest(&next_payload)?
+        } else {
+            old_digest
+        };
+
+        // Keep reference_json immutable so Host receipt recovery matches original contract_digest & fingerprint.
+        let next_ref = old_ref;
+        let next_rec = match old_rec {
+            Some(ref r) => match transform_receipt_json(&endpoint, r)? {
+                Some(updated) => {
+                    changed = true;
+                    Some(updated)
+                }
+                None => old_rec,
+            },
+            None => None,
+        };
+        let next_unconf = match old_unconf {
+            Some(ref r) => match transform_receipt_json(&endpoint, r)? {
+                Some(updated) => {
+                    changed = true;
+                    Some(updated)
+                }
+                None => old_unconf,
+            },
+            None => None,
+        };
+
+        let block_replay = next_ref.is_some()
+            && next_rec.is_none()
+            && (changed || matches!(endpoint.as_str(), "agent" | "settings"));
+        let next_state = if block_replay && old_state == OperationState::Pending as i64 {
+            OperationState::Uncertain as i64
+        } else {
+            old_state
+        };
+        if block_replay || next_state != old_state {
+            changed = true;
+        }
+
+        if changed {
+            update.execute(params![
+                next_method,
+                next_digest,
+                next_payload,
+                next_ref,
+                next_rec,
+                next_unconf,
+                next_state,
+                i64::from(block_replay),
+                after
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod v2_migration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn remote_journal_migrates_v1_to_v2_and_recomputes_request_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-journal.sqlite");
+        let op_id = Uuid::new_v4();
+        let root_id: RootId = "root-1".parse().unwrap();
+
+        // Create a v1 journal directly
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pending_operations (
+                    op_id TEXT PRIMARY KEY NOT NULL,
+                    root_id TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3)),
+                    reference_json TEXT,
+                    receipt_json TEXT,
+                    unconfirmed_receipt_json TEXT CHECK (unconfirmed_receipt_json IS NULL OR state = 1),
+                    cleanup_confirmed INTEGER CHECK (cleanup_confirmed IN (0, 1)),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK ((state IN (2, 3)) = (receipt_json IS NOT NULL))
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+            let payload = json!({
+                "sessionId": "s-1",
+                "quotes": [{ "sourceMessageId": "bot/5", "text": "bot/5 prose" }]
+            });
+            let payload_json = serde_json::to_string(&payload).unwrap();
+            let old_req = OperationRequest {
+                op_id,
+                root_id: root_id.clone(),
+                scope: "scope-1".into(),
+                endpoint: "agent".into(),
+                method: "respondBotChoice".into(),
+                params: payload,
+            };
+            let old_digest = old_req.digest(&payload_json).unwrap();
+            let reference = json!({
+                "method": "respondBotChoice",
+                "operation": op_id,
+                "fingerprint": format!("sha256-{}", "a".repeat(64)),
+                "contract": { "name": "maka.agent.Agent", "version": 1, "digest": format!("sha256-{}", "b".repeat(64)) }
+            });
+            let reference_str = reference.to_string();
+            let unconf = serde_json::to_string(&OperationReceipt::CleanupUnconfirmed {
+                reference: reference.clone(),
+                result: Ok(json!({ "isBot": true, "dismissedBy": "bot" })),
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_operations
+                 (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state,
+                  reference_json, receipt_json, unconfirmed_receipt_json, cleanup_confirmed, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'scope-1', 'agent', 'respondBotChoice', ?3, ?4, 1, ?5, NULL, ?6, 0, 100, 100)",
+                params![op_id.to_string(), root_id.as_str(), old_digest, payload_json, reference_str, unconf],
+            )
+            .unwrap();
+
+            // Unrelated endpoint payload (e.g. notes storing Telegram bot JSON) must NOT be mutated.
+            let notes_op_id = Uuid::nil();
+            let notes_payload = json!({ "isBot": true, "dismissedBy": "bot" }).to_string();
+            conn.execute(
+                "INSERT INTO pending_operations
+                 (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state,
+                  reference_json, receipt_json, unconfirmed_receipt_json, cleanup_confirmed, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'scope-1', 'notes', 'save', 'sha256-keep', ?3, 0, NULL, NULL, NULL, 0, 100, 100)",
+                params![notes_op_id.to_string(), root_id.as_str(), notes_payload],
+            )
+            .unwrap();
+        }
+
+        let journal = PendingOperationJournal::open(&path).await.unwrap();
+        let row = journal.get(op_id).await.unwrap().expect("migrated row");
+        assert_eq!(row.method, "respondBakaChoice");
+
+        let mut expected_params: Value = serde_json::from_str(&row.payload_json).unwrap();
+        assert_eq!(expected_params["quotes"][0]["sourceMessageId"], "baka/5");
+        assert_eq!(expected_params["quotes"][0]["text"], "bot/5 prose");
+        expected_params.sort_all_objects();
+        let expected_req = OperationRequest {
+            op_id,
+            root_id,
+            scope: "scope-1".into(),
+            endpoint: "agent".into(),
+            method: "respondBakaChoice".into(),
+            params: expected_params,
+        };
+        assert_eq!(
+            row.request_digest,
+            expected_req.digest(&row.payload_json).unwrap()
+        );
+        let ref_v: Value = serde_json::from_str(row.reference_json.as_deref().unwrap()).unwrap();
+        assert_eq!(ref_v["method"], "respondBotChoice");
+        assert_eq!(ref_v["fingerprint"], format!("sha256-{}", "a".repeat(64)));
+        let unconf_v: Value =
+            serde_json::from_str(row.unconfirmed_receipt_json.as_deref().unwrap()).unwrap();
+        assert_eq!(unconf_v["value"]["reference"]["method"], "respondBotChoice");
+        assert_eq!(unconf_v["value"]["result"]["Ok"]["isBaka"], true);
+        assert_eq!(unconf_v["value"]["result"]["Ok"]["dismissedBy"], "baka");
+
+        let notes_row = journal.get(Uuid::nil()).await.unwrap().expect("notes row");
+        assert_eq!(
+            serde_json::from_str::<Value>(&notes_row.payload_json).unwrap(),
+            json!({ "isBot": true, "dismissedBy": "bot" })
+        );
+        assert_eq!(notes_row.request_digest, "sha256-keep");
+        assert!(row.replay_blocked);
+        assert!(!notes_row.replay_blocked);
+
+        journal.close().await.unwrap();
+        // Idempotent reopen at schema v2
+        let reopened = PendingOperationJournal::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.get(op_id).await.unwrap().unwrap().method,
+            "respondBakaChoice"
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bound_pre_v2_reference_reconcile_does_not_deadlock_on_not_recorded_and_settles_later()
+    {
+        use crate::{FleetRouter, PreparedRootMutation, RootTransport};
+        use futures_util::future::BoxFuture;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct StubTransport {
+            root_id: String,
+            recorded: AtomicBool,
+            prepare_calls: AtomicUsize,
+            read_calls: AtomicUsize,
+        }
+
+        struct StubPrepared {
+            reference: Value,
+        }
+
+        impl PreparedRootMutation for StubPrepared {
+            fn reference(&self) -> &Value {
+                &self.reference
+            }
+            fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+        }
+
+        impl RootTransport for StubTransport {
+            fn root_id(&self) -> &str {
+                &self.root_id
+            }
+            fn call<'a>(
+                &'a self,
+                endpoint: &'a str,
+                method: &'a str,
+                params: Value,
+            ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+                assert_eq!(endpoint, "receipts");
+                assert_eq!(method, "read");
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                let recorded = self.recorded.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if recorded {
+                        Ok(json!({
+                            "reference": params,
+                            "receipt": {
+                                "kind": "recorded",
+                                "outcome": {
+                                    "kind": "returned",
+                                    "result": { "kind": "success", "value": { "settled": true } }
+                                },
+                                "cleanup": { "kind": "confirmed" }
+                            }
+                        }))
+                    } else {
+                        Ok(json!({
+                            "reference": params,
+                            "receipt": { "kind": "not_recorded" }
+                        }))
+                    }
+                })
+            }
+            fn prepare_mutation<'a>(
+                &'a self,
+                op_id: Uuid,
+                _endpoint: &'a str,
+                method: &'a str,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>>
+            {
+                self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+                let reference = json!({
+                    "method": method,
+                    "operation": op_id,
+                    "fingerprint": format!("sha256-{}", "f".repeat(64)),
+                    "contract": { "name": "maka.agent.Agent", "version": 1, "digest": format!("sha256-{}", "e".repeat(64)) }
+                });
+                Box::pin(async move {
+                    Ok(Box::new(StubPrepared { reference }) as Box<dyn PreparedRootMutation>)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-journal-reconcile.sqlite");
+        let bound_op = Uuid::new_v4();
+        let unbound_op = Uuid::new_v4();
+        let root_id: RootId = "root-reconcile".parse().unwrap();
+        let old_ref = json!({
+            "method": "respondBotChoice",
+            "operation": bound_op,
+            "fingerprint": format!("sha256-{}", "a".repeat(64)),
+            "contract": { "name": "maka.agent.Agent", "version": 1, "digest": format!("sha256-{}", "b".repeat(64)) }
+        });
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pending_operations (
+                    op_id TEXT PRIMARY KEY NOT NULL,
+                    root_id TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3)),
+                    reference_json TEXT,
+                    receipt_json TEXT,
+                    unconfirmed_receipt_json TEXT CHECK (unconfirmed_receipt_json IS NULL OR state = 1),
+                    cleanup_confirmed INTEGER CHECK (cleanup_confirmed IN (0, 1)),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK ((state IN (2, 3)) = (receipt_json IS NOT NULL))
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+            let payload_json = json!({ "sessionId": "s-1", "sequence": 2 }).to_string();
+            conn.execute(
+                "INSERT INTO pending_operations
+                 (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state,
+                  reference_json, receipt_json, unconfirmed_receipt_json, cleanup_confirmed, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'scope-1', 'agent', 'respondBotChoice', 'old-digest-1', ?3, 0, ?4, NULL, NULL, NULL, 100, 100)",
+                params![bound_op.to_string(), root_id.as_str(), payload_json, old_ref.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_operations
+                 (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state,
+                  reference_json, receipt_json, unconfirmed_receipt_json, cleanup_confirmed, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'scope-1', 'agent', 'respondBotChoice', 'old-digest-2', ?3, 1, NULL, NULL, NULL, NULL, 101, 101)",
+                params![unbound_op.to_string(), root_id.as_str(), payload_json],
+            )
+            .unwrap();
+        }
+
+        let journal = PendingOperationJournal::open(&path).await.unwrap();
+        let bound_row = journal.get(bound_op).await.unwrap().unwrap();
+        assert_eq!(bound_row.state, OperationState::Uncertain);
+        assert!(bound_row.replay_blocked);
+        assert_eq!(bound_row.method, "respondBakaChoice");
+
+        let transport = Arc::new(StubTransport {
+            root_id: root_id.as_str().to_owned(),
+            recorded: AtomicBool::new(false),
+            prepare_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+        let router = FleetRouter::new(journal.clone());
+        router.register(root_id.clone(), transport.clone()).unwrap();
+
+        let err = router
+            .reconcile(&root_id, bound_op, "receipts")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteClientError::OperationNeedsReconciliation(id) if id == bound_op),
+            "expected OperationNeedsReconciliation, got {err:?}"
+        );
+        assert_eq!(transport.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.prepare_calls.load(Ordering::SeqCst), 0);
+
+        transport.recorded.store(true, Ordering::SeqCst);
+        let settled = router
+            .reconcile(&root_id, bound_op, "receipts")
+            .await
+            .unwrap();
+        assert_eq!(settled, json!({ "settled": true }));
+        assert_eq!(transport.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            journal.get(bound_op).await.unwrap().unwrap().state,
+            OperationState::Settled
+        );
+
+        let replayed = router
+            .reconcile(&root_id, unbound_op, "receipts")
+            .await
+            .unwrap();
+        assert_eq!(replayed, json!({ "ok": true }));
+        assert_eq!(transport.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            journal.get(unbound_op).await.unwrap().unwrap().state,
+            OperationState::Settled
+        );
+        journal.close().await.unwrap();
     }
 }

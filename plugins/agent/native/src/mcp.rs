@@ -136,6 +136,58 @@ struct Server {
     connection: Connection,
     live_bindings: Vec<LiveBinding>,
 }
+impl Server {
+    fn new(config: &ServerConfiguration, generation: String, connection: Connection) -> Self {
+        let live_bindings = connection
+            .tools()
+            .iter()
+            .map(|tool| {
+                let mut definition = tool.definition.clone();
+                let (input_projection, input_schema) = Projection::project(definition.input_schema);
+                definition.input_schema = input_schema;
+                LiveBinding {
+                    binding: Binding {
+                        connection: connection.clone(),
+                        name: definition.name.clone(),
+                        remote_name: tool.remote_name.clone(),
+                        server: config.name.clone(),
+                        generation: generation.clone(),
+                        input_projection,
+                    },
+                    definition,
+                }
+            })
+            .collect();
+        Self {
+            name: config.name.clone(),
+            generation,
+            connection,
+            live_bindings,
+        }
+    }
+    /// This server with its current tools, or `None` if it has to be started again.
+    async fn reuse(
+        &self,
+        config: &ServerConfiguration,
+        cancellation: &CancellationToken,
+    ) -> Option<Self> {
+        if !self.connection.available() {
+            return None;
+        }
+        if !self.connection.tools_changed() {
+            return Some(self.clone());
+        }
+        match self.connection.refresh(config, cancellation).await {
+            Ok(connection) => Some(Self::new(config, self.generation.clone(), connection)),
+            Err(error) => {
+                if !cancellation.is_cancelled() {
+                    tracing::warn!(server = %config.name, %error, "MCP tools could not be listed again; reconnecting");
+                }
+                None
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Servers {
     servers: Vec<Server>,
@@ -159,7 +211,8 @@ impl Servers {
         Self::reopen(None, configurations, configuration, cancellation).await
     }
     /// Opens the configured servers. A server whose connection in `previous` is still
-    /// available keeps that connection and its generation; only the others start.
+    /// available keeps that connection and its generation, and lists its tools again if
+    /// they changed; only the others start.
     pub(super) async fn reopen(
         previous: Option<&Self>,
         configurations: &[ServerConfiguration],
@@ -177,21 +230,18 @@ impl Servers {
                 return Err(StartupError::clean("MCP server names must be unique"));
             }
         }
-        let mut slots: Vec<Option<Server>> = vec![None; configurations.len()];
-        let mut to_connect: Vec<(usize, &ServerConfiguration)> = Vec::new();
-        for (index, config) in configurations.iter().enumerate() {
-            let kept = previous.and_then(|previous| {
-                previous
-                    .servers
-                    .iter()
-                    .find(|server| server.name == config.name && server.connection.available())
-            });
-            if let Some(kept) = kept {
-                slots[index] = Some(kept.clone());
-            } else {
-                to_connect.push((index, config));
-            }
-        }
+        let reused = configurations.iter().map(|config| {
+            let server = previous
+                .and_then(|previous| previous.servers.iter().find(|s| s.name == config.name));
+            let cancellation = &cancellation;
+            async move { server?.reuse(config, cancellation).await }
+        });
+        let mut slots: Vec<Option<Server>> = futures_util::future::join_all(reused).await;
+        let to_connect: Vec<(usize, &ServerConfiguration)> = configurations
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| slots[*index].is_none())
+            .collect();
         let http_route = if to_connect
             .iter()
             .any(|(_, config)| matches!(config.transport, Transport::StreamableHttp { .. }))
@@ -274,33 +324,7 @@ impl Servers {
         }
         for (index, config, connection) in newly_opened {
             let generation = format!("mcp:{}:{}", config.name, uuid::Uuid::new_v4());
-            let live_bindings = connection
-                .tools()
-                .iter()
-                .map(|tool| {
-                    let mut definition = tool.definition.clone();
-                    let (input_projection, input_schema) =
-                        Projection::project(definition.input_schema);
-                    definition.input_schema = input_schema;
-                    LiveBinding {
-                        binding: Binding {
-                            connection: connection.clone(),
-                            name: definition.name.clone(),
-                            remote_name: tool.remote_name.clone(),
-                            server: config.name.clone(),
-                            generation: generation.clone(),
-                            input_projection,
-                        },
-                        definition,
-                    }
-                })
-                .collect();
-            slots[index] = Some(Server {
-                name: config.name.clone(),
-                generation,
-                connection,
-                live_bindings,
-            });
+            slots[index] = Some(Server::new(config, generation, connection));
         }
         for server in slots.into_iter().flatten() {
             servers.push(server);
@@ -324,28 +348,26 @@ impl Servers {
         }
         self.servers.push(server);
     }
-    /// Only the connections that `kept` does not hold, so that closing them leaves `kept` open.
-    pub(super) fn except(&self, kept: Option<&Self>) -> Self {
+    /// Only the connections that none of `kept` holds, so that closing them leaves `kept` open.
+    pub(super) fn except<'a>(&self, kept: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut servers = self.servers.clone();
+        for kept in kept {
+            servers.retain(|server| {
+                kept.servers
+                    .iter()
+                    .all(|other| other.generation != server.generation)
+            });
+        }
         Self {
-            servers: self
-                .servers
-                .iter()
-                .filter(|server| {
-                    !kept.is_some_and(|kept| {
-                        kept.servers
-                            .iter()
-                            .any(|other| other.generation == server.generation)
-                    })
-                })
-                .cloned()
-                .collect(),
+            servers,
             ..Self::default()
         }
     }
-    pub(super) fn available(&self) -> bool {
+    /// Every connection is open and its tools are the ones this layer captured.
+    pub(super) fn current(&self) -> bool {
         self.servers
             .iter()
-            .all(|server| server.connection.available())
+            .all(|server| server.connection.available() && !server.connection.tools_changed())
     }
     pub(crate) fn server_connections(&self) -> impl Iterator<Item = (&str, &Connection)> {
         self.servers
