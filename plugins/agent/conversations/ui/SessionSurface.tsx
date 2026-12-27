@@ -69,6 +69,7 @@ import {
   fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
+  peerSessionMentions,
   sessionInvocation,
   stripSessionReference,
 } from '../../composer/ui/composerCompletionSyntax';
@@ -6145,27 +6146,13 @@ function projectComposerCompletion(
           );
         }
       }
-      const needle = query.trim().toLowerCase();
       const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
             const found = await directory!.searchAgents(root.rootId, '');
-            const peerBotId = peerBotIds.get(root.rootId) ?? null;
-            return found
-              .filter(
-                (session) =>
-                  session.id !== peerBotId &&
-                  (!needle ||
-                    session.title.toLowerCase().includes(needle) ||
-                    root.name.toLowerCase().includes(needle)),
-              )
-              .map((session) => ({
-                ...session,
-                rootId: root.rootId,
-                rootName: root.name,
-              }));
+            return peerSessionMentions(found, root, query, peerBotIds.get(root.rootId));
           } catch (reason) {
             console.warn('Could not list conversation references:', root.rootId, reason);
             return [];
