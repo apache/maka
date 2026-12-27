@@ -341,12 +341,11 @@ function MainTabShell() {
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const homeNav = createNavStack<ChatsRoute>([nativeTabs ? { name: 'baka' } : { name: 'pending' }]);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
-    const root = homeNav.routes()[0]!;
-    homeNav.setRoutes([
-      ...(nativeTabs ? [root] : []),
-      { name: 'pending' },
-      ...(review ? [review] : []),
-    ]);
+    const routes = homeNav.routes().slice();
+    if (routes.at(-1)?.name === 'review') routes.pop();
+    if (routes.at(-1)?.name !== 'pending') routes.push({ name: 'pending' });
+    if (review) routes.push(review);
+    homeNav.setRoutes(routes);
     selectTab(homeTab);
   };
   const switchComputer = (rootId: string) => {
