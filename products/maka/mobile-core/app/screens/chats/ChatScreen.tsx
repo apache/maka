@@ -3756,7 +3756,7 @@ export function ChatScreen(
       if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
         composerSheet.set('pending');
     });
-    const bottomGap = () => (compact() ? 6 : 8);
+    const bottomGap = () => (compact() ? 6 : props.bakaHome && !keyboardHeight() ? 14 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();
@@ -5068,7 +5068,7 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!showContext()}>
+                <If when={!showContext() && !hostOnline()}>
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
