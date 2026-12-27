@@ -290,6 +290,19 @@ export function matchesBotMentionQuery(rawQuery: string, computerName?: string):
   );
 }
 
+export function peerSessionMentions(
+  sessions: readonly AgentSession[],
+  root: { rootId: string; name: string },
+  query: string,
+  botId?: string,
+) {
+  const nameQuery = query.trim().toLowerCase();
+  const matchesComputer = nameQuery !== '' && root.name.toLowerCase().includes(nameQuery);
+  return sessions
+    .filter((session) => session.id !== botId && (matchesComputer || session.title.includes(query)))
+    .map((session) => ({ ...session, rootId: root.rootId, rootName: root.name }));
+}
+
 export function sessionMentionGroups<T extends { rootId?: string; isBot?: boolean; kind: string }>(
   sessions: readonly T[],
 ) {

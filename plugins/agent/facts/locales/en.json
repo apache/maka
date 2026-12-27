@@ -105,7 +105,8 @@
     "modality_video": "video",
     "prompt_modality_partial": "Your current model natively accepts {supported}, not {unsupported}.",
     "prompt_modality_text_only": "Your current model accepts text only (no native images, audio, video, or PDF).",
-    "worker_wake": "The conversation you delegated to, \"{title}\" ({worker}), {outcome, select, completed {finished} failed {failed} other {was stopped}} its latest run (invocation {invocation}). Its last message and, if it failed, the reason are attached below when present. Decide from them whether to tell the user or hand out more work; read the conversation with the conversation read tools only when you need more."
+    "worker_wake": "The conversation you delegated to, \"{title}\" ({worker}), {outcome, select, completed {finished} failed {failed} other {was stopped}} its latest run (invocation {invocation}). Its last message and, if it failed, the reason are attached below when present. Decide from them whether to tell the user or hand out more work; read the conversation with the conversation read tools only when you need more.",
+    "worker_attribution_hint": "When reporting this task’s result via SendUser or sleep.reply, set workerSessionId to \"{worker}\" on that message."
   },
   "discovery": {
     "investigation_focused": "Perform one authorized investigation focused on this direction:",
@@ -202,7 +203,11 @@
     "run_page_script": "Run page script",
     "upload_file": "Upload file",
     "download_file": "Download file",
-    "computer_steps": "{count} steps"
+    "computer_steps": "{count} steps",
+    "add_memory": "Add memory",
+    "update_memory": "Update memory",
+    "delete_memory": "Delete memory",
+    "list_memories": "List memories"
   },
   "channel_interactive": {
     "approval_header": "[Approval Required #{id}]",

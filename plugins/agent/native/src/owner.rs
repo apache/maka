@@ -69,7 +69,7 @@ mod cleanup_driver;
 mod cleanup_source;
 mod driver;
 mod driver_cleanup;
-mod driver_model;
+pub(crate) mod driver_model;
 mod external_setup;
 mod files;
 mod fork;
@@ -102,7 +102,7 @@ pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
 #[cfg(test)]
-pub(in crate::owner) mod settings_test_support;
+pub(crate) mod settings_test_support;
 pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;
@@ -197,6 +197,7 @@ struct Control {
 #[derive(Clone)]
 struct PreparingRun {
     run: maka_agent_facts::durable::RunId,
+    client_mcp: Option<crate::mcp::ClientGeneration>,
     cancellation: CancellationToken,
     completion: futures_util::future::Shared<
         BoxFuture<'static, maka_plugin_core::operation::OperationCleanup>,
@@ -332,6 +333,10 @@ pub(crate) struct Owner {
     pub(super) durable: maka_agent_state::Store,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
+    #[cfg(test)]
+    bot_wake_stop: CancellationToken,
+    #[cfg(test)]
+    bot_wake_stopped: tokio::sync::watch::Sender<bool>,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) progress: worker_progress::Registry,
     pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
@@ -396,6 +401,8 @@ pub(crate) struct Owner {
     pub(crate) retiring: CancellationToken,
     acp_probe: crate::executor::external::AcpProbeSlot,
     acp_probe_next: std::sync::atomic::AtomicU64,
+    acp_connection_test: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    acp_connection_test_next: std::sync::atomic::AtomicU64,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -777,7 +784,7 @@ impl Owner {
         };
         let credentials = crate::model::Credentials {
             #[cfg(test)]
-            observation: None,
+            observation: resources.model_observation,
             executor: models.clone(),
             router: inference_router,
             inventory: Arc::new(crate::model::codex_inventory::Authority::new(
@@ -862,6 +869,10 @@ impl Owner {
             durable,
             services: context.services().clone(),
             wake_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            bot_wake_stop: CancellationToken::new(),
+            #[cfg(test)]
+            bot_wake_stopped: tokio::sync::watch::channel(true).0,
             physical_changes: tokio::sync::watch::channel(()).0,
             prefix,
             data_source,
@@ -914,6 +925,8 @@ impl Owner {
             retiring: CancellationToken::new(),
             acp_probe: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             acp_probe_next: std::sync::atomic::AtomicU64::new(0),
+            acp_connection_test: Arc::new(Mutex::new(None)),
+            acp_connection_test_next: std::sync::atomic::AtomicU64::new(0),
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(

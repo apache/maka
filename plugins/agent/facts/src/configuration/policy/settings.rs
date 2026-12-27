@@ -76,6 +76,7 @@ pub struct DecisionPolicy {
     pub recommend_tools: bool,
     pub recommend_skills: bool,
     pub computer_risk: bool,
+    pub dynamic_effort: bool,
 }
 impl Default for DecisionPolicy {
     fn default() -> Self {
@@ -83,6 +84,7 @@ impl Default for DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     }
 }

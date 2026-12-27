@@ -217,6 +217,14 @@ pub struct BotMessage {
     /// Turn's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// Worker Session whose completion or result this message reports, when known
+    /// from structured attribution (never guessed from text, title, or ordering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<String>,
+    /// Optional user message ID in this Bot session that this message explicitly replies to.
+    /// Host-validated at publish time; omitted for ordinary adjacent Q&A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -86,6 +86,9 @@ parts! {
     heading5 => Heading5,
     /// Level 6 headings.
     heading6 => Heading6,
+    /// Headings immediately following a horizontal rule (after `heading` and
+    /// their level's part).
+    heading_after_rule => HeadingAfterRule,
     /// Quotations (a column of their blocks, a line at their side) and
     /// alerts.
     blockquote => Blockquote,

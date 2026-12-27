@@ -18,8 +18,9 @@
  */
 
 import {
+  type BrowserOpenEvent,
   type BrowserOpenToolArgs,
-  type BrowserPollInput,
+  type BrowserWatchInput,
   STAGE_BROWSER_OPEN_PRESENTATION,
   STAGE_BROWSER_OPEN_TOOL_NAME,
 } from './contract.ts';
@@ -30,6 +31,11 @@ export interface CallToolInput {
   readonly arguments: unknown;
   readonly sessionId: string;
   readonly workspacePath?: string | null;
+}
+
+export interface StageBrowserRequestContext {
+  invoke(request: { readonly operation: 'emit'; readonly value: BrowserOpenEvent }): Promise<null>;
+  invoke(request: { readonly operation: 'waitCancelled' }): Promise<null>;
 }
 
 export const BROWSER_OPEN_INPUT_SCHEMA = {
@@ -111,6 +117,24 @@ export function createStageBrowserHostController(options?: { readonly bootId?: s
           };
         }
 
+        if (!result.deliveredToActiveUi) {
+          return {
+            content: {
+              ok: false,
+              seq: result.request.seq,
+              url: result.request.url,
+              ...(result.request.title ? { title: result.request.title } : {}),
+              newTab: result.request.newTab,
+              openedInStage: false,
+              queued: true,
+              reason: 'no_active_stage_ui',
+              message:
+                'No active desktop Stage Browser window is currently connected. The URL was queued for when a desktop Stage Browser connects, but it has not been opened yet; share the link directly if the user is not in the desktop app.',
+            },
+            isError: false,
+          };
+        }
+
         return {
           content: {
             ok: true,
@@ -118,8 +142,7 @@ export function createStageBrowserHostController(options?: { readonly bootId?: s
             url: result.request.url,
             ...(result.request.title ? { title: result.request.title } : {}),
             newTab: result.request.newTab,
-            openedInStage: result.deliveredToActiveUi,
-            ...(!result.deliveredToActiveUi ? { queued: true } : {}),
+            openedInStage: true,
           },
           isError: false,
         };
@@ -129,8 +152,70 @@ export function createStageBrowserHostController(options?: { readonly bootId?: s
       async snapshot() {
         return queue.snapshot();
       },
-      async pollOpenRequests(input: BrowserPollInput) {
-        return queue.poll(input.afterSeq, input.timeoutMs, input.bootId);
+      async watchOpenRequests(
+        input: BrowserWatchInput | undefined,
+        _observation?: unknown,
+        context?: StageBrowserRequestContext,
+      ) {
+        if (!context || typeof context.invoke !== 'function') {
+          throw new Error('watchOpenRequests requires host request context');
+        }
+
+        let ended = false;
+        let wake: (() => void) | null = null;
+        const notify = () => {
+          const resolve = wake;
+          wake = null;
+          resolve?.();
+        };
+
+        const subscription = queue.subscribe({
+          afterSeq: input?.afterSeq ?? 0,
+          bootId: input?.bootId,
+          wake: notify,
+          onClose() {
+            ended = true;
+            notify();
+          },
+        });
+
+        void context
+          .invoke({ operation: 'waitCancelled' })
+          .catch(() => {})
+          .finally(() => {
+            ended = true;
+            notify();
+          });
+
+        try {
+          const initial = subscription.nextEvent();
+          await context.invoke({ operation: 'emit', value: initial });
+          subscription.acknowledge(initial);
+          if (!subscription.active) {
+            return null;
+          }
+
+          while (!ended) {
+            if (subscription.hasPending()) {
+              const next = subscription.nextEvent();
+              await context.invoke({ operation: 'emit', value: next });
+              subscription.acknowledge(next);
+              continue;
+            }
+            await new Promise<void>((resolve) => {
+              if (ended || subscription.hasPending()) {
+                resolve();
+                return;
+              }
+              wake = resolve;
+            });
+          }
+        } catch {
+          // Subscriber disconnected or cancelled the stream while an emit was in flight.
+        } finally {
+          subscription.unsubscribe();
+        }
+        return null;
       },
     },
     close() {

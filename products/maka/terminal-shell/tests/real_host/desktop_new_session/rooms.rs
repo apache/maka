@@ -577,9 +577,21 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     fixture.idle(&desktop.client, &fixture.session).await;
     desktop.press("Focus message composer").await;
     desktop.expect_text("PRIVATE_AGENT_DRAFT").await;
-    desktop
-        .right_click("Open conversation NSH real Agent")
+    // Closing the docked Trajectory inspector restores the sidebar that
+    // auto-collapsed at 1120px width.
+    desktop.press("Close record details").await;
+    let row = desktop
+        .until("restored sidebar did not uncover NSH real Agent", || {
+            let [row] = desktop.controls("Open conversation NSH real Agent")[..] else {
+                return None;
+            };
+            let [composer] = desktop.controls("Focus message composer")[..] else {
+                return None;
+            };
+            (composer.left() > row.right()).then_some(row)
+        })
         .await;
+    desktop.click_at(row.center(), MouseButton::Right);
     desktop.press("Open to the side").await;
     desktop
         .until("agent split did not show the conversation composer", || {

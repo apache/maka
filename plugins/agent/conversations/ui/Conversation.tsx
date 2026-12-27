@@ -30,6 +30,7 @@ import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   draftQuoteLimit,
   appendDistinctDraftQuotes,
+  setDraftReplyQuote,
   updateDraftQuoteNote,
   upsertDraftQuote,
   confirmAfterProjectMcp,
@@ -48,6 +49,17 @@ import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import type { RecallAnchor } from '../../../../products/maka/workbench/app/RecallSearch';
 import { SessionInspector } from '../../../../products/maka/workbench/app/SessionInspector';
+import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import {
+  clampDockedWidth,
+  computeInspectorContainerLayout,
+  createAutoSidebarController,
+  DOCKED_DEFAULT_WIDTH,
+  type RequestContextLocator,
+  type RequestContextSurfaceMode,
+  type RequestContextTab,
+} from '../../../../products/maka/workbench/app/trajectory/requestContextCore';
+import { createRequestContextStore } from '../../../../products/maka/workbench/app/trajectory/requestContextStore';
 import {
   SessionFamilyBreadcrumb,
   SessionFamilyTrigger,
@@ -95,6 +107,7 @@ import {
   inputAction,
   lifecycle,
   List,
+  PanResponder,
   signal,
   Text,
   untracked,
@@ -170,6 +183,7 @@ import {
   toolbarControlStyle,
   type BrowserHeader,
   fontWeights,
+  lineWidth,
 } from '../../../../products/maka/workbench/app/ui';
 import {
   acceptedSend,
@@ -207,6 +221,10 @@ import {
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
+import {
+  specReplyExcerpt,
+  type SpecRetryControl,
+} from '../../../../products/maka/workbench/app/spec/session';
 import { dedupePromptHistory } from '../../../../products/maka/workbench/app/promptHistory';
 import {
   TranscriptOverlay,
@@ -294,7 +312,8 @@ import {
 import {
   botTurnActivity,
   botTurnEnding,
-  reportedWorker,
+  botTurnStartTimestamps,
+  rowStartTimestamp,
   botChatHidesRow,
   resolveBotHiddenTailAnchorKey,
   createBotTranscript,
@@ -332,11 +351,18 @@ import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
   botOutlineSources,
+  parseBotMessageSequence,
   quoteBotMessage,
+  replyToBotMessage,
   reportedImageSession,
   shouldAcknowledgeBotReply,
+  summarizeTextExcerpt,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  HistoryQuote,
+  QuoteRef,
+  StageActiveContext,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -554,6 +580,7 @@ export type ConversationHandle = Omit<
 > & {
   inspectorInset(): number;
   inspectorSideBySide(): boolean;
+  trajectoryWideDrawerOpen?(): boolean;
   attachments: AttachmentDraft;
   sendExternalPrompt(
     input: string | { text?: string; quotes?: QuoteRef[] },
@@ -1013,6 +1040,11 @@ export function Conversation(props: ConversationProps) {
   const trajectoryCollapsedTools = signal<ReadonlySet<string>>(new Set());
   const trajectorySelection = signal<string | null>(null);
   const trajectorySideBySide = signal(false);
+  const trajectoryContainerWidth = signal(0);
+  const trajectoryRequestTab = signal<RequestContextTab>('overview');
+  const trajectorySurfaceMode = signal<RequestContextSurfaceMode>('docked');
+  const trajectoryDockedWidth = signal(DOCKED_DEFAULT_WIDTH);
+  const trajectoryResizing = signal(false);
   // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
   // replies and steps stay in Trajectory.
   const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
@@ -1053,12 +1085,46 @@ export function Conversation(props: ConversationProps) {
   // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
   const stableBotView = computed(() => botView());
   const stableBotTurns = computed(() => bot.turns());
+  const bakaMainChat = () =>
+    botView() === 'bot' &&
+    reading() === 'chat' &&
+    !props.compact &&
+    !props.side &&
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
+    platform.os !== 'web';
   const readingSize = signal({ width: 640, height: 192 });
+  const readingSizeMeasured = signal(false);
+  const readingRowWidth = () =>
+    readingSizeMeasured()
+      ? Math.max(
+          0,
+          Math.min(readingSize().width, readingColumn.maxWidth) -
+            readingColumn.paddingLeft -
+            readingColumn.paddingRight,
+        )
+      : 0;
   let historyOffset = 0;
   let historyMaxOffset = 0;
   let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
+  const highlightedBotSequence = signal<number | null>(null);
+  let botSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
+  const botMessageNodes = new Map<number, ViewRef>();
+  let botReplyJumpSeq = 0;
+  let pendingBotReplyRefine: { sequence: number; jumpSeq: number } | null = null;
+  let botReplyRefineTimer: ReturnType<typeof setTimeout> | undefined;
+  type ReturnJumpTarget = {
+    wasAtTail: boolean;
+    entryKey: string | null;
+    offset: number;
+    anchor: { position: HistoryRowAddress; field: HistoryField } | null;
+  };
+  const returnJumpTarget = signal<ReturnJumpTarget | null>(null);
+  cleanup(() => {
+    clearTimeout(botSequenceHighlight);
+    clearTimeout(botReplyRefineTimer);
+  });
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(anchorHighlight));
   const innerReader = signal<string | null>(null);
@@ -1417,6 +1483,9 @@ export function Conversation(props: ConversationProps) {
       for (const entry of queued()?.entries ?? []) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
+      }
+      for (const id of bot.workerSessionIds()) {
+        ids.add(id);
       }
       return ids;
     },
@@ -2050,7 +2119,7 @@ export function Conversation(props: ConversationProps) {
         sources?: AnswerSource[];
         citationRowIds?: string[];
       }
-    | { kind: 'bot'; key: string; turnId: string; worker?: string }
+    | { kind: 'bot'; key: string; turnId: string }
     | { kind: 'botNote'; key: string; turnId: string }
     | { kind: 'botWorking'; key: string };
   const chatSections = new WeakMap<
@@ -2104,6 +2173,11 @@ export function Conversation(props: ConversationProps) {
     }
     return [];
   });
+  // Dedicated memo so switching to Trajectory does not overwrite Bot Chat's previous
+  // quietSummary keys and collapse expanded quiet groups on return.
+  const botChatDisplay = computed<DisplayEntry[]>((previous) =>
+    botView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
+  );
   const otherDisplay = computed<DisplayEntry[]>(() => {
     if (reading() === 'trajectory') {
       const searchKeys = trajectorySearchKeys();
@@ -2114,7 +2188,7 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return botView() !== 'ordinary' ? chatEntries(projection(), true) : [];
+    return botChatDisplay();
   });
   const ordinaryChat = () => reading() === 'chat' && botView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
@@ -2163,18 +2237,29 @@ export function Conversation(props: ConversationProps) {
       return false;
     });
   });
-  function chatEntries(section: ProcessProjection, botChat: boolean): DisplayEntry[] {
+  function chatEntries(
+    section: ProcessProjection,
+    botChat: boolean,
+    previousEntries?: readonly DisplayEntry[],
+  ): DisplayEntry[] {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
     const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
     const botActivity = botChat ? botTurnActivity(section.rowsById.values()) : undefined;
+    const botTurnStarts = botChat ? botTurnStartTimestamps(section.rowsById.values()) : undefined;
+    const turnStartTimestamp = (turnId: string, turn: TurnPresentation): number | null => {
+      const started = typeof turn.timing?.startedAt === 'number' ? turn.timing.startedAt : null;
+      const rowStart = botTurnStarts?.get(turnId) ?? null;
+      if (started !== null && rowStart !== null) return Math.min(started, rowStart);
+      return started ?? rowStart;
+    };
     const unanswered = (turnId: string, sent: boolean) => {
       const turn = section.turns.get(turnId);
       return (
         turn &&
         !hiddenRoomTurns.has(turnId) &&
-        bot.outboxStatus() === 'ready' &&
+        bot.coversBefore(turnStartTimestamp(turnId, turn)) &&
         botTurnEnding({
           finished: !turn.active && turnId !== runTurn(),
           outcome: turnOutcome(turn),
@@ -2203,14 +2288,12 @@ export function Conversation(props: ConversationProps) {
         if (!current) return;
         const turnId = current.turnKey;
         const sent = bot.forTurn(turnId).length > 0;
-        const worker = sent ? reportedWorker(section.rowsById.values(), turnId) : undefined;
         if (sent) {
           current.hasBotReply = true;
           current.trailingVisible.push({
             kind: 'bot',
             key: `bot/${turnId}`,
             turnId,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(turnId, sent)) {
@@ -2332,6 +2415,15 @@ export function Conversation(props: ConversationProps) {
             slice.turnKey === runningTurn &&
             (slice.hasSummary || slice.bodyEntries.some((item) => item.kind === 'work')),
         );
+      let previousQuietGroupKeys: Set<string> | undefined;
+      if (previousEntries) {
+        for (const entry of previousEntries) {
+          if (entry.kind === 'quietSummary') {
+            previousQuietGroupKeys ??= new Set();
+            previousQuietGroupKeys.add(entry.key);
+          }
+        }
+      }
       const grouped = groupBotChatTurns<DisplayEntry, DisplayEntry>({
         turns: slices as BotQuietTurnSlice<DisplayEntry, DisplayEntry>[],
         trailingWorkingPlaceholder: atWork() && !headed,
@@ -2341,6 +2433,7 @@ export function Conversation(props: ConversationProps) {
           return turn ? turnExpanded(turn) : false;
         },
         isSubTurnExpanded: (turnKey) => turnState(turnKey).expanded() === true,
+        previousQuietGroupKeys,
       });
 
       for (const item of grouped) {
@@ -2392,15 +2485,11 @@ export function Conversation(props: ConversationProps) {
       if (openTurn !== undefined) {
         working(openTurn);
         const sent = bot.forTurn(openTurn).length > 0;
-        // A Turn the Bot started because a worker finished carries that worker as the
-        // origin of its opening message; the reply can then link to the worker's record.
-        const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
         if (sent) {
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
             turnId: openTurn,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(openTurn, sent))
@@ -2890,14 +2979,104 @@ export function Conversation(props: ConversationProps) {
     });
     return true;
   };
+  const selectedTrajectoryRequestLocator = computed<RequestContextLocator | null>(() => {
+    const entry = selectedTrajectory();
+    if (!entry || entry.kind !== 'trajectory-request') return null;
+    if (!entry.position || entry.through == null) return null;
+    return {
+      sessionId,
+      through: entry.through,
+      position: entry.position,
+      attemptId: entry.request.attemptId,
+    };
+  });
+
+  const requestContextStore = createRequestContextStore({
+    active: () =>
+      reading() === 'trajectory' &&
+      selectedTrajectory()?.kind === 'trajectory-request' &&
+      trajectoryRequestTab() === 'context',
+    locator: selectedTrajectoryRequestLocator,
+    read: (input) => host.query('agent', 'historyRequestContext', input),
+  });
+
+  const trajectoryContainerLayout = computed(() =>
+    computeInspectorContainerLayout({
+      containerWidth: trajectoryContainerWidth(),
+      terminal: platform.idiom === 'terminal',
+      surfaceMode: trajectorySurfaceMode(),
+      dockedWidth: trajectoryDockedWidth(),
+      activeTab: trajectoryRequestTab(),
+    }),
+  );
+
+  const autoSidebar = createAutoSidebarController({
+    isExpanded: () => sidebarPreferences.layout.expanded(),
+    setExpanded: (expanded) => {
+      void sidebarPreferences.layout
+        .set(expanded)
+        .catch((reason) => console.error('Updating sidebar preference', reason));
+    },
+  });
+  cleanup(() => autoSidebar.restoreIfAutoCollapsed());
+
+  effect(() => {
+    if (platform.idiom === 'terminal') return;
+    const layout = trajectoryContainerLayout();
+    const open = reading() === 'trajectory' && selectedTrajectory() !== null;
+    autoSidebar.sync({
+      inspectorOpen: open,
+      docked: layout.kind === 'docked',
+      containerWidth: trajectoryContainerWidth(),
+      inspectorWidth: layout.kind === 'docked' ? layout.width : 0,
+    });
+  });
+
+  let dragStartWidth = DOCKED_DEFAULT_WIDTH;
+  const trajectoryResizePan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) >= 2,
+    onPanResponderGrant: () => {
+      dragStartWidth = untracked(trajectoryDockedWidth);
+      trajectoryResizing.set(true);
+    },
+    onPanResponderMove: (_, gesture) => {
+      trajectoryDockedWidth.set(clampDockedWidth(dragStartWidth - gesture.dx));
+    },
+    onPanResponderRelease: () => {
+      trajectoryResizing.set(false);
+    },
+    onPanResponderTerminate: () => {
+      trajectoryResizing.set(false);
+    },
+  });
+
   let pendingTrajectoryAnchor: string | null = null;
   const selectTrajectory = (key: string) => {
     if (selectedTrajectory() === null && !trajectorySideBySide()) pendingTrajectoryAnchor = key;
+    if (inspectorOpen()) inspectorOpen.set(false);
     trajectorySelection.set(key);
+  };
+  const openTrajectoryRequestExpanded = (key: string) => {
+    selectTrajectory(key);
+    trajectoryRequestTab.set('context');
+    trajectorySurfaceMode.set('expanded');
+  };
+  const toggleTrajectorySurfaceMode = () => {
+    if (trajectorySurfaceMode() === 'expanded') {
+      trajectorySurfaceMode.set('docked');
+    } else {
+      if (selectedTrajectory()?.kind === 'trajectory-request') {
+        trajectoryRequestTab.set('context');
+      }
+      trajectorySurfaceMode.set('expanded');
+    }
   };
   const closeTrajectoryInspector = () => {
     pendingTrajectoryAnchor = null;
     trajectorySelection.set(null);
+    trajectorySurfaceMode.set('docked');
+    autoSidebar.restoreIfAutoCollapsed();
     if (!historyFollowPaused() && atHistoryTail()) resumeHistoryFollowing();
   };
   const selectTrajectoryRange = (selection: TrajectorySelection | null) => {
@@ -3442,12 +3621,6 @@ export function Conversation(props: ConversationProps) {
   };
   const chatHistoryView = (): HistoryListView =>
     platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
-  const rowStartTimestamp = (row: Pick<Row, 'timestamp' | 'timing'>): number | null => {
-    const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
-    const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
-    if (ts !== null && started !== null) return Math.min(ts, started);
-    return ts ?? started;
-  };
   const syncBotOutboxCoverage = () => {
     if (botView() !== 'bot') return;
     let oldest: number | null = null;
@@ -3614,8 +3787,10 @@ export function Conversation(props: ConversationProps) {
           entriesByKey,
           projectedTurns,
         });
-        for (const key of quietGroupStates.keys()) {
-          if (!entriesByKey.has(key)) quietGroupStates.delete(key);
+        if (reading() === 'chat') {
+          for (const key of quietGroupStates.keys()) {
+            if (!entriesByKey.has(key)) quietGroupStates.delete(key);
+          }
         }
       });
       for (const [key, state] of turnStates) {
@@ -4999,6 +5174,9 @@ export function Conversation(props: ConversationProps) {
   let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
+    pendingBotReplyRefine = null;
+    clearTimeout(botReplyRefineTimer);
+    botReplyJumpSeq += 1;
     cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
@@ -5017,6 +5195,8 @@ export function Conversation(props: ConversationProps) {
   };
   const navigateStart = async () => {
     if (!alive) return;
+    cancelNavigation();
+    returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
     const target: HistoryNavigation = { kind: 'start' };
@@ -5111,6 +5291,8 @@ export function Conversation(props: ConversationProps) {
   const reveal = async (anchor: RecallAnchor, current: () => boolean) => {
     if (!alive) throw new UiError('This conversation is closed.');
     if (!current()) throw new UiError('History navigation was cancelled.');
+    cancelNavigation();
+    returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
     const target: HistoryNavigation = { kind: 'message', anchor };
@@ -5343,6 +5525,338 @@ export function Conversation(props: ConversationProps) {
     changeDraft(draft());
     props.focusComposer();
     return true;
+  };
+  const replyBotMessage = (
+    turnId: string,
+    message: BotTranscriptMessage,
+    workerTitle?: string,
+  ): boolean => {
+    if (!canEditDraft()) return false;
+    const built = replyToBotMessage(message, sessionId, tr('Baka'), Date.now(), workerTitle);
+    if (!built) return false;
+    const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
+    const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
+    if (!result) {
+      notice.set(tr('Too many quotes'));
+      return false;
+    }
+    quotes.set(result.quotes);
+    changeDraft(draft());
+    props.focusComposer();
+    return true;
+  };
+  const resolveUserReplyTarget = (messageId: string) => {
+    const msgKey = `${messageId}/body`;
+    const found =
+      liveRows().byMessage.get(msgKey) ??
+      historyRows().byMessage.get(msgKey) ??
+      rows().find((row) => row.role === 'user' && row.messageId === messageId);
+    if (!found) {
+      return {
+        label: tr('You'),
+        excerpt: tr('Original message'),
+        available: false,
+      };
+    }
+    const textExcerpt = summarizeTextExcerpt(found.text);
+    const attachmentFallback =
+      found.attachments && found.attachments.length > 0
+        ? found.attachments.length === 1
+          ? `[${found.attachments[0]!.name}]`
+          : `[${found.attachments[0]!.name} +${found.attachments.length - 1}]`
+        : '';
+    return {
+      label: tr('You'),
+      excerpt: textExcerpt || attachmentFallback || tr('Original message'),
+      available: true,
+    };
+  };
+  const findLoadedBotSequence = (sequence: number): string | null => {
+    for (const [turnId, list] of bot.turns()) {
+      if (list.some((item) => item.sequence === sequence)) return turnId;
+    }
+    return null;
+  };
+  const captureReturnJumpTarget = async (): Promise<ReturnJumpTarget | null> => {
+    if (!awayFromHistoryEnd() || !list) {
+      return { wasAtTail: true, entryKey: null, offset: 0, anchor: null };
+    }
+    const measured = await list.measureScrollPosition().catch(() => null);
+    const keys = displayKeys();
+    if (!measured || keys.length === 0) {
+      return null;
+    }
+    const clampedIndex = Math.max(0, Math.min(measured.index, keys.length - 1));
+    const entryKey = keys[clampedIndex]!;
+    let anchor = entryAnchor(displayEntry(entryKey));
+    if (!anchor) {
+      for (let i = clampedIndex + 1; i < keys.length && !anchor; i++)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+      for (let i = clampedIndex - 1; i >= 0 && !anchor; i--)
+        anchor = entryAnchor(displayEntry(keys[i]!));
+    }
+    return { wasAtTail: false, entryKey, offset: measured.offset, anchor };
+  };
+  const restoreReturnJumpTarget = async () => {
+    const saved = returnJumpTarget();
+    returnJumpTarget.set(null);
+    if (!alive || !saved) return;
+    cancelNavigation();
+    if (saved.wasAtTail) {
+      ownHandle.jumpLatest(null);
+      return;
+    }
+    const keys = displayKeys();
+    let idx = saved.entryKey ? keys.indexOf(saved.entryKey) : -1;
+    if (idx < 0 && saved.anchor) {
+      idx = keys.findIndex((key) => {
+        const entry = displayEntry(key);
+        return entry !== undefined && entryMatchesAnchor(entry, saved.anchor!.position);
+      });
+    }
+    if (idx >= 0 && list) {
+      historyScrollInput = 'idle';
+      batch(() => {
+        historyFollowPaused.set(true);
+        innerReader.set(null);
+      });
+      list.scrollToIndex({
+        index: idx,
+        viewPosition: 0,
+        viewOffset: -saved.offset,
+        animated: !reduceMotion(),
+      });
+      return;
+    }
+    if (saved.anchor) {
+      const jumpSeq = ++botReplyJumpSeq;
+      const opened = await resetHistory(
+        { kind: 'row', position: saved.anchor.position, field: saved.anchor.field },
+        null,
+        undefined,
+        () => alive && jumpSeq === botReplyJumpSeq,
+        'conversation',
+      ).catch(() => false);
+      if (!opened || !alive || jumpSeq !== botReplyJumpSeq) return;
+      const nextKeys = displayKeys();
+      let restoredIdx = saved.entryKey ? nextKeys.indexOf(saved.entryKey) : -1;
+      if (restoredIdx < 0) {
+        restoredIdx = nextKeys.findIndex((key) => {
+          const entry = displayEntry(key);
+          return entry !== undefined && entryMatchesAnchor(entry, saved.anchor!.position);
+        });
+      }
+      if (restoredIdx >= 0 && list) {
+        historyScrollInput = 'idle';
+        batch(() => {
+          historyFollowPaused.set(true);
+          innerReader.set(null);
+        });
+        list.scrollToIndex({
+          index: restoredIdx,
+          viewPosition: 0,
+          viewOffset: -saved.offset,
+          animated: false,
+        });
+      }
+    }
+  };
+  let previousReadingMode = reading();
+  effect(() => {
+    const currentReading = reading();
+    if (currentReading !== previousReadingMode) {
+      previousReadingMode = currentReading;
+      returnJumpTarget.set(null);
+    }
+  });
+  effect(() => {
+    const saved = returnJumpTarget();
+    if (saved?.wasAtTail && !awayFromLatest()) {
+      returnJumpTarget.set(null);
+    }
+  });
+  const findUserDisplayKey = (messageId: string): string | null => {
+    const msgKey = `${messageId}/body`;
+    const row =
+      liveRows().byMessage.get(msgKey) ??
+      historyRows().byMessage.get(msgKey) ??
+      rows().find((item) => item.role === 'user' && item.messageId === messageId);
+    if (!row) return null;
+    const id = stableRowId(row);
+    const keys = displayKeys();
+    if (keys.includes(id)) return id;
+    const entry = display().find(
+      (item) => item.kind === 'row' && (item.rowId === id || item.key === id),
+    );
+    return entry ? entry.key : null;
+  };
+  const jumpToUserMessageById = async (messageId: string) => {
+    if (!alive || !messageId) return;
+    cancelNavigation();
+    const jumpSeq = ++botReplyJumpSeq;
+    const isActive = () => alive && jumpSeq === botReplyJumpSeq;
+    const savedTarget = await captureReturnJumpTarget();
+    if (!isActive()) return;
+    let targetKey = findUserDisplayKey(messageId);
+    while (!targetKey && isActive() && historyWindow()?.before) {
+      const loaded = await loadOlder();
+      if (!loaded) break;
+      targetKey = findUserDisplayKey(messageId);
+    }
+    if (!isActive()) return;
+    if (!targetKey || !showAnchor(targetKey, true)) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    returnJumpTarget.set(savedTarget);
+  };
+  const measureAndScrollBotMessage = async (
+    node: ViewRef,
+    jumpSeq: number,
+    fallbackAnchor: string | null,
+  ): Promise<boolean> => {
+    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
+    const [viewportBounds, messageBounds] = await Promise.all([
+      list.measure().catch(() => null),
+      node.measure().catch(() => null),
+    ]);
+    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
+    // Guard against recycled or unmeasured cells (zero height) pulling the viewport to the top.
+    const validBounds =
+      viewportBounds !== null &&
+      messageBounds !== null &&
+      viewportBounds.bounds.size.height > 0 &&
+      messageBounds.bounds.size.height > 0 &&
+      Number.isFinite(viewportBounds.pagePosition.y) &&
+      Number.isFinite(messageBounds.pagePosition.y);
+    const offset = validBounds
+      ? computeChoiceScrollOffset({
+          currentOffset: historyOffset,
+          maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
+          viewportTop: viewportBounds.pagePosition.y,
+          viewportHeight: viewportBounds.bounds.size.height,
+          cardTop: messageBounds.pagePosition.y,
+        })
+      : null;
+    if (offset !== null) {
+      historyScrollInput = 'idle';
+      batch(() => {
+        historyFollowPaused.set(true);
+        innerReader.set(null);
+      });
+      if (Math.abs(offset - historyOffset) > 4) {
+        list.scrollToOffset({ offset, animated: !reduceMotion() });
+      }
+      return true;
+    }
+    return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
+  };
+  const registerBotMessageRef = (
+    sequence: number,
+    node: ViewRef | null,
+    previous?: ViewRef | null,
+  ) => {
+    if (node) {
+      botMessageNodes.set(sequence, node);
+      if (
+        pendingBotReplyRefine !== null &&
+        pendingBotReplyRefine.sequence === sequence &&
+        pendingBotReplyRefine.jumpSeq === botReplyJumpSeq
+      ) {
+        const refine = pendingBotReplyRefine;
+        pendingBotReplyRefine = null;
+        clearTimeout(botReplyRefineTimer);
+        botReplyRefineTimer = setTimeout(() => {
+          void measureAndScrollBotMessage(node, refine.jumpSeq, null);
+        }, 40);
+      }
+    } else if (!previous || botMessageNodes.get(sequence) === previous) {
+      botMessageNodes.delete(sequence);
+    }
+  };
+  const jumpToQuoteTarget = async (quote: QuoteRef | HistoryQuote) => {
+    if (!alive) return;
+    const sourceSessionId =
+      'source' in quote ? quote.source?.sessionId : (quote as HistoryQuote).sourceSessionId;
+    if (sourceSessionId && sourceSessionId !== sessionId) {
+      notice.set(tr('Original message is unavailable'));
+      return;
+    }
+    const sourceMessageId = quote.sourceMessageId;
+    const seq = parseBotMessageSequence(sourceMessageId);
+    if (seq !== null) {
+      cancelNavigation();
+      const jumpSeq = ++botReplyJumpSeq;
+      const isActive = () => alive && jumpSeq === botReplyJumpSeq;
+      const savedTarget = await captureReturnJumpTarget();
+      if (!isActive()) return;
+      let targetTurnId = findLoadedBotSequence(seq);
+      if (!targetTurnId && quote.sourceTurnId) {
+        await bot.ensureTurnLoaded(quote.sourceTurnId, { isActive });
+        targetTurnId = findLoadedBotSequence(seq);
+      }
+      while (!targetTurnId && isActive() && bot.hasMoreBefore()) {
+        const loaded = await bot.loadOlder();
+        if (!loaded) break;
+        targetTurnId = findLoadedBotSequence(seq);
+      }
+      if (!isActive()) return;
+      if (!targetTurnId) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      // Verify the exact sequence exists in that turn (never jump to a sibling message).
+      const exactExists = bot.forTurn(targetTurnId).some((item) => item.sequence === seq);
+      if (!exactExists) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      const turnAnchor = `bot/${targetTurnId}`;
+      while (!displayKeys().includes(turnAnchor) && isActive() && historyWindow()?.before) {
+        const loaded = await loadOlder();
+        if (!loaded) break;
+      }
+      if (!isActive()) return;
+      if (!displayKeys().includes(turnAnchor)) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      pendingBotReplyRefine = null;
+      clearTimeout(botReplyRefineTimer);
+      const mountedNode = botMessageNodes.get(seq);
+      let jumped = false;
+      if (mountedNode) {
+        jumped = await measureAndScrollBotMessage(mountedNode, jumpSeq, turnAnchor);
+      } else {
+        pendingBotReplyRefine = { sequence: seq, jumpSeq };
+        jumped = showAnchor(turnAnchor, false);
+        if (jumped) {
+          const newlyMounted = botMessageNodes.get(seq);
+          if (newlyMounted) {
+            pendingBotReplyRefine = null;
+            clearTimeout(botReplyRefineTimer);
+            botReplyRefineTimer = setTimeout(() => {
+              void measureAndScrollBotMessage(newlyMounted, jumpSeq, null);
+            }, 40);
+          }
+        }
+      }
+      if (!isActive()) return;
+      if (!jumped) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      clearTimeout(botSequenceHighlight);
+      highlightedBotSequence.set(seq);
+      botSequenceHighlight = setTimeout(() => {
+        if (alive) highlightedBotSequence.set(null);
+      }, 1800);
+      returnJumpTarget.set(savedTarget);
+      return;
+    }
+    if (sourceMessageId) {
+      await jumpToUserMessageById(sourceMessageId);
+    }
   };
   const commentDraft = (quote: QuoteRef) => {
     if (!canEditDraft() || !quote.text.trim()) return false;
@@ -5954,7 +6468,9 @@ export function Conversation(props: ConversationProps) {
         if (savingFailed()) {
           const stored = await loadDraft(client);
           if (!ownsReservation()) return false;
-          draftRevision = stored.revision;
+          if (stored.revision !== draftRevision) {
+            throw new UiError('The draft could not be saved; it has not been sent.');
+          }
           savingFailed.set(false);
           pendingDraft = frozen.edit;
         }
@@ -6648,6 +7164,45 @@ export function Conversation(props: ConversationProps) {
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
+  const canRetrySpec = () => ready() && connected() && !archived();
+  const retrySpecBusy = () => sending() || activeSends().size > 0;
+  const sendSpecRetry = (prompt: string, quote?: QuoteRef): boolean => {
+    const result = sendExternalPrompt(quote ? { text: prompt, quotes: [quote] } : prompt);
+    if (result === 'sent') {
+      ownHandle.jumpLatest(null);
+      return true;
+    }
+    return false;
+  };
+  const rowRetrySpec = (getRow: () => Row): SpecRetryControl => ({
+    canSend: canRetrySpec,
+    busy: retrySpecBusy,
+    send: (prompt) => {
+      const current = getRow();
+      const quote: QuoteRef | undefined =
+        current.messageId || current.turnId
+          ? {
+              text: specReplyExcerpt(current.text, tr('Could not display this interface.')),
+              ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
+              ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
+            }
+          : undefined;
+      return sendSpecRetry(prompt, quote);
+    },
+  });
+  const botRetrySpec = (turnId: string) => ({
+    canSend: canRetrySpec,
+    busy: retrySpecBusy,
+    send: (prompt: string, message: BotTranscriptMessage) =>
+      sendSpecRetry(
+        prompt,
+        buildBotQuote(
+          turnId,
+          message,
+          specReplyExcerpt(message.text, tr('Could not display this interface.')),
+        ),
+      ),
+  });
   effect(() => {
     const check = connected() && !archived() && !!workspace();
     workspaceUnavailable.set(false);
@@ -8305,6 +8860,17 @@ export function Conversation(props: ConversationProps) {
       startSave();
     }
   };
+  // Keep SessionInspector mutually exclusive with the trajectory detail inspector.
+  effect(() => {
+    if (inspectorOpen() && untracked(selectedTrajectory) !== null) {
+      closeTrajectoryInspector();
+    }
+  });
+
+  const trajectoryExpandedEscape = () =>
+    reading() === 'trajectory' &&
+    selectedTrajectory() !== null &&
+    trajectorySurfaceMode() === 'expanded';
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -8318,6 +8884,31 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      trajectoryExpandedEscape()
+    ) {
+      return keymap.bind('escape', () => trajectorySurfaceMode.set('docked'), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      !exportSelectionActive() &&
+      reading() === 'trajectory' &&
+      selectedTrajectory()?.kind === 'trajectory-request'
+    ) {
+      return keymap.bind('e', toggleTrajectorySurfaceMode, { when: 'notEditing' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
       trajectoryRangeEscape()
     ) {
@@ -8331,6 +8922,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !trajectoryExpandedEscape() &&
       !exportSelectionActive() &&
       !trajectoryRangeEscape() &&
       runId() !== null
@@ -8413,9 +9005,23 @@ export function Conversation(props: ConversationProps) {
     lastFocusedBotChoiceKey: lastFocusedChoiceKey,
     jumpToBotChoice,
     dismissAllBotChoices,
-    inspectorInset: () =>
-      inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
-    inspectorSideBySide: () => inspectorSideBySide(),
+    inspectorInset: () => {
+      if (ownHandle.empty()) return 0;
+      if (reading() === 'trajectory' && selectedTrajectory() !== null) {
+        const layout = trajectoryContainerLayout();
+        if (layout.kind === 'docked') return layout.width;
+      }
+      return inspectorOpen() && inspectorSideBySide() ? inspectorWidth : 0;
+    },
+    inspectorSideBySide: () =>
+      (reading() === 'trajectory' &&
+        selectedTrajectory() !== null &&
+        trajectoryContainerLayout().kind === 'docked') ||
+      inspectorSideBySide(),
+    trajectoryWideDrawerOpen: () =>
+      reading() === 'trajectory' &&
+      selectedTrajectory() !== null &&
+      trajectoryContainerLayout().kind === 'expanded',
     sessionId,
     prediction,
     title: () => (title() === null ? null : title() || tr('Untitled conversation')),
@@ -8457,6 +9063,7 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
+    jumpToQuote: (quote) => void jumpToQuoteTarget(quote),
     selectionAskMode,
     selectingMessages: exportSelectionActive,
     canReceiveForward,
@@ -8643,6 +9250,8 @@ export function Conversation(props: ConversationProps) {
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
+      cancelNavigation();
+      returnJumpTarget.set(null);
       cancelPendingRestore();
       cancelScrollSave();
       cancelPlacing();
@@ -9379,6 +9988,7 @@ export function Conversation(props: ConversationProps) {
                 }
                 hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 select={inputAction(selectTrajectory, initial.key)}
+                onDoubleSelect={inputAction(openTrajectoryRequestExpanded, initial.key)}
               />
             );
           }
@@ -9856,12 +10466,11 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botNote')
             return <BotNote text={() => tr('Baka did not reply this time')} />;
           if (initial.kind === 'bot') {
-            const worker = () => {
-              const latest = entry();
-              return latest.kind === 'bot' ? latest.worker : initial.worker;
-            };
             return (
               <BotReply
+                bakaChat={bakaMainChat}
+                paneWidth={() => readingSize().width}
+                retrySpec={botRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
                 multiSelect={batchExport.selection}
@@ -9883,6 +10492,12 @@ export function Conversation(props: ConversationProps) {
                     : undefined
                 }
                 quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
+                reply={(message, workerTitle) =>
+                  replyBotMessage(initial.turnId, message, workerTitle)
+                }
+                highlightedSequence={highlightedBotSequence}
+                resolveReplyTarget={resolveUserReplyTarget}
+                onJumpToUserMessage={(messageId) => void jumpToUserMessageById(messageId)}
                 comment={(message, text) =>
                   commentDraft(buildBotQuote(initial.turnId, message, text))
                 }
@@ -9925,6 +10540,7 @@ export function Conversation(props: ConversationProps) {
                     .map((quote, index) => ({ quote, index }))
                     .filter(
                       ({ quote }) =>
+                        !quote.isReply &&
                         quoteFromSession(quote, sessionId) &&
                         (quote.sourceMessageId
                           ? quote.sourceMessageId === messageId
@@ -9968,22 +10584,13 @@ export function Conversation(props: ConversationProps) {
                 }
                 scrollTick={selectionScrollTick}
                 openInvestigation={openWorker}
-                worker={
-                  worker() !== undefined && canOpenWorker()
-                    ? {
-                        title: () => {
-                          const id = worker();
-                          return id !== undefined ? (senders.session(id)?.title ?? '') : '';
-                        },
-                        exists: () => {
-                          const id = worker();
-                          return id !== undefined && senders.session(id) !== null;
-                        },
-                        open: () => {
-                          const id = worker();
-                          if (id !== undefined) openWorker(id);
-                        },
-                      }
+                resolveWorker={
+                  canOpenWorker()
+                    ? (workerId: string) => ({
+                        title: () => senders.session(workerId)?.title ?? '',
+                        exists: () => senders.session(workerId) !== null,
+                        open: () => openWorker(workerId),
+                      })
                     : undefined
                 }
                 imageSession={(target) =>
@@ -10030,6 +10637,7 @@ export function Conversation(props: ConversationProps) {
                   formerBot() ? undefined : (target) => void jumpToBotChoice(target)
                 }
                 registerChoiceCardRef={formerBot() ? undefined : registerChoiceCardRef}
+                registerMessageRef={registerBotMessageRef}
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}
@@ -10050,7 +10658,10 @@ export function Conversation(props: ConversationProps) {
               : undefined;
           return (
             <MessageRow
+              bakaChat={bakaMainChat}
+              paneWidth={readingRowWidth}
               item={row}
+              retrySpec={rowRetrySpec(row)}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}
@@ -10126,6 +10737,7 @@ export function Conversation(props: ConversationProps) {
                   .map((quote, index) => ({ quote, index }))
                   .filter(
                     ({ quote }) =>
+                      !quote.isReply &&
                       quoteFromSession(quote, sessionId) &&
                       (quote.sourceMessageId
                         ? row.messageId === quote.sourceMessageId
@@ -10157,6 +10769,7 @@ export function Conversation(props: ConversationProps) {
               }}
               quoteMessage={quoteDraft}
               commentMessage={commentDraft}
+              onJumpToQuote={(quote) => void jumpToQuoteTarget(quote)}
               askSelection={
                 sideActions
                   ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
@@ -10316,7 +10929,10 @@ export function Conversation(props: ConversationProps) {
       <View
         onFocusIn={() => focused.set(true)}
         onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
+        onLayout={({ bounds: frame }) => {
+          readingSize.set(frame.size);
+          readingSizeMeasured.set(true);
+        }}
         style={{
           flexShrink: 1,
           minHeight: 0,
@@ -10648,14 +11264,18 @@ export function Conversation(props: ConversationProps) {
       </View>
       <View
         onLayout={({ bounds }) => {
+          trajectoryContainerWidth.set(bounds.size.width);
           trajectorySideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 760);
           inspectorSideBySide.set(platform.idiom !== 'terminal' && bounds.size.width >= 860);
         }}
         style={{
+          position: 'relative',
           display: ownHandle.empty() ? 'none' : 'flex',
           flex: 1,
           flexDirection:
-            selectedTrajectory() !== null && !trajectorySideBySide() ? 'column' : 'row',
+            selectedTrajectory() !== null && trajectoryContainerLayout().kind === 'sheet'
+              ? 'column'
+              : 'row',
           minHeight: 0,
           width: '100%',
         }}
@@ -10720,6 +11340,7 @@ export function Conversation(props: ConversationProps) {
               ref={list}
               onLayout={({ bounds: frame }) => {
                 readingSize.set(frame.size);
+                readingSizeMeasured.set(true);
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
@@ -10947,9 +11568,19 @@ export function Conversation(props: ConversationProps) {
                 }
                 paused={pausedAtEnd()}
                 activate={inputAction(() => {
+                  returnJumpTarget.set(null);
                   turnToc.cancelPendingJump();
                   ownHandle.jumpLatest(null);
                 }, null)}
+                returnPrevious={
+                  platform.idiom === 'terminal'
+                    ? undefined
+                    : {
+                        visible: returnJumpTarget() !== null,
+                        label: tr('Return to previous position'),
+                        activate: () => void restoreReturnJumpTarget(),
+                      }
+                }
               />
             </View>
           </View>
@@ -10989,25 +11620,33 @@ export function Conversation(props: ConversationProps) {
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
-          key={(item) => item.key}
+          key={(item) => (item.kind === 'trajectory-request' ? 'trajectory-request' : item.key)}
         >
           {(item) => {
             const selected = item();
             const details =
               selected.kind === 'trajectory-request' ? (
                 <TrajectoryRequestInspector
+                  sessionId={sessionId}
                   request={() => {
-                    const current = item();
-                    return current.kind === 'trajectory-request'
+                    const current = selectedTrajectory();
+                    return current?.kind === 'trajectory-request'
                       ? current.request
                       : selected.request;
                   }}
                   requestIndex={() => {
-                    const current = item();
-                    return current.kind === 'trajectory-request'
+                    const current = selectedTrajectory();
+                    return current?.kind === 'trajectory-request'
                       ? current.requestIndex
                       : selected.requestIndex;
                   }}
+                  locator={selectedTrajectoryRequestLocator}
+                  contextStore={requestContextStore}
+                  activeTab={trajectoryRequestTab}
+                  onSelectTab={(tab) => trajectoryRequestTab.set(tab)}
+                  expanded={() => trajectoryContainerLayout().kind === 'expanded'}
+                  onToggleExpand={toggleTrajectorySurfaceMode}
+                  previewImage={props.previewImage}
                   close={closeTrajectoryInspector}
                 />
               ) : (
@@ -11027,20 +11666,102 @@ export function Conversation(props: ConversationProps) {
                 />
               );
             return (
-              <View
-                style={{
-                  width: trajectorySideBySide() ? 400 : '100%',
-                  height: trajectorySideBySide() ? '100%' : '44%',
-                  flexShrink: 0,
-                  minHeight: 0,
-                  borderLeftWidth: trajectorySideBySide() ? 1 : 0,
-                  borderLeftColor: C.lineSoft,
-                  borderTopWidth: trajectorySideBySide() ? 0 : 1,
-                  borderTopColor: C.lineSoft,
-                }}
+              <If
+                when={trajectoryContainerLayout().kind === 'expanded'}
+                else={
+                  <View
+                    style={{
+                      width:
+                        trajectoryContainerLayout().kind === 'docked'
+                          ? (trajectoryContainerLayout() as { kind: 'docked'; width: number }).width
+                          : '100%',
+                      height:
+                        trajectoryContainerLayout().kind === 'docked'
+                          ? '100%'
+                          : (
+                              trajectoryContainerLayout() as {
+                                kind: 'sheet';
+                                height: '48%' | '78%';
+                              }
+                            ).height,
+                      flexDirection:
+                        trajectoryContainerLayout().kind === 'docked' ? 'row' : 'column',
+                      flexShrink: 0,
+                      minHeight: 0,
+                      borderTopWidth:
+                        trajectoryContainerLayout().kind === 'sheet' ? lineWidth() : 0,
+                      borderTopColor: C.lineSoft,
+                    }}
+                  >
+                    <If when={trajectoryContainerLayout().kind === 'docked'}>
+                      <View
+                        {...trajectoryResizePan.panHandlers}
+                        style={{
+                          width: 6,
+                          height: '100%',
+                          flexShrink: 0,
+                          alignItems: 'flex-start',
+                          justifyContent: 'center',
+                          cursor: 'col-resize',
+                          backgroundColor: C.panel,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: lineWidth(),
+                            height: '100%',
+                            backgroundColor: trajectoryResizing() ? C.accent : C.lineSoft,
+                          }}
+                        />
+                      </View>
+                    </If>
+                    <View style={{ flex: 1, flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
+                      {details}
+                    </View>
+                  </View>
+                }
               >
-                {details}
-              </View>
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                    flexDirection: 'row',
+                    minHeight: 0,
+                  }}
+                >
+                  <View
+                    accessibilityLabel={tr('Return to docked view (Esc)')}
+                    onPress={() => trajectorySurfaceMode.set('docked')}
+                    style={{
+                      flex: 1,
+                      minWidth: 48,
+                      height: '100%',
+                      backgroundColor: 'rgba(0, 0, 0, 0.14)',
+                    }}
+                  />
+                  <View
+                    style={{
+                      width:
+                        trajectoryContainerLayout().kind === 'expanded'
+                          ? (trajectoryContainerLayout() as { kind: 'expanded'; width: number })
+                              .width
+                          : '100%',
+                      height: '100%',
+                      flexShrink: 0,
+                      flexDirection: 'column',
+                      minHeight: 0,
+                      backgroundColor: C.panel,
+                      borderLeftWidth: lineWidth(),
+                      borderLeftColor: C.lineSoft,
+                    }}
+                  >
+                    {details}
+                  </View>
+                </View>
+              </If>
             );
           }}
         </Each>

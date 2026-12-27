@@ -387,6 +387,8 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
+                    worker_session_id: item.worker_session_id.clone(),
+                    reply_to_message_id: item.reply_to_message_id.clone(),
                 })?),
             });
         }
@@ -684,7 +686,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), workerSessionId (ALWAYS set this to the worker's session ID whenever a message reports a specific background worker's result—and emit separate messages items when reporting multiple workers in the same Turn—while omitting it for ordinary Bot replies or cross-worker summaries), optional replyToMessageId (set to the exact `[userMessageId: <id>]` from the user message when explicitly replying to an earlier, delayed, or non-adjacent user question; omit for ordinary adjacent 1-to-1 Q&A), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -1224,10 +1226,12 @@ pub(super) struct RecordedBotMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BotAttachment>,
     pub choices: Option<choices::NormalizedChoiceInput>,
+    pub worker_session_id: Option<String>,
+    pub reply_to_message_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendUserMessage {
     /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
     #[serde(default)]
@@ -1240,6 +1244,17 @@ struct SendUserMessage {
     /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choices: Option<choices::SendUserChoiceInput>,
+    /// Background worker session ID whose result this message reports.
+    /// ALWAYS set this when reporting a specific worker task (especially when multiple
+    /// workers complete in the same Turn—send separate messages with each worker's ID).
+    /// Omit for ordinary Bot replies or cross-worker summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_session_id: Option<String>,
+    /// Optional user message ID (from the `[userMessageId: <id>]` tag on user messages)
+    /// when explicitly replying to an earlier, delayed, or non-adjacent user message.
+    /// Omit for ordinary adjacent Q&A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to_message_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -1288,7 +1303,7 @@ struct PublishedBotReply {
 
 fn prepare_bot_reply(
     message_id: String,
-    messages: Vec<SendUserMessage>,
+    mut messages: Vec<SendUserMessage>,
     discovery: Option<DiscoveryDecision>,
     automation: bool,
 ) -> Result<PreparedBotReply, ToolRejection> {
@@ -1298,6 +1313,26 @@ fn prepare_bot_reply(
     }
     if messages.is_empty() {
         return Err(invalid("messages must not be empty"));
+    }
+    for message in &mut messages {
+        if let Some(worker_id) = &mut message.worker_session_id {
+            let trimmed = worker_id.trim();
+            if trimmed.is_empty() {
+                return Err(invalid("workerSessionId must not be empty"));
+            }
+            if trimmed.len() != worker_id.len() {
+                *worker_id = trimmed.to_owned();
+            }
+        }
+        if let Some(reply_id) = &mut message.reply_to_message_id {
+            let trimmed = reply_id.trim();
+            if trimmed.is_empty() {
+                return Err(invalid("replyToMessageId must not be empty"));
+            }
+            if trimmed.len() != reply_id.len() {
+                *reply_id = trimmed.to_owned();
+            }
+        }
     }
     if messages.iter().any(|message| {
         message.text.trim().is_empty()
@@ -1636,6 +1671,91 @@ impl Owner {
                     .zip(normalized_choices.iter())
                     .enumerate()
                 {
+                    let worker_session_id = match msg.worker_session_id.as_deref() {
+                        Some(raw) => {
+                            if raw == context.execution.session_id {
+                                return Err(ToolError::Failed(
+                                    "workerSessionId must not refer to the Bot session itself"
+                                        .into(),
+                                ));
+                            }
+                            match captured.session(raw).await {
+                                Ok(_) => {
+                                    let is_room = captured
+                                        .rooms()
+                                        .map_err(ToolError::Failed)?
+                                        .exists(raw)
+                                        .await
+                                        .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                    if is_room {
+                                        return Err(ToolError::Failed(format!(
+                                            "workerSessionId '{raw}' must refer to a worker session, not a Room"
+                                        )));
+                                    }
+                                    Some(raw.to_owned())
+                                }
+                                Err(error) if error == "agent_session_unavailable" => {
+                                    return Err(ToolError::Failed(format!(
+                                        "workerSessionId '{raw}' does not refer to a known session"
+                                    )));
+                                }
+                                Err(error) => return Err(ToolError::Failed(error)),
+                            }
+                        }
+                        None => None,
+                    };
+                    let reply_to_message_id = match msg.reply_to_message_id.as_deref() {
+                        Some(raw) => {
+                            let queue = captured.durable.queue();
+                            let resolution = queue
+                                .resolve_message(
+                                    context.execution.session_id.clone(),
+                                    raw.to_owned(),
+                                )
+                                .await
+                                .map_err(|error| ToolError::Failed(error.to_string()))?;
+                            if !matches!(
+                                resolution,
+                                maka_agent_state::queue::MessageResolution::Delivered { .. }
+                            ) {
+                                return Err(ToolError::Failed(format!(
+                                    "replyToMessageId '{raw}' must refer to a delivered user message in this session"
+                                )));
+                            }
+                            let entry = queue
+                                .message_entry(
+                                    context.execution.session_id.clone(),
+                                    raw.to_owned(),
+                                )
+                                .await
+                                .map_err(|error| ToolError::Failed(error.to_string()))?
+                                .ok_or_else(|| {
+                                    ToolError::Failed(format!(
+                                        "replyToMessageId '{raw}' does not refer to a message in this session"
+                                    ))
+                                })?;
+                            let bytes = queue
+                                .content(
+                                    context.execution.session_id.clone(),
+                                    entry.request.id,
+                                    entry.request.source,
+                                )
+                                .await
+                                .map_err(|error| ToolError::Failed(error.to_string()))?;
+                            let source: maka_agent_facts::message::RootSourceMessage =
+                                serde_json::from_slice(&bytes)
+                                    .map_err(|error| ToolError::Failed(error.to_string()))?;
+                            if source.message.origin.is_some()
+                                || source.message.message_id != raw
+                            {
+                                return Err(ToolError::Failed(format!(
+                                    "replyToMessageId '{raw}' must refer to a user message in this session"
+                                )));
+                            }
+                            Some(raw.to_owned())
+                        }
+                        None => None,
+                    };
                     let (attachments, copies) = captured
                         .prepare_bot_outbox_attachments(
                             &context.execution.session_id,
@@ -1651,6 +1771,8 @@ impl Owner {
                         text: msg.text.clone(),
                         attachments,
                         choices: choice.clone(),
+                        worker_session_id,
+                        reply_to_message_id,
                     });
                 }
                 let writer = captured
@@ -3055,9 +3177,53 @@ fn send_user_fingerprint(
     normalized_choices: &[Option<choices::NormalizedChoiceInput>],
     discovery: &Option<DiscoveryDecision>,
 ) -> Result<String, serde_json::Error> {
+    let has_reply_targets = messages.iter().any(|m| m.reply_to_message_id.is_some());
+    let has_worker_sources = messages.iter().any(|m| m.worker_session_id.is_some());
     let has_choices = normalized_choices.iter().any(Option::is_some);
     let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
-    let bytes = if has_choices {
+    type ReplyFingerprintRow<'a> = (
+        &'a str,
+        &'a [String],
+        Option<&'a choices::NormalizedChoiceInput>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    type WorkerFingerprintRow<'a> = (
+        &'a str,
+        &'a [String],
+        Option<&'a choices::NormalizedChoiceInput>,
+        Option<&'a str>,
+    );
+    let bytes = if has_reply_targets {
+        let canonical: Vec<ReplyFingerprintRow<'_>> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| {
+                (
+                    m.text.as_str(),
+                    m.attachments.as_slice(),
+                    c.as_ref(),
+                    m.worker_session_id.as_deref(),
+                    m.reply_to_message_id.as_deref(),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_worker_sources {
+        let canonical: Vec<WorkerFingerprintRow<'_>> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| {
+                (
+                    m.text.as_str(),
+                    m.attachments.as_slice(),
+                    c.as_ref(),
+                    m.worker_session_id.as_deref(),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_choices {
         let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
             .iter()
             .zip(normalized_choices.iter())
@@ -3216,18 +3382,23 @@ mod prompt_tests {
     fn notes_need_the_full_tool_set_and_recall_is_optional() {
         let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
         let notes = bot_prompt(Language::ZH_CN, &tools, None);
-        assert!(notes.contains("先查笔记；"));
+        assert!(notes.contains("背景不明时先查笔记，"));
+        assert!(notes.ends_with("升级整理进笔记。"));
         assert!(!notes.contains("Recall"));
         assert!(!notes.contains("ScheduledTask"));
         tools.extend(held(&["Recall", "ScheduledTask"]));
         let full = bot_prompt(Language::ZH_CN, &tools, None);
-        assert!(full.contains("先查笔记（需要翻历史对话原话再用 Recall）；"));
-        assert!(full.contains("制造噪音。\n需要定时提醒"));
+        assert!(full.contains("升级整理进笔记。（需要翻历史对话原话再用 Recall）"));
+        assert!(full.contains("（需要翻历史对话原话再用 Recall）\n需要定时提醒"));
         for index in 0..3 {
             let mut partial = tools.clone();
             partial.remove(index);
             let prompt = bot_prompt(Language::ZH_CN, &partial, None);
-            assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
+            assert!(
+                !prompt.contains("个人记忆")
+                    && !prompt.contains("个人笔记")
+                    && !prompt.contains("Recall")
+            );
             assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
         }
     }
@@ -3261,11 +3432,11 @@ mod prompt_tests {
         };
         let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
         assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
-        assert!(full.contains("不授予这些能力）。\n\n个人笔记"));
+        assert!(full.contains("不授予这些能力）。\n\n个人记忆（ManageMemory）与个人笔记"));
         assert!(!full.contains("当前模型"));
         let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
         assert!(partial.contains(
-            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人笔记"
+            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
         ));
         let text_only = bot_prompt(Language::EN, &[], Some(text));
         assert!(text_only.contains("cannot delegate"));
@@ -3308,6 +3479,8 @@ mod prompt_tests {
             text: "Hello".into(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
+            reply_to_message_id: None,
         }];
         let legacy_text = hex::encode(Sha256::digest(
             serde_json::to_vec(&vec!["Hello"]).expect("legacy text"),
@@ -3334,6 +3507,8 @@ mod prompt_tests {
             text: "See chart".into(),
             attachments: vec!["attachment:att-1".into()],
             choices: None,
+            worker_session_id: None,
+            reply_to_message_id: None,
         }];
         let legacy_att_msgs = vec![LegacyMessage {
             text: "See chart".into(),
@@ -3390,6 +3565,8 @@ mod prompt_tests {
             text: String::new(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
+            reply_to_message_id: None,
         }];
         assert_eq!(
             send_user_fingerprint(&choice_msg, &[Some(c1)], &None).expect("fp1"),
@@ -3898,6 +4075,8 @@ mod prompt_tests {
                             choices: None,
                             at: 3_010,
                             turn_id: Some("t-async".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4116,6 +4295,8 @@ mod prompt_tests {
                             choices: None,
                             at: 1_000,
                             turn_id: Some("t-1".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4165,6 +4346,8 @@ mod prompt_tests {
                             choices: None,
                             at: 2_000,
                             turn_id: Some("t-2".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4225,6 +4408,8 @@ mod prompt_tests {
                             choices: None,
                             at: 3_000,
                             turn_id: Some("tb-1".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4677,6 +4862,8 @@ mod prompt_tests {
             text: value.into(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
+            reply_to_message_id: None,
         };
         let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
             .expect("valid sleep reply");
@@ -4772,6 +4959,8 @@ mod prompt_tests {
                             choices: Some(mk_prompt("closed_old", true)),
                             at: 100,
                             turn_id: Some("t1".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4790,6 +4979,8 @@ mod prompt_tests {
                             choices: Some(mk_prompt("open_old", false)),
                             at: 101,
                             turn_id: Some("t2".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4842,6 +5033,8 @@ mod prompt_tests {
                 }],
                 allow_other: false,
             }),
+            worker_session_id: None,
+            reply_to_message_id: None,
         };
 
         // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
@@ -4957,6 +5150,8 @@ mod prompt_tests {
                 at: 10_000 + seq as i64,
                 turn_id: Some(format!("turn-{seq}")),
                 discovery: None,
+                worker_session_id: None,
+                reply_to_message_id: None,
             };
             mutations.push(Mutation {
                 key: message_key(session, seq),
@@ -5034,6 +5229,8 @@ mod prompt_tests {
                 at: 20_000 + seq as i64,
                 turn_id: Some(format!("st-{seq}")),
                 discovery: None,
+                worker_session_id: None,
+                reply_to_message_id: None,
             };
             sparse_mutations.push(Mutation {
                 key: message_key(sparse, seq),
@@ -5069,6 +5266,251 @@ mod prompt_tests {
         let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
         assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
         assert_eq!(sp_nb2, None);
+    }
+
+    #[tokio::test]
+    async fn append_persists_distinct_worker_session_ids_in_same_turn_and_reloads_cleanly() {
+        let (_dir, root, bot) = temp_bot_store("s_multi_worker_").await;
+        let writer = root.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_bot_multi_worker";
+        let shared_turn = "turn-shared-multi-worker";
+
+        // Two separate SendUser calls in the same turn reporting two independent workers.
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            shared_turn,
+            true,
+            "m-worker-a",
+            "fp-worker-a",
+            vec![RecordedBotMessage {
+                text: "Worker A completed Git check.".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("worker-git".into()),
+                reply_to_message_id: None,
+            }],
+            10_000,
+            None,
+        )
+        .await
+        .expect("append worker A report");
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            shared_turn,
+            true,
+            "m-worker-b",
+            "fp-worker-b",
+            vec![
+                RecordedBotMessage {
+                    text: "Worker B finished doc count.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: Some("worker-docs".into()),
+                    reply_to_message_id: None,
+                },
+                RecordedBotMessage {
+                    text: "Ordinary follow-up note without worker source.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: None,
+                    reply_to_message_id: None,
+                },
+            ],
+            10_500,
+            None,
+        )
+        .await
+        .expect("append worker B report and ordinary note");
+
+        // Reload via both forward `page` and tail `page_before` and verify exact per-message attribution.
+        let (_, forward, more) = bot.page(session, 0, 20).await.unwrap();
+        assert!(!more);
+        assert_eq!(forward.len(), 3);
+        assert_eq!(forward[0].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[0].worker_session_id.as_deref(), Some("worker-git"));
+        assert_eq!(forward[1].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[1].worker_session_id.as_deref(), Some("worker-docs"));
+        assert_eq!(forward[2].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[2].worker_session_id, None);
+
+        let (_, tail, next_before) = bot.page_before(session, None, 20).await.unwrap();
+        assert_eq!(next_before, None);
+        assert_eq!(tail, forward);
+
+        // Legacy persisted JSON without `workerSessionId` deserializes cleanly as `None`.
+        let legacy_json = serde_json::json!({
+            "sequence": 9,
+            "messageId": "m-legacy",
+            "index": 0,
+            "text": "Legacy Bot reply",
+            "at": 11_000,
+            "turnId": "turn-legacy"
+        });
+        let legacy: BotMessage = serde_json::from_value(legacy_json).expect("legacy BotMessage");
+        assert_eq!(legacy.worker_session_id, None);
+
+        // prepare_bot_reply rejects blank workerSessionId and distinguishes fingerprints.
+        let blank_err = prepare_bot_reply(
+            "m-blank".into(),
+            vec![SendUserMessage {
+                text: "Hello".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("   ".into()),
+                reply_to_message_id: None,
+            }],
+            None,
+            false,
+        );
+        assert!(blank_err.is_err());
+
+        let fp_a = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some(" worker-a ".into()),
+                reply_to_message_id: None,
+            }],
+            None,
+            false,
+        )
+        .expect("fp_a")
+        .fingerprint;
+        let fp_b = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("worker-b".into()),
+                reply_to_message_id: None,
+            }],
+            None,
+            false,
+        )
+        .expect("fp_b")
+        .fingerprint;
+        assert_ne!(fp_a, fp_b);
+    }
+
+    #[tokio::test]
+    async fn append_persists_reply_to_message_id_and_rejects_blank_targets() {
+        let (_dir, root, bot) = temp_bot_store("s_reply_target_").await;
+        let writer = root.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_bot_reply_target";
+        let turn_id = "turn-reply-target";
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            turn_id,
+            true,
+            "m-reply-1",
+            "fp-reply-1",
+            vec![
+                RecordedBotMessage {
+                    text: "Answering your earlier question.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: None,
+                    reply_to_message_id: Some("user-msg-1".into()),
+                },
+                RecordedBotMessage {
+                    text: "Ordinary adjacent follow-up.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: None,
+                    reply_to_message_id: None,
+                },
+            ],
+            10_000,
+            None,
+        )
+        .await
+        .expect("append reply messages");
+
+        let (_, forward, more) = bot.page(session, 0, 20).await.unwrap();
+        assert!(!more);
+        assert_eq!(forward.len(), 2);
+        assert_eq!(
+            forward[0].reply_to_message_id.as_deref(),
+            Some("user-msg-1")
+        );
+        assert_eq!(forward[1].reply_to_message_id, None);
+
+        let (_, tail, next_before) = bot.page_before(session, None, 20).await.unwrap();
+        assert_eq!(next_before, None);
+        assert_eq!(tail, forward);
+
+        // Legacy persisted JSON without `replyToMessageId` deserializes cleanly as `None`.
+        let legacy_json = serde_json::json!({
+            "sequence": 9,
+            "messageId": "m-legacy",
+            "index": 0,
+            "text": "Legacy Bot reply",
+            "at": 11_000,
+            "turnId": "turn-legacy"
+        });
+        let legacy: BotMessage = serde_json::from_value(legacy_json).expect("legacy BotMessage");
+        assert_eq!(legacy.reply_to_message_id, None);
+
+        // prepare_bot_reply rejects blank replyToMessageId and distinguishes fingerprints.
+        let blank_reply_err = prepare_bot_reply(
+            "m-blank-reply".into(),
+            vec![SendUserMessage {
+                text: "Hello".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: None,
+                reply_to_message_id: Some("   ".into()),
+            }],
+            None,
+            false,
+        );
+        assert!(blank_reply_err.is_err());
+
+        let fp_plain = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: None,
+                reply_to_message_id: None,
+            }],
+            None,
+            false,
+        )
+        .expect("fp_plain")
+        .fingerprint;
+        let fp_reply = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: None,
+                reply_to_message_id: Some(" msg-1 ".into()),
+            }],
+            None,
+            false,
+        )
+        .expect("fp_reply")
+        .fingerprint;
+        assert_ne!(fp_plain, fp_reply);
     }
 
     #[tokio::test]
@@ -5126,6 +5568,8 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
+                        worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),
@@ -5357,6 +5801,8 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
+                        worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),
@@ -5663,6 +6109,7 @@ mod prompt_tests {
         policy_snap.policy.decisions.recommend_tools = false;
         policy_snap.policy.decisions.recommend_skills = false;
         policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = false;
         fx.config
             .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
             .await
@@ -5780,6 +6227,185 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn send_user_publish_bot_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let worker_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let worker_for_mock = worker_id_slot.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let worker_for_mock = worker_for_mock.clone();
+            async move {
+                match last_tool(&req) {
+                    None => {
+                        let worker_id = worker_for_mock.lock().unwrap().clone();
+                        tool_call(
+                            format!("call-send-mixed-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-mixed-attribution",
+                                "messages": [
+                                    {
+                                        "text": "Worker A completed check.",
+                                        "workerSessionId": worker_id
+                                    },
+                                    {
+                                        "text": "Ordinary summary with no worker attribution."
+                                    }
+                                ]
+                            }),
+                        )
+                    }
+                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, None).await;
+        let bot_id = open_bot_on(&fx).await;
+        let created = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                    "title": "worker-a",
+                    "labels": [],
+                }),
+            )
+            .await;
+        let worker_id = created["session"]["id"]
+            .as_str()
+            .expect("worker session id")
+            .to_owned();
+        *worker_id_slot.lock().unwrap() = worker_id.clone();
+
+        let sent = send_bot(&fx, &bot_id, "report worker and summary").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].worker_session_id.as_deref(),
+            Some(worker_id.as_str())
+        );
+        assert_eq!(msgs[1].worker_session_id, None);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_user_reply_to_message_id_projects_cleanly_accepts_delivered_and_rejects_undelivered()
+     {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        let seen_user_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_invalid_err = Arc::new(std::sync::Mutex::new(String::new()));
+        let extracted_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let prompt_capture = seen_user_prompt.clone();
+        let err_capture = seen_invalid_err.clone();
+        let id_capture = extracted_id_slot.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let prompt_capture = prompt_capture.clone();
+            let err_capture = err_capture.clone();
+            let id_capture = id_capture.clone();
+            async move {
+                match last_tool(&req) {
+                    None => {
+                        let prompt = last_user(&req).to_owned();
+                        if let Some(rest) = prompt.strip_prefix("[userMessageId: ")
+                            && let Some((id, _)) = rest.split_once("]\n")
+                        {
+                            *id_capture.lock().unwrap() = id.to_owned();
+                        }
+                        *prompt_capture.lock().unwrap() = prompt;
+                        // First try an undelivered/nonexistent replyToMessageId.
+                        tool_call(
+                            format!("call-send-invalid-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-reply-invalid",
+                                "messages": [{
+                                    "text": "Should be rejected.",
+                                    "replyToMessageId": "m-undelivered-target"
+                                }]
+                            }),
+                        )
+                    }
+                    Some(output) if output.contains("must refer to a delivered user message") => {
+                        *err_capture.lock().unwrap() = output.to_owned();
+                        let delivered_id = id_capture.lock().unwrap().clone();
+                        tool_call(
+                            format!("call-send-valid-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-reply-valid",
+                                "messages": [{
+                                    "text": "Replying directly to your delivered message.",
+                                    "replyToMessageId": delivered_id
+                                }]
+                            }),
+                        )
+                    }
+                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, None).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "check my exact message").await;
+        let sent_id = sent["messageId"]
+            .as_str()
+            .expect("sent messageId")
+            .to_owned();
+        fx.wait_done(&bot_id, &sent).await;
+
+        // Model prompt receives [userMessageId: ...] at projection time...
+        let projected = seen_user_prompt.lock().unwrap().clone();
+        assert!(
+            projected.contains(&format!(
+                "[userMessageId: {sent_id}]\ncheck my exact message"
+            )),
+            "expected projected userMessageId header, got: {projected:?}"
+        );
+        // ...while persisted queue content stays clean (unpolluted by [userMessageId: ...]).
+        let entry = fx
+            .owner
+            .durable
+            .queue()
+            .message_entry(bot_id.clone(), sent_id.clone())
+            .await
+            .unwrap()
+            .expect("delivered queue entry");
+        let bytes = fx
+            .owner
+            .durable
+            .queue()
+            .content(bot_id.clone(), entry.request.id, entry.request.source)
+            .await
+            .unwrap();
+        let source: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(source.message.content.text, "check my exact message");
+
+        // Undelivered target was rejected; delivered target succeeded and persisted.
+        assert!(
+            seen_invalid_err
+                .lock()
+                .unwrap()
+                .contains("must refer to a delivered user message")
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].reply_to_message_id.as_deref(),
+            Some(sent_id.as_str())
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn commitment_guard_skips_decision_model_when_dispatched_or_choice_card() {
         use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
         let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
@@ -5858,6 +6484,7 @@ mod prompt_tests {
         policy_snap.policy.decisions.recommend_tools = false;
         policy_snap.policy.decisions.recommend_skills = false;
         policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = false;
         fx.config
             .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
             .await
@@ -6402,6 +7029,1457 @@ mod prompt_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             status_before
         );
+        fx.shutdown().await;
+    }
+
+    fn effort_reply(
+        choice: &str,
+        p_choice: f64,
+        confidence: f64,
+        p_deep: f64,
+        score: f64,
+    ) -> BTreeMap<String, maka_workspace_api::decisions_api::Answer> {
+        use maka_workspace_api::decisions_api::{
+            Answer, ChoiceProbability, ChoiceValue, ScoreProbability,
+        };
+        let rest = (1.0 - p_choice).max(0.0) / 2.0;
+        BTreeMap::from([
+            (
+                "effort_tier".into(),
+                Answer::Choice {
+                    choice: ChoiceValue::Text(choice.into()),
+                    confidence,
+                    probabilities: ["low", "medium", "high"]
+                        .into_iter()
+                        .map(|label| ChoiceProbability {
+                            value: ChoiceValue::Text(label.into()),
+                            probability: if label == choice { p_choice } else { rest },
+                        })
+                        .collect(),
+                },
+            ),
+            (
+                "needs_deep_reasoning".into(),
+                Answer::Predicate {
+                    probability: p_deep,
+                },
+            ),
+            (
+                "complexity_score".into(),
+                Answer::Score {
+                    score,
+                    confidence: 0.9,
+                    probabilities: vec![ScoreProbability {
+                        value: 0,
+                        label: "l0".into(),
+                        probability: 1.0,
+                    }],
+                    legend: BTreeMap::new(),
+                },
+            ),
+        ])
+    }
+
+    type EffortResponder = Arc<
+        dyn Fn(&Value) -> BTreeMap<String, maka_workspace_api::decisions_api::Answer>
+            + std::marker::Send
+            + Sync,
+    >;
+    type EffortBarrier = (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    );
+
+    struct ScriptedEffortDecisions {
+        effort_inputs: std::sync::Mutex<Vec<Value>>,
+        responder: EffortResponder,
+        barrier: Option<EffortBarrier>,
+    }
+
+    impl maka_host_runtime::application::Handler for ScriptedEffortDecisions {
+        fn call(
+            &self,
+            name: String,
+            input: Value,
+            _context: maka_host_runtime::application::Context,
+        ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
+        {
+            use maka_host_runtime::application::{HandlerError, HandlerValue};
+            use maka_workspace_api::decisions_api::{
+                Answer, EvaluationResult, Protocol, ResultValue, Status, Usage, YES_NO_QUESTION,
+            };
+            use std::sync::atomic::Ordering;
+
+            match name.as_str() {
+                "status" => {
+                    let status = Status {
+                        available: true,
+                        protocol: Some(Protocol::Jev),
+                    };
+                    Box::pin(async move {
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(status).expect("status json"),
+                        ))
+                    })
+                }
+                "evaluate" => {
+                    let is_effort = input["questions"].get("effort_tier").is_some();
+                    let answer_map = if is_effort {
+                        self.effort_inputs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(input.clone());
+                        (self.responder)(&input)
+                    } else {
+                        BTreeMap::from([(
+                            YES_NO_QUESTION.into(),
+                            Answer::Predicate { probability: 0.05 },
+                        )])
+                    };
+                    let barrier = if is_effort {
+                        self.barrier.clone()
+                    } else {
+                        None
+                    };
+                    Box::pin(async move {
+                        if let Some((armed, entered, release)) = barrier
+                            && armed.swap(false, Ordering::SeqCst)
+                        {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let value = EvaluationResult {
+                            model: "jev-latest".into(),
+                            answers: answer_map,
+                            usage: Usage {
+                                input_tokens: 120,
+                                output_tokens: 0,
+                            },
+                        };
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(ResultValue::Completed { value })
+                                .expect("completed json"),
+                        ))
+                    })
+                }
+                other => {
+                    let msg = format!("unexpected method {other}");
+                    Box::pin(async move { Err(HandlerError::from(msg)) })
+                }
+            }
+        }
+    }
+
+    async fn register_openai_test_connection(
+        fx: &super::settings_test_support::Boundary,
+        base_url: &str,
+        slug: &str,
+        models: &[&str],
+    ) -> String {
+        use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+        let provider = serde_json::json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai"
+        });
+        let overrides: serde_json::Map<String, Value> = models
+            .iter()
+            .map(|id| ((*id).to_owned(), serde_json::json!({ "codeMode": false })))
+            .collect();
+        let rev = fx.config.catalog().await.expect("catalog").revision;
+        let maka_agent_facts::configuration::CatalogMutationResult::Committed {
+            connection: Some(conn),
+            ..
+        } = fx
+            .config
+            .create_connection(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCatalogRevision": rev,
+                    "connection": {
+                        "slug": slug,
+                        "name": slug,
+                        "provider": provider,
+                        "configuration": { "baseUrl": base_url },
+                        "enabled": true,
+                        "enabledModelIds": models,
+                        "modelOverrides": overrides,
+                    }
+                }))
+                .expect("connection input"),
+            )
+            .await
+            .expect("create connection")
+        else {
+            panic!("expected committed connection");
+        };
+        let LoginPreparation::Ready(login) = fx
+            .config
+            .prepare_oauth_login(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": conn.connection_id,
+                            "revision": conn.revision,
+                            "provider": provider,
+                            "slug": slug,
+                            "configuration": { "baseUrl": base_url }
+                        },
+                        "configuration": { "baseUrl": base_url }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "effort-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare login")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    maka_agent_facts::provider::Credential {
+                        secret: "effort-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+        conn.connection_id
+    }
+
+    async fn set_dynamic_effort(fx: &super::settings_test_support::Boundary, enabled: bool) {
+        let mut policy_snap = fx.config.runtime_policy().await.expect("runtime policy");
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = enabled;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .expect("replace runtime policy");
+    }
+
+    #[tokio::test]
+    async fn dynamic_effort_routes_baka_turns_with_cache_safe_configuration_update_and_safety_gate()
+    {
+        use super::settings_test_support::{Boundary, mock_ai, tool_call};
+        use std::collections::VecDeque;
+
+        let replies = std::sync::Mutex::new(VecDeque::from([
+            // Turn 1: trivial acknowledgement -> Low.
+            effort_reply("low", 0.88, 0.84, 0.02, 0.30),
+            // Turn 2: complex debug turn -> raw Low overridden by high complexity score -> High.
+            effort_reply("low", 0.90, 0.90, 0.15, 2.35),
+            // Notification classification for bot_id (bot_wake) -> Low.
+            effort_reply("low", 0.92, 0.88, 0.01, 0.20),
+            // Same notification identity for another recipient (background) -> High.
+            effort_reply("high", 0.95, 0.95, 0.80, 2.50),
+        ]));
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(move |_| {
+                replies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .expect("scripted effort reply")
+            }),
+            barrier: None,
+        });
+
+        let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_for_mock = captured_bodies.clone();
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let captured = captured_for_mock.clone();
+            let raw_body = req.raw_body.clone();
+            async move {
+                captured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(raw_body);
+                tool_call(
+                    format!("call-sleep-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": format!("m-effort-{n}"),
+                            "messages": [{ "text": format!("ok-{n}") }]
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let observe_canonical: crate::model::Observation = |binding, model| {
+            if matches!(binding.model.as_str(), "gpt-5.4" | "gpt-5.3-chat-latest") {
+                model.ephemeral_effort = true;
+            }
+            None
+        };
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_canonical),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "responses-effort-fixture",
+            &["gpt-5.4", "gpt-5.3-chat-latest", "gpt-5.4-mini"],
+        )
+        .await;
+        set_dynamic_effort(&fx, true).await;
+
+        let bot_id = open_bot_on(&fx).await;
+        let responses_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "high"
+        });
+
+        // Turn 1: trivial acknowledgement -> top-level anchor stays "high", tail inserts configuration_update(low).
+        let sent1 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "OK, got it!", "backend": responses_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        // Turn 2: complex debug turn -> safety gate overrides raw low to High -> no configuration_update.
+        let sent2 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Debug why our distributed lock deadlocks across host restarts",
+                    "backend": responses_backend
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent2).await;
+
+        let bodies = captured_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(bodies.len(), 2, "expected 2 Responses requests");
+        assert_eq!(bodies[0]["reasoning"]["effort"], "high");
+        assert_eq!(
+            bodies[0]["input"].as_array().and_then(|arr| arr.last()),
+            Some(&serde_json::json!({
+                "type": "configuration_update",
+                "reasoning": { "effort": "low" }
+            })),
+            "turn 1 must append cache-safe configuration_update(low) without mutating top-level effort"
+        );
+        assert_eq!(bodies[1]["reasoning"]["effort"], "high");
+        assert!(
+            !bodies[1]["input"]
+                .as_array()
+                .expect("turn 2 input array")
+                .iter()
+                .any(|item| item["type"] == "configuration_update"),
+            "turn 2 safety-gated to High must stay on the high anchor without emitting configuration_update"
+        );
+
+        // Production notification classification keys by (recipient, identity) so two recipients
+        // receiving the same worker completion identity never reuse each other's effort tier.
+        let high_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::High),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select high model")
+        .accepted;
+        let low_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::Low),
+            "other-session".into(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select low model")
+        .accepted;
+        let classified = fx
+            .owner
+            .classify_notification_efforts(vec![
+                super::decisions::NotificationEffortRequest {
+                    recipient: bot_id.clone(),
+                    identity: "shared-notice-id".into(),
+                    model: high_model,
+                    origin: MessageOrigin::BotWorker {
+                        session_id: "worker-1".into(),
+                        run_id: None,
+                    },
+                    message: "Worker finished: no errors found.".to_owned().into(),
+                },
+                super::decisions::NotificationEffortRequest {
+                    recipient: "other-session".into(),
+                    identity: "shared-notice-id".into(),
+                    model: low_model,
+                    origin: MessageOrigin::SessionCompletion {
+                        session_id: "worker-1".into(),
+                        message_id: "m-1".into(),
+                    },
+                    message: "Worker hit multi-constraint conflict.".to_owned().into(),
+                },
+            ])
+            .await;
+        assert_eq!(
+            classified
+                .get(&(bot_id.clone(), "shared-notice-id".into()))
+                .map(|c| c.level),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            classified
+                .get(&("other-session".into(), "shared-notice-id".into()))
+                .map(|c| c.level),
+            Some(ThinkingLevel::High)
+        );
+
+        let eval_inputs = decisions
+            .effort_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(eval_inputs.len(), 4);
+        assert_eq!(eval_inputs[0]["input"]["surface"], "bot");
+        assert_eq!(eval_inputs[1]["input"]["surface"], "bot");
+        assert_eq!(eval_inputs[2]["input"]["surface"], "bot_wake");
+        assert_eq!(eval_inputs[2]["input"]["origin"], "bot_worker");
+        assert_eq!(eval_inputs[3]["input"]["surface"], "background");
+        assert_eq!(eval_inputs[3]["input"]["origin"], "session_completion");
+
+        // Zero-thinking-level catalog model (gpt-5.3-chat-latest, reasoning: false) must skip
+        // dynamic effort even when ephemeral_effort is enabled on the endpoint.
+        let sent_non_reasoning = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Hi there",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.3-chat-latest"
+                    }
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent_non_reasoning).await;
+
+        // Unpatched custom-baseUrl OpenAI model (ephemeral_effort=false) must skip dynamic effort.
+        let sent_relay = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Ping",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": conn_id,
+                        "modelId": "gpt-5.4-mini",
+                        "thinkingLevel": "high"
+                    }
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent_relay).await;
+
+        // Disabling dynamic_effort emits zero additional effort evaluations and no configuration_update.
+        set_dynamic_effort(&fx, false).await;
+        let sent3 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Thanks!", "backend": responses_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent3).await;
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            4,
+            "zero-level, non-canonical, and dynamic_effort=false turns must not issue effort evaluations"
+        );
+        let bodies_after = captured_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(bodies_after.len(), 5);
+        for (idx, body) in bodies_after[2..].iter().enumerate() {
+            assert!(
+                !body["input"]
+                    .as_array()
+                    .expect("turn input array")
+                    .iter()
+                    .any(|item| item["type"] == "configuration_update"),
+                "turn {} must not emit configuration_update",
+                idx + 3
+            );
+        }
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notification_effort_classification_releases_producer_and_goal_gates() {
+        use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
+        use maka_agent_state::queue::{Placement as QueuePlacement, RequestId};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|input| {
+                // Return distinct tiers per surface so two recipients for the same worker run
+                // deterministically prove (recipient, identity) isolation.
+                if input["input"]["surface"] == "background" {
+                    effort_reply("high", 0.94, 0.94, 0.80, 2.40)
+                } else {
+                    effort_reply("low", 0.92, 0.92, 0.02, 0.25)
+                }
+            }),
+            barrier: Some((armed.clone(), entered.clone(), release.clone())),
+        });
+
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let has_sleep = req.raw_body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == SLEEP));
+            async move {
+                if has_sleep {
+                    tool_call(
+                        format!("call-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-lock-free-{n}"),
+                                "messages": [{ "text": format!("ok-{n}") }]
+                            }
+                        }),
+                    )
+                } else {
+                    reply(&format!("worker-ok-{n}"))
+                }
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let observe_canonical: crate::model::Observation = |binding, model| {
+            if binding.model == "gpt-5.4" {
+                model.ephemeral_effort = true;
+            }
+            None
+        };
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_canonical),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "lock-free-effort-fixture",
+            &["gpt-5.4"],
+        )
+        .await;
+
+        let bot_id = open_bot_on(&fx).await;
+        let gpt_high_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "high"
+        });
+        let gpt_low_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "low"
+        });
+        let seed_turn = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Seed bot route", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &seed_turn).await;
+        let bot_run = fx
+            .owner
+            .durable
+            .latest_run(bot_id.clone())
+            .await
+            .expect("latest bot run")
+            .expect("bot run id");
+        let bot_view = fx
+            .owner
+            .durable
+            .frontier(bot_run)
+            .await
+            .expect("bot frontier");
+        let bot_session = fx.owner.session(&bot_id).await.expect("bot session");
+        let base_stored_cfg = fx
+            .owner
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .await
+            .expect("read stored bot session")
+            .expect("bot session exists")
+            .configuration;
+
+        let spawn_child_session = |title: &str| {
+            let id = format!("{}{}", fx.owner.prefix, Uuid::new_v4().simple());
+            let mut cfg = base_stored_cfg.clone();
+            cfg.title = title.into();
+            cfg.parent_session_id = Some(bot_id.clone());
+            let store = fx.owner.store.clone();
+            async move {
+                store
+                    .create_session(&id, &id, &cfg, 1_000)
+                    .await
+                    .expect("create child session");
+                id
+            }
+        };
+
+        let read_queued_effort = |session_id: String, identity: RequestId| {
+            let durable = fx.owner.durable.clone();
+            async move {
+                let entry = durable
+                    .queue()
+                    .entry(session_id.clone(), identity.clone())
+                    .await
+                    .expect("queue entry")
+                    .expect("notification enqueued");
+                let bytes = durable
+                    .queue()
+                    .content(session_id, identity, entry.request.source)
+                    .await
+                    .expect("source bytes");
+                let source: maka_agent_facts::message::RootSourceMessage =
+                    serde_json::from_slice(&bytes).expect("source json");
+                source
+                    .message
+                    .content
+                    .turn_recommendations
+                    .and_then(|r| r.thinking_level)
+            }
+        };
+
+        // Subtest 1: Real background start_bot_wake classifies outside producer_gate and goals.gate.
+        // Commit the watch and enable dynamic effort before the worker runs so RunFinished always
+        // wakes start_bot_wake (bot.storage.batch does not emit CommitTopic::BotWatches).
+        let worker_wake = spawn_child_session("Wake Worker").await;
+        let healthy_watch = fx
+            .owner
+            .bot
+            .watch_mutation(&worker_wake)
+            .await
+            .expect("watch mutation");
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            fx.owner
+                .bot
+                .storage
+                .batch(vec![healthy_watch])
+                .await
+                .expect("commit watch");
+            set_dynamic_effort(&fx, true).await;
+            armed.store(true, Ordering::SeqCst);
+        }
+        let worker_off_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "off"
+        });
+        let wake_sent = fx
+            .send(
+                &worker_wake,
+                serde_json::json!({ "message": "Worker done", "backend": worker_off_backend }),
+            )
+            .await;
+        fx.wait_done(&worker_wake, &wake_sent).await;
+        let worker_wake_run = fx
+            .owner
+            .durable
+            .latest_run(worker_wake.clone())
+            .await
+            .expect("latest worker run")
+            .expect("worker run id");
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("background bot wake entered effort evaluation");
+        {
+            let _producer =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.producer_gate.lock())
+                    .await
+                    .expect("producer_gate must not be held during bot wake Decision HTTP");
+            let _goal =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.goals.gate.lock())
+                    .await
+                    .expect("goals.gate must not be held during bot wake Decision HTTP");
+        }
+        release.notify_one();
+
+        let wake_identity = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{worker_wake}/{worker_wake_run}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fx
+                .owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), wake_identity.clone())
+                .await
+                .expect("queue poll")
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("healthy wake notification enqueued despite corrupt watch");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), wake_identity).await,
+            Some(ThinkingLevel::Low)
+        );
+        fx.wait_idle(&bot_id).await;
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1,
+            "expected exactly 1 effort evaluation for bot wake"
+        );
+
+        // Subtest 2: Real background completion delivery classifies outside producer_gate and
+        // goals.gate, isolates (recipient, identity) across two recipients watching the same run,
+        // and does not let a broken recipient route starve healthy deliveries.
+        set_dynamic_effort(&fx, false).await;
+        let other_recipient = spawn_child_session("Other Recipient").await;
+        let other_seed = fx
+            .send(
+                &other_recipient,
+                serde_json::json!({ "message": "Seed other", "backend": gpt_low_backend }),
+            )
+            .await;
+        fx.wait_done(&other_recipient, &other_seed).await;
+        let other_run = fx
+            .owner
+            .durable
+            .latest_run(other_recipient.clone())
+            .await
+            .expect("other run")
+            .expect("other run id");
+        let other_view = fx
+            .owner
+            .durable
+            .frontier(other_run)
+            .await
+            .expect("other view");
+        let other_session = fx
+            .owner
+            .session(&other_recipient)
+            .await
+            .expect("other session");
+        // Give bad_recipient its own completed run so pair eligibility passes and delivery hits
+        // the broken route Err path rather than being retired early for mismatched source.session_id.
+        let bad_recipient = spawn_child_session("Broken Route Recipient").await;
+        let bad_seed = fx
+            .send(
+                &bad_recipient,
+                serde_json::json!({ "message": "Seed bad recipient", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&bad_recipient, &bad_seed).await;
+        let bad_run = fx
+            .owner
+            .durable
+            .latest_run(bad_recipient.clone())
+            .await
+            .expect("bad run")
+            .expect("bad run id");
+        let bad_view = fx.owner.durable.frontier(bad_run).await.expect("bad view");
+        let bad_session = fx.owner.session(&bad_recipient).await.expect("bad session");
+
+        // Order retire_recipient < canary_recipient lexicographically so next_completion_batch
+        // always processes retire_recipient in Batch 1 (hitting the barrier and skipping on Pass 2)
+        // before Batch 2 delivers canary_recipient as a deterministic Pass 2 completion fence.
+        let (retire_recipient, canary_recipient) = {
+            let first = spawn_child_session("Subtest 3 Recipient A").await;
+            let second = spawn_child_session("Subtest 3 Recipient B").await;
+            if first < second {
+                (first, second)
+            } else {
+                (second, first)
+            }
+        };
+        let retire_seed = fx
+            .send(
+                &retire_recipient,
+                serde_json::json!({ "message": "Seed retire recipient", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&retire_recipient, &retire_seed).await;
+        let retire_run = fx
+            .owner
+            .durable
+            .latest_run(retire_recipient.clone())
+            .await
+            .expect("retire run")
+            .expect("retire run id");
+        let retire_view = fx
+            .owner
+            .durable
+            .frontier(retire_run)
+            .await
+            .expect("retire view");
+        let retire_session = fx
+            .owner
+            .session(&retire_recipient)
+            .await
+            .expect("retire session");
+        let canary_seed = fx
+            .send(
+                &canary_recipient,
+                serde_json::json!({ "message": "Seed canary recipient", "backend": gpt_low_backend }),
+            )
+            .await;
+        fx.wait_done(&canary_recipient, &canary_seed).await;
+        let canary_run = fx
+            .owner
+            .durable
+            .latest_run(canary_recipient.clone())
+            .await
+            .expect("canary run")
+            .expect("canary run id");
+        let canary_view = fx
+            .owner
+            .durable
+            .frontier(canary_run)
+            .await
+            .expect("canary view");
+        let canary_session = fx
+            .owner
+            .session(&canary_recipient)
+            .await
+            .expect("canary session");
+
+        let worker_comp = spawn_child_session("Completion Worker").await;
+        let comp_sent = fx
+            .send(
+                &worker_comp,
+                serde_json::json!({ "message": "Completion work", "backend": gpt_high_backend }),
+            )
+            .await;
+        fx.wait_done(&worker_comp, &comp_sent).await;
+        let comp_run = fx
+            .owner
+            .durable
+            .latest_run(worker_comp.clone())
+            .await
+            .expect("latest comp run")
+            .expect("comp run id");
+        let comp_msg_id = comp_sent["messageId"]
+            .as_str()
+            .expect("completion messageId");
+
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            set_dynamic_effort(&fx, true).await;
+            armed.store(true, Ordering::SeqCst);
+            // Broken route recipient + bot_id (High -> Low) + other_recipient (Low -> High) on same run.
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &bad_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": bad_recipient,
+                            "turnId": bad_view.spec.turn_id,
+                            "runId": bad_run,
+                        },
+                        "model": {
+                            "connectionId": "missing-connection-id",
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": bad_session.configuration.workspace,
+                        "binding": bad_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register broken completion");
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &bot_id,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": bot_id,
+                            "turnId": bot_view.spec.turn_id,
+                            "runId": bot_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": bot_session.configuration.workspace,
+                        "binding": bot_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register bot completion");
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &other_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": other_recipient,
+                            "turnId": other_view.spec.turn_id,
+                            "runId": other_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "low",
+                        },
+                        "workspace": other_session.configuration.workspace,
+                        "binding": other_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register other completion");
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("background completion delivery entered effort evaluation");
+        {
+            let _producer =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.producer_gate.lock())
+                    .await
+                    .expect("producer_gate must not be held during completion Decision HTTP");
+            let _goal =
+                tokio::time::timeout(Duration::from_millis(250), fx.owner.goals.gate.lock())
+                    .await
+                    .expect("goals.gate must not be held during completion Decision HTTP");
+        }
+        release.notify_one();
+
+        let comp_identity = RequestId(crate::owner::completions::finished_run_identity(
+            &worker_comp,
+            comp_run,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bot_ready = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), comp_identity.clone())
+                    .await
+                    .expect("bot queue poll")
+                    .is_some();
+                let other_ready = fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(other_recipient.clone(), comp_identity.clone())
+                    .await
+                    .expect("other queue poll")
+                    .is_some();
+                if bot_ready && other_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both healthy recipients must receive completions");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            read_queued_effort(other_recipient.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::High)
+        );
+        assert!(
+            fx.owner
+                .store
+                .has_message_completions(&fx.owner.prefix, &worker_comp, &bad_recipient)
+                .await
+                .expect("check broken recipient watch"),
+            "broken recipient route must hit the deferred error path instead of retiring early"
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bad_recipient.clone(), comp_identity.clone())
+                .await
+                .expect("bad recipient queue")
+                .is_none()
+        );
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            3,
+            "expected exactly 3 effort evaluations (1 bot wake + 2 healthy completion recipients)"
+        );
+        fx.wait_idle(&bot_id).await;
+        fx.wait_idle(&other_recipient).await;
+
+        // Subtest 3: Retiring a caller's completions while producer_gate is released for external
+        // Decision I/O must prevent Pass 2 of that same pass from re-enqueuing the retired watch.
+        // Drive this through the single background completion delivery loop with a same-batch
+        // canary recipient so Pass 2 completion is observed without racing a manual pass.
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            fx.owner
+                .retire_caller_completions(&bad_recipient)
+                .await
+                .expect("retire broken recipient from subtest 2");
+            armed.store(true, Ordering::SeqCst);
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &retire_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": retire_recipient,
+                            "turnId": retire_view.spec.turn_id,
+                            "runId": retire_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": retire_session.configuration.workspace,
+                        "binding": retire_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register retire completion");
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &canary_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": canary_recipient,
+                            "turnId": canary_view.spec.turn_id,
+                            "runId": canary_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "low",
+                        },
+                        "workspace": canary_session.configuration.workspace,
+                        "binding": canary_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register canary completion");
+        }
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("retire completion entered effort evaluation");
+        fx.owner
+            .retire_caller_completions(&retire_recipient)
+            .await
+            .expect("retire caller completions while unlocked");
+        let mut queue_commits = fx
+            .owner
+            .store
+            .subscribe_topic(maka_event_log::CommitTopic::Queue);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                queue_commits.borrow_and_update();
+                if fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(canary_recipient.clone(), comp_identity.clone())
+                    .await
+                    .expect("canary queue entry")
+                    .is_some()
+                {
+                    break;
+                }
+                queue_commits
+                    .changed()
+                    .await
+                    .expect("queue commit topic stays open");
+            }
+        })
+        .await
+        .expect("canary completion must be enqueued by Pass 2");
+        assert_eq!(
+            read_queued_effort(canary_recipient.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            5,
+            "expected retire pass to run Pass 1 classification for both watches before Pass 2 skipped retired watch"
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(retire_recipient.clone(), comp_identity)
+                .await
+                .expect("retire queue entry")
+                .is_none(),
+            "retired completion watch must not be re-enqueued by Pass 2"
+        );
+        fx.wait_idle(&canary_recipient).await;
+
+        // Subtest 4: Anchor/model drift between classification and commit discards stale effort.
+        let high_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id.clone(),
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::High),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select high model")
+        .accepted;
+        let drifted_low_model = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: conn_id,
+                model_id: "gpt-5.4".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::Low),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select low model")
+        .accepted;
+        let stale_classification = super::decisions::ClassifiedNotificationEffort {
+            level: ThinkingLevel::High,
+            model: drifted_low_model,
+        };
+        let route = super::notifications::ReturnRoute::new(
+            high_model,
+            bot_session.configuration.workspace.clone(),
+            bot_session.configuration.binding,
+        );
+        let drift_id = "drift-guard-notice";
+        fx.owner
+            .prepare_notification_checked(
+                &bot_id,
+                &route,
+                drift_id,
+                |_| "Route anchor drifted since classification.".into(),
+                MessageOrigin::BotWorker {
+                    session_id: worker_wake,
+                    run_id: Some(worker_wake_run),
+                },
+                QueuePlacement::Followup,
+                None,
+                Some(&stale_classification),
+                maka_agent_facts::durable::UnixMillis(2_000),
+            )
+            .await
+            .expect("prepare drifted notification")
+            .expect("prepared drifted request");
+        assert_eq!(
+            read_queued_effort(bot_id.clone(), RequestId(drift_id.into())).await,
+            None,
+            "stale effort classification must be discarded when anchor/model drifted"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_bot_wake_pass_delivers_healthy_wake_when_pass1_records_unreadable_error() {
+        use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
+        use maka_agent_state::queue::RequestId;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Fail the second wake route resolution during Pass 1 (simulating an unreadable backend
+        // on one candidate in the batch) while letting Pass 1's first candidate and Pass 2 succeed.
+        static FAIL_ROUTE_ON_CALL: AtomicUsize = AtomicUsize::new(0);
+        static ROUTE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let observe_unreadable_on_second: crate::model::Observation = |binding, model| {
+            if binding.model == "gpt-5.4" {
+                model.ephemeral_effort = true;
+                let fail_on = FAIL_ROUTE_ON_CALL.load(Ordering::SeqCst);
+                if fail_on > 0 && ROUTE_CALLS.fetch_add(1, Ordering::SeqCst) + 1 == fail_on {
+                    FAIL_ROUTE_ON_CALL.store(0, Ordering::SeqCst);
+                    model.info.capabilities.get_or_insert_default().chat = Some(false);
+                }
+            }
+            None
+        };
+
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            responder: Arc::new(|_| effort_reply("low", 0.92, 0.92, 0.02, 0.20)),
+            barrier: None,
+        });
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let has_sleep = req.raw_body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == SLEEP));
+            async move {
+                if has_sleep {
+                    tool_call(
+                        format!("call-sleep-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-unreadable-{n}"),
+                                "messages": [{ "text": format!("ok-{n}") }]
+                            }
+                        }),
+                    )
+                } else {
+                    reply(&format!("worker-ok-{n}"))
+                }
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let fx = Boundary::open_bot_with_decisions_and_observation(
+            mock,
+            Some(decisions.clone()),
+            Some(observe_unreadable_on_second),
+        )
+        .await;
+        let conn_id = register_openai_test_connection(
+            &fx,
+            &base_url,
+            "unreadable-wake-fixture",
+            &["gpt-5.4"],
+        )
+        .await;
+        let bot_id = open_bot_on(&fx).await;
+        let gpt_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "high"
+        });
+        let seed_turn = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Seed bot", "backend": gpt_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &seed_turn).await;
+        let base_stored_cfg = fx
+            .owner
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .await
+            .expect("stored bot")
+            .expect("bot exists")
+            .configuration;
+
+        let mut workers = Vec::new();
+        for (idx, title) in ["Worker A", "Worker B"].into_iter().enumerate() {
+            let id = format!("{}{:032x}", fx.owner.prefix, idx + 1);
+            let mut cfg = base_stored_cfg.clone();
+            cfg.title = title.into();
+            cfg.parent_session_id = Some(bot_id.clone());
+            fx.owner
+                .store
+                .create_session(&id, &id, &cfg, 1_000)
+                .await
+                .expect("create worker");
+            let sent = fx
+                .send(
+                    &id,
+                    serde_json::json!({ "message": format!("Work {title}"), "backend": gpt_backend }),
+                )
+                .await;
+            fx.wait_done(&id, &sent).await;
+            let run = fx
+                .owner
+                .durable
+                .latest_run(id.clone())
+                .await
+                .expect("worker run")
+                .expect("worker run id");
+            workers.push((id, run));
+        }
+
+        // Stop the background bot wake loop before driving run_bot_wake_pass() directly so it
+        // cannot contend on producer_gate or consume the injected Pass 1 route failure.
+        fx.owner.stop_bot_wake().await;
+        set_dynamic_effort(&fx, true).await;
+        let mut mutations = Vec::new();
+        for (worker, _) in &workers {
+            mutations.push(
+                fx.owner
+                    .bot
+                    .watch_mutation(worker)
+                    .await
+                    .expect("watch mutation"),
+            );
+        }
+        fx.owner
+            .bot
+            .storage
+            .batch(mutations)
+            .await
+            .expect("commit watches");
+
+        // Each Source::select invokes model_observation twice (resolve + prepare_with), so
+        // call #4 hits prepare_with for the second worker in Pass 1 while worker 1 succeeds.
+        ROUTE_CALLS.store(0, Ordering::SeqCst);
+        FAIL_ROUTE_ON_CALL.store(4, Ordering::SeqCst);
+        let result = fx.owner.run_bot_wake_pass().await;
+        let err = result.expect_err("Pass 1 unreadable backend error must be preserved");
+        assert!(
+            err.contains("backend for "),
+            "expected unreadable backend error, got: {err}"
+        );
+
+        // Even though Pass 1 recorded an unreadable error on Worker B, Worker A was still
+        // classified outside producer_gate and delivered in Pass 2 with ThinkingLevel::Low.
+        let (worker_a, run_a) = &workers[0];
+        let identity_a = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{worker_a}/{run_a}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        let entry_a = fx
+            .owner
+            .durable
+            .queue()
+            .entry(bot_id.clone(), identity_a.clone())
+            .await
+            .expect("queue entry A")
+            .expect("healthy Worker A must be enqueued despite Pass 1 unreadable error");
+        let bytes_a = fx
+            .owner
+            .durable
+            .queue()
+            .content(bot_id.clone(), identity_a, entry_a.request.source)
+            .await
+            .expect("source bytes A");
+        let source_a: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes_a).expect("source json A");
+        assert_eq!(
+            source_a
+                .message
+                .content
+                .turn_recommendations
+                .as_ref()
+                .and_then(|r| r.thinking_level),
+            Some(ThinkingLevel::Low)
+        );
+        assert!(
+            !decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "healthy Worker A must have been classified via Decisions API"
+        );
+
+        fx.wait_idle(&bot_id).await;
         fx.shutdown().await;
     }
 }

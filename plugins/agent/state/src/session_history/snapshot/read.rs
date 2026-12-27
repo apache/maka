@@ -616,6 +616,21 @@ impl Query for Sources {
         Ok(SnapshotSources { sources, next })
     }
 }
+pub(super) struct AllContentsAvailable(pub Snapshot, pub RunId, pub Vec<ContentRef>);
+impl Query for AllContentsAvailable {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        authorize(c, &self.0)?;
+        for reference in &self.2 {
+            if reference.validate().is_err()
+                || pinned_registered(c, self.0.id, reference, Some(self.1)).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 pub(super) struct Content<F>(pub Snapshot, pub Option<RunId>, pub ContentRef, pub F);
 impl<T: Send + 'static, F: FnOnce(&mut dyn std::io::Read) -> Result<T, StoreError> + Send + 'static>
     Query for Content<F>

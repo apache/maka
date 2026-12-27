@@ -30,9 +30,9 @@ use maka_agent_native::room_space::NetworkSeat;
 use maka_agent_native::{RoomJoinSource, WakeOutcome};
 use maka_agent_state::room::{
     guest::{
-        ActiveMembership, BeginJoin, BindableAgent, Change, Completion, Deny, Home, Joined,
-        JoinedRoom, JoinedState, LeavingMembership, Resume, Settle, UnsettledWakeSessions, Update,
-        room_uri,
+        ActiveMembership, AttachedLocalSessions, BeginJoin, BindableAgent, Change, Completion,
+        Deny, Home, Joined, JoinedRoom, JoinedState, LeavingMembership, Resume, Settle,
+        UnsettledWakeSessions, Update, room_uri,
     },
     invite::validate_display_name,
 };
@@ -1352,6 +1352,19 @@ impl Guest {
         let Some(self_agent) = self_agent else {
             return Ok(());
         };
+        self.reconcile_default_binding(id, joined.local_session_id, &self_agent, client)
+            .await?;
+        self.reconcile_attached_bindings(id, &self_agent.attached_session_hints, client)
+            .await
+    }
+
+    async fn reconcile_default_binding(
+        &self,
+        id: &str,
+        local: Option<String>,
+        self_agent: &maka_agent_state::room::core::SelfAgentBinding,
+        client: &RoomClient,
+    ) -> Result<()> {
         let home_bound = self_agent.title.is_some();
         let home_hint = self_agent
             .title
@@ -1366,7 +1379,7 @@ impl Guest {
                     None => true,
                 };
                 if target_valid {
-                    let changed = joined.local_session_id != intent;
+                    let changed = local != intent;
                     if changed {
                         self.update(id, Change::LocalSession(intent)).await?;
                     }
@@ -1380,7 +1393,6 @@ impl Guest {
             self.clear_pending_intent(id);
         }
 
-        let local = joined.local_session_id;
         let matches_home = match (&local, home_bound, &home_hint) {
             (None, false, None) => true,
             (Some(local_id), true, Some(hint)) => local_id == hint,
@@ -1427,6 +1439,60 @@ impl Guest {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn reconcile_attached_bindings(
+        &self,
+        id: &str,
+        remote_hints: &[String],
+        client: &RoomClient,
+    ) -> Result<()> {
+        self.reconcile_attached_bindings_with(id, remote_hints, |session_id| async move {
+            client
+                .call::<maka_agent_facts::room::RoomCore>(Stream::Core {
+                    membership_id: id.into(),
+                    request: CoreRequest::Detach { session_id },
+                })
+                .await
+                .map(|_| ())
+        })
+        .await
+    }
+
+    async fn reconcile_attached_bindings_with<F, Fut>(
+        &self,
+        id: &str,
+        remote_hints: &[String],
+        mut detach: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        if remote_hints.is_empty() {
+            return Ok(());
+        }
+        let local_attached: std::collections::HashSet<String> = self
+            .data
+            .query(AttachedLocalSessions(id.to_owned()))
+            .await?
+            .into_iter()
+            .collect();
+        for hint in remote_hints {
+            if local_attached.contains(hint) {
+                continue;
+            }
+            match detach(hint.clone()).await {
+                Ok(()) => {}
+                Err(error) if error.is::<super::Denied>() => {
+                    log::debug!(
+                        "Room {id} rejected stale attached actor detach for {hint}: {error}"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     async fn revoke(&self, id: &str) -> Result<Option<String>> {
@@ -2444,6 +2510,75 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         })
     }
 
+    fn sync_unbound_guest_agent<'a>(
+        &'a self,
+        id: &'a str,
+        at: i64,
+    ) -> BoxFuture<'a, StdResult<(), String>> {
+        Box::pin(async move {
+            let lock = self.guest.binding_lock(id);
+            let guard = lock.lock().await;
+            let Some(joined) = self
+                .joined(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|room| room.state == JoinedState::Active && room.mode == "collaborate")
+            else {
+                return Ok(());
+            };
+            if joined.local_session_id.is_some()
+                || matches!(self.guest.pending_intent(id), Some(Some(_)))
+            {
+                return Ok(());
+            }
+            let (client, inflight) = match self.active_link_in_flight(id).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.guest.set_pending_intent(id, None);
+                    drop(guard);
+                    self.guest.notify_binding(id);
+                    return Err(error.to_string());
+                }
+            };
+            match client
+                .request(
+                    id,
+                    RoomRequest::UpdateAgentBinding {
+                        agent_title: None,
+                        agent_session_hint: None,
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.guest.clear_pending_intent(id);
+                    self.guest
+                        .data
+                        .write(Update {
+                            membership_id: id.to_owned(),
+                            change: Change::LocalSession(None),
+                            at,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    drop(inflight);
+                    drop(guard);
+                    self.guest.notify_binding(id);
+                    Ok(())
+                }
+                Err(error) => {
+                    if !error.is::<super::Denied>() {
+                        self.guest.set_pending_intent(id, None);
+                        drop(inflight);
+                        drop(guard);
+                        self.guest.notify_binding(id);
+                    }
+                    Err(error.to_string())
+                }
+            }
+        })
+    }
+
     fn delegated_space_connect<'a>(
         &'a self,
         room: &'a str,
@@ -3108,6 +3243,354 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some(serde_json::to_string(&loopback_member).unwrap().as_str())
+        );
+    }
+
+    async fn open_guest_test_root(
+        base: &std::path::Path,
+    ) -> (Arc<maka_event_log::RootStore>, DataWriter, RunOwner) {
+        let ns = maka_event_log::root::RootNamespaces {
+            ownership: base.join("owners"),
+            control: base.join("control"),
+        };
+        let owner =
+            Arc::new(maka_event_log::root::RootOwner::create(&base.join("root"), &ns).unwrap());
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            maka_event_log::RootStore::open(owner, &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let run_owner: RunOwner = serde_json::from_value(serde_json::json!({
+            "deployment": uuid::Uuid::new_v4(),
+            "namespace": [uuid::Uuid::new_v4()],
+        }))
+        .unwrap();
+        (root, data, run_owner)
+    }
+
+    async fn create_guest_test_session(
+        root: &maka_event_log::RootStore,
+        id: &str,
+        title: &str,
+        now: u64,
+    ) {
+        root.create_session(
+            id,
+            id,
+            &serde_json::json!({ "title": title, "labels": [] }),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_unbound_guest_agent_respects_binding_lock_and_preserves_rebound_agent() {
+        use maka_agent_native::RoomNetwork as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (root, data, _owner) = open_guest_test_root(dir.path()).await;
+        create_guest_test_session(&root, "s_agent_b", "Agent B", 10).await;
+
+        let join = data
+            .write(BeginJoin {
+                home: Home {
+                    peer_id: "peer_home".into(),
+                    root_id: "root_home".into(),
+                },
+                invite_id: "inv_rebind".into(),
+                room_id: "room_rebind".into(),
+                room_title: "Rebind Room".into(),
+                home_name: "Host".into(),
+                mode: "collaborate".into(),
+                routes_json: r#"{"relays":[]}"#.into(),
+                local_session_id: None,
+                human_display_name: "Alice".into(),
+                at: 100,
+            })
+            .await
+            .unwrap();
+        data.write(Update {
+            membership_id: "m_rebind".into(),
+            change: Change::Activate {
+                join_id: join.join_id,
+                routes_json: None,
+            },
+            at: 101,
+        })
+        .await
+        .unwrap();
+
+        let guest_rooms = GuestRooms::new(data.clone(), dir.path().join("guest"));
+
+        // 1. Hold binding_lock while delayed cleanup runs; rebind to Agent B before releasing lock.
+        let lock = guest_rooms.guest.binding_lock("m_rebind");
+        let guard = lock.lock().await;
+        let rooms_for_task = guest_rooms.clone();
+        let cleanup = tokio::spawn(async move {
+            rooms_for_task
+                .sync_unbound_guest_agent("m_rebind", 200)
+                .await
+        });
+        tokio::task::yield_now().await;
+        data.write(Update {
+            membership_id: "m_rebind".into(),
+            change: Change::LocalSession(Some("s_agent_b".into())),
+            at: 150,
+        })
+        .await
+        .unwrap();
+        drop(guard);
+
+        cleanup
+            .await
+            .unwrap()
+            .expect("delayed cleanup must become a no-op once rebound under binding_lock");
+        assert_eq!(
+            data.query(Joined("m_rebind".into()))
+                .await
+                .unwrap()
+                .unwrap()
+                .local_session_id
+                .as_deref(),
+            Some("s_agent_b")
+        );
+        assert_eq!(guest_rooms.guest.pending_intent("m_rebind"), None);
+
+        // 2. Offline rebind (local_session_id still None, pending_intent = Some(Some(B))) must
+        // also be preserved and never overwritten with Some(None).
+        data.write(Update {
+            membership_id: "m_rebind".into(),
+            change: Change::LocalSession(None),
+            at: 160,
+        })
+        .await
+        .unwrap();
+        guest_rooms
+            .guest
+            .set_pending_intent("m_rebind", Some("s_agent_b".into()));
+        guest_rooms
+            .sync_unbound_guest_agent("m_rebind", 210)
+            .await
+            .expect("delayed cleanup must not clobber pending offline rebind");
+        assert_eq!(
+            guest_rooms.guest.pending_intent("m_rebind"),
+            Some(Some("s_agent_b".into()))
+        );
+
+        // 3. When truly still unbound and offline, delayed cleanup records pending_intent(None)
+        // and notifies binding watchers so mounted UI refreshes immediately.
+        guest_rooms.guest.clear_pending_intent("m_rebind");
+        let mut binding_watch = guest_rooms.guest.subscribe_binding("m_rebind");
+        binding_watch.borrow_and_update();
+        assert!(
+            guest_rooms
+                .sync_unbound_guest_agent("m_rebind", 220)
+                .await
+                .is_err(),
+            "offline unbind without a live link returns an error after recording intent"
+        );
+        assert_eq!(guest_rooms.guest.pending_intent("m_rebind"), Some(None));
+        assert!(
+            binding_watch.has_changed().unwrap(),
+            "offline unbind must still notify local binding watchers"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_attached_bindings_detaches_offline_deleted_non_default_actor() {
+        use maka_agent_state::room::{
+            RoomStore,
+            guest::detach_removed_local_session_in_tx,
+            invite::{Invite, Redemption},
+        };
+        use maka_event_log::{
+            StoreError,
+            writeback::{Notification, Prepared, Statement},
+        };
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let (home_root, home_data, home_owner) = open_guest_test_root(home_dir.path()).await;
+        let home_rooms = RoomStore::new(home_data.clone(), home_owner);
+        create_guest_test_session(&home_root, "room_home", "Home Room", 10).await;
+        home_data
+            .write(home_rooms.create_statement("room_home".into()))
+            .await
+            .unwrap();
+        let hash = [9u8; 32];
+        home_rooms
+            .issue_invite(Invite {
+                id: "inv_attach".into(),
+                room: "room_home".into(),
+                hash,
+                label: "Guest".into(),
+                mode: "collaborate".into(),
+                max_uses: 2,
+                expires_at: u64::MAX / 2,
+            })
+            .await
+            .unwrap();
+        let membership_id = home_rooms
+            .redeem(
+                "inv_attach".into(),
+                hash,
+                Redemption {
+                    peer: "peer_guest".into(),
+                    join_id: "join_attach".into(),
+                    name: "Alice".into(),
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        home_rooms
+            .guest_core(
+                "peer_guest",
+                &membership_id,
+                CoreRequest::Attach {
+                    session_id: "s_deleted".into(),
+                    title: "Deleted Seat".into(),
+                },
+            )
+            .await
+            .unwrap();
+        home_rooms
+            .guest_core(
+                "peer_guest",
+                &membership_id,
+                CoreRequest::Attach {
+                    session_id: "s_keep".into(),
+                    title: "Kept Seat".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let guest_dir = tempfile::tempdir().unwrap();
+        let (guest_root, guest_data, _guest_owner) = open_guest_test_root(guest_dir.path()).await;
+        create_guest_test_session(&guest_root, "s_deleted", "Deleted Seat", 10).await;
+        create_guest_test_session(&guest_root, "s_keep", "Kept Seat", 11).await;
+        let join = guest_data
+            .write(BeginJoin {
+                home: Home {
+                    peer_id: "peer_home".into(),
+                    root_id: "root_home".into(),
+                },
+                invite_id: "inv_attach".into(),
+                room_id: "room_home".into(),
+                room_title: "Home Room".into(),
+                home_name: "Host".into(),
+                mode: "collaborate".into(),
+                routes_json: r#"{"relays":[]}"#.into(),
+                local_session_id: None,
+                human_display_name: "Alice".into(),
+                at: 100,
+            })
+            .await
+            .unwrap();
+        guest_data
+            .write(Update {
+                membership_id: membership_id.clone(),
+                change: Change::Activate {
+                    join_id: join.join_id,
+                    routes_json: None,
+                },
+                at: 101,
+            })
+            .await
+            .unwrap();
+        guest_data
+            .write(Update {
+                membership_id: membership_id.clone(),
+                change: Change::Attach("s_deleted".into()),
+                at: 102,
+            })
+            .await
+            .unwrap();
+        guest_data
+            .write(Update {
+                membership_id: membership_id.clone(),
+                change: Change::Attach("s_keep".into()),
+                at: 103,
+            })
+            .await
+            .unwrap();
+
+        // Simulate deleting s_deleted locally while Home is offline: local actor row is removed,
+        // while Home still retains both s_deleted and s_keep in agent_room_actors.
+        struct OfflineDetach(String);
+        impl Statement for OfflineDetach {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, db: &rusqlite::Connection) -> StdResult<Prepared<()>, StoreError> {
+                let (changed, _) = detach_removed_local_session_in_tx(db, &self.0, 200)?;
+                Ok(Prepared {
+                    value: (),
+                    changed,
+                    notification: Notification::METADATA,
+                })
+            }
+            fn committed(_v: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        guest_data
+            .write(OfflineDetach("s_deleted".into()))
+            .await
+            .unwrap();
+
+        let home_before = home_rooms
+            .self_agent("peer_guest", &membership_id)
+            .await
+            .unwrap()
+            .expect("collaborate membership reports self_agent");
+        assert_eq!(
+            home_before.attached_session_hints,
+            vec!["s_deleted".to_owned(), "s_keep".to_owned()]
+        );
+
+        let guest_rooms = GuestRooms::new(guest_data.clone(), guest_dir.path().join("guest"));
+        guest_rooms
+            .guest
+            .reconcile_attached_bindings_with(
+                &membership_id,
+                &home_before.attached_session_hints,
+                |session_id| {
+                    let home_rooms = home_rooms.clone();
+                    let membership_id = membership_id.clone();
+                    async move {
+                        home_rooms
+                            .guest_core(
+                                "peer_guest",
+                                &membership_id,
+                                CoreRequest::Detach { session_id },
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(Into::into)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        let home_after = home_rooms
+            .self_agent("peer_guest", &membership_id)
+            .await
+            .unwrap()
+            .expect("collaborate membership still active");
+        assert_eq!(
+            home_after.attached_session_hints,
+            vec!["s_keep".to_owned()],
+            "reconnect reconciliation must detach offline-deleted non-default actor while keeping active ones"
         );
     }
 }

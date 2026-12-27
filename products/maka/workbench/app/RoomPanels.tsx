@@ -202,7 +202,7 @@ export function RoomHeaderControls(props: {
   const searchOpen = signal(false);
   const avatarGroupHovered = signal(false);
   const hoveredAvatarIndex = signal<number | null>(null);
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
@@ -982,7 +982,8 @@ export function RoomWorkingFooter(props: {
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
-  const working = () => props.members().filter((m) => !m.unavailable && m.activity === 'working');
+  const working = () =>
+    props.members().filter((m) => !m.unavailable && !m.archived && m.activity === 'working');
   const summary = () =>
     tr('Members working', {
       names: working()
@@ -1047,7 +1048,7 @@ export function RoomEmptySeating(props: {
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
 }) {
-  const active = () => props.members().filter((m) => !m.unavailable);
+  const active = () => props.members().filter((m) => !m.unavailable && !m.archived);
   return (
     <View
       style={{
@@ -1272,7 +1273,7 @@ export function RoomMembersModal(props: {
       });
   });
 
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
   const canManageGuestAgent = () =>
     Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
@@ -2425,7 +2426,7 @@ export function RoomInspectorPane(props: {
       }}
     />
   );
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const humanMembers = () => activeMembers().filter(isHumanRoomMember);
   const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);

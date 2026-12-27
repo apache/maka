@@ -318,6 +318,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 
@@ -325,6 +326,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         recommend_tools: false,
         recommend_skills: false,
         computer_risk: true,
+        dynamic_effort: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -367,12 +369,40 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
 
     let db = database(&owner);
     db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.dynamicEffort') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 19", [])
+        .unwrap();
+    drop(db);
+    let upgraded_effort = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded_effort
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            dynamic_effort: false,
+            ..updated
+        }
+    );
+    upgraded_effort.close().await.unwrap();
+
+    let db = database(&owner);
+    db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
-        .unwrap();
+    db.execute(
+        "DELETE FROM _sqlx_migrations WHERE version IN (9, 15, 19)",
+        [],
+    )
+    .unwrap();
     drop(db);
 
     let migrated = ConfigurationStore::for_root(owner).await.unwrap();
@@ -382,6 +412,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 }
