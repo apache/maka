@@ -49,7 +49,7 @@ import {
   type RootInfo,
   type ScopedCatalogRow,
 } from './scopedRoots';
-import { isObservationCancelled, UiError } from './text';
+import { UiError } from './text';
 import { collectUnread } from './unread';
 
 const PAGE_SIZE = 32;
@@ -89,6 +89,7 @@ type RootRead = {
   mirrored: boolean;
   topologyKey: string;
   stream?: RootSubscription<AgentSessionPage>;
+  catalogTimer?: ReturnType<typeof setTimeout>;
   botStream?: RootSubscription<Output<'agent', 'watchBotOutbox'>>;
   botTimer?: ReturnType<typeof setTimeout>;
   botReady?: boolean;
@@ -228,6 +229,7 @@ export function createRootCatalog(
     alive = false;
     groupedConsumers.clear();
     for (const read of sources.values()) {
+      clearTimeout(read.catalogTimer);
       void close(read.stream);
       stopBot(read);
       stopSessionGroups(read);
@@ -253,6 +255,7 @@ export function createRootCatalog(
         cursor = page.next ?? null;
       } while (cursor !== null);
       read.projects = projects;
+      read.projectError = undefined;
     } catch (reason) {
       if (!owns(read)) return;
       read.projectError = reason;
@@ -356,102 +359,97 @@ export function createRootCatalog(
     if (owns(read)) publish();
   };
 
-  const watch = async (read: RootRead) => {
-    try {
-      for (let reconnects = 0; owns(read); ) {
-        let stream: RootSubscription<AgentSessionPage> | undefined;
-        try {
-          stream = await rootClient(read.root.rootId).subscribe('catalog', listInput(read.filter));
-          if (!owns(read)) {
-            await close(stream);
-            return;
-          }
-          read.stream = stream;
-          while (owns(read)) {
-            const page = await stream.next();
-            if (!owns(read)) return;
-            if (page === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1)
-                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-                break;
-              }
-              throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            }
-            reconnects = 0;
-            if (read.window?.headRevision === page.revision) continue;
-            // Reassemble the currently visible page range before replacing the mounted
-            // window, re-checking the live window count after every await so an in-flight
-            // extension on the previous window cannot cause a shrink on swap.
-            const targetCount = () =>
-              read.window ? Math.min(extent(), read.window.sessions.size) : page.sessions.length;
-            let tail = page;
-            const rows = new Map(page.sessions.map((session) => [session.id, session]));
-            const seenCursors = new Set<string>();
-            while (rows.size < targetCount() && tail.after && !seenCursors.has(tail.after)) {
-              if (read.window) {
-                const updated =
-                  tail === page
-                    ? mergeMountedCatalogHead(
-                        read.window.sessions,
-                        tail.sessions,
-                        read.window.headCount,
-                      )
-                    : updateMountedCatalogStatus(read.window.sessions, tail.sessions);
-                if (tail === page) read.window.headCount = tail.sessions.length;
-                if (updated) publish();
-              }
-              const cursor = tail.after;
-              seenCursors.add(cursor);
-              const next = await rootClient(read.root.rootId).query(
-                'agent',
-                'list',
-                listInput(read.filter, { kind: 'after', cursor }),
-              );
-              if (!owns(read)) return;
-              if (next.sessions.length === 0 || next.after === cursor) break;
-              let added = 0;
-              for (const session of next.sessions) {
-                if (!rows.has(session.id)) added += 1;
-                rows.set(session.id, session);
-              }
-              if (added === 0) break;
-              tail = next;
-            }
-            read.window = {
-              headRevision: page.revision,
-              page: { after: tail.after },
-              sessions: rows,
-              headCount: page.sessions.length,
-            };
-            read.catalogError = undefined;
-            read.cursors = seenCursors;
-            publish();
-          }
-        } catch (reason) {
+  const watch = (read: RootRead) => {
+    let delay = 250;
+    const connect = async () => {
+      if (!owns(read)) return;
+      let stream: RootSubscription<AgentSessionPage> | undefined;
+      try {
+        stream = await rootClient(read.root.rootId).subscribe('catalog', listInput(read.filter));
+        if (!owns(read)) {
+          await close(stream);
+          return;
+        }
+        read.stream = stream;
+        if (read.projectError !== undefined) {
+          read.projectError = undefined;
+          void loadProjects(read);
+        }
+        while (owns(read)) {
+          const page = await stream.next();
           if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
-            reconnects += 1;
-            if (reconnects > 1)
-              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+          if (page === null) break;
+          delay = 250;
+          if (read.window?.headRevision === page.revision) {
+            if (read.catalogError !== undefined) {
+              read.catalogError = undefined;
+              publish();
+            }
             continue;
           }
-          throw reason;
-        } finally {
-          if (stream && read.stream === stream) {
-            read.stream = undefined;
-            await close(stream);
+          // Reassemble the currently visible page range before replacing the mounted
+          // window, re-checking the live window count after every await so an in-flight
+          // extension on the previous window cannot cause a shrink on swap.
+          const targetCount = () =>
+            read.window ? Math.min(extent(), read.window.sessions.size) : page.sessions.length;
+          let tail = page;
+          const rows = new Map(page.sessions.map((session) => [session.id, session]));
+          const seenCursors = new Set<string>();
+          while (rows.size < targetCount() && tail.after && !seenCursors.has(tail.after)) {
+            if (read.window) {
+              const updated =
+                tail === page
+                  ? mergeMountedCatalogHead(
+                      read.window.sessions,
+                      tail.sessions,
+                      read.window.headCount,
+                    )
+                  : updateMountedCatalogStatus(read.window.sessions, tail.sessions);
+              if (tail === page) read.window.headCount = tail.sessions.length;
+              if (updated) publish();
+            }
+            const cursor = tail.after;
+            seenCursors.add(cursor);
+            const next = await rootClient(read.root.rootId).query(
+              'agent',
+              'list',
+              listInput(read.filter, { kind: 'after', cursor }),
+            );
+            if (!owns(read)) return;
+            if (next.sessions.length === 0 || next.after === cursor) break;
+            let added = 0;
+            for (const session of next.sessions) {
+              if (!rows.has(session.id)) added += 1;
+              rows.set(session.id, session);
+            }
+            if (added === 0) break;
+            tail = next;
           }
+          read.window = {
+            headRevision: page.revision,
+            page: { after: tail.after },
+            sessions: rows,
+            headCount: page.sessions.length,
+          };
+          read.catalogError = undefined;
+          read.cursors = seenCursors;
+          publish();
         }
-      }
-    } catch (reason) {
-      if (owns(read)) {
+      } catch (reason) {
+        if (!owns(read)) return;
         read.catalogError = reason;
         publish();
         checkConnections();
+      } finally {
+        if (stream && read.stream === stream) read.stream = undefined;
+        await close(stream);
+        if (owns(read)) {
+          read.catalogTimer = setTimeout(() => void connect(), delay);
+          delay = Math.min(delay * 2, 10_000);
+        }
       }
-    }
+    };
+    void connect();
   };
 
   /**
@@ -891,6 +889,8 @@ export function createRootCatalog(
   };
 
   const stopRead = (read: RootRead) => {
+    clearTimeout(read.catalogTimer);
+    read.catalogTimer = undefined;
     const stream = read.stream;
     read.stream = undefined;
     void close(stream);
