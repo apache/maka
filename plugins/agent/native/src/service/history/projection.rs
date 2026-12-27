@@ -253,6 +253,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
             label,
             truncated,
             note: None,
+            is_reply: quote.is_reply,
             source_message_id: None,
             source_turn_id: None,
             source_session_id: None,
@@ -336,7 +337,7 @@ fn user(
     row.chunk.recommendations = content
         .turn_recommendations
         .as_ref()
-        .filter(|rec| !rec.is_empty())
+        .filter(|rec| rec.has_prompt_recommendations())
         .map(|rec| wire::HistoryTurnRecommendations {
             tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
             skills: rec
@@ -546,7 +547,10 @@ pub(super) async fn message_row(
         }
         Fact::RunAdmitted { .. }
         | Fact::StepPrepared { .. }
-        | Fact::ExternalTaskPrepared { .. } => None,
+        | Fact::ExternalTaskPrepared { .. }
+        | Fact::ExternalSteering {
+            event: maka_agent_facts::external_steering::ExternalSteeringEvent::Admitted { .. },
+        } => None,
         Fact::ExternalTaskObserved {
             output: maka_agent_facts::executor::Output::OutputDelta { .. },
             ..
@@ -592,7 +596,10 @@ pub(super) async fn project(
     match &item.recorded.fact {
         Fact::RunAdmitted { .. }
         | Fact::StepPrepared { .. }
-        | Fact::ExternalTaskPrepared { .. } => {
+        | Fact::ExternalTaskPrepared { .. }
+        | Fact::ExternalSteering {
+            event: maka_agent_facts::external_steering::ExternalSteeringEvent::Admitted { .. },
+        } => {
             let turn = run.source.spec.turn_id.as_str();
             let ordinal = input_ordinal(address)?;
             let row = match read_input(reader, item, ordinal, Some(run.source)).await? {
@@ -655,7 +662,12 @@ pub(super) async fn input_quotes(
 ) -> Result<Vec<maka_agent_facts::input::QuoteRef>, String> {
     if !matches!(
         item.recorded.fact,
-        Fact::RunAdmitted { .. } | Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. }
+        Fact::RunAdmitted { .. }
+            | Fact::StepPrepared { .. }
+            | Fact::ExternalTaskPrepared { .. }
+            | Fact::ExternalSteering {
+                event: maka_agent_facts::external_steering::ExternalSteeringEvent::Admitted { .. },
+            }
     ) {
         return Err("agent_history_source_missing".into());
     }

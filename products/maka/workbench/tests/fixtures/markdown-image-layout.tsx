@@ -56,6 +56,29 @@ const row: Row = {
   closedAt: 1,
 };
 
+const makeBubbleRow = (key: string, text: string): Row => ({
+  key,
+  messageId: key,
+  role: 'user',
+  field: 'body',
+  text,
+  prefix: true,
+  closedAt: 1,
+});
+
+const bubbleSmallRow = makeBubbleRow(
+  'msg-bubble-small',
+  '![bubble-small-block](attachment:img-bubble-small)',
+);
+const bubbleMediumRow = makeBubbleRow(
+  'msg-bubble-medium',
+  '![bubble-medium-block](attachment:img-bubble-medium)',
+);
+const bubbleWideRow = makeBubbleRow(
+  'msg-bubble-wide',
+  '![bubble-wide-block](attachment:img-bubble-wide)',
+);
+
 const host = {
   markdownSource: async (_sessionId: string, target: string) => ({
     kind: 'image' as const,
@@ -85,6 +108,26 @@ function Harness() {
               openLink={() => {}}
               userScroll={() => {}}
             />
+            {[bubbleSmallRow, bubbleMediumRow, bubbleWideRow].map((bubbleRow) => (
+              <View
+                key={bubbleRow.key}
+                style={{
+                  alignSelf: 'flex-end',
+                  maxWidth: '78%',
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                }}
+              >
+                <MarkdownBody
+                  sessionId="sess-1"
+                  row={() => bubbleRow}
+                  sourceId={bubbleRow.messageId}
+                  virtualized={false}
+                  openLink={() => {}}
+                  userScroll={() => {}}
+                />
+              </View>
+            ))}
           </View>
         </Scroll>
       </View>

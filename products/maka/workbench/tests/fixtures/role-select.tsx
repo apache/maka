@@ -21,6 +21,8 @@ import { cleanup, host as events, mount, signal, Text, View } from 'nsh';
 import { HostProvider, type Host } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+import type { AgentWorkspaceSelection } from '../../../../../packages/plugin-sdk/src/index.js';
+import { resolvePendingWorkspaceTransition } from '../../../../../plugins/agent/conversations/ui/draftPermissions';
 import { RoleSelect } from '../../app/RoleSelect';
 import { rememberUsedRole, type RoleSummary } from '../../app/roleSettingsState';
 
@@ -172,11 +174,63 @@ const EXTRA_ROLES: RoleSummary[] = [
   },
 ];
 
+const PROJECT_ROLES: Record<string, RoleSummary[]> = {
+  '/tmp/project-a': [
+    {
+      slug: 'project-a-helper',
+      location: 'project:maka',
+      scope: 'project',
+      path: '/tmp/project-a/.maka/agents/project-a-helper.md',
+      name: 'project a helper',
+      description: 'Project A scoped role.',
+      enabled: true,
+      backend: null,
+      backendDisplay: null,
+      permissions: 'inherit',
+      workspace: 'same',
+      skills: [],
+      availability: { kind: 'available' },
+      overridden: false,
+    },
+  ],
+  '/tmp/project-b': [
+    {
+      slug: 'project-b-helper',
+      location: 'project:maka',
+      scope: 'project',
+      path: '/tmp/project-b/.maka/agents/project-b-helper.md',
+      name: 'project b helper',
+      description: 'Project B scoped role.',
+      enabled: true,
+      backend: null,
+      backendDisplay: null,
+      permissions: 'inherit',
+      workspace: 'same',
+      skills: [],
+      availability: { kind: 'available' },
+      overridden: false,
+    },
+  ],
+};
+
 mount(() => {
   installWorkbenchLocaleCatalog();
   currentLocale.set('en');
+  const workspace = signal<AgentWorkspaceSelection>({
+    kind: 'directory',
+    path: '/tmp/workspace',
+  });
   const selected = signal<RoleSummary | null>(null);
   let activeRoles = BASE_ROLES;
+  let gatedPath: string | null = null;
+  let releaseWaiters: (() => void)[] = [];
+
+  const waitForGate = (wsPath?: string) => {
+    if (!wsPath || wsPath !== gatedPath) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      releaseWaiters.push(resolve);
+    });
+  };
 
   cleanup(
     events.on('fixture.grouped', () => {
@@ -185,12 +239,79 @@ mount(() => {
       selected.set(BASE_ROLES[0]);
     }),
   );
+  cleanup(
+    events.on('fixture.gate', (value: unknown) => {
+      gatedPath = value ? String(value) : null;
+    }),
+  );
+  cleanup(
+    events.on('fixture.release', () => {
+      gatedPath = null;
+      for (const resolve of releaseWaiters.splice(0)) resolve();
+    }),
+  );
+  cleanup(
+    events.on('fixture.workspace', (value: unknown) => {
+      const nextPath = String(value);
+      const nextWorkspace: AgentWorkspaceSelection = { kind: 'directory', path: nextPath };
+      const transition = resolvePendingWorkspaceTransition({
+        currentWorkspace: workspace(),
+        nextWorkspace,
+        fromDraftScreen: true,
+        hasEdits: selected() !== null,
+        currentRoleScope: selected()?.scope ?? null,
+      });
+      workspace.set(nextWorkspace);
+      if (transition.kind === 'update-workspace' && transition.clearRole) {
+        selected.set(null);
+      }
+    }),
+  );
+
+  const rolesFor = (input?: { workspace?: AgentWorkspaceSelection }) => {
+    const wsPath = input?.workspace && 'path' in input.workspace ? input.workspace.path : undefined;
+    const scoped = wsPath ? (PROJECT_ROLES[wsPath] ?? []) : [];
+    return { wsPath, roles: [...scoped, ...activeRoles] };
+  };
 
   const host = {
     rootId: 'local',
-    query: async (service: string, method: string) => {
+    subscribe: async (
+      service: string,
+      method: string,
+      input?: { workspace?: AgentWorkspaceSelection },
+    ) => {
+      if (service === 'agent' && method === 'watchRoles') {
+        const { wsPath, roles } = rolesFor(input);
+        let delivered = false;
+        let closed = false;
+        return {
+          next: async () => {
+            if (closed || delivered) return new Promise<null>(() => {});
+            await waitForGate(wsPath);
+            if (closed) return null;
+            delivered = true;
+            return { roles };
+          },
+          close: async () => {
+            closed = true;
+          },
+        };
+      }
+      return {
+        next: async () => null,
+        close: async () => {},
+      };
+    },
+    query: async (
+      service: string,
+      method: string,
+      input?: { workspace?: AgentWorkspaceSelection },
+    ) => {
       if (service === 'agent' && method === 'roles') {
-        return { roles: activeRoles };
+        const { wsPath, roles } = rolesFor(input);
+        await waitForGate(wsPath);
+        return { roles };
       }
       return {};
     },
@@ -208,9 +329,15 @@ mount(() => {
           gap: 12,
         }}
       >
+        <Text>
+          {(() => {
+            const ws = workspace();
+            return 'path' in ws ? `workspace:${ws.path}` : 'workspace:none';
+          })()}
+        </Text>
         <Text>{selected() ? `selected:${selected()!.slug}` : 'selected:none'}</Text>
         <RoleSelect
-          workspace={() => ({ kind: 'directory', path: '/tmp/workspace' })}
+          workspace={workspace}
           selected={selected}
           select={(role) => selected.set(role)}
           clear={() => selected.set(null)}

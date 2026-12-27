@@ -54,7 +54,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     },
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
-    botSession: () => input()?.botSession?.() ?? null,
+    bakaSession: () => input()?.bakaSession?.() ?? null,
     hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
     canPrompt: () => input()?.prompt !== undefined,
     selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',

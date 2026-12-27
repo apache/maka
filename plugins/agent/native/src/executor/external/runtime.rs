@@ -381,6 +381,19 @@ fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
     configured_env(config, &["PATH"], |name| std::env::var_os(name))
 }
 
+pub(crate) fn uses_relative_command_context(config: &NativeCommand) -> bool {
+    let executable = std::path::Path::new(&config.executable);
+    if executable.is_absolute() {
+        return false;
+    }
+    if executable.components().count() > 1 {
+        return true;
+    }
+    configured_search_path(config).is_some_and(|raw| {
+        std::env::split_paths(&raw).any(|dir| !dir.as_os_str().is_empty() && !dir.is_absolute())
+    })
+}
+
 fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {
     let executable = std::path::Path::new(&config.executable);
     let mut candidates = Vec::new();

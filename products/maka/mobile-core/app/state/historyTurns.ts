@@ -37,7 +37,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
-  botText?: string;
+  bakaText?: string;
   goalObjective?: string;
 }
 
@@ -144,7 +144,7 @@ export function groupHistoryTurns(
         role: 'assistant',
         key,
         first: row.first,
-        botText: text,
+        bakaText: text,
         activityKey: key,
         activity: [],
         groups: [],
@@ -191,5 +191,9 @@ export function workerReceipt(row: HistoryRow) {
   if (origin?.kind !== 'session_completion') return;
   const result = /<worker_result>\n([\s\S]*?)\n<\/worker_result>/.exec(row.text)?.[1];
   const failure = /<failure_reason>\n([\s\S]*?)\n<\/failure_reason>/.exec(row.text)?.[1];
-  return { sessionId: origin.sessionId, excerpt: failure ?? result };
+  const excerpt = (failure ?? result)
+    ?.replace(/!?\[([^\[\]\n]*)\]\(maka:\/\/session\/[\w-]+\/attachments\/[\w-]+\)/g, '$1')
+    .replace(/maka:\/\/session\/[\w-]+\/attachments\/[\w-]+/g, '')
+    .trim();
+  return { sessionId: origin.sessionId, excerpt: excerpt || undefined };
 }

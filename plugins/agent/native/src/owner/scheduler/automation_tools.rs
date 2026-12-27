@@ -115,8 +115,8 @@ impl AutomationTools {
         let nested = selected.as_catalog().nested();
         let mut excluded = vec![
             "ScheduledTask",
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
+            baka::SEND_USER,
+            baka::DISMISS_CHOICE,
             "Desktop",
             "Browser",
             "CreateGoal",
@@ -127,7 +127,7 @@ impl AutomationTools {
             mcp_tools::UPDATE,
             mcp_tools::UNINSTALL,
         ];
-        if !owner.bot.is(session_id) {
+        if !owner.baka.is(session_id) {
             excluded.push(discovery::MEMORY);
         }
         let mcp: BTreeMap<_, _> = effective

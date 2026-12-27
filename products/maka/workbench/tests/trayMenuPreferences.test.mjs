@@ -131,7 +131,7 @@ test('storage load and save errors are reported without crashing or looping', as
 
   // Subsequent writes recover once storage succeeds
   failSave = false;
-  store.addItem({ kind: 'system', id: 'maka-bot' });
+  store.addItem({ kind: 'system', id: 'maka-baka' });
   await store.whenIdle();
   assert.equal(backing.has(TRAY_MENU_STORAGE_KEY), true);
 });

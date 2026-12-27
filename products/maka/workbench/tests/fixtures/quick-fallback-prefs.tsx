@@ -94,10 +94,10 @@ function Fixture() {
         {
           entries: () => [
             {
-              id: 'bot',
+              id: 'baka',
               icon: 'maka',
-              title: 'Maka Bot',
-              keywords: ['bot'],
+              title: 'Maka Baka',
+              keywords: ['baka'],
             },
           ],
           items: () => [],

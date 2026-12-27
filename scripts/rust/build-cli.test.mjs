@@ -976,6 +976,130 @@ test('compileCli cross-compiles macOS from Linux via cargo-portable without stag
   await assert.rejects(lstat(join(outDir, 'Maka.app')), { code: 'ENOENT' });
 });
 
+test('cargoPortableEnv configures Windows MSVC cross-compilation with clang-cl and lld-link', () => {
+  assert.equal(cargoPortableTargetSpec('x86_64-pc-windows-msvc'), 'x86_64-pc-windows-msvc');
+  const calls = [];
+  const winEnv = cargoPortableEnv('x86_64-pc-windows-msvc', {
+    cwd: '/repo',
+    env: {
+      PATH: '/usr/bin',
+      CARGO_PORTABLE_MSVC_SDK: '/cache/msvc-sdk',
+      RC: '/usr/bin/llvm-rc',
+    },
+    native: false,
+    exec: (command, args, options) => {
+      calls.push({ command, args, msvcSdk: options.env.CARGO_PORTABLE_MSVC_SDK });
+      return JSON.stringify({
+        env: {
+          AR_x86_64_pc_windows_msvc: '/portable/msvc/llvm-lib',
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: '/portable/msvc/lld-link',
+          CC_x86_64_pc_windows_msvc: '/portable/msvc/clang-cl',
+          CXX_x86_64_pc_windows_msvc: '/portable/msvc/clang-cl',
+          CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc: '/portable/msvc/toolchain.cmake',
+        },
+        path_prepend: ['/portable/msvc/bin'],
+        path_append: [],
+      });
+    },
+    exists: () => true,
+  });
+  assert.deepEqual(calls, [
+    {
+      command: 'cargo-portable',
+      args: ['env', '--target', 'x86_64-pc-windows-msvc', '--cmake', '--bindgen', '--json'],
+      msvcSdk: '/cache/msvc-sdk',
+    },
+  ]);
+  assert.equal(winEnv.CARGO_PORTABLE_MSVC_SDK, '/cache/msvc-sdk');
+  assert.equal(winEnv.CC_x86_64_pc_windows_msvc, '/portable/msvc/clang-cl');
+  assert.equal(winEnv.CXX_x86_64_pc_windows_msvc, '/portable/msvc/clang-cl');
+  assert.equal(winEnv.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER, '/portable/msvc/lld-link');
+  assert.equal(winEnv.RC, '/usr/bin/llvm-rc');
+  assert.ok(winEnv.PATH.startsWith(`/portable/msvc/bin${delimiter}`));
+  assert.equal(winEnv.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, undefined);
+});
+
+test('compileCli cross-compiles Windows x64 from Linux via cargo-portable with maka-service', async (t) => {
+  const { portableCalls } = mockCodesign(t);
+  const root = await mkdtemp(join(tmpdir(), 'maka-cross-win32-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const outDir = join(root, 'target/x86_64-pc-windows-msvc/dist');
+  await mkdir(outDir, { recursive: true });
+  const bins = [
+    ['maka', 'maka.exe'],
+    ['maka-desktop-shell', 'maka-desktop-shell.exe'],
+    ['maka-python-worker', 'maka-python-worker.exe'],
+    ['maka-service', 'maka-service.exe'],
+  ];
+  for (const [, file] of bins) await writeFile(join(outDir, file), file);
+  const inputManifest = join(outDir, 'build/cli/out/product/bundle-inputs.json');
+  await mkdir(dirname(inputManifest), { recursive: true });
+  await writeFile(inputManifest, '[]');
+
+  let invocation;
+  t.mock.method(childProcess, 'spawn', (command, args, options) => {
+    invocation = { command, args, options };
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    queueMicrotask(() => {
+      child.stdout.write(
+        JSON.stringify({
+          reason: 'build-script-executed',
+          package_id: 'cli-pkg',
+          out_dir: join(outDir, 'build/cli/out'),
+        }) + '\n',
+      );
+      for (const [name, file] of bins) {
+        child.stdout.write(
+          JSON.stringify({
+            reason: 'compiler-artifact',
+            package_id: name === 'maka' || name === 'maka-service' ? 'cli-pkg' : name,
+            target: { name, kind: ['bin'] },
+            executable: join(outDir, file),
+          }) + '\n',
+        );
+      }
+      child.stdout.end();
+      child.emit('exit', 0, null);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const { binary } = await buildCli({
+    profile: 'dist',
+    target: 'x86_64-pc-windows-msvc',
+    repositoryRoot: root,
+    platform: 'linux',
+    arch: 'arm64',
+    env: { PATH: '/usr/bin', CARGO_PORTABLE_MSVC_SDK: '/cache/msvc-sdk' },
+  });
+  assert.equal(binary, join(outDir, 'maka.exe'));
+  assert.ok(invocation.args.includes('maka-service'));
+  assert.equal(
+    invocation.options.env.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER,
+    '/portable/x86_64-pc-windows-msvc/cc',
+  );
+  assert.equal(invocation.options.env.CARGO_PORTABLE_MSVC_SDK, '/cache/msvc-sdk');
+  assert.deepEqual(
+    portableCalls.map((call) => call.args),
+    [
+      ['env', '--target', 'x86_64-pc-windows-msvc', '--cmake', '--bindgen', '--json'],
+      [
+        'audit',
+        '--target',
+        'x86_64-pc-windows-msvc',
+        ...bins.map(([, file]) => join(outDir, file)),
+      ],
+    ],
+  );
+});
+
 test('hardened desktop signing grants audio input and camera only to the desktop shell', {
   skip: process.platform !== 'darwin',
 }, async (t) => {

@@ -56,6 +56,7 @@ import type { OutlineHeading } from './markdownCodec';
 import {
   clearNoteFilters,
   countActiveNoteFilters,
+  createNoteTitleComparator,
   DEFAULT_NOTE_FILTER_STATE,
   extractNoteFilterFacets,
   filterAndSortNotes,
@@ -324,16 +325,14 @@ function buildWorkspaceRows(
   }
   for (const list of childFoldersByParent.values()) list.sort();
   if (filterState.sortBy !== 'updated') {
+    const compareTitles = createNoteTitleComparator();
     for (const list of filesByFolder.values()) {
       list.sort((a, b) => {
         if (filterState.sortBy === 'priority') {
           const rankDiff = prioritySortRank(a.meta.priority) - prioritySortRank(b.meta.priority);
           if (rankDiff !== 0) return rankDiff;
         }
-        const cmp = a.title.localeCompare(b.title, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
+        const cmp = compareTitles(a.title, b.title);
         return cmp !== 0 ? cmp : a.label.localeCompare(b.label);
       });
     }

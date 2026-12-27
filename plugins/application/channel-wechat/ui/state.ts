@@ -60,14 +60,14 @@ export interface WechatChannelAccount {
   readonly pairings: readonly WechatPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly WechatChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -197,7 +197,7 @@ export function createWechatSettingsStore(
   wechat: UiService | undefined,
 ) {
   const accounts = signal<readonly WechatChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const botIds = signal<Readonly<Record<string, string>>>({});
   const loading = signal(true);
   const busy = signal(false);

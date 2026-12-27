@@ -591,11 +591,11 @@ pub(super) fn refresh_room_enqueue(
     Ok(())
 }
 
-/// Refresh queue revision and active Run head inside a Bot choice settlement transaction.
+/// Refresh queue revision and active Run head inside a Baka choice settlement transaction.
 /// Returns `true` when the enqueue will execute as `Placement::Steering`, or `false` when
 /// it executes as `Placement::Followup` (including graceful fallback if the target Run
 /// stopped or completed during the preparation window).
-pub(super) fn refresh_bot_choice_enqueue(
+pub(super) fn refresh_baka_choice_enqueue(
     c: &Connection,
     session: &str,
     command: &mut QueueCommand,

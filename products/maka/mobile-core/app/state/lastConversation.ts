@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { SavedHostItem } from '../bridge';
+import type { HostStateSnapshot, SavedHostItem } from '../bridge';
 import { notificationBinding } from './notificationPolicy.ts';
 
 export function conversationBookmark(host: SavedHostItem | undefined, sessionId?: string) {
@@ -25,11 +25,17 @@ export function conversationBookmark(host: SavedHostItem | undefined, sessionId?
   return host && binding ? [host.rootId, binding, sessionId ?? ''].join(':') : null;
 }
 
-export function restoreConversation(saved: string | null, hosts: SavedHostItem[]) {
+export function restoreConversation(
+  saved: string | null,
+  hosts: SavedHostItem[],
+  server?: HostStateSnapshot['server'],
+) {
   if (!saved) return;
   const [rootId, binding, sessionId, extra] = saved.split(':');
   if (!rootId || !binding || sessionId === undefined || extra !== undefined) return;
-  if (!hosts.some((h) => h.rootId === rootId && notificationBinding(h) === binding)) return;
   if (sessionId && !/^[A-Za-z0-9_-]+$/.test(sessionId)) return;
+  if (server?.sync === 'loading' && binding.startsWith('server-'))
+    return { target: 'restoreMirror' as const, generation: server.generation, saved };
+  if (!hosts.some((h) => h.rootId === rootId && notificationBinding(h) === binding)) return;
   return { rootId, binding, sessionId };
 }

@@ -175,7 +175,7 @@ const defaultUi = {
   'quick-notes-ui': { package: 'quick-notes', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
-  'stage-browser-ui': { package: 'stage-browser', views: {}, disabled: true },
+  'stage-browser-ui': { package: 'stage-browser', views: {} },
   'channel-discord-ui': { package: 'channel-discord', views: {} },
   'channel-wechat-ui': { package: 'channel-wechat', views: {} },
   'channel-telegram-ui': { package: 'channel-telegram', views: {} },
@@ -234,7 +234,6 @@ function defaultUiNode(
     usePackage: 'ui',
     configuration: { values: defaultUiValues(name, aliases) },
     bindings: {},
-    ...('disabled' in entry && entry.disabled ? { disabled: true } : {}),
   };
 }
 
@@ -285,10 +284,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
       settings: node('settings', {
         locale: configuration.locale,
       }),
-      'stage-browser': {
-        ...node('stage-browser'),
-        disabled: true,
-      },
+      'stage-browser': node('stage-browser'),
       'channel-discord': node(
         'channel-discord',
         {},

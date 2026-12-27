@@ -54,8 +54,11 @@ import {
   type JSX,
 } from 'nsh';
 import { tr } from '../locale';
+import { errorMessage } from '../text-value';
+import { SpecProblem } from './SpecProblem';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import {
+  ActionButton,
   Button,
   actionActiveStyle,
   actionFocusStyle,
@@ -623,12 +626,11 @@ function ElementByKey(props: {
       <Each of={[elementType()]} key={(t) => `${key()}:${t}`}>
         {() => (
           <ErrorBoundary
-            fallback={(error) => (
-              <Text style={{ ...captionTextStyle, color: C.danger }}>
-                {tr('Interface unavailable: {reason}', {
-                  reason: error instanceof Error ? error.message : String(error),
-                })}
-              </Text>
+            fallback={(error, reset) => (
+              <SpecProblem
+                reason={errorMessage(error)}
+                actions={<ActionButton label={tr('Retry')} onPress={reset} />}
+              />
             )}
           >
             <ElementInstance
