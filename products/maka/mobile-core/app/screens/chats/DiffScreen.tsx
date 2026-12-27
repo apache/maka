@@ -47,6 +47,7 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
 import { fileQuote } from '../../draftQuotes';
+import { trimHostWhitespace } from '../../hostText';
 import { QuoteNoteEditor } from './QuoteNoteEditor';
 import { findDraftQuote } from '../../state/draftQuotes';
 
@@ -373,17 +374,23 @@ export function DiffScreen(props: {
                 {extendButton(-1)}
                 {extendButton(1)}
               </If>
-              <ActionButton
-                title={tr('Comment')}
-                variant="glassQuiet"
-                compact
-                minHeight={spacing.rowMinHeight}
+              <Button
+                accessibilityLabel={tr('Comment')}
+                class="active:opacity-60 disabled:opacity-45"
+                style={{
+                  width: spacing.rowMinHeight,
+                  height: spacing.rowMinHeight,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
                 disabled={
                   !(selected() ?? lines().defaultQuote) ||
                   !canComment((selected() ?? lines().defaultQuote)!)
                 }
                 onPress={() => commenting.set(selected() ?? lines().defaultQuote)}
-              />
+              >
+                <Icon name="chat" size={18} color={token('glass-accent')} />
+              </Button>
               <View style={{ flexShrink: 1 }}>
                 <ActionButton
                   title={
@@ -420,7 +427,8 @@ export function DiffScreen(props: {
                   if (!appendCommentedQuote(props.rootId, props.sessionId, quote, note)) return;
                   commenting.set(null);
                   hapticNotification('success');
-                  if (!existing?.reference.note && note.trim()) showToast(tr('Comment added'));
+                  if (!existing?.reference.note && trimHostWhitespace(note))
+                    showToast(tr('Comment added'));
                 }}
               />
             );

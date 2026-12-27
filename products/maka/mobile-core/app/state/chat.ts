@@ -29,7 +29,7 @@ import {
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
-import { consumeSentQuotes, saveQuoteComment } from './draftQuotes';
+import { consumeSentQuotes, mergePendingQuotes, saveQuoteComment } from './draftQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -473,10 +473,11 @@ export function appendCommentedQuote(
   quote: Omit<DraftQuote, 'id'>,
   note: string,
 ): boolean {
-  if (!trimHostWhitespace(quote.reference.text)) return false;
+  const prepared = prepareQuote(quote.reference);
+  if (!prepared) return false;
   const next = saveQuoteComment(
     getDraft(rootId, sessionId).quotes,
-    draftQuote(quote.sourceKey, quote.reference, quote.anchor),
+    draftQuote(quote.sourceKey, prepared, quote.anchor),
     note,
     quoteLimit,
   );
@@ -2282,19 +2283,13 @@ export function createConversationController(
     const send = failedSend(id);
     if (!send || sending()) return false;
     const current = draft();
-    if (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id) {
+    const quotes = mergePendingQuotes(current.quotes, send.draft.quotes);
+    if (
+      !quotes ||
+      (current.reply && send.draft.reply && current.reply.id !== send.draft.reply.id)
+    ) {
       showToast(tr('Could not copy the edit.'));
       return false;
-    }
-    const quotes = [...current.quotes];
-    for (const quote of send.draft.quotes) {
-      if (
-        !quotes.some(
-          (item) =>
-            item.sourceKey === quote.sourceKey && item.reference.text === quote.reference.text,
-        )
-      )
-        quotes.push(quote);
     }
     if (quotes.length > quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));

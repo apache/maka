@@ -28,15 +28,15 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
-import type { ReplyArtifact } from './replyAttachment';
+import type { ReplyImageSource } from './replyImages';
 import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
+export { replyGallery, type ReplyImageSource } from './replyImages';
+
 type Local = { location: { kind: 'local'; url: string } };
-type WorkspaceFile = { kind: 'workspace'; path: string };
-export type ReplyImageSource = ReplyArtifact | WorkspaceFile;
 type PreviewSource = Exclude<AgentAttachmentImageSource, { kind: 'artifact' }> | ReplyImageSource;
 type Page = Omit<AgentAttachmentImagePage, 'source'> & { source: PreviewSource };
 type Remote = { location: { kind: 'remote'; source: PreviewSource } };
@@ -94,23 +94,6 @@ function sourceKey(source: PreviewSource, fenced = true) {
         source.attachmentIndex,
       ];
   }
-}
-
-export function replyGallery(
-  sources: readonly ReplyImageSource[],
-  selected: ReplyImageSource,
-): Preview {
-  const index = sources.findIndex((source) =>
-    source.kind === 'workspace'
-      ? selected.kind === 'workspace' && source.path === selected.path
-      : selected.kind === 'artifact' &&
-        source.id === selected.id &&
-        source.sessionId === selected.sessionId,
-  );
-  const item = (source: ReplyImageSource): Unresolved => ({ location: { kind: 'remote', source } });
-  const preview: Preview = { ...item(selected), imageOnly: true };
-  if (index >= 0 && sources.length > 1) preview.gallery = { items: sources.map(item), index };
-  return preview;
 }
 
 export function conversationImage(
@@ -449,7 +432,7 @@ export function createAttachmentPreview(
     }
   }
 
-  function inlineImage(address: Accessor<ReplyImageSource>) {
+  function inlineImage(address: Accessor<ReplyImageSource | undefined>) {
     const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
       undefined,
     );
@@ -458,7 +441,7 @@ export function createAttachmentPreview(
       if (epoch == null) return;
       const source = address();
       // Cross-session reads require a tap, even for Markdown image nodes.
-      if (source.kind === 'artifact' && source.sessionId) return;
+      if (!source || (source.kind === 'artifact' && source.sessionId)) return;
       const key = keyFor(source);
       let row = rows.get(key);
       if (row?.epoch !== epoch) {
@@ -530,12 +513,13 @@ export function createAttachmentPreview(
           isPreviewableImage(info.mimeType) ||
           (!imageOnly &&
             (isVideo(info.mimeType) || iosAttachments.supportsDocument(info.mimeType)));
-        if (!supported || !info.bytes || info.bytes > maxPreviewBytes) {
+        const oversized = info.bytes > maxPreviewBytes;
+        if (!supported || !info.bytes || oversized) {
           if (cache.has(key)) evict(key);
           if (row) row.failed = true;
           if (job.preview) {
             state.set(
-              imageOnly
+              imageOnly && !oversized
                 ? { kind: 'failed', request: job.preview }
                 : {
                     kind: 'file',

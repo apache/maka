@@ -20,6 +20,7 @@
 import { reduceMotion, signal, Text, token, View } from 'nsh';
 import { Dialog, Input, MenuButton } from 'nsh/base';
 import type { QuoteRef } from '../../bridge';
+import { trimHostWhitespace } from '../../hostText';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Icon } from '../../ui';
@@ -81,7 +82,7 @@ export function QuoteNoteEditor(props: {
           compact
           pill
           minHeight={44}
-          disabled={composing() || !note().trim() || !dirty()}
+          disabled={composing() || !trimHostWhitespace(note()) || !dirty()}
           onPress={() => props.onSave(note())}
         />
       </View>

@@ -25,6 +25,7 @@ import {
   fontScale,
   reduceMotion,
   Image,
+  List,
   Scroll,
   signal,
   Text,
@@ -234,13 +235,24 @@ function renderReplyImage(
 
 type ReplyMedia = ReplyImages & { artifact: (url: string) => ReplyArtifact | undefined };
 
-function GalleryThumbnail(props: { tile: GalleryTile; media: ReplyMedia; open: () => void }) {
-  const loaded = props.media.inlineImage(() => props.tile.source);
+function GalleryThumbnail(props: {
+  tile: GalleryTile;
+  visible: boolean;
+  media: ReplyMedia;
+  open: () => void;
+  onShareFile?: (path: string) => void;
+}) {
+  const address = computed(() => (props.visible ? props.tile.source : undefined));
+  const loaded = props.media.inlineImage(address);
   const file = () => {
     const url = loaded()?.url;
-    if (!url) return;
     const source = props.tile.source;
-    if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
+    if (source.kind === 'workspace') {
+      if (url) return { url, name: source.path.split('/').at(-1)! };
+      if (props.onShareFile) return { path: source.path, share: props.onShareFile };
+      return;
+    }
+    if (!url) return;
     const actions = props.media.imageActions?.(source.id, url);
     if (actions) return { url, ...actions };
   };
@@ -340,25 +352,33 @@ export function ReplyMarkdown(
       renderCustom={(node) => {
         const group = gallery()?.groups[Number(node.attributes?.group)];
         if (node.name !== 'reply-gallery' || !group) return null;
+        const visible = signal(new Set<number>());
         return (
-          <Scroll
+          <List
+            each={group}
             horizontal
+            estimatedItemSize={104}
             scrollbar={false}
             keyboardShouldPersistTaps="handled"
-            style={{ flexGrow: 0 }}
+            style={{
+              flexGrow: 0,
+              height: 128 + 5 + Math.ceil(type.caption.lineHeight * fontScale()) + 8,
+            }}
+            contentStyle={{ gap: 8, paddingVertical: 4 }}
+            onViewableItemsChange={({ viewableItems }) =>
+              visible.set(new Set(viewableItems.map(({ index }) => index)))
+            }
           >
-            <View style={{ flexDirection: 'row', gap: 8, paddingVertical: 4 }}>
-              <Each of={group}>
-                {(tile) => (
-                  <GalleryThumbnail
-                    tile={tile()}
-                    media={props.media!}
-                    open={() => open(tile().source)}
-                  />
-                )}
-              </Each>
-            </View>
-          </Scroll>
+            {(tile, index) => (
+              <GalleryThumbnail
+                tile={tile()}
+                visible={visible().has(index())}
+                media={props.media!}
+                open={() => open(tile().source)}
+                onShareFile={props.onShareFile}
+              />
+            )}
+          </List>
         );
       }}
     />

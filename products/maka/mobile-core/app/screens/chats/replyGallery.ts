@@ -18,10 +18,10 @@
  */
 
 import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
-import type { ReplyImageSource } from '../../state/attachmentPreview';
+import { replyImageKey, type ReplyImageSource } from '../../state/replyImages.ts';
 import { projectInlines } from './bodyExport.ts';
 
-export type GalleryTile = { url: string; label: string; source: ReplyImageSource };
+export type GalleryTile = { label: string; source: ReplyImageSource };
 
 // Use the parsed nodes: code samples, link titles and hidden Markdown definitions are not images.
 export function collectReplyImages(
@@ -30,25 +30,34 @@ export function collectReplyImages(
 ) {
   const images = new Map<string, ReplyImageSource>();
   const groups: GalleryTile[][] = [];
-  function visit(nodes: TextViewInline[], tiles: GalleryTile[]) {
+  function visit(nodes: TextViewInline[], tiles: Map<string, GalleryTile>) {
+    let linksOnly = true;
     for (const node of nodes) {
+      if (node.type === 'break' || (node.type === 'text' && /^[\s·•|,，、]*$/.test(node.text)))
+        continue;
       if (node.type === 'link' || node.type === 'image') {
         const url = node.type === 'link' ? node.url : node.src;
         const source = resolve(url);
         if (source) {
-          images.set(url, source);
+          const key = replyImageKey(source);
+          images.set(key, source);
           if (node.type === 'link') {
-            tiles.push({ url, source, label: projectInlines(node.content, 'txt') || url });
+            if (!tiles.has(key))
+              tiles.set(key, { source, label: projectInlines(node.content, 'txt') || url });
+            continue;
           }
         }
       } else if ('content' in node && node.content) visit(node.content, tiles);
+      linksOnly = false;
     }
+    return linksOnly;
   }
   function blocks(input: TextViewBlock[]): TextViewBlock[] {
     const output: TextViewBlock[] = [];
     for (const block of input) {
-      const tiles: GalleryTile[] = [];
-      if (block.type === 'paragraph' || block.type === 'heading') visit(block.content, tiles);
+      const tiles = new Map<string, GalleryTile>();
+      const linksOnly =
+        (block.type === 'paragraph' || block.type === 'heading') && visit(block.content, tiles);
       if (block.type === 'list') {
         for (const item of block.items) item.children = blocks(item.children);
       }
@@ -57,23 +66,14 @@ export function collectReplyImages(
         for (const row of [block.head, ...(block.rows ?? [])])
           for (const cell of row) visit(cell.content, tiles);
       }
-      const galleryOnly =
-        tiles.length &&
-        block.type === 'paragraph' &&
-        block.content.every(
-          (node) =>
-            (node.type === 'link' && images.has(node.url)) ||
-            node.type === 'break' ||
-            (node.type === 'text' && /^[\s·•|,，、]*$/.test(node.text)),
-        );
-      if (!galleryOnly) output.push(block);
-      if (tiles.length) {
+      if (block.type !== 'paragraph' || !linksOnly || !tiles.size) output.push(block);
+      if (tiles.size) {
         output.push({
           type: 'custom',
           name: 'reply-gallery',
           attributes: { group: String(groups.length) },
         });
-        groups.push(tiles);
+        groups.push(Array.from(tiles.values()));
       }
     }
     return output;

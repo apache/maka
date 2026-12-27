@@ -17,10 +17,11 @@
  * under the License.
  */
 
+import { trimHostWhitespace } from '../hostText.ts';
 import type { DraftQuote } from './chat';
 
 export function updateQuoteNote(quotes: readonly DraftQuote[], id: number, value: string) {
-  const note = value.trim() ? value : undefined;
+  const note = trimHostWhitespace(value) ? value : undefined;
   return quotes.map((quote) => {
     if (quote.id !== id || (quote.reference.note ?? undefined) === note) return quote;
     const reference = { ...quote.reference };
@@ -44,6 +45,22 @@ export function findDraftQuote(
   );
 }
 
+export function mergePendingQuotes(current: readonly DraftQuote[], pending: readonly DraftQuote[]) {
+  let merged = [...current];
+  for (const quote of pending) {
+    const existing = findDraftQuote(merged, quote);
+    if (!existing) {
+      merged.push(quote);
+      continue;
+    }
+    const note = quote.reference.note;
+    if (!note || existing.reference.note === note) continue;
+    if (existing.reference.note) return;
+    merged = updateQuoteNote(merged, existing.id, note);
+  }
+  return merged;
+}
+
 export function saveQuoteComment(
   quotes: readonly DraftQuote[],
   quote: DraftQuote,
@@ -54,7 +71,7 @@ export function saveQuoteComment(
   if (existing) return updateQuoteNote(quotes, existing.id, note);
   if (quotes.length >= limit) return;
   const reference = { ...quote.reference };
-  if (note.trim()) reference.note = note;
+  if (trimHostWhitespace(note)) reference.note = note;
   else delete reference.note;
   return [...quotes, { ...quote, reference }];
 }
