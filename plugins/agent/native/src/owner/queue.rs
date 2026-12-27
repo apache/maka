@@ -1395,16 +1395,16 @@ impl Owner {
                 Err(error) => break (Err(error.into()), cleanup),
             }
         };
-        #[cfg(test)]
-        e2e_tests::observe_driver_exit(&result);
+        let settle_error = result.is_err()
+            && !taken_over
+            && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
+            && !self.stop.is_cancelled();
+        let cancelled = cancellation.is_cancelled();
         let result = match result {
-            Err(error)
-                if !taken_over
-                    && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
-                    && !self.stop.is_cancelled()
-                    && !cancellation.is_cancelled()
-                    && fails_run(&error) =>
-            {
+            Err(error) if settle_error && cancelled && transient_driver_error(&error) => {
+                Ok(maka_agent_engine::DriverExit::Retired { run })
+            }
+            Err(error) if settle_error && !cancelled && fails_run(&error) => {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
                 let cleanup_store =
                     super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
@@ -1436,6 +1436,8 @@ impl Owner {
             }
             result => result,
         };
+        #[cfg(test)]
+        e2e_tests::observe_driver_exit(&result);
         if matches!(&cleanup, super::driver_cleanup::ScopeCleanup::Unconfirmed) {
             tracing::error!(stage = "queue_cleanup_unconfirmed", cause = "cleanup_unconfirmed", consequence = "resources_retained", run_id = %run, session_id = %session, turn_id = %turn, activation = %self.revision.activation, outcome = ?result, "Agent original Root work remains unconfirmed");
         } else if let Err(error) = &result {
