@@ -19,13 +19,15 @@
 
 use super::RoomHome;
 use futures_util::future::BoxFuture;
-use maka_agent_native::room_space::{RoomSpaceHub, SpaceSeatDescriptor};
-use maka_agent_state::room::RoomStore;
+use maka_agent_native::room_space::{RoomSpaceHub, SeatJoinId, SpaceSeatDescriptor};
+use maka_agent_state::room::{RoomStore, core::AgentTarget};
 use maka_remote_transport::{
     Result, RoomConnection,
     mux::{Lane, Offer, RoomMux},
 };
-use maka_room_runtime::{AuthorityPlacement, Direction, LaneSpec, OpenLane, PackageRef};
+use maka_room_runtime::{
+    AuthorityPlacement, Direction, LaneSpec, OpenLane, PackageRef, Principal, SpaceBinding,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -184,8 +186,11 @@ async fn serve_hub_space(
                                         &peer,
                                         &open,
                                         &instance,
+                                        &binding,
                                         session_id,
-                                    ).await;
+                                    ).await.unwrap_or_else(|error| json!({
+                                        "type": "agent_observe_result", "ok": false, "error": error
+                                    }));
                                     send.write_frame(&serde_json::to_vec(&resp)?).await?;
                                 }
                                 "agent_act" => {
@@ -295,13 +300,24 @@ async fn serve_hub_space(
     }
 }
 
+fn guest_agent_target(peer: &str, session_id: &str) -> AgentTarget {
+    AgentTarget::Guest {
+        peer: peer.into(),
+        session: session_id.into(),
+    }
+}
+
 async fn join_guest_agent_seat(
     instance: &maka_agent_native::room_space::SpaceInstance,
     rooms: &RoomStore,
     peer: &str,
     open: &OpenLane,
     session_id: &str,
-) -> std::result::Result<SpaceSeatDescriptor, String> {
+) -> std::result::Result<(SpaceSeatDescriptor, Principal, SeatJoinId), String> {
+    let target = guest_agent_target(peer, session_id);
+    let removal = rooms
+        .subscribe_agent_removal(&open.room, open.member.as_str(), &target)
+        .map_err(|e| e.to_string())?;
     let (principal, title) = rooms
         .guest_agent_actor(peer, open.member.as_str(), session_id)
         .await
@@ -313,16 +329,8 @@ async fn join_guest_agent_seat(
         display_name: title,
         kind: "agent".into(),
     };
-    instance
-        .ensure_agent_joined(
-            &seat,
-            maka_agent_state::room::core::AgentTarget::Guest {
-                peer: peer.into(),
-                session: session_id.into(),
-            },
-        )
-        .await?;
-    Ok(seat)
+    let join_id = instance.ensure_agent_joined(&seat, target, removal).await?;
+    Ok((seat, principal, join_id))
 }
 
 async fn handle_guest_agent_observe(
@@ -330,25 +338,33 @@ async fn handle_guest_agent_observe(
     peer: &str,
     open: &OpenLane,
     instance: &Arc<maka_agent_native::room_space::SpaceInstance>,
+    binding: &SpaceBinding,
     session_id: &str,
-) -> Value {
-    let seat = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
-        Ok(seat) => seat,
-        Err(err) => return json!({ "type": "agent_observe_result", "ok": false, "error": err }),
-    };
-    let snapshot = match instance.observe_raw(&seat.seat_id).await {
-        Ok(Some(snap)) => snap,
-        Ok(None) => {
-            return json!({ "type": "agent_observe_result", "ok": false, "error": "Seat snapshot unavailable" });
-        }
-        Err(err) => return json!({ "type": "agent_observe_result", "ok": false, "error": err }),
-    };
-    let events: Vec<Value> = instance
-        .take_events(&seat.seat_id)
+) -> std::result::Result<Value, String> {
+    let (seat, principal, join_id) =
+        join_guest_agent_seat(instance, rooms, peer, open, session_id).await?;
+    let snapshot = instance
+        .observe_raw(&seat.seat_id)
+        .await?
+        .ok_or("Seat snapshot unavailable")?;
+    let current = rooms
+        .seat_target(
+            &open.room,
+            &open.space,
+            &principal,
+            &guest_agent_target(peer, session_id),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    if current != *binding {
+        return Err("Seat binding changed".into());
+    }
+    let (events, dropped) = instance.take_events(&seat.seat_id, join_id)?.into_parts();
+    let events: Vec<Value> = events
         .into_iter()
         .map(|ev| json!({ "kind": ev.name, "payload": ev.payload }))
         .collect();
-    json!({
+    let mut response = json!({
         "type": "agent_observe_result",
         "audienceCount": snapshot.get("audienceCount"),
         "ok": true,
@@ -357,8 +373,10 @@ async fn handle_guest_agent_observe(
         "turn": snapshot.get("turn").and_then(Value::as_str).unwrap_or_default(),
         "view": snapshot.get("view").cloned().unwrap_or(Value::Null),
         "legalActions": snapshot.get("legalActions").cloned().unwrap_or_else(|| json!([])),
-        "events": events,
-    })
+        "droppedEventCount": dropped,
+    });
+    response["events"] = Value::Array(events);
+    Ok(response)
 }
 
 struct GuestAgentAct<'a> {
@@ -381,7 +399,7 @@ async fn handle_guest_agent_act(
         params,
         turn,
     } = act;
-    let seat = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
+    let (seat, _, _) = match join_guest_agent_seat(instance, rooms, peer, open, session_id).await {
         Ok(seat) => seat,
         Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),
     };

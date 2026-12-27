@@ -815,7 +815,11 @@ impl Boundary {
                 ("host.js".into(),br#"let last=null;
                   export default {__makaHostCall(op,input) {
                     if(op==="observe") return {spaceId:"watch",seat:{seatId:input.seatId},view:last};
-                    if(op==="act"){last=[input.seatId,input.action];return {reply:{ok:true}};}
+                    if(op==="act"){
+                      last=[input.seatId,input.action];
+                      const events=Array.from({length:65},(_,i)=>({kind:"move",payload:{seq:i+1}}));
+                      return {reply:{ok:true},events:{[input.seatId]:events}};
+                    }
                     return {};
                   }};"#.to_vec())
             ])).unwrap();

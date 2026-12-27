@@ -211,6 +211,14 @@ pub(super) fn member_route(id: &str) -> String {
     format!("\0room/member/{id}")
 }
 
+pub(super) fn local_member_route(room: &str, session: &str) -> String {
+    format!("\0room/local-member/{}/{room}/{session}", room.len())
+}
+
+pub(super) fn guest_agent_route(member: &str, session: &str) -> String {
+    format!("\0room/guest-agent/{}/{member}/{session}", member.len())
+}
+
 pub fn space_route(room: &str, space: &SpaceId) -> String {
     format!("\0room/space/{}/{room}/{}", room.len(), space.as_str())
 }
@@ -398,7 +406,7 @@ impl RoomStore {
                             value: snapshot(db, &owner, &member.room)?,
                             changed,
                             notification: if changed {
-                                Notification::METADATA.with_sessions([member.room])
+                                Notification::METADATA.with_sessions([member.room, guest_agent_route(&id, session_id)])
                             } else {
                                 Notification::NONE
                             },
@@ -408,7 +416,11 @@ impl RoomStore {
                     CoreRequest::Read => unreachable!(),
                 };
                 let value = snapshot(db, &owner, &member.room)?;
-                changed(db, &owner, &member.room, value, updated > 0)
+                let mut result = changed(db, &owner, &member.room, value, updated > 0)?;
+                if updated > 0 && let CoreRequest::Detach { session_id } = &request {
+                    result.notification = result.notification.with_sessions([guest_agent_route(&id, session_id)]);
+                }
+                Ok(result)
             }))
             .await
     }
@@ -502,7 +514,43 @@ pub enum AgentTarget {
     Guest { peer: String, session: String },
 }
 
+#[derive(Clone)]
+pub struct AgentRemoval {
+    binding: maka_event_log::SessionSubscription,
+    membership: Option<maka_event_log::SessionSubscription>,
+}
+
+impl AgentRemoval {
+    pub fn has_changed(&self) -> Result<bool, StoreError> {
+        if let Some(member) = &self.membership
+            && member.has_changed()?
+        {
+            return Ok(true);
+        }
+        self.binding.has_changed()
+    }
+}
+
 impl RoomStore {
+    pub fn subscribe_agent_removal(
+        &self,
+        room: &str,
+        member: &str,
+        target: &AgentTarget,
+    ) -> Result<AgentRemoval, StoreError> {
+        let (route, membership) = match target {
+            AgentTarget::Local { session } => (local_member_route(room, session), None),
+            AgentTarget::Guest { session, .. } => (
+                guest_agent_route(member, session),
+                Some(self.data.subscribe_session(&member_route(member))?),
+            ),
+        };
+        Ok(AgentRemoval {
+            binding: self.data.subscribe_session(&route)?,
+            membership,
+        })
+    }
+
     pub async fn seat_target(
         &self,
         room: &str,

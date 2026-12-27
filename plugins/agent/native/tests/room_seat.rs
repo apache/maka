@@ -150,11 +150,13 @@ impl SeatSession for Player {
         Ok(ActionResult::Accepted(json!(game.count)))
     }
 
-    async fn events(&mut self) -> Result<Vec<SeatEvent>, Self::Error> {
-        Ok(vec![SeatEvent {
+    async fn events(&mut self) -> Result<SeatEventBatch, Self::Error> {
+        let mut batch = SeatEventBatch::default();
+        batch.push(SeatEvent {
             name: "count".into(),
             payload: json!(self.game.lock().unwrap().count),
-        }])
+        });
+        Ok(batch)
     }
 }
 
@@ -431,6 +433,7 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
     );
     assert_eq!(other.observe().await.unwrap().state, json!({"count":7}));
     other.revoke();
+    assert_eq!(other.events().await.unwrap_err(), "Seat access denied");
     assert_eq!(other.observe().await.unwrap_err(), "Seat access denied");
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     seat.wake(&tx).await.unwrap();
@@ -438,13 +441,22 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
     assert_eq!(wake.target, target("b"));
     assert_eq!(wake.principal, beta);
     assert_eq!(wake.observation.state, json!({"count":7}));
+    let (events, dropped) = wake.events.into_parts();
+    assert_eq!(dropped, 0);
     assert_eq!(
-        wake.events,
+        events,
         vec![SeatEvent {
             name: "count".into(),
             payload: json!(7)
         }]
     );
+    let removal = |session| {
+        rooms
+            .subscribe_agent_removal("r", &member, &target(session))
+            .unwrap()
+    };
+    let a = removal("a");
+    let b = removal("b");
     rooms
         .guest_core(
             "guest",
@@ -466,12 +478,49 @@ async fn custom_room_routes_each_actor_without_chat_and_closes_on_leave() {
             .is_err()
     );
     assert_eq!(seat.observe().await.unwrap().turn.as_deref(), Some("1"));
+    assert!(a.has_changed().unwrap());
+    assert!(!b.has_changed().unwrap());
+    let bind = async |session: &str, title: &str| {
+        rooms
+            .project(
+                "guest",
+                &member,
+                RoomRequest::UpdateAgentBinding {
+                    agent_title: Some(title.into()),
+                    agent_session_hint: Some(session.into()),
+                },
+            )
+            .await
+            .unwrap();
+    };
+    bind("c", "Gamma").await;
+    let c = removal("c");
+    bind("c", "Renamed").await;
+    assert!(!c.has_changed().unwrap());
+    bind("d", "Delta").await;
+    assert!(c.has_changed().unwrap());
+    let d = removal("d");
+    rooms
+        .guest_core(
+            "guest",
+            &member,
+            CoreRequest::Detach {
+                session_id: "d".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(d.has_changed().unwrap());
+    assert!(!b.has_changed().unwrap());
+    assert_eq!(seat.observe().await.unwrap().turn.as_deref(), Some("1"));
     local.write(update(Change::Leave)).await.unwrap();
     rooms
         .revoke_member(&member, Some("guest".into()))
         .await
         .unwrap();
     local.write(update(Change::Revoke)).await.unwrap();
+    assert!(b.has_changed().unwrap());
+    assert!(seat.events().await.is_err());
     assert!(seat.act(action(), Some("1".into())).await.is_err());
     assert!(
         local
@@ -553,6 +602,10 @@ async fn local_agent_revocation_is_room_scoped_and_rebinding_invalidates_open_se
             .unwrap_err()
             .contains("Agent is not bound")
     );
+    data.write(rooms.add_members_statement("a".into(), vec!["agent".into()], UnixMillis(3)))
+        .await
+        .unwrap();
+    assert!(seats[0].events().await.is_err());
     let turn = seats[1].observe().await.unwrap().turn;
     assert_eq!(
         seats[1]

@@ -405,6 +405,12 @@ impl Statement for Project {
                 updated.agent_session_hint,
                 updated.agent,
             )?;
+            let removed = member.agent_session_hint.as_deref().filter(|old| {
+                self_agent
+                    .as_ref()
+                    .and_then(|agent| agent.session_hint.as_deref())
+                    != Some(*old)
+            });
             let members = roster(db, &owner, room)?;
             let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
             view.self_agent = self_agent;
@@ -412,7 +418,11 @@ impl Statement for Project {
                 value: view,
                 changed,
                 notification: if changed {
-                    Notification::METADATA.with_sessions(Some(room.clone()))
+                    Notification::METADATA
+                        .with_sessions(Some(room.clone()))
+                        .with_sessions(removed.map(|session| {
+                            super::core::guest_agent_route(&self.membership, session)
+                        }))
                 } else {
                     Notification::NONE
                 },

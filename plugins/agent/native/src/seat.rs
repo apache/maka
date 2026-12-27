@@ -19,7 +19,7 @@
 
 use maka_agent_state::room::{RoomStore, core::AgentTarget};
 use maka_room_runtime::{
-    ActionResult, Authority, CapabilityLease, Observation, Principal, SeatAction, SeatEvent,
+    ActionResult, Authority, CapabilityLease, Observation, Principal, SeatAction, SeatEventBatch,
     SeatId, SeatSession, SpaceBinding, SpaceId,
 };
 use tokio::sync::mpsc;
@@ -32,7 +32,7 @@ pub struct SeatWake {
     pub principal: Principal,
     pub target: AgentTarget,
     pub observation: Observation,
-    pub events: Vec<SeatEvent>,
+    pub events: SeatEventBatch,
 }
 
 pub struct AgentSeat<S, L> {
@@ -41,6 +41,7 @@ pub struct AgentSeat<S, L> {
     binding: SpaceBinding,
     seat: SeatId,
     target: AgentTarget,
+    removal: maka_agent_state::room::core::AgentRemoval,
     lease: L,
     session: S,
 }
@@ -62,6 +63,9 @@ where
         if !lease.permits("seat.open") {
             return Err("Seat access denied".into());
         }
+        let removal = rooms
+            .subscribe_agent_removal(&room, lease.principal().member.as_str(), &target)
+            .map_err(|e| e.to_string())?;
         let binding = rooms
             .seat_target(&room, lease.space(), lease.principal(), &target)
             .await
@@ -75,6 +79,7 @@ where
             binding,
             seat,
             target,
+            removal,
             lease,
             session,
         })
@@ -101,13 +106,16 @@ where
         if current != self.binding {
             return Err("Seat binding changed".into());
         }
+        if self.removal.has_changed().map_err(|e| e.to_string())? {
+            return Err("Seat binding changed".into());
+        }
         Ok(())
     }
 
     pub async fn wake(&mut self, inbox: &mpsc::Sender<SeatWake>) -> Result<(), String> {
         self.authorize(&["seat.observe", "seat.events"]).await?;
         let observation = self.session.observe().await.map_err(|e| e.to_string())?;
-        let events = self.session.events().await.map_err(|e| e.to_string())?;
+        let events = self.events().await?;
         let permit = inbox.reserve().await.map_err(|e| e.to_string())?;
         permit.send(SeatWake {
             room: self.room.clone(),
@@ -147,7 +155,7 @@ where
             .map_err(|e| e.to_string())
     }
 
-    async fn events(&mut self) -> Result<Vec<SeatEvent>, String> {
+    async fn events(&mut self) -> Result<SeatEventBatch, String> {
         self.authorize(&["seat.events"]).await?;
         self.session.events().await.map_err(|e| e.to_string())
     }

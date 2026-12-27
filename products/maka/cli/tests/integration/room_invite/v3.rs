@@ -554,6 +554,7 @@ async fn guest_zero_install_cas_host_entry_isolation_and_60hz_datagram() -> Resu
 function createSpace() {
   let pot = 0;
   let seq = 1;
+  let failSnapshotFor;
   const seats = new Map();
   function snap(seat) {
     return {
@@ -576,10 +577,20 @@ function createSpace() {
         return { snapshots, events: {}, datagrams: [], wake: [] };
       }
       if (op === 'observe') {
+        if (arg.seatId === failSnapshotFor) {
+          failSnapshotFor = undefined;
+          return null;
+        }
         const s = seats.get(arg.seatId);
         return s ? snap(s) : null;
       }
       if (op === 'act') {
+        if (arg.action === 'emit') {
+          const {target, count, failSnapshot} = arg.params;
+          if (failSnapshot) failSnapshotFor = target;
+          const batch = Array.from({length:count}, (_,i) => ({kind:'move', payload:{seq:i+1}}));
+          return {reply:{ok:true}, events:{[target]:batch}};
+        }
         pot += Number(arg.params?.amount || 0);
         seq += 1;
         const snapshots = {};
@@ -850,6 +861,8 @@ export default createSpace();
             "Agent seat must be the bound agent, not phantom human: {}",
             obs.seat_id
         );
+        assert_eq!(obs.dropped_event_count, Some(0));
+        assert!(obs.events.is_empty());
         // Verify zero phantom human seat was created in the Space runtime
         let r5_instance = hub
             .ensure_instance("poker-r5", &layout_r5.spaces[0])
@@ -912,6 +925,70 @@ export default createSpace();
         let snapshot: serde_json::Value =
             serde_json::from_slice(&rx.read_frame(4096).await?.unwrap())?;
         let target = snapshot["seatId"].as_str().unwrap();
+        assert_eq!(snapshot["droppedEventCount"], 0);
+        let emit = |recipient: &str, count: usize, fail_snapshot: bool| {
+            guest.space_act(
+                poker_seat(),
+                "guest-agent-sess",
+                "emit",
+                json!({"target":recipient, "count":count, "failSnapshot":fail_snapshot}),
+                None,
+            )
+        };
+        let moves = |first, last| {
+            (first..=last)
+                .map(|seq| json!({"kind":"move","payload":{"seq":seq}}))
+                .collect::<Vec<_>>()
+        };
+        assert!(emit(target, 80, true).await?.ok);
+        assert!(emit(&obs.seat_id, 65, false).await?.ok);
+        let observed = guest
+            .space_observe(poker_seat(), "guest-agent-sess")
+            .await?;
+        assert_eq!(observed.dropped_event_count, Some(1));
+        assert_eq!(observed.events, moves(2, 65));
+        assert_eq!(serde_json::to_value(&observed)?["droppedEventCount"], 1);
+        let empty = guest
+            .space_observe(poker_seat(), "guest-agent-sess")
+            .await?;
+        assert_eq!(empty.dropped_event_count, Some(0));
+        assert!(empty.events.is_empty());
+
+        let observe = br#"{"type":"agent_observe","sessionId":"player-two"}"#;
+        tx.write_frame(observe).await?;
+        let failed: serde_json::Value =
+            serde_json::from_slice(&rx.read_frame(4096).await?.unwrap())?;
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"], "Seat snapshot unavailable");
+        tx.write_frame(observe).await?;
+        let raw: serde_json::Value = serde_json::from_slice(&rx.read_frame(16384).await?.unwrap())?;
+        assert_eq!(raw["droppedEventCount"], 16);
+        assert_eq!(raw["events"], json!(moves(17, 80)));
+        assert_eq!(raw["seatId"], target);
+        assert_eq!(raw["view"], snapshot["view"]);
+        assert_eq!(raw["legalActions"], snapshot["legalActions"]);
+
+        assert!(emit(target, 65, false).await?.ok);
+        tx.write_frame(observe).await?;
+        assert_eq!(rx.read(&mut [0; 1]).await?, Some(1));
+        rx.stop();
+        tx.reset();
+        let Lane::Reliable(reopened) = guest
+            .plugins(&membership_r5)
+            .await?
+            .open(request("poker-r5", &second, "poker", DUPLEX))
+            .await?
+        else {
+            panic!("expected reliable seat")
+        };
+        let (mut tx, mut rx) = reopened.into_split();
+        let _manifest = rx.read_frame(4096).await?.unwrap();
+        tx.write_frame(observe).await?;
+        let fresh: serde_json::Value =
+            serde_json::from_slice(&rx.read_frame(4096).await?.unwrap())?;
+        assert_eq!(fresh["droppedEventCount"], 0);
+        assert_eq!(fresh["events"], json!([]));
+
         let result = guest
             .space_act(
                 poker_seat(),

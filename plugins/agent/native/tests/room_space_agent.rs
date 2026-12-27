@@ -19,7 +19,7 @@
 
 use maka_agent_facts::durable::{RunOwner, UnixMillis};
 use maka_agent_native::{
-    room_space::{RoomSpaceHub, SpaceSeatDescriptor},
+    room_space::{RoomSpaceHub, SingleInstanceAuthority, SpaceSeatDescriptor},
     seat::AgentSeat,
 };
 use maka_agent_state::room::{
@@ -32,7 +32,7 @@ use maka_event_log::{
 };
 use maka_packages::Package;
 use maka_room_runtime::*;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -180,73 +180,6 @@ impl CapabilityLease for TestLease {
     }
 }
 
-struct InstanceSeatSession {
-    instance: Arc<maka_agent_native::room_space::SpaceInstance>,
-    seat: SpaceSeatDescriptor,
-}
-
-impl SeatSession for InstanceSeatSession {
-    type Error = String;
-    async fn observe(&mut self) -> Result<Observation, Self::Error> {
-        self.instance.ensure_seat_joined(&self.seat).await?;
-        let snap = self
-            .instance
-            .observe_raw(&self.seat.seat_id)
-            .await?
-            .ok_or("missing snapshot")?;
-        let turn = snap.get("turn").and_then(Value::as_str).map(str::to_owned);
-        Ok(Observation { turn, state: snap })
-    }
-    async fn act(
-        &mut self,
-        action: SeatAction,
-        turn: Option<String>,
-    ) -> Result<ActionResult, Self::Error> {
-        self.instance.ensure_seat_joined(&self.seat).await?;
-        let reply = self
-            .instance
-            .act_raw(&self.seat, None, action.name, action.input, turn)
-            .await?;
-        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(ActionResult::Accepted(reply))
-        } else {
-            Ok(ActionResult::Rejected(reply.to_string()))
-        }
-    }
-    async fn events(&mut self) -> Result<Vec<SeatEvent>, Self::Error> {
-        Ok(self.instance.take_events(&self.seat.seat_id))
-    }
-}
-
-struct TestAuthority {
-    instance: Arc<maka_agent_native::room_space::SpaceInstance>,
-    seat: SpaceSeatDescriptor,
-}
-
-impl Authority for TestAuthority {
-    type Error = String;
-    type Session = InstanceSeatSession;
-    fn start(_: &SpaceBinding) -> Result<Self, Self::Error> {
-        Err("unused".into())
-    }
-    fn open_seat(
-        &mut self,
-        lease: &dyn CapabilityLease,
-        _: SeatId,
-    ) -> Result<Self::Session, Self::Error> {
-        if !lease.permits("seat.open") {
-            return Err("denied".into());
-        }
-        Ok(InstanceSeatSession {
-            instance: self.instance.clone(),
-            seat: self.seat.clone(),
-        })
-    }
-    fn stop(self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn agent_seat_observes_private_cards_validates_turns_and_revokes_on_unmount() {
     let dir = tempfile::tempdir().unwrap();
@@ -327,7 +260,7 @@ async fn agent_seat_observes_private_cards_validates_turns_and_revokes_on_unmoun
     let hub = Arc::new(RoomSpaceHub::new(store.clone(), deployment));
     hub.register_package(build_poker_package());
     let instance = hub
-        .ensure_instance("room-1", &layout.spaces[0])
+        .ensure_instance_monitored("room-1", &layout.spaces[0], Some(rooms.clone()))
         .await
         .unwrap();
 
@@ -354,17 +287,11 @@ async fn agent_seat_observes_private_cards_validates_turns_and_revokes_on_unmoun
                 space: SpaceId::new("poker").unwrap(),
                 revoked: AtomicBool::new(false),
             };
-            let mut auth = TestAuthority { instance, seat };
-            AgentSeat::open(
-                rooms,
-                "room-1".into(),
-                AgentTarget::Local { session },
-                lease,
-                seat_id,
-                &mut auth,
-            )
-            .await
-            .unwrap()
+            let target = AgentTarget::Local { session };
+            let mut auth = SingleInstanceAuthority::for_instance(instance, seat, target.clone());
+            AgentSeat::open(rooms, "room-1".into(), target, lease, seat_id, &mut auth)
+                .await
+                .unwrap()
         }
     };
 
@@ -433,6 +360,16 @@ async fn agent_seat_observes_private_cards_validates_turns_and_revokes_on_unmoun
         .await
         .is_err()
     );
+    data.write(rooms.set_layout_statement("room-1".into(), layout.clone()))
+        .await
+        .unwrap();
+    assert!(alice.events().await.is_err());
+    let remounted = hub
+        .ensure_instance_monitored("room-1", &layout.spaces[0], Some(rooms.clone()))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&instance, &remounted));
+    assert!(remounted.seated_ids().is_empty());
 }
 
 #[tokio::test]
@@ -590,16 +527,32 @@ async fn datagram_queue_drops_oldest_and_committed_notifications_retire_space_an
     assert!(!fixed.is_retired());
     let aid = agent_id("room-lc", "agent-evict");
     let seat_id = format!("home:{aid}");
-    instance
-        .ensure_seat_joined(&SpaceSeatDescriptor {
-            seat_id: seat_id.clone(),
-            actor_id: aid,
-            member_id: "home".into(),
-            display_name: "Evict".into(),
-            kind: "agent".into(),
-        })
-        .await
+    let seat = SpaceSeatDescriptor {
+        seat_id: seat_id.clone(),
+        actor_id: aid.clone(),
+        member_id: "home".into(),
+        display_name: "Evict".into(),
+        kind: "agent".into(),
+    };
+    let lease = TestLease {
+        principal: Principal {
+            member: MemberId::new("home").unwrap(),
+            actor: ActorId::new(aid).unwrap(),
+        },
+        space: SpaceId::new("poker").unwrap(),
+        revoked: AtomicBool::new(false),
+    };
+    let mut authority = SingleInstanceAuthority::for_instance(
+        instance.clone(),
+        seat,
+        AgentTarget::Local {
+            session: "agent-evict".into(),
+        },
+    );
+    let mut opened = authority
+        .open_seat(&lease, SeatId::new(&seat_id).unwrap())
         .unwrap();
+    opened.observe().await.unwrap();
     assert!(instance.observe_raw(&seat_id).await.unwrap().is_some());
 
     // Removing member from Room commits notification -> lifecycle watcher evicts seat in VM
@@ -616,6 +569,21 @@ async fn datagram_queue_drops_oldest_and_committed_notifications_retire_space_an
     })
     .await
     .expect("removed member seat must be evicted from VM");
+    assert!(opened.observe().await.is_err());
+    assert!(
+        opened
+            .act(
+                SeatAction {
+                    name: "bet".into(),
+                    input: json!({"amount":10})
+                },
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(!instance.seated_ids().contains(&seat_id));
+    assert!(instance.observe_raw(&seat_id).await.unwrap().is_none());
 
     // Unmounting Space commits space_route notification -> SpaceInstance retires automatically
     data.write(rooms.set_layout_statement("room-lc".into(), RoomLayout::chat()))

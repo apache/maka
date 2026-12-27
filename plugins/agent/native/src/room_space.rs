@@ -27,7 +27,10 @@ use maka_agent_api::contract::{
     RoomSpaceActInput, RoomSpaceActOutput, RoomSpaceConnectFrame, RoomSpaceConnectInput,
     RoomSpaceObserveInput, RoomSpaceObserveOutput, RoomSpaceSendInput, RoomSpaceSendOutput,
 };
-use maka_agent_state::room::{RoomStore, core::AgentTarget};
+use maka_agent_state::room::{
+    RoomStore,
+    core::{AgentRemoval, AgentTarget},
+};
 use maka_event_log::{CommitTopic, RootStore, root_store::RootSubscription};
 use maka_host_runtime::application::Context;
 use maka_js_runtime::plugin::{Limits, Module, Vm};
@@ -38,7 +41,7 @@ use maka_plugin_core::{
 };
 use maka_room_runtime::{
     ActionResult, Authority, CHAT_PACKAGE, CapabilityLease, Observation, Principal, SeatAction,
-    SeatEvent, SeatId, SeatSession, SpaceBinding, SpaceId,
+    SeatEvent, SeatEventBatch, SeatId, SeatSession, SpaceBinding, SpaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -324,12 +327,35 @@ pub struct SpaceWake {
 struct AgentRouteBinding {
     principal: Principal,
     target: AgentTarget,
+    removal: AgentRemoval,
+}
+
+impl AgentRouteBinding {
+    fn removed(&self) -> Result<bool, String> {
+        self.removal.has_changed().map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SeatJoinId(u64);
+
+struct JoinedSeat {
+    join_id: SeatJoinId,
+    route: Option<AgentRouteBinding>,
+    pending_events: SeatEventBatch,
+}
+
+#[derive(Clone)]
+struct SpaceMonitor {
+    rooms: RoomStore,
+    room_deactivated: maka_event_log::SessionSubscription,
+    space_changed: maka_event_log::SessionSubscription,
 }
 
 pub struct SpaceInstance {
     room_id: String,
     hub: Weak<RoomSpaceHub>,
-    rooms: Option<RoomStore>,
+    monitor: Option<SpaceMonitor>,
     pub media: Option<maka_room_media::MediaHub>,
     audience: Mutex<Option<u64>>,
     binding: SpaceBinding,
@@ -342,9 +368,9 @@ pub struct SpaceInstance {
     retired: CancellationToken,
     call_lock: AsyncMutex<()>,
     next_sub_id: AtomicU64,
+    next_join_id: AtomicU64,
     subscribers: Mutex<Vec<Subscriber>>,
-    seats: Mutex<HashMap<String, Option<AgentRouteBinding>>>,
-    pending_events: Mutex<HashMap<String, Vec<SeatEvent>>>,
+    seats: Mutex<HashMap<String, JoinedSeat>>,
 }
 
 impl Drop for SpaceInstance {
@@ -393,7 +419,7 @@ impl SpaceInstance {
         binding: SpaceBinding,
         assets: Arc<ResolvedSpaceAssets>,
         hub: Weak<RoomSpaceHub>,
-        rooms: Option<RoomStore>,
+        monitor: Option<SpaceMonitor>,
     ) -> Result<Arc<Self>, String> {
         let vm = Vm::pure(Limits::default()).map_err(|e| format!("space VM failed: {e}"))?;
         let module_name = format!("{}:{}.js", binding.package.as_str(), binding.entry);
@@ -476,12 +502,12 @@ impl SpaceInstance {
             call_lock: AsyncMutex::new(()),
             audience: Mutex::new(None),
             next_sub_id: AtomicU64::new(1),
+            next_join_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
             room_id: room_id.to_owned(),
             hub,
-            rooms,
+            monitor,
             seats: Mutex::new(HashMap::new()),
-            pending_events: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -537,13 +563,27 @@ impl SpaceInstance {
         self.retired.cancelled().await;
     }
 
+    fn mount_changed(&self) -> Result<bool, String> {
+        let Some(monitor) = &self.monitor else {
+            return Ok(false);
+        };
+        Ok(monitor
+            .room_deactivated
+            .has_changed()
+            .map_err(|e| e.to_string())?
+            || monitor
+                .space_changed
+                .has_changed()
+                .map_err(|e| e.to_string())?)
+    }
+
     async fn host_call_locked(
         &self,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
         op: &str,
         payload: Value,
     ) -> Result<Value, String> {
-        if self.is_retired() {
+        if self.is_retired() || self.mount_changed()? {
             return Err("space instance retired".into());
         }
         let result = self
@@ -586,7 +626,7 @@ impl SpaceInstance {
         else {
             return;
         };
-        let (Some(rooms), Some(hub)) = (&self.rooms, self.hub.upgrade()) else {
+        let (Some(monitor), Some(hub)) = (&self.monitor, self.hub.upgrade()) else {
             return;
         };
         let targets = {
@@ -595,13 +635,14 @@ impl SpaceInstance {
             wake.iter()
                 .filter_map(Value::as_str)
                 .filter(|id| Some(*id) != acting && seen.insert(*id))
-                .filter_map(|id| Some((id, seats.get(id)?.clone()?)))
+                .filter_map(|id| Some((id, seats.get(id)?.route.clone()?)))
                 .collect::<Vec<_>>()
         };
         futures_util::future::join_all(targets.into_iter().map(|(id, route)| {
             let hub = &hub;
             async move {
-                let binding = rooms
+                let binding = monitor
+                    .rooms
                     .seat_target(
                         &self.room_id,
                         &self.binding.id,
@@ -649,6 +690,27 @@ impl SpaceInstance {
         .await;
     }
 
+    fn enqueue_events(&self, _guard: &tokio::sync::MutexGuard<'_, ()>, envelope: &Value) {
+        let Some(events) = envelope.get("events").and_then(Value::as_object) else {
+            return;
+        };
+        let mut seats = self.seats.lock().unwrap();
+        for (seat_id, list) in events {
+            let (Some(seat), Some(items)) = (seats.get_mut(seat_id), list.as_array()) else {
+                continue;
+            };
+            for item in items {
+                let name = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("event")
+                    .to_owned();
+                let payload = item.get("payload").cloned().unwrap_or(Value::Null);
+                seat.pending_events.push(SeatEvent { name, payload });
+            }
+        }
+    }
+
     fn publish_updates(&self, envelope: &Value) {
         let mut subs = self.subscribers.lock().unwrap();
         if let Some(snapshots) = envelope.get("snapshots").and_then(Value::as_object) {
@@ -664,30 +726,16 @@ impl SpaceInstance {
             }
         }
         if let Some(events) = envelope.get("events").and_then(Value::as_object) {
-            let mut pending = self.pending_events.lock().unwrap();
             for (seat_id, list) in events {
                 if let Some(items) = list.as_array() {
-                    let seat_queue = pending.entry(seat_id.clone()).or_default();
-                    for item in items {
-                        let name = item
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("event")
-                            .to_owned();
-                        let payload = item.get("payload").cloned().unwrap_or(Value::Null);
-                        seat_queue.push(SeatEvent { name, payload });
-                        for sub in subs.iter() {
-                            if sub.seat_id == *seat_id
-                                && let Some(ref tx) = sub.reliable
-                            {
+                    for sub in subs.iter() {
+                        if sub.seat_id == *seat_id
+                            && let Some(ref tx) = sub.reliable
+                        {
+                            for item in items {
                                 let _ = tx.send(item.clone());
                             }
                         }
-                    }
-                    const MAX_PENDING_EVENTS: usize = 64;
-                    if seat_queue.len() > MAX_PENDING_EVENTS {
-                        let drain = seat_queue.len() - MAX_PENDING_EVENTS;
-                        seat_queue.drain(..drain);
                     }
                 }
             }
@@ -824,7 +872,10 @@ impl SpaceInstance {
         self.connect_seat_channels(seat, false, true, false).await
     }
 
-    pub async fn ensure_seat_joined(&self, seat: &SpaceSeatDescriptor) -> Result<(), String> {
+    pub async fn ensure_seat_joined(
+        &self,
+        seat: &SpaceSeatDescriptor,
+    ) -> Result<SeatJoinId, String> {
         self.join_seat(seat, None).await
     }
 
@@ -832,31 +883,62 @@ impl SpaceInstance {
         &self,
         seat: &SpaceSeatDescriptor,
         target: AgentTarget,
-    ) -> Result<(), String> {
+        removal: AgentRemoval,
+    ) -> Result<SeatJoinId, String> {
+        let route = Self::agent_route(seat, target, removal)?;
+        self.join_seat(seat, Some(route)).await
+    }
+
+    fn agent_route(
+        seat: &SpaceSeatDescriptor,
+        target: AgentTarget,
+        removal: AgentRemoval,
+    ) -> Result<AgentRouteBinding, String> {
         let principal = Principal {
             member: maka_room_runtime::MemberId::new(&seat.member_id)?,
             actor: maka_room_runtime::ActorId::new(&seat.actor_id)?,
         };
-        self.join_seat(seat, Some(AgentRouteBinding { principal, target }))
-            .await
+        Ok(AgentRouteBinding {
+            principal,
+            target,
+            removal,
+        })
     }
 
     async fn join_seat(
         &self,
         seat: &SpaceSeatDescriptor,
         route: Option<AgentRouteBinding>,
-    ) -> Result<(), String> {
+    ) -> Result<SeatJoinId, String> {
         let guard = self.call_lock.lock().await;
+        if let Some(agent) = &route
+            && agent.removed()?
+        {
+            return Err("Seat binding changed".into());
+        }
         let envelope = self
             .host_call_locked(&guard, "join", json!({ "seat": seat }))
             .await?;
-        self.seats
-            .lock()
-            .unwrap()
-            .insert(seat.seat_id.clone(), route);
+        let join_id = {
+            let mut seats = self.seats.lock().unwrap();
+            let fresh = || JoinedSeat {
+                join_id: SeatJoinId(self.next_join_id.fetch_add(1, Ordering::Relaxed)),
+                route: None,
+                pending_events: SeatEventBatch::default(),
+            };
+            let joined = seats.entry(seat.seat_id.clone()).or_insert_with(fresh);
+            if let Some(previous) = &joined.route
+                && previous.removed()?
+            {
+                *joined = fresh();
+            }
+            joined.route = route;
+            joined.join_id
+        };
+        self.enqueue_events(&guard, &envelope);
         drop(guard);
         self.fan_out_envelope(&envelope, None).await;
-        Ok(())
+        Ok(join_id)
     }
 
     pub async fn observe_raw(&self, seat_id: &str) -> Result<Option<Value>, String> {
@@ -870,12 +952,25 @@ impl SpaceInstance {
         }
     }
 
-    pub fn take_events(&self, seat_id: &str) -> Vec<SeatEvent> {
-        self.pending_events
-            .lock()
-            .unwrap()
-            .remove(seat_id)
-            .unwrap_or_default()
+    pub fn take_events(
+        &self,
+        seat_id: &str,
+        join_id: SeatJoinId,
+    ) -> Result<SeatEventBatch, String> {
+        let mut seats = self.seats.lock().unwrap();
+        if self.is_retired() || self.mount_changed()? {
+            return Err("space instance retired".into());
+        }
+        let seat = seats.get_mut(seat_id).ok_or("Seat is not joined")?;
+        if seat.join_id != join_id {
+            return Err("Seat changed since joining".into());
+        }
+        if let Some(agent) = &seat.route
+            && agent.removed()?
+        {
+            return Err("Seat binding changed".into());
+        }
+        Ok(std::mem::take(&mut seat.pending_events))
     }
 
     pub fn seated_ids(&self) -> Vec<String> {
@@ -890,8 +985,10 @@ impl SpaceInstance {
         params: Value,
         turn: Option<String>,
     ) -> Result<Value, String> {
+        let guard = self.call_lock.lock().await;
         let res = self
-            .host_call(
+            .host_call_locked(
+                &guard,
                 "act",
                 json!({
                     "seatId": seat.seat_id,
@@ -902,6 +999,8 @@ impl SpaceInstance {
                 }),
             )
             .await?;
+        self.enqueue_events(&guard, &res);
+        drop(guard);
         self.fan_out_envelope(&res, Some(&seat.seat_id)).await;
         Ok(res.get("reply").cloned().unwrap_or_else(|| {
             json!({
@@ -912,62 +1011,67 @@ impl SpaceInstance {
         }))
     }
 
-    pub async fn leave_raw(&self, seat_id: &str) -> Result<(), String> {
+    async fn leave_locked(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        seat_id: &str,
+    ) -> Result<Value, String> {
         self.seats.lock().unwrap().remove(seat_id);
-        self.pending_events.lock().unwrap().remove(seat_id);
-        if self.is_retired() {
-            return Ok(());
-        }
         let envelope = self
-            .host_call("leave", json!({ "seatId": seat_id }))
+            .host_call_locked(guard, "leave", json!({ "seatId": seat_id }))
             .await?;
-        self.fan_out_envelope(&envelope, None).await;
-        Ok(())
+        self.enqueue_events(guard, &envelope);
+        Ok(envelope)
     }
 
-    async fn leave_if_unowned(&self, seat_id: &str) -> Result<(), String> {
-        if self.is_retired() {
-            return Ok(());
-        }
+    pub async fn leave_raw(&self, seat_id: &str) -> Result<(), String> {
         let guard = self.call_lock.lock().await;
-        if self.is_retired() || self.has_owning_subscriber(seat_id) {
+        if self.is_retired() {
+            self.seats.lock().unwrap().remove(seat_id);
             return Ok(());
         }
-        self.seats.lock().unwrap().remove(seat_id);
-        self.pending_events.lock().unwrap().remove(seat_id);
-        let envelope = self
-            .host_call_locked(&guard, "leave", json!({ "seatId": seat_id }))
-            .await?;
+        let envelope = self.leave_locked(&guard, seat_id).await?;
         drop(guard);
         self.fan_out_envelope(&envelope, None).await;
         Ok(())
     }
 
-    async fn reconcile_seats(&self, active_seats: &HashSet<String>) {
-        if self.is_retired() {
-            return;
-        }
+    async fn leave_if_unowned(&self, seat_id: &str) -> Result<(), String> {
         let guard = self.call_lock.lock().await;
+        if self.is_retired() || self.has_owning_subscriber(seat_id) {
+            return Ok(());
+        }
+        let envelope = self.leave_locked(&guard, seat_id).await?;
+        drop(guard);
+        self.fan_out_envelope(&envelope, None).await;
+        Ok(())
+    }
+
+    async fn reconcile_seats(
+        &self,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+        active_seats: &HashSet<String>,
+        preserve_joins_from: Option<SeatJoinId>,
+    ) {
         if self.is_retired() {
             return;
         }
         let stale: Vec<String> = {
             let seated = self.seats.lock().unwrap();
             seated
-                .keys()
-                .filter(|id| !active_seats.contains(*id))
-                .cloned()
+                .iter()
+                .filter(|(id, seat)| {
+                    !active_seats.contains(*id)
+                        && preserve_joins_from.is_none_or(|first| seat.join_id < first)
+                })
+                .map(|(id, _)| id.clone())
                 .collect()
         };
         let mut envelopes = Vec::with_capacity(stale.len());
         for seat_id in stale {
-            self.seats.lock().unwrap().remove(&seat_id);
-            self.pending_events.lock().unwrap().remove(&seat_id);
-            if let Ok(envelope) = self
-                .host_call_locked(&guard, "leave", json!({ "seatId": seat_id }))
-                .await
-            {
-                envelopes.push(envelope);
+            match self.leave_locked(&guard, &seat_id).await {
+                Ok(envelope) => envelopes.push(envelope),
+                Err(error) => tracing::warn!(%error, seat = seat_id, "Space seat cleanup failed"),
             }
         }
         drop(guard);
@@ -1467,6 +1571,7 @@ impl RoomSpaceHub {
             .as_mut()
             .filter(|live| live.instance.binding == *binding && !live.instance.is_retired());
         if let Some(live) = &existing
+            && !live.instance.mount_changed()?
             && self.override_packages.read().unwrap().is_empty()
             && !live.deployments.has_changed().map_err(|e| e.to_string())?
         {
@@ -1491,6 +1596,7 @@ impl RoomSpaceHub {
         };
         if let Some(live) = existing
             && live.instance.assets.package_revision == assets.package_revision
+            && !live.instance.mount_changed()?
         {
             live.deployments = deployments;
             return Ok(live.instance.clone());
@@ -1541,7 +1647,14 @@ impl RoomSpaceHub {
                     binding.id.as_str()
                 ));
             }
-            Some((rooms, room_deactivated, space_changed, room_changed))
+            Some((
+                SpaceMonitor {
+                    rooms,
+                    room_deactivated,
+                    space_changed,
+                },
+                room_changed,
+            ))
         } else {
             None
         };
@@ -1551,7 +1664,7 @@ impl RoomSpaceHub {
             binding.clone(),
             assets,
             Arc::downgrade(self),
-            armed_watcher.as_ref().map(|(rooms, ..)| rooms.clone()),
+            armed_watcher.as_ref().map(|(monitor, _)| monitor.clone()),
         )
         .await
         {
@@ -1570,7 +1683,15 @@ impl RoomSpaceHub {
         }
         drop(guard);
 
-        if let Some((rooms, room_deactivated, space_changed, room_changed)) = armed_watcher {
+        if let Some((
+            SpaceMonitor {
+                rooms,
+                room_deactivated,
+                space_changed,
+            },
+            room_changed,
+        )) = armed_watcher
+        {
             self.spawn_lifecycle_watcher(
                 room_id.to_owned(),
                 binding.id.clone(),
@@ -1620,6 +1741,7 @@ impl RoomSpaceHub {
                             break;
                         }
                         let Some(inst) = weak_inst.upgrade() else { break };
+                        let next_join = SeatJoinId(inst.next_join_id.load(Ordering::Relaxed));
                         if let Ok(core) = rooms.core(&room_id).await {
                             let mut active_seats: HashSet<String> = HashSet::new();
                             active_seats.insert("human:owner".into());
@@ -1631,7 +1753,9 @@ impl RoomSpaceHub {
                                     active_seats.insert(format!("guest:{member}"));
                                 }
                             }
-                            inst.reconcile_seats(&active_seats).await;
+                            let guard = inst.call_lock.lock().await;
+                            let Ok(changed) = room_changed.has_changed() else { break };
+                            inst.reconcile_seats(guard, &active_seats, changed.then_some(next_join)).await;
                         }
                     }
                 }
@@ -1729,19 +1853,29 @@ impl CapabilityLease for ScopedSeatLease {
     }
 }
 
-struct HubSeatSession {
-    target: AgentTarget,
+pub struct HubSeatSession {
+    join_id: Option<SeatJoinId>,
+    route: AgentRouteBinding,
     instance: Arc<SpaceInstance>,
     seat: SpaceSeatDescriptor,
+}
+
+impl HubSeatSession {
+    async fn join(&mut self) -> Result<(), String> {
+        self.join_id = Some(
+            self.instance
+                .join_seat(&self.seat, Some(self.route.clone()))
+                .await?,
+        );
+        Ok(())
+    }
 }
 
 impl SeatSession for HubSeatSession {
     type Error = String;
 
     async fn observe(&mut self) -> Result<Observation, Self::Error> {
-        self.instance
-            .ensure_agent_joined(&self.seat, self.target.clone())
-            .await?;
+        self.join().await?;
         let snapshot = self
             .instance
             .observe_raw(&self.seat.seat_id)
@@ -1762,9 +1896,7 @@ impl SeatSession for HubSeatSession {
         action: SeatAction,
         turn: Option<String>,
     ) -> Result<ActionResult, Self::Error> {
-        self.instance
-            .ensure_agent_joined(&self.seat, self.target.clone())
-            .await?;
+        self.join().await?;
         let reply = self
             .instance
             .act_raw(&self.seat, None, action.name, action.input, turn)
@@ -1777,15 +1909,32 @@ impl SeatSession for HubSeatSession {
         }
     }
 
-    async fn events(&mut self) -> Result<Vec<SeatEvent>, Self::Error> {
-        Ok(self.instance.take_events(&self.seat.seat_id))
+    async fn events(&mut self) -> Result<SeatEventBatch, Self::Error> {
+        self.instance.take_events(
+            &self.seat.seat_id,
+            self.join_id.ok_or("Seat is not joined")?,
+        )
     }
 }
 
-struct SingleInstanceAuthority {
+pub struct SingleInstanceAuthority {
     target: AgentTarget,
     instance: Arc<SpaceInstance>,
     seat: SpaceSeatDescriptor,
+}
+
+impl SingleInstanceAuthority {
+    pub fn for_instance(
+        instance: Arc<SpaceInstance>,
+        seat: SpaceSeatDescriptor,
+        target: AgentTarget,
+    ) -> Self {
+        Self {
+            instance,
+            seat,
+            target,
+        }
+    }
 }
 
 impl Authority for SingleInstanceAuthority {
@@ -1804,8 +1953,18 @@ impl Authority for SingleInstanceAuthority {
         if !lease.permits("seat.open") {
             return Err("Seat access denied".into());
         }
+        let monitor = self
+            .instance
+            .monitor
+            .as_ref()
+            .ok_or("Room is not monitored")?;
+        let removal = monitor
+            .rooms
+            .subscribe_agent_removal(&self.instance.room_id, &self.seat.member_id, &self.target)
+            .map_err(|e| e.to_string())?;
         Ok(HubSeatSession {
-            target: self.target.clone(),
+            join_id: None,
+            route: SpaceInstance::agent_route(&self.seat, self.target.clone(), removal)?,
             instance: self.instance.clone(),
             seat: self.seat.clone(),
         })
@@ -1908,11 +2067,8 @@ impl Owner {
         let target = AgentTarget::Local {
             session: caller_session.to_owned(),
         };
-        let mut authority = SingleInstanceAuthority {
-            target: target.clone(),
-            instance,
-            seat: seat_desc,
-        };
+        let mut authority =
+            SingleInstanceAuthority::for_instance(instance, seat_desc, target.clone());
         AgentSeat::open(
             rooms,
             room_id.to_owned(),
@@ -1954,7 +2110,7 @@ impl Owner {
                 return Err(err);
             }
         };
-        let events = seat.events().await.unwrap_or_default();
+        let (events, dropped) = seat.events().await?.into_parts();
         let snap = obs.state;
         let space_id = snap
             .get("spaceId")
@@ -1986,6 +2142,7 @@ impl Owner {
             view,
             legal_actions,
             events,
+            dropped_event_count: Some(dropped),
         })
     }
 
@@ -2392,10 +2549,9 @@ impl Owner {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn policy_uses_commander_updates_and_runaway_leaves_host_responsive() {
+    async fn test_space(id: &str, source: &str) -> Arc<SpaceInstance> {
         let binding = serde_json::from_value(json!({
-            "id":"arena", "package":"test.game", "entry":"main", "config":{}, "authority":"home"
+            "id":id, "package":"test.game", "entry":"main", "config":{}, "authority":"home"
         }))
         .unwrap();
         let assets = ResolvedSpaceAssets {
@@ -2409,7 +2565,190 @@ mod tests {
             ui_asset_hashes: Arc::new(BTreeMap::new()),
             ui_assets_by_sha256: Arc::new(HashMap::new()),
             is_community: true,
-            host_source: r#"
+            host_source: source.into(),
+        };
+        SpaceInstance::start("room", binding, Arc::new(assets), Weak::new(), None)
+            .await
+            .unwrap()
+    }
+
+    const EVENT_HOST: &str = r#"
+        let seq = 0;
+        export default { __makaHostCall(op, input) {
+            if (op === "act") {
+                const a = Array.from({length:input.params}, () => ({kind:"move", payload:++seq}));
+                return {reply:{ok:true},events:{a, b:[{kind:"other"}], unknown:a}};
+            }
+            if (op === "leave") {
+                const left = [{kind:"left", payload:input.seatId}];
+                return {events:{a:left, b:left}};
+            }
+            return {};
+        }};
+    "#;
+
+    fn player(id: &str) -> SpaceSeatDescriptor {
+        SpaceSeatDescriptor {
+            seat_id: id.into(),
+            actor_id: id.into(),
+            member_id: "home".into(),
+            display_name: id.into(),
+            kind: "agent".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn seat_batches_follow_membership_without_truncating_live_events() {
+        let host = test_space("table", EVENT_HOST).await;
+        let other = test_space("lobby", EVENT_HOST).await;
+        let a = player("a");
+        let b = player("b");
+        let sender = player("sender");
+        let mut live = host.connect_reliable_seat(a.clone()).await.unwrap();
+        let b_join = host.ensure_seat_joined(&b).await.unwrap();
+        host.ensure_seat_joined(&sender).await.unwrap();
+        let other_join = other.ensure_seat_joined(&a).await.unwrap();
+        other
+            .act_raw(&a, None, "send".into(), json!(80), None)
+            .await
+            .unwrap();
+        let send = |n| host.act_raw(&sender, None, "send".into(), json!(n), None);
+        send(65).await.unwrap();
+        let a_join = host.ensure_seat_joined(&a).await.unwrap();
+        host.observe_raw("a").await.unwrap();
+        let take = |id: &str, join| host.take_events(id, join).unwrap().into_parts();
+        let (events, dropped) = take("a", a_join);
+        assert_eq!(dropped, 1);
+        assert!(
+            events
+                .into_iter()
+                .map(|e| e.payload)
+                .eq((2..=65).map(Value::from))
+        );
+        assert_eq!(take("a", a_join), (Default::default(), 0));
+        let (events, dropped) = take("b", b_join);
+        assert_eq!((events.len(), dropped), (1, 0));
+        assert_eq!(events[0].name, "other");
+        assert!(host.take_events("unknown", a_join).is_err());
+        let rx = live.reliable_rx.as_mut().unwrap();
+        for seq in 1..=65 {
+            assert_eq!(rx.try_recv().unwrap(), json!({"kind":"move","payload":seq}));
+        }
+
+        send(65).await.unwrap();
+        live.close().await;
+        assert!(host.take_events("a", a_join).is_err());
+        let a_join = host.ensure_seat_joined(&a).await.unwrap();
+        assert_eq!(take("a", a_join), (Default::default(), 0));
+        assert_eq!(take("b", b_join).0.back().unwrap().name, "left");
+        send(65).await.unwrap();
+        host.leave_raw("a").await.unwrap();
+        assert!(host.take_events("a", a_join).is_err());
+        let a_join = host.ensure_seat_joined(&a).await.unwrap();
+        assert_eq!(take("a", a_join), (Default::default(), 0));
+        send(65).await.unwrap();
+        let next_join = SeatJoinId(host.next_join_id.load(Ordering::Relaxed));
+        let newcomer = player("new");
+        let new_join = host.ensure_seat_joined(&newcomer).await.unwrap();
+        assert_eq!(host.ensure_seat_joined(&a).await.unwrap(), a_join);
+        host.reconcile_seats(
+            host.call_lock.lock().await,
+            &HashSet::from(["sender".into()]),
+            Some(next_join),
+        )
+        .await;
+        assert_eq!(take("new", new_join), (Default::default(), 0));
+        for (seat, old) in [(&a, a_join), (&b, b_join)] {
+            assert!(host.take_events(&seat.seat_id, old).is_err());
+            let current = host.ensure_seat_joined(seat).await.unwrap();
+            assert_eq!(take(&seat.seat_id, current), (Default::default(), 0));
+        }
+        let (events, dropped) = other.take_events("a", other_join).unwrap().into_parts();
+        assert_eq!((events.len(), dropped), (64, 16));
+        assert_eq!(events.front().unwrap().payload, 17);
+        let current = host.ensure_seat_joined(&a).await.unwrap();
+        send(65).await.unwrap();
+        assert!(host.take_events("a", a_join).is_err());
+        let (events, dropped) = take("a", current);
+        assert_eq!((events.len(), dropped), (64, 1));
+        send(65).await.unwrap();
+        host.retire();
+        assert!(host.take_events("a", current).is_err());
+        let replacement = test_space("table", EVENT_HOST).await;
+        let replacement_join = replacement.ensure_seat_joined(&a).await.unwrap();
+        assert_eq!(
+            replacement
+                .take_events("a", replacement_join)
+                .unwrap()
+                .into_parts(),
+            (Default::default(), 0)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seat_batch_concurrent_readers_take_the_count_with_its_events() {
+        let host = test_space("table", EVENT_HOST).await;
+        let a = player("a");
+        let a_join = host.ensure_seat_joined(&a).await.unwrap();
+        let send = |n| host.act_raw(&a, None, "send".into(), json!(n), None);
+        send(65).await.unwrap();
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        let read = || {
+            let start = start.clone();
+            let host = host.clone();
+            tokio::spawn(async move {
+                start.wait().await;
+                host.take_events("a", a_join).unwrap().into_parts()
+            })
+        };
+        let (one, two) = (read(), read());
+        start.wait().await;
+        let mut batches = [one.await.unwrap(), two.await.unwrap()];
+        batches.sort_by_key(|(events, _)| events.len());
+        let [empty, (events, dropped)] = batches;
+        assert_eq!(empty, (Default::default(), 0));
+        assert_eq!(dropped, 1);
+        assert!(
+            events
+                .into_iter()
+                .map(|e| e.payload)
+                .eq((2..=65).map(Value::from))
+        );
+
+        send(80).await.unwrap();
+        let reader = read();
+        let (batch, result, _) = tokio::join!(
+            reader,
+            async {
+                start.wait().await;
+                send(3).await
+            },
+            start.wait()
+        );
+        result.unwrap();
+        let mut through = 65;
+        for (events, dropped) in [
+            batch.unwrap(),
+            host.take_events("a", a_join).unwrap().into_parts(),
+        ] {
+            let count = events.len() as u64 + dropped;
+            assert_eq!(events.len() as u64, count.min(64));
+            assert!(
+                events
+                    .into_iter()
+                    .map(|e| e.payload)
+                    .eq((through + dropped + 1..=through + count).map(Value::from))
+            );
+            through += count;
+        }
+        assert_eq!(through, 148);
+    }
+
+    #[tokio::test]
+    async fn policy_uses_commander_updates_and_runaway_leaves_host_responsive() {
+        let host = test_space(
+            "arena",
+            r#"
                 let target = 1, position = 0, samples = 0;
                 export default {
                     __makaHostCall(op, input) {
@@ -2431,12 +2770,9 @@ mod tests {
                         return new Uint8Array([target + 1]);
                     }
                 };
-            "#
-            .into(),
-        };
-        let host = SpaceInstance::start("room", binding, Arc::new(assets), Weak::new(), None)
-            .await
-            .unwrap();
+            "#,
+        )
+        .await;
         let seat = SpaceSeatDescriptor {
             seat_id: "baka".into(),
             actor_id: "baka".into(),

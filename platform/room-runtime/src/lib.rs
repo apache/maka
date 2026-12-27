@@ -20,7 +20,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 macro_rules! identifier {
     ($($name:ident),+) => {$(
@@ -223,6 +223,28 @@ pub struct SeatEvent {
     pub payload: Value,
 }
 
+const MAX_PENDING_EVENTS: usize = 64;
+
+#[derive(Debug, Default)]
+pub struct SeatEventBatch {
+    events: VecDeque<SeatEvent>,
+    dropped: u64,
+}
+
+impl SeatEventBatch {
+    pub fn push(&mut self, event: SeatEvent) {
+        if self.events.len() == MAX_PENDING_EVENTS {
+            self.events.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.events.push_back(event);
+    }
+
+    pub fn into_parts(self) -> (VecDeque<SeatEvent>, u64) {
+        (self.events, self.dropped)
+    }
+}
+
 pub trait SeatSession {
     type Error;
     fn observe(&mut self) -> impl Future<Output = Result<Observation, Self::Error>> + Send;
@@ -231,7 +253,7 @@ pub trait SeatSession {
         action: SeatAction,
         turn: Option<String>,
     ) -> impl Future<Output = Result<ActionResult, Self::Error>> + Send;
-    fn events(&mut self) -> impl Future<Output = Result<Vec<SeatEvent>, Self::Error>> + Send;
+    fn events(&mut self) -> impl Future<Output = Result<SeatEventBatch, Self::Error>> + Send;
 }
 
 pub trait CapabilityLease {
@@ -259,6 +281,45 @@ pub trait Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seat_event_batches_keep_the_latest_64_and_account_for_every_input() {
+        let mut batch = SeatEventBatch::default();
+        let mut seq = 0;
+        for chunks in [
+            &[0][..],
+            &[1],
+            &[63],
+            &[64],
+            &[65],
+            &[40, 40, 50],
+            &[80],
+            &[3],
+            &[100_000],
+            &[],
+        ] {
+            let first = seq;
+            for &count in chunks {
+                for _ in 0..count {
+                    seq += 1;
+                    batch.push(SeatEvent {
+                        name: "move".into(),
+                        payload: Value::from(seq),
+                    });
+                }
+            }
+            let (events, dropped) = std::mem::take(&mut batch).into_parts();
+            let retained = (seq - first).min(64);
+            assert_eq!(events.len() as u64, retained);
+            assert_eq!(retained + dropped, seq - first);
+            assert!(
+                events
+                    .into_iter()
+                    .map(|event| event.payload)
+                    .eq((seq - retained + 1..=seq).map(Value::from))
+            );
+        }
+    }
 
     #[test]
     fn existing_route_plans_keep_their_wire_shape() {
