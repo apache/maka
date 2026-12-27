@@ -158,6 +158,7 @@ const categories = [
 type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
+  children?: JSX.Element;
   scroll: AnimatedValue;
   selected: Category;
   counts: Partial<Record<Category, number>>;
@@ -211,6 +212,7 @@ function ChatTabs(props: {
           opacity: glassOpacity(),
         }}
       />
+      {props.children}
       <Scroll
         style={{ marginHorizontal: 8, borderRadius: spacing.controlRadius, overflow: 'hidden' }}
         horizontal
@@ -1272,7 +1274,7 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 }
 
 export function ChatListScreen(props: {
-  onBaka?: (rootId: string) => void;
+  hasBakaTab: boolean;
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
@@ -1551,7 +1553,6 @@ export function ChatListScreen(props: {
   );
   const openBaka = async (rootId: string, hostName: string) => {
     selection.dismiss();
-    if (props.onBaka) return props.onBaka(rootId);
     try {
       props.onOpenSession(await openHostBaka(rootId, hostName));
     } catch (cause) {
@@ -1958,44 +1959,6 @@ export function ChatListScreen(props: {
               />
             </If>
 
-            <If when={scopedComputer()}>
-              {(name) => (
-                <Button
-                  accessibilityLabel={
-                    tr('Clear') + ' · ' + tr('Computer: {name}', { name: name() })
-                  }
-                  onPress={() => {
-                    selection.dismiss();
-                    selectScope(null);
-                  }}
-                  style={{
-                    alignSelf: 'flex-start',
-                    minHeight: spacing.rowMinHeight,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    marginHorizontal: spacing.pageX,
-                    paddingHorizontal: 12,
-                    borderRadius: spacing.pillRadius,
-                    backgroundColor: token('primary-tint'),
-                  }}
-                >
-                  <Icon name="laptop" color={token('primary')} size={16} />
-                  <Text
-                    style={{
-                      ...type.bodyMedium,
-                      color: token('primary'),
-                      flexShrink: 1,
-                      numberOfLines: 1,
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {name()}
-                  </Text>
-                  <Icon name="close" color={token('primary')} size={14} />
-                </Button>
-              )}
-            </If>
             <ChatTabs
               scroll={catalogOffset}
               selected={category()}
@@ -2006,7 +1969,46 @@ export function ChatListScreen(props: {
                 hapticSelection(category(), next);
                 category.set(next);
               }}
-            />
+            >
+              <If when={scopedComputer()}>
+                {(name) => (
+                  <Button
+                    accessibilityLabel={
+                      tr('Clear') + ' · ' + tr('Computer: {name}', { name: name() })
+                    }
+                    onPress={() => {
+                      selection.dismiss();
+                      selectScope(null);
+                    }}
+                    style={{
+                      alignSelf: 'flex-start',
+                      minHeight: spacing.rowMinHeight,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      marginHorizontal: spacing.pageX,
+                      paddingHorizontal: 12,
+                      borderRadius: spacing.pillRadius,
+                      backgroundColor: token('primary-tint'),
+                    }}
+                  >
+                    <Icon name="laptop" color={token('primary')} size={16} />
+                    <Text
+                      style={{
+                        ...type.bodyMedium,
+                        color: token('primary'),
+                        flexShrink: 1,
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {name()}
+                    </Text>
+                    <Icon name="close" color={token('primary')} size={14} />
+                  </Button>
+                )}
+              </If>
+            </ChatTabs>
             <ProjectFilter projects={projects} pagingScope={pagingScope} />
 
             <If when={platform.os !== 'ios' && savedHosts().length > 1}>
@@ -2022,13 +2024,12 @@ export function ChatListScreen(props: {
           </If>
           <If
             when={
+              !props.hasBakaTab &&
               !selection.editingLayout() &&
               !sessionSearchQuery().trim() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
-              (props.onBaka
-                ? scopedBakas().some((baka) => !!bakaReadTarget(baka))
-                : scopedBakas().length > 0) &&
+              scopedBakas().length > 0 &&
               category() === 'all'
             }
           >
@@ -2075,8 +2076,7 @@ export function ChatListScreen(props: {
                                 style={type.caption}
                                 surface="surface"
                               />
-                            ) : (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
-                              baka().session?.session.hasUnread ? (
+                            ) : baka().unread ? (
                               <StatusDot kind="unread" size={7} />
                             ) : undefined
                           }
@@ -2121,8 +2121,7 @@ export function ChatListScreen(props: {
                               baka().session?.session.activity === 'waiting'
                             }
                             else={
-                              (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
-                              baka().session?.session.hasUnread ? (
+                              baka().unread ? (
                                 <StatusDot kind="unread" size={7} />
                               ) : (
                                 <Icon name="baka" color={token('muted-foreground')} size={14} />
