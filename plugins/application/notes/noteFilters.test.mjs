@@ -568,6 +568,21 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.deepEqual(parsed.tags, ['重要']);
 });
 
+test('editing block tags across comments preserves the comments and the rest of the note', () => {
+  const start = '\uFEFF---\r\ntitle: Keep\r\n';
+  const end = 'priority: high\r\n...\r\n# Body\r\n';
+  const raw = start + 'tags:\r\n  # first\r\n  - ux\r\n\r\n# keep\r\n  - pool\r\n' + end;
+  const rest = '  # first\r\n# keep\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'new']),
+    start + 'tags: [ux, pool, new]\r\n' + rest,
+  );
+  assert.deepEqual(tags, ['ux', 'pool']);
+  assert.equal(updateFrontmatterTags(raw, ['pool']), start + 'tags: [pool]\r\n' + rest);
+  assert.equal(updateFrontmatterTags(raw, []), start + rest);
+});
+
 test('quoted inline tags containing " # " and "," round-trip losslessly across parse and update', () => {
   const withHash = '---\ntags: [ux, "x # y"] # keep comment\n---\n# Body';
   assert.deepEqual(parseFrontmatterMeta(withHash).tags, ['ux', 'x # y']);

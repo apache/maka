@@ -2794,7 +2794,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                     }
                     i += 1;
                     continue;
-                } else if !trimmed.is_empty() {
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
                     in_tags = false;
                 }
             }
@@ -3609,6 +3609,12 @@ mod tests {
         ] {
             assert_eq!(parse_frontmatter(raw).status, expected, "raw={raw:?}");
         }
+
+        let block_tags = parse_frontmatter(
+            "---\ntags:\n  # first\n  - ux\n  # keep\n  - pool\npriority: high\n---\n",
+        );
+        assert_eq!(block_tags.tags, ["ux", "pool"]);
+        assert_eq!(block_tags.priority.as_deref(), Some("high"));
 
         // Quoted flow-list tags with " # " and "," parse losslessly; unquoted null/~ tags stay empty.
         let quoted_tags = parse_frontmatter(
