@@ -322,6 +322,15 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   allow selecting per-surface native registries so guest surfaces never
   inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
   keep event and JNI batch encodings aligned.
+- **Windows DirectWrite text contrast:** `nsh-platform-windows` keeps Windows'
+  native `1.8` gamma and `0.5` enhanced-contrast floors and aligns grayscale
+  enhanced contrast with ClearType contrast so dark-on-light CJK strokes are
+  not over-bolded while still honoring higher ClearType Tuner values.
+- **Markdown heading-after-rule part:** `nsh-base`'s `TextView` exposes
+  `Part::HeadingAfterRule` (`headingAfterRule` in generated UI declarations)
+  when a heading immediately follows a horizontal rule (`Before::Rule`),
+  letting chat Markdown stylesheets tighten the rule-to-heading gap without
+  changing ordinary heading spacing.
 
 ## Maintenance and verification
 

@@ -3253,7 +3253,12 @@ impl Cx {
                     // block after another takes (`block`).
                     .mt(px(h.margin_top(before)))
                     .role(AccessibilityRole::Header);
-                self.parts(el, &[Part::Heading, part]).into_element()
+                if before == Before::Rule {
+                    self.parts(el, &[Part::Heading, part, Part::HeadingAfterRule])
+                } else {
+                    self.parts(el, &[Part::Heading, part])
+                }
+                .into_element()
             }
             Block::Math { tex, source } => match &self.render_math {
                 Some(render) => self.attachment(
@@ -5599,6 +5604,8 @@ enum Before {
     Nothing,
     /// A heading.
     Heading,
+    /// A horizontal rule.
+    Rule,
     /// Another block.
     Block,
     /// An alert (another block).
@@ -5610,6 +5617,7 @@ impl Before {
         match block {
             None => Self::Nothing,
             Some(Block::Heading { .. }) => Self::Heading,
+            Some(Block::Rule) => Self::Rule,
             Some(Block::Blockquote { alert: Some(_), .. }) => Self::Alert,
             Some(_) => Self::Block,
         }
@@ -5663,7 +5671,7 @@ impl Heading {
         let above = match before {
             Before::Nothing => return 0.0,
             Before::Heading => 0.6,
-            Before::Block | Before::Alert => self.above,
+            Before::Block | Before::Alert | Before::Rule => self.above,
         };
         (self.size * above - BLOCK_GAP).max(0.0)
     }

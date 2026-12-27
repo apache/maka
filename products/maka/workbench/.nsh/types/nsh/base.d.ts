@@ -2469,6 +2469,8 @@ export interface TextViewClasses {
   heading5?: string | null;
   /** Level 6 headings. */
   heading6?: string | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: string | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: string | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -2850,6 +2852,8 @@ export interface TextViewStyles {
   heading5?: StyleProp<TextStyle> | null;
   /** Level 6 headings. */
   heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: StyleProp<TextStyle> | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */

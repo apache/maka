@@ -160,7 +160,7 @@ function withTheme(values: ThemeValues): Look {
   }
   return { ...look, cssVars: { ...look.cssVars, theme: theme as ThemeValues } };
 }
-const withFont = (family: string | undefined) => withTheme({ 'font-sans': family });
+const withFont = (family: string | null | undefined) => withTheme({ 'font-sans': family });
 
 /** The color a key has in `look` for the appearance edited, picked or derived. */
 function effective(look: Look, key: LookColor): string {
@@ -670,29 +670,47 @@ function ColorWell(props: {
 }
 
 function FontRows(props: { picking: Picking }) {
+  const hasPlatformDefault = platform.os === 'windows' && platform.idiom !== 'terminal';
   const family = () => appearance.shown().cssVars.theme['font-sans'];
-  const choice = (): FontChoice | 'other' => fontChoice(family()) ?? 'other';
+  const choice = (): 'default' | FontChoice | 'other' => {
+    const current = family();
+    if (hasPlatformDefault && current === undefined) return 'default';
+    return fontChoice(current) ?? 'other';
+  };
+  const systemFontFor = (look: Look): null | undefined =>
+    hasPlatformDefault || presetLooks[look.base].cssVars.theme['font-sans'] !== undefined
+      ? null
+      : undefined;
+  const clearedCustomFontFor = (look: Look): null | undefined =>
+    hasPlatformDefault ? undefined : systemFontFor(look);
   // The look Other was chosen on with no name typed yet; any other look shows its own font.
   const naming = signal<Look | null>(null);
   const shownChoice = () => (naming() === appearance.shown() ? 'other' : choice());
   // A name is shown as it is typed and saved once it is submitted or left, unless
   // the look changed under it meanwhile (an undo, a preset). An empty name clears it.
   let draft: { name: string; on: Look } | null = null;
+  const options = hasPlatformDefault
+    ? (['default', ...fontChoices, 'other'] as const)
+    : ([...fontChoices, 'other'] as const);
   return (
     <>
       <SettingsSelect
         label={tr('Font')}
         value={shownChoice()}
-        choices={[...fontChoices, 'other' as const].map((value) => ({
+        choices={options.map((value) => ({
           value,
-          title: fontLabel(value),
+          title: value === 'default' ? tr('Default') : fontLabel(value),
         }))}
         change={(value) => {
           if (value === 'other') return naming.set(appearance.shown());
           naming.set(null);
+          if (value === 'default') {
+            appearance.changeLook(withFont(undefined), true);
+            return;
+          }
           const picked = value as FontChoice;
           appearance.changeLook(
-            withFont(picked === 'system' ? undefined : fontFamilies[picked]),
+            withFont(picked === 'system' ? systemFontFor(appearance.shown()) : fontFamilies[picked]),
             true,
           );
         }}
@@ -704,9 +722,10 @@ function FontRows(props: { picking: Picking }) {
           placeholder="Avenir Next"
           change={(value) => {
             const name = value.trim();
+            const current = appearance.shown();
             // Update look and naming together so clearing does not unmount and blur the input.
             batch(() => {
-              appearance.changeLook(withFont(name || undefined), false);
+              appearance.changeLook(withFont(name || clearedCustomFontFor(current)), false);
               naming.set(name ? null : appearance.shown());
             });
             draft = { name, on: appearance.shown() };
@@ -717,7 +736,10 @@ function FontRows(props: { picking: Picking }) {
             if (pending?.on !== appearance.shown()) return;
             batch(() => {
               if (!pending.name) naming.set(null);
-              appearance.changeLook(withFont(pending.name || undefined), true);
+              appearance.changeLook(
+                withFont(pending.name || clearedCustomFontFor(pending.on)),
+                true,
+              );
             });
           }}
         />
