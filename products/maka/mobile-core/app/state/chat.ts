@@ -35,7 +35,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
-import { indexSteers } from './steerQueue';
+import { copySteerIfCurrent, indexSteers } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -901,6 +901,7 @@ export function createConversationController(
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
   };
   const error = signal<string | null>(null);
+  const pageEpoch = signal(0);
   const queueSnapshot = signal<QueueSnapshot | null>(null);
   const queue = () => {
     const snapshot = queueSnapshot();
@@ -910,7 +911,9 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
-  const queuedSteers = computed(() => indexSteers(queue(), activeHostInfo(rootId)?.generation));
+  const queuedSteers = computed(() =>
+    indexSteers(queue(), activeHostInfo(rootId)?.generation, rootId, sessionId, pageEpoch()),
+  );
   const editableMessage = (id: string) =>
     queuedSteers().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
@@ -1090,10 +1093,9 @@ export function createConversationController(
     }
   };
   const historyFence = signal<HistoryFence>();
-  let pageEpoch = 0;
   effect(() => {
     if (active()) return;
-    pageEpoch++;
+    pageEpoch.update((epoch) => epoch + 1);
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let stopSubscription: ReturnType<typeof watchConversation> | undefined;
@@ -1192,11 +1194,11 @@ export function createConversationController(
     fence: HistoryFence,
     wanted: () => boolean,
   ) => {
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       activeHostInfo(rootId)?.generation === fence.generation &&
       wanted();
     let position: HistoryPosition = { kind: 'row', position: anchor.position, field: anchor.field };
@@ -1383,8 +1385,8 @@ export function createConversationController(
           // earlier rows survived projection. Re-read that boundary at its
           // new fence; only splice untouched history beyond the Run.
           const boundaryRun = projectionKey(tail[0]);
-          const epoch = pageEpoch;
-          const reading = () => current() && active() && epoch === pageEpoch;
+          const epoch = pageEpoch();
+          const reading = () => current() && active() && epoch === pageEpoch();
           preserve = false;
           if (generation !== undefined && before != null && reading()) {
             const flight = { kind: 'loading', generation } as const;
@@ -1958,11 +1960,11 @@ export function createConversationController(
       if (!disposed && earlierState() === flight) earlierState.set(null);
     };
     signal?.addEventListener('abort', release);
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       earlierState() === flight &&
       (!seek || seek.current()) &&
       visibleEarlier() === edge &&
@@ -3125,6 +3127,13 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    copyQueuedSteer: (messageId: string, key: string, copy: (message: string) => void) =>
+      copySteerIfCurrent(
+        key,
+        () => (!disposed && active() ? queuedSteers().get(messageId)?.menuKey : undefined),
+        () => readQueuedMessage(messageId),
+        copy,
+      ),
     canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
     moveQueuedMessage: (request: QueueMove) => {
       if (disposed || queueBusy()) return;
