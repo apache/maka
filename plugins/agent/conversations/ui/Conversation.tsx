@@ -5195,6 +5195,7 @@ export function Conversation(props: ConversationProps) {
   };
   const navigateStart = async () => {
     if (!alive) return;
+    cancelNavigation();
     returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
@@ -5290,6 +5291,8 @@ export function Conversation(props: ConversationProps) {
   const reveal = async (anchor: RecallAnchor, current: () => boolean) => {
     if (!alive) throw new UiError('This conversation is closed.');
     if (!current()) throw new UiError('History navigation was cancelled.');
+    cancelNavigation();
+    returnJumpTarget.set(null);
     cancelPendingRestore();
     cancelPlacing();
     const target: HistoryNavigation = { kind: 'message', anchor };
@@ -5712,9 +5715,7 @@ export function Conversation(props: ConversationProps) {
     jumpSeq: number,
     fallbackAnchor: string | null,
   ): Promise<boolean> => {
-    if (!alive || jumpSeq !== botReplyJumpSeq || !list || platform.idiom === 'terminal') {
-      return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
-    }
+    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
     const [viewportBounds, messageBounds] = await Promise.all([
       list.measure().catch(() => null),
       node.measure().catch(() => null),
@@ -5822,16 +5823,14 @@ export function Conversation(props: ConversationProps) {
       }
       pendingBotReplyRefine = null;
       clearTimeout(botReplyRefineTimer);
-      const mountedNode = platform.idiom !== 'terminal' ? botMessageNodes.get(seq) : undefined;
+      const mountedNode = botMessageNodes.get(seq);
       let jumped = false;
       if (mountedNode) {
         jumped = await measureAndScrollBotMessage(mountedNode, jumpSeq, turnAnchor);
       } else {
-        if (platform.idiom !== 'terminal') {
-          pendingBotReplyRefine = { sequence: seq, jumpSeq };
-        }
+        pendingBotReplyRefine = { sequence: seq, jumpSeq };
         jumped = showAnchor(turnAnchor, false);
-        if (jumped && platform.idiom !== 'terminal') {
+        if (jumped) {
           const newlyMounted = botMessageNodes.get(seq);
           if (newlyMounted) {
             pendingBotReplyRefine = null;
@@ -9251,6 +9250,8 @@ export function Conversation(props: ConversationProps) {
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
+      cancelNavigation();
+      returnJumpTarget.set(null);
       cancelPendingRestore();
       cancelScrollSave();
       cancelPlacing();

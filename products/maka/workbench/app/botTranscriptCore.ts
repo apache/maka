@@ -102,6 +102,18 @@ export function parseBotMessageSequence(sourceMessageId?: string | null): number
   return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
 }
 
+function sliceCompleteUtf16(text: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return '';
+  if (text.length <= maxCodeUnits) return text;
+  let end = maxCodeUnits;
+  const last = text.charCodeAt(end - 1);
+  // Avoid ending on an unpaired high surrogate whose low surrogate sits at `end`.
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 /** Produce a compact single-line summary for reply excerpts (avoids re-rendering full code blocks). */
 export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_CHARS): string {
   const trimmed = raw.trim();
@@ -119,7 +131,9 @@ export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_C
         .find((line) => line.trim().length > 0 && !/^(`{3,}|~{3,})\s*$/.test(line.trim()))
         ?.trim() ?? '';
     const summary = nextCodeLine ? `${lang}: ${nextCodeLine}` : `[${lang}]`;
-    return summary.length > maxChars ? `${summary.slice(0, maxChars - 1).trimEnd()}…` : summary;
+    return summary.length > maxChars
+      ? `${sliceCompleteUtf16(summary, maxChars - 1).trimEnd()}…`
+      : summary;
   }
   const cleaned = firstLine
     .replace(/^#{1,6}\s+/, '')
@@ -130,7 +144,9 @@ export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_C
     .replace(/\s+/g, ' ')
     .trim();
   const candidate = cleaned || firstLine.replace(/\s+/g, ' ').trim();
-  return candidate.length > maxChars ? `${candidate.slice(0, maxChars - 1).trimEnd()}…` : candidate;
+  return candidate.length > maxChars
+    ? `${sliceCompleteUtf16(candidate, maxChars - 1).trimEnd()}…`
+    : candidate;
 }
 
 export function summarizeBotReplyExcerpt(message: BotTranscriptMessage): string {
@@ -174,7 +190,7 @@ export function replyToBotMessage(
   const fullText = message.text.trim() || excerpt;
   const truncated = fullText.length > REPLY_CONTEXT_MAX_CHARS;
   const text = truncated
-    ? `${fullText.slice(0, REPLY_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
+    ? `${sliceCompleteUtf16(fullText, REPLY_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
     : fullText;
   const label = workerTitle?.trim() ? `${name} · ${workerTitle.trim()}` : name;
   return {

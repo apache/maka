@@ -70,6 +70,7 @@ pub(crate) struct ReadOnlyReplayOptions {
     pub start_after_revision: u64,
     pub up_to_revision: u64,
     pub exclude_memory_tools: bool,
+    pub include_user_message_ids: bool,
     pub media_projection: MediaProjection,
     pub failure_note: FailureNote,
 }
@@ -147,6 +148,7 @@ pub(crate) async fn append_step_steering_and_notifications_readonly(
     frozen: Option<&FrozenInput>,
     seen_steering: &mut BTreeSet<(RunId, String)>,
     seen_notifications: &mut BTreeSet<(RunId, FactId)>,
+    include_user_message_ids: bool,
     media_projection: MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
@@ -174,7 +176,8 @@ pub(crate) async fn append_step_steering_and_notifications_readonly(
             media_projection,
             true,
             source.message.origin.as_ref(),
-            None,
+            (include_user_message_ids && source.message.origin.is_none())
+                .then_some(source.message.message_id.as_str()),
             resources,
             cancellation,
         )
@@ -403,6 +406,7 @@ pub(crate) async fn replay_run_facts_readonly(
                     frozen.as_ref(),
                     &mut recorded.steering,
                     &mut recorded.notifications,
+                    options.include_user_message_ids,
                     options.media_projection,
                     resources,
                     cancellation,

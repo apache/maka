@@ -4078,3 +4078,240 @@ async fn rpc_entry_enforces_open_session_authorization() {
         "expected SourceTree boundary error after passing open(), got: {boundary_err}"
     );
 }
+
+#[tokio::test]
+async fn reconstructed_bot_session_includes_user_message_ids_for_direct_and_steering_inputs() {
+    let mut h = TestHarness::open().await;
+    let bot_session = "ctx-bot-user-msg-ids";
+    let ordinary_session = "ctx-ordinary-user-msg-ids";
+
+    async fn build_reconstructed(
+        h: &mut TestHarness,
+        session: &str,
+        has_send_user: bool,
+    ) -> (String, String, String, String) {
+        let direct_id = format!("msg-direct-{session}");
+        let origin_id = format!("msg-origin-{session}");
+        let steering_id = format!("msg-steer-{session}");
+        let direct_content: MessageInput = "Direct user prompt".into();
+        let origin_content: MessageInput = "Automated wake prompt".into();
+        let steering_content: MessageInput = "Follow-up steering prompt".into();
+        let sources = vec![
+            RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: direct_id.clone(),
+                    content: direct_content.clone(),
+                    submitted_content_digest: ContentBlob::json(&direct_content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin: None,
+                },
+                unprepared_content: direct_content,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            },
+            RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: origin_id.clone(),
+                    content: origin_content.clone(),
+                    submitted_content_digest: ContentBlob::json(&origin_content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin: Some(maka_agent_facts::message::MessageOrigin::Automation {
+                        automation_id: "sched-1".into(),
+                        title: "Nightly check".into(),
+                    }),
+                },
+                unprepared_content: origin_content,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            },
+        ];
+        let (run, head) = h
+            .admit_message_with_options(
+                session,
+                "Direct user prompt",
+                Some(sources),
+                maka_agent_facts::memory::MemoryAdmission::default(),
+            )
+            .await;
+        let claim = h.store.claim(run).await.unwrap();
+        let cut_start = h.history(session).capture().await.unwrap();
+
+        let steering_blob = ContentBlob::json(&RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: steering_id.clone(),
+                content: steering_content.clone(),
+                submitted_content_digest: ContentBlob::json(&steering_content)
+                    .unwrap()
+                    .reference()
+                    .digest
+                    .clone(),
+                origin: None,
+            },
+            unprepared_content: steering_content,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        })
+        .unwrap();
+
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let tools = if has_send_user {
+            vec![Arc::new(ToolDefinition {
+                name: "SendUser".into(),
+                description: "Send a message to the user".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                provider: None,
+            })]
+        } else {
+            Vec::new()
+        };
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: Some("System prompt".into()),
+            tools,
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let prov = ContentBlob::json(&json!({
+            "breakdown": PreparedContextBreakdown::default(),
+            "estimatedInputTokens": 32,
+            "modelContext": ModelRequestContext {
+                operation: ModelOperation::Inference,
+                provider_id: "openai".into(),
+                codex: None,
+                context_window: Some(128_000),
+                model_context_window: Some(128_000),
+                declared_window: None,
+            },
+            "previousCheckpointId": null
+        }))
+        .unwrap();
+        let src = ContentBlob::json(&RequestSource {
+            cut: cut_start.clone(),
+            current: cut_start.clone(),
+            current_revision: 1,
+        })
+        .unwrap();
+        let spec = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: surface.reference().digest.clone(),
+                provider_options: None,
+                max_output_tokens: Some(1024),
+            },
+            summary_repair_of: None,
+            compaction_recovery: None,
+            source_capture: src.reference().clone(),
+            source_digest: cut_start.digest.clone(),
+            effective_source_digest: cut_start.digest.clone(),
+            provenance: prov.reference().clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: vec![steering_blob.reference().clone()],
+            request: h.dummy.reference().clone(),
+            protocol: "maka.native-model-input".into(),
+            protocol_version: 2,
+            recovery_contract: h.dummy.reference().clone(),
+            request_contents: Vec::new(),
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "c1".into(),
+                    connection_slug: "openai-main".into(),
+                    model: "gpt-5.4".into(),
+                },
+                model_id: "gpt-5.4".into(),
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let _head = h
+            .append(
+                &claim,
+                head,
+                vec![
+                    Fact::StepPrepared {
+                        step,
+                        request: spec.reference().clone(),
+                        adjudications: Vec::new(),
+                    },
+                    Fact::ModelAttemptPrepared { step, attempt },
+                ],
+                vec![surface, prov, src, spec, steering_blob],
+            )
+            .await;
+
+        let cut_after = h.history(session).capture().await.unwrap();
+        let pos = h
+            .live_position(session, &cut_after, cut_start.through_sequence)
+            .await;
+        let response = h
+            .query_context(
+                session,
+                cut_after.through_sequence,
+                pos,
+                attempt,
+                ui::HistoryRequestContextSection::Messages,
+                None,
+            )
+            .await
+            .unwrap();
+        let ui::HistoryRequestContext::Messages {
+            fidelity, messages, ..
+        } = response
+        else {
+            panic!("expected reconstructed Messages");
+        };
+        assert_eq!(fidelity, ui::HistoryRequestContextFidelity::Reconstructed);
+        (
+            serde_json::to_string(&messages).unwrap(),
+            direct_id,
+            origin_id,
+            steering_id,
+        )
+    }
+
+    let (bot_json, bot_direct_id, bot_origin_id, bot_steering_id) =
+        build_reconstructed(&mut h, bot_session, true).await;
+    assert!(
+        bot_json.contains(&format!("[userMessageId: {bot_direct_id}]")),
+        "Bot session direct user message must include userMessageId: {bot_json}"
+    );
+    assert!(
+        bot_json.contains(&format!("[userMessageId: {bot_steering_id}]")),
+        "Bot session steering user message must include userMessageId: {bot_json}"
+    );
+    assert!(
+        !bot_json.contains(&format!("[userMessageId: {bot_origin_id}]")),
+        "Originated message must not include userMessageId: {bot_json}"
+    );
+
+    let (ord_json, ord_direct_id, _ord_origin_id, ord_steering_id) =
+        build_reconstructed(&mut h, ordinary_session, false).await;
+    assert!(
+        !ord_json.contains(&format!("[userMessageId: {ord_direct_id}]")),
+        "Ordinary session direct user message must not include userMessageId: {ord_json}"
+    );
+    assert!(
+        !ord_json.contains(&format!("[userMessageId: {ord_steering_id}]")),
+        "Ordinary session steering user message must not include userMessageId: {ord_json}"
+    );
+}

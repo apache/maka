@@ -742,6 +742,7 @@ enum ReconstructedEntry {
 #[derive(Clone, Copy)]
 struct ReconstructConfig {
     exclude_memory_tools: bool,
+    include_user_message_ids: bool,
     media_projection: MediaProjection,
     target_origin: Option<ReplayOrigin>,
 }
@@ -773,6 +774,7 @@ async fn reconstruct_messages_offline(
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
     let video_view_available = surface.tools.iter().any(|tool| tool.name == "VideoView");
+    let include_user_message_ids = surface.tools.iter().any(|tool| tool.name == "SendUser");
     let media_projection = MediaProjection::new(modalities, video_view_available);
 
     let reader = match data {
@@ -807,6 +809,7 @@ async fn reconstruct_messages_offline(
         || target_view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded;
     let config = ReconstructConfig {
         exclude_memory_tools,
+        include_user_message_ids,
         media_projection,
         target_origin,
     };
@@ -848,6 +851,7 @@ async fn reconstruct_messages_offline(
             frozen,
             &mut target_state.steering,
             &mut target_state.notifications,
+            include_user_message_ids,
             media_projection,
             resources,
             cancellation,
@@ -1409,7 +1413,9 @@ fn reconstruct_history_source<'a>(
                                     config.media_projection,
                                     false,
                                     src.message.origin.as_ref(),
-                                    None,
+                                    (config.include_user_message_ids
+                                        && src.message.origin.is_none())
+                                    .then_some(src.message.message_id.as_str()),
                                     resources,
                                     cancellation,
                                 )
@@ -1443,6 +1449,7 @@ fn reconstruct_history_source<'a>(
                     start_after_revision: covered_rev,
                     up_to_revision,
                     exclude_memory_tools: config.exclude_memory_tools,
+                    include_user_message_ids: config.include_user_message_ids,
                     media_projection: config.media_projection,
                     failure_note,
                 },

@@ -29,6 +29,7 @@ import {
   replyToBotMessage,
   shouldAcknowledgeBotReply,
   summarizeBotReplyExcerpt,
+  summarizeTextExcerpt,
 } from '../app/botTranscriptCore.ts';
 import {
   appendDistinctDraftQuotes,
@@ -921,4 +922,38 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
   assert.notEqual(rA.text, rB.text);
   assert.ok(rA.text.includes('Windows'));
   assert.ok(rB.text.includes('macOS'));
+
+  // Truncating at REPLY_CONTEXT_MAX_CHARS (400) must never split a UTF-16 surrogate pair
+  // (e.g. 🙂 spanning indices 398 and 399), keeping the quote valid UTF-16 / UTF-8.
+  const prefix = `Build report\n${'a'.repeat(398 - 'Build report\n'.length)}`;
+  assert.equal(prefix.length, 398);
+  const emojiAtBoundary = {
+    sequence: 12,
+    messageId: 'm12',
+    index: 0,
+    text: `${prefix}🙂 tail`,
+    at: 3004,
+    turnId: 't-emoji',
+  };
+  const replyEmoji = replyToBotMessage(emojiAtBoundary, 'bot-session', 'Baka', 3005);
+  assert.ok(replyEmoji);
+  assert.equal(replyEmoji.source?.truncated, true);
+  assert.equal(replyEmoji.text.isWellFormed(), true);
+  assert.equal(replyEmoji.text, `${prefix}…`);
+
+  // One position earlier fits the complete emoji before the ellipsis.
+  const emojiBeforeBoundary = {
+    ...emojiAtBoundary,
+    sequence: 13,
+    text: `${prefix.slice(0, 397)}🙂 tail`,
+  };
+  const replyEmojiFits = replyToBotMessage(emojiBeforeBoundary, 'bot-session', 'Baka', 3006);
+  assert.ok(replyEmojiFits);
+  assert.equal(replyEmojiFits.text.isWellFormed(), true);
+  assert.equal(replyEmojiFits.text, `${prefix.slice(0, 397)}🙂…`);
+
+  // Excerpt truncation must also preserve complete UTF-16 characters.
+  const excerptWithEmoji = summarizeTextExcerpt(`${'x'.repeat(10)}🙂tail`, 12);
+  assert.equal(excerptWithEmoji.isWellFormed(), true);
+  assert.equal(excerptWithEmoji, `${'x'.repeat(10)}…`);
 });
