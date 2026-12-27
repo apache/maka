@@ -21,7 +21,6 @@ import {
   cleanup,
   computed,
   effect,
-  keyboardFrame,
   lifecycle,
   network,
   platform,
@@ -219,7 +218,7 @@ export function InboxScreen(props: {
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
-            paddingBottom: Math.max(props.bottomPadding, keyboardFrame().height + spacing.pageX),
+            paddingBottom: props.bottomPadding,
           }}
         >
           <If

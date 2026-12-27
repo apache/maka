@@ -310,7 +310,7 @@ impl NativeState {
         self.hosts
             .borrow()
             .values()
-            .any(|h| matches!(h, Host::Web(_)))
+            .any(|h| matches!(h, Host::Web(WebSlot::Ready(_))))
     }
 
     /// Whether any web view is mounted: never without WebKitGTK.
@@ -327,12 +327,40 @@ impl NativeState {
     }
 }
 
+#[cfg(feature = "webview")]
+enum WebSlot {
+    Unmade,
+    Ready(Box<web::WebHost>),
+    Unavailable(String),
+}
+
+#[cfg(feature = "webview")]
+fn emit_webview_error(surface: &Surface, id: NodeId, err: String) {
+    #[cfg(test)]
+    tests::record_webview_error(id, &err);
+    surface.event(id, EventKind::Error, error(err));
+}
+
+fn mount_webview_placeholder(view: &NshView) {
+    // Gray reads on light and dark apps alike.
+    let label = gtk::Label::new(None);
+    label.set_markup("<span foreground=\"#8c8c8c\">WebView is not available on Linux</span>");
+    label.set_wrap(true);
+    // Small boxes clip the text rather than overflow.
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_lines(3);
+    label.set_justify(gtk::Justification::Center);
+    label.set_halign(gtk::Align::Center);
+    label.set_valign(gtk::Align::Center);
+    label.set_can_target(false);
+    fill(view, label.upcast_ref());
+}
+
 /// What a native view holds.
 enum Host {
     Video(VideoHost),
-    /// A web view; `None` until its first props make it.
     #[cfg(feature = "webview")]
-    Web(Option<web::WebHost>),
+    Web(WebSlot),
     /// A web view's placeholder (kept by the view).
     #[cfg(not(feature = "webview"))]
     Web,
@@ -347,7 +375,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     let host = match view.kind() {
         ViewKind::Video => Host::Video(VideoHost::new(surface, view)),
         #[cfg(feature = "webview")]
-        ViewKind::WebView => Host::Web(None),
+        ViewKind::WebView => Host::Web(WebSlot::Unmade),
         #[cfg(not(feature = "webview"))]
         ViewKind::WebView => {
             static WARNED: AtomicBool = AtomicBool::new(false);
@@ -357,20 +385,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
                     "WebView is not available: nsh is built without WebKitGTK (feature `webview` of nsh-platform-linux); it shows a placeholder"
                 );
             }
-            // Gray reads on light and dark apps alike.
-            let label = gtk::Label::new(None);
-            label.set_markup(
-                "<span foreground=\"#8c8c8c\">WebView is not available on Linux</span>",
-            );
-            label.set_wrap(true);
-            // Small boxes clip the text rather than overflow.
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_lines(3);
-            label.set_justify(gtk::Justification::Center);
-            label.set_halign(gtk::Align::Center);
-            label.set_valign(gtk::Align::Center);
-            label.set_can_target(false);
-            fill(view, label.upcast_ref());
+            mount_webview_placeholder(view);
             Host::Web
         }
         ViewKind::PluginSurface => {
@@ -402,7 +417,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
     if let NativeProps::WebView(p) = props {
         let unmade = matches!(
             surface.native.hosts.borrow().get(&view.id()),
-            Some(Host::Web(None))
+            Some(Host::Web(WebSlot::Unmade))
         );
         if unmade {
             match web::WebHost::new(surface, view, p) {
@@ -410,10 +425,19 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
                     if let Some(Host::Web(slot)) =
                         surface.native.hosts.borrow_mut().get_mut(&view.id())
                     {
-                        *slot = Some(web);
+                        *slot = WebSlot::Ready(Box::new(web));
                     }
                 }
-                Err(err) => log::error!(target: "js", "web view: {err}"),
+                Err(err) => {
+                    log::error!(target: "js", "web view: {err}");
+                    mount_webview_placeholder(view);
+                    if let Some(Host::Web(slot)) =
+                        surface.native.hosts.borrow_mut().get_mut(&view.id())
+                    {
+                        *slot = WebSlot::Unavailable(err.clone());
+                    }
+                    emit_webview_error(surface, view.id(), err);
+                }
             }
         }
     }
@@ -424,7 +448,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             video.set(surface, view, p, base.as_ref());
         }
         #[cfg(feature = "webview")]
-        (Some(Host::Web(Some(web))), NativeProps::WebView(p)) => web.set(view, p),
+        (Some(Host::Web(WebSlot::Ready(web))), NativeProps::WebView(p)) => web.set(view, p),
+        #[cfg(feature = "webview")]
+        (Some(Host::Web(WebSlot::Unavailable(_))), NativeProps::WebView(_)) => {}
         // Nothing to configure on the placeholder.
         #[cfg(not(feature = "webview"))]
         (Some(Host::Web), NativeProps::WebView(_)) => {}
@@ -514,7 +540,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         Command::WebViewRequest(request) => {
             // Outside the hosts' borrow: WebKit may call back at once.
             let target = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.request_target()),
+                Some(Host::Web(WebSlot::Ready(web))) => Some(web.request_target()),
                 _ => None,
             };
             match target {
@@ -533,7 +559,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         Command::Evaluate { .. } | Command::CancelEvaluate { .. } => {
             // Outside the hosts' borrow: a reply may come at once.
             let found = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => web.evaluations(),
+                Some(Host::Web(WebSlot::Ready(web))) => web.evaluations(),
                 _ => None,
             };
             match (found, command) {
@@ -568,12 +594,17 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         _ => {
             // Outside the hosts' borrow: WebKit may call back at once.
-            let web = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.request_target()),
-                _ => None,
+            let target = match surface.native.hosts.borrow().get(&view.id()) {
+                Some(Host::Web(WebSlot::Ready(web))) => Ok(Some(web.request_target())),
+                Some(Host::Web(WebSlot::Unavailable(err))) => Err(err.clone()),
+                _ => Ok(None),
             };
-            if let Some((web, shared)) = web {
-                web::command(&web, &shared, command);
+            match target {
+                Ok(Some((web, shared))) => web::command(&web, &shared, command),
+                Err(err) if matches!(command, Command::Reload | Command::Load(_)) => {
+                    emit_webview_error(surface, view.id(), err);
+                }
+                _ => {}
             }
         }
         // Web view commands: the placeholder has no page.
@@ -1958,6 +1989,91 @@ mod tests {
                 "the first host kept the focus its window cleared"
             );
             assert!(second_kept, "the second host lost its own window's focus");
+        });
+    }
+
+    #[cfg(feature = "webview")]
+    thread_local! {
+        static WEBVIEW_ERRORS: RefCell<Vec<(NodeId, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(feature = "webview")]
+    pub(super) fn record_webview_error(id: NodeId, message: &str) {
+        WEBVIEW_ERRORS.with(|errors| errors.borrow_mut().push((id, message.to_owned())));
+    }
+
+    #[cfg(feature = "webview")]
+    #[test]
+    fn unavailable_webview_mounts_placeholder_and_emits_error() {
+        run(|| {
+            WEBVIEW_ERRORS.with(|errors| errors.borrow_mut().clear());
+            let surface = surface();
+            let id = 2;
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::WebView,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 200.0, 120.0),
+                    },
+                    MountItem::NativeProps {
+                        id,
+                        props: NativeProps::WebView(Box::default()),
+                    },
+                ],
+            );
+            let is_ready = matches!(
+                surface.native.hosts.borrow().get(&id),
+                Some(Host::Web(WebSlot::Ready(_)))
+            );
+            if is_ready {
+                eprintln!("WebKitGTK runtime available: skipping unavailable fallback assertion");
+                return;
+            }
+            assert!(matches!(
+                surface.native.hosts.borrow().get(&id),
+                Some(Host::Web(WebSlot::Unavailable(msg))) if !msg.is_empty()
+            ));
+            assert!(!surface.native.has_pages());
+            assert!(
+                !view(&surface, id).state().natives.is_empty(),
+                "placeholder label must be mounted when WebKitGTK is unavailable"
+            );
+            apply(
+                &surface,
+                &[
+                    MountItem::Command {
+                        id,
+                        command: Command::Reload,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Load(
+                            nsh_core::WebLoad::new("https://example.com", Vec::new()).unwrap(),
+                        ),
+                    },
+                ],
+            );
+            let errors = WEBVIEW_ERRORS.with(|e| e.borrow().clone());
+            assert_eq!(
+                errors.len(),
+                3,
+                "initial mount, Reload, and Load must each emit EventKind::Error: {errors:?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .all(|(node, msg)| *node == id && !msg.is_empty())
+            );
         });
     }
 }

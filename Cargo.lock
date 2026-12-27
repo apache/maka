@@ -9975,6 +9975,7 @@ dependencies = [
  "gtk4",
  "image",
  "libc",
+ "libloading",
  "log",
  "nsh-base",
  "nsh-core",

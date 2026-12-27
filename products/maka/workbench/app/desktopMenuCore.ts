@@ -61,3 +61,17 @@ export function buildDockMenuItems(options: {
   });
   return restart ? [restart] : null;
 }
+
+const ROOT_CREATION = Symbol.for('maka.workbench.rootCreation');
+const windowActions = globalThis as typeof globalThis & { [ROOT_CREATION]?: () => boolean };
+
+export function routeRootCreation(route: () => boolean) {
+  windowActions[ROOT_CREATION] = route;
+  return () => {
+    if (windowActions[ROOT_CREATION] === route) delete windowActions[ROOT_CREATION];
+  };
+}
+
+export function tryRouteRootCreation(): boolean {
+  return windowActions[ROOT_CREATION]?.() ?? false;
+}

@@ -1193,7 +1193,7 @@ fn message_progress(
                 &source.message.origin,
                 Some(
                     maka_agent_facts::message::MessageOrigin::Goal { .. }
-                        | maka_agent_facts::message::MessageOrigin::BotWorker { .. }
+                        | maka_agent_facts::message::MessageOrigin::BakaWorker { .. }
                         | maka_agent_facts::message::MessageOrigin::DiscoveryReport { .. }
                 )
             ) {

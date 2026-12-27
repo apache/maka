@@ -264,6 +264,10 @@ impl Owner {
                 video_view_enabled: basis.allowed_tools.as_deref().is_none_or(|allowed| {
                     allowed.iter().any(|name| name == super::video_view::NAME)
                 }),
+                include_user_message_ids: self
+                    .is_baka_session(&session_id)
+                    .await
+                    .map_err(RunError::Internal)?,
                 preview,
             });
             original_model
