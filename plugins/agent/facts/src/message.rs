@@ -434,13 +434,42 @@ pub fn validate_sources(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ThinkingLevelState {
+    #[default]
+    Empty,
+    All(crate::execution::ThinkingLevel),
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThinkingLevelBatch(ThinkingLevelState);
+
+impl ThinkingLevelBatch {
+    pub fn push(&mut self, level: Option<crate::execution::ThinkingLevel>) {
+        self.0 = match (self.0, level) {
+            (ThinkingLevelState::Incomplete, _) | (_, None) => ThinkingLevelState::Incomplete,
+            (ThinkingLevelState::Empty, Some(level)) => ThinkingLevelState::All(level),
+            (ThinkingLevelState::All(prev), Some(level)) => {
+                ThinkingLevelState::All(prev.max(level))
+            }
+        };
+    }
+
+    pub fn finish(self) -> Option<crate::execution::ThinkingLevel> {
+        match self.0 {
+            ThinkingLevelState::All(level) => Some(level),
+            ThinkingLevelState::Empty | ThinkingLevelState::Incomplete => None,
+        }
+    }
+}
+
 /// Matches the client-source aggregate, including UTF-16 inline reference offsets.
 pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> MessageInput {
     let mut result = MessageInput::from("");
     let mut display = String::new();
     let mut offset = 0u64;
-    let mut all_have_thinking_level = true;
-    let mut max_thinking_level: Option<crate::execution::ThinkingLevel> = None;
+    let mut thinking_levels = ThinkingLevelBatch::default();
     for (index, content) in contents.into_iter().enumerate() {
         if index > 0 {
             result.text.push_str("\n\n");
@@ -469,15 +498,12 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         if content.stage_context.is_some() {
             result.stage_context = content.stage_context.clone();
         }
-        if let Some(level) = content
-            .turn_recommendations
-            .as_ref()
-            .and_then(|rec| rec.thinking_level)
-        {
-            max_thinking_level = Some(max_thinking_level.map_or(level, |prev| prev.max(level)));
-        } else {
-            all_have_thinking_level = false;
-        }
+        thinking_levels.push(
+            content
+                .turn_recommendations
+                .as_ref()
+                .and_then(|rec| rec.thinking_level),
+        );
         if let Some(recommendations) = &content.turn_recommendations
             && recommendations.has_prompt_recommendations()
         {
@@ -510,7 +536,7 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
-    if all_have_thinking_level && let Some(level) = max_thinking_level {
+    if let Some(level) = thinking_levels.finish() {
         result
             .turn_recommendations
             .get_or_insert_with(Default::default)

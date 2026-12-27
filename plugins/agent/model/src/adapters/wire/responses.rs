@@ -85,7 +85,10 @@ async fn system_reasoning_effort(
     namespace: &str,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Option<JsonSource>, ModelError> {
-    let Some(space) = field(options, &[namespace], budget).await? else {
+    let Some(space) = field(options, &[namespace], budget)
+        .await?
+        .filter(|value| value.kind == recipe::json::JsonKind::Object)
+    else {
         return Ok(None);
     };
     let found = recipe::json::fields(
@@ -117,7 +120,10 @@ async fn cache_breakpoint(
     namespace: &str,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Option<PromptCacheBreakpoint>, ModelError> {
-    let Some(space) = field(options, &[namespace], budget).await? else {
+    let Some(space) = field(options, &[namespace], budget)
+        .await?
+        .filter(|value| value.kind == recipe::json::JsonKind::Object)
+    else {
         return Ok(None);
     };
     let found = recipe::json::fields(
@@ -517,6 +523,7 @@ async fn encode_message(
     message_recipe: MessageRecipe,
     message_index: usize,
     sub_index_offset: usize,
+    inherit_message_breakpoint: bool,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &serde_json::Value,
@@ -589,7 +596,7 @@ async fn encode_message(
             let mut cursor = parts.open(0);
             let mut part_index = 0usize;
             while let Some(part) = cursor.next().await.map_err(failure)? {
-                let is_last = part_index + 1 == total;
+                let is_last = inherit_message_breakpoint && part_index + 1 == total;
                 part_index += 1;
                 tokio::task::coop::consume_budget().await;
                 match part {
@@ -606,6 +613,9 @@ async fn encode_message(
                         text: value,
                         provider_options,
                     } => {
+                        let bp = cache_breakpoint(&provider_options, namespace, &budget)
+                            .await?
+                            .or_else(|| is_last.then_some(message_breakpoint).flatten());
                         if plaintext.is_none()
                             && let Some(replay) =
                                 field(&provider_options, &["openai", "responsesReplay"], &budget)
@@ -617,15 +627,13 @@ async fn encode_message(
                                     value,
                                     "message",
                                     &provider_options,
+                                    bp,
                                     &budget,
                                 )
                                 .await?,
                             ));
                             continue;
                         }
-                        let bp = cache_breakpoint(&provider_options, namespace, &budget)
-                            .await?
-                            .or_else(|| is_last.then_some(message_breakpoint).flatten());
                         items.push(item(assistant_text(value, bp, &budget).await?));
                     }
                     AssistantRecipe::Reasoning {
@@ -692,6 +700,7 @@ async fn encode_message(
                                     value,
                                     "reasoning",
                                     &provider_options,
+                                    None,
                                     &budget,
                                 )
                                 .await?,
@@ -946,7 +955,7 @@ async fn encode_message(
             let mut sub_idx = sub_index_offset;
             let mut result_index = 0usize;
             while let Some(result) = cursor.next().await.map_err(failure)? {
-                let is_last = result_index + 1 == total;
+                let is_last = inherit_message_breakpoint && result_index + 1 == total;
                 result_index += 1;
                 tokio::task::coop::consume_budget().await;
                 let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
@@ -1123,41 +1132,51 @@ impl MessageCursor<'_> {
             if let Some(item) = self.pending.pop_front() {
                 return Ok(Some(item));
             }
-            let (message, sub_offset) = match &mut self.state {
-                MessageState::One(message) => (message.take(), 0),
+            let (message, sub_offset, inherit_message_breakpoint) = match &mut self.state {
+                MessageState::One(message) => (message.take(), 0, true),
                 MessageState::Assistant {
                     parts,
                     remaining,
                     options,
-                } => (
-                    parts.next().await.map_err(failure)?.map(|part| {
+                } => {
+                    let next = parts.next().await.map_err(failure)?;
+                    let is_last = next.is_some() && {
                         *remaining = remaining.saturating_sub(1);
-                        let provider_options = (*remaining == 0).then(|| options.clone()).flatten();
-                        MessageRecipe::Assistant {
-                            content: Arc::new(Single(part)),
-                            provider_options,
-                        }
-                    }),
-                    0,
-                ),
+                        *remaining == 0
+                    };
+                    let message = next.map(|part| MessageRecipe::Assistant {
+                        content: Arc::new(Single(part)),
+                        provider_options: if is_last {
+                            options.take()
+                        } else {
+                            options.clone()
+                        },
+                    });
+                    (message, 0, is_last)
+                }
                 MessageState::Tool {
                     parts,
                     remaining,
                     options,
                 } => {
                     let sub = self.tool_sub_index;
-                    let next = parts.next().await.map_err(failure)?.map(|part| {
+                    let next = parts.next().await.map_err(failure)?;
+                    let is_last = next.is_some() && {
                         *remaining = remaining.saturating_sub(1);
-                        let provider_options = (*remaining == 0).then(|| options.clone()).flatten();
-                        MessageRecipe::Tool {
-                            content: Arc::new(Single(part)),
-                            provider_options,
-                        }
+                        *remaining == 0
+                    };
+                    let message = next.map(|part| MessageRecipe::Tool {
+                        content: Arc::new(Single(part)),
+                        provider_options: if is_last {
+                            options.take()
+                        } else {
+                            options.clone()
+                        },
                     });
-                    if next.is_some() {
+                    if message.is_some() {
                         self.tool_sub_index += 1;
                     }
-                    (next, sub)
+                    (message, sub, is_last)
                 }
             };
             let Some(message) = message else {
@@ -1168,6 +1187,7 @@ impl MessageCursor<'_> {
                     message,
                     self.message_index,
                     sub_offset,
+                    inherit_message_breakpoint,
                     self.language,
                     self.plaintext,
                     self.options,
@@ -1330,11 +1350,53 @@ pub(in crate::adapters) fn open_staged_cursor(
         buffered: None,
     })
 }
+async fn last_breakpoint_part_index(
+    parts: &JsonSource,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Option<usize>, ModelError> {
+    let mut cursor = recipe::json::ArrayCursor::open(parts.clone(), budget.clone())
+        .await
+        .map_err(failure)?;
+    let mut index = 0usize;
+    let mut found = None;
+    while let Some(part) = cursor.next().await.map_err(failure)? {
+        let values = recipe::json::fields(&part.source, &["key", "fields"], budget.clone())
+            .await
+            .map_err(failure)?;
+        let mut values = values.into_iter();
+        let key = values.next().flatten();
+        let fields = values.next().flatten();
+        if let Some(key) = key
+            && key.kind == recipe::json::JsonKind::String
+            && recipe::json::text_eq(&key.text().map_err(failure)?, "text", budget.clone())
+                .await
+                .map_err(failure)?
+            && let Some(fields) = fields
+            && fields.kind == recipe::json::JsonKind::Object
+            && let Some(part_type) = recipe::json::field(&fields.source, &["type"], budget.clone())
+                .await
+                .map_err(failure)?
+            && part_type.kind == recipe::json::JsonKind::String
+            && recipe::json::text_eq(
+                &part_type.text().map_err(failure)?,
+                "output_text",
+                budget.clone(),
+            )
+            .await
+            .map_err(failure)?
+        {
+            found = Some(index);
+        }
+        index += 1;
+    }
+    Ok(found)
+}
 async fn replay_text(
     template: JsonSource,
     value: TextSource,
     kind: &'static str,
     provider_options: &Option<JsonSource>,
+    cache_breakpoint: Option<PromptCacheBreakpoint>,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
     use recipe::json;
@@ -1427,9 +1489,62 @@ async fn replay_text(
     }
     let parts =
         parts.ok_or_else(|| ModelError::Adapter("accepted Responses parts missing".into()))?;
-    let content = vec![replay::content(value, parts.source, kind == "message").map_err(failure)?];
+    let breakpoint_part = if kind == "message" && cache_breakpoint.is_some() {
+        last_breakpoint_part_index(&parts.source, budget).await?
+    } else {
+        None
+    };
+    let content = vec![
+        replay::content(value, parts.source, kind == "message", breakpoint_part)
+            .map_err(failure)?,
+    ];
     additions.insert(0, (expected, content));
     source::object_with_fields(Some(fields.source), additions, budget.clone())
         .await
         .map_err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::model::{
+        prompt::{AssistantPart, Message},
+        prompt_source::source::{RecipeSource, generated::GeneratedMessages},
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn message_cursor_preserves_provider_options_on_non_last_parts() {
+        let invalid_assistant = Message::Assistant {
+            content: vec![
+                AssistantPart::Text {
+                    text: "first".into(),
+                    provider_options: None,
+                },
+                AssistantPart::Text {
+                    text: "second".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: Some(json!({
+                "openai": { "promptCacheBreakpoint": { "mode": "invalid" } }
+            })),
+        };
+        let recipes = GeneratedMessages::new(&[invalid_assistant]);
+        let mut cursor = recipes.open(0);
+        let recipe = cursor.next().await.unwrap().expect("assistant recipe");
+        let options = json!({ "openai": { "store": false } });
+        let mut msg_cursor = open(
+            recipe,
+            Language::EN,
+            None,
+            &options,
+            Default::default(),
+            Arc::new(files::FixedBudget),
+        );
+        assert!(
+            msg_cursor.next().await.is_err(),
+            "first part must see message-level provider_options rather than None"
+        );
+    }
 }

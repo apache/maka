@@ -299,7 +299,17 @@ fn encode_items(input: &[Input], reasoning: ReasoningMode, options: &Value) -> R
                 cache_breakpoint,
             } => {
                 items.push(if reasoning == ReasoningMode::Encrypted && let Some(replay) = replay {
-                    replay.text(text, "message", None)?
+                    let mut item = replay.text(text, "message", None)?;
+                    if let Some(breakpoint) = cache_breakpoint
+                        && let Some(index) = replay.last_breakpoint_part_index()
+                        && let Some(part) = item
+                            .get_mut("content")
+                            .and_then(Value::as_array_mut)
+                            .and_then(|parts| parts.get_mut(index))
+                    {
+                        part["prompt_cache_breakpoint"] = breakpoint.encode();
+                    }
+                    item
                 } else {
                     let mut part = json!({"type":"output_text", "text":text});
                     if let Some(breakpoint) = cache_breakpoint {
@@ -421,13 +431,19 @@ impl Request<'_> {
             }
         }
         let mut reasoning = serde_json::Map::new();
-        for (source, target) in [
-            ("reasoningEffort", "effort"),
-            ("reasoningSummary", "summary"),
-        ] {
-            if let Some(value) = options.get(source) {
-                reasoning.insert(target.into(), value.clone());
-            }
+        if let Some(effort) = options
+            .get("reasoningEffort")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                options
+                    .get("reasoning_effort")
+                    .filter(|value| !value.is_null())
+            })
+        {
+            reasoning.insert("effort".into(), effort.clone());
+        }
+        if let Some(summary) = options.get("reasoningSummary") {
+            reasoning.insert("summary".into(), summary.clone());
         }
         if !reasoning.is_empty() {
             object.insert("reasoning".into(), Value::Object(reasoning));
@@ -564,5 +580,106 @@ mod tests {
         assert!(PromptCacheBreakpoint::from_value(&json!({"mode": "explicit"})).is_ok());
         assert!(PromptCacheBreakpoint::from_value(&json!({"mode": "auto"})).is_err());
         assert!(PromptCacheBreakpoint::from_value(&json!({"type": "ephemeral"})).is_err());
+    }
+
+    #[test]
+    fn attaches_cache_breakpoint_to_replayed_assistant_text_without_mutating_encrypted_parts() {
+        let output_and_encrypted = super::super::replay::capture(&json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "annotations": [], "text": "Hello"},
+                {"type": "encrypted_content", "encrypted_content": "cipher-blob"}
+            ]
+        }))
+        .expect("capture replay with encrypted content");
+        let encrypted_only = super::super::replay::capture(&json!({
+            "type": "message",
+            "id": "msg_2",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "encrypted_content", "encrypted_content": "cipher-only"}
+            ]
+        }))
+        .expect("capture encrypted-only replay");
+
+        let items = encode_input(
+            &[
+                Input::AssistantText {
+                    text: "Hello".into(),
+                    replay: Some(output_and_encrypted),
+                    cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+                },
+                Input::AssistantText {
+                    text: String::new(),
+                    replay: Some(encrypted_only),
+                    cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+                },
+            ],
+            ReasoningMode::Encrypted,
+            &json!({}),
+        )
+        .expect("encode replayed assistant messages with breakpoints");
+
+        assert_eq!(
+            items[0]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(
+            items[0]["content"][1],
+            json!({"type": "encrypted_content", "encrypted_content": "cipher-blob"})
+        );
+        assert!(items[0].get("prompt_cache_breakpoint").is_none());
+
+        assert!(items[1].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            items[1]["content"][0],
+            json!({"type": "encrypted_content", "encrypted_content": "cipher-only"})
+        );
+    }
+
+    #[test]
+    fn encodes_envelope_reasoning_effort_aliases_and_skips_null() {
+        let input = [Input::User(vec![Content::Text {
+            text: "hi".into(),
+            cache_breakpoint: None,
+        }])];
+        let encode = |options: &Value, reasoning: ReasoningMode| {
+            Request {
+                model: "gpt-6.1-sol",
+                input: &input,
+                tools: &[],
+                tool_choice: ToolChoice::Auto,
+                options,
+                max_output_tokens: None,
+                reasoning,
+            }
+            .encode()
+            .expect("encode request")
+        };
+
+        for (namespace, mode) in [
+            ("openai", ReasoningMode::Encrypted),
+            ("openResponses", ReasoningMode::PlaintextContent),
+        ] {
+            let snake_only = json!({ namespace: { "reasoning_effort": "high" } });
+            assert_eq!(encode(&snake_only, mode)["reasoning"]["effort"], "high");
+
+            let null_camel = json!({
+                namespace: { "reasoningEffort": null, "reasoning_effort": "medium" }
+            });
+            assert_eq!(encode(&null_camel, mode)["reasoning"]["effort"], "medium");
+
+            let camel_wins = json!({
+                namespace: { "reasoningEffort": "high", "reasoning_effort": "low" }
+            });
+            assert_eq!(encode(&camel_wins, mode)["reasoning"]["effort"], "high");
+
+            let null_only = json!({ namespace: { "reasoningEffort": null } });
+            assert!(encode(&null_only, mode).get("reasoning").is_none());
+        }
     }
 }

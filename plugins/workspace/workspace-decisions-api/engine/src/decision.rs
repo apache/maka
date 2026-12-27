@@ -1055,8 +1055,39 @@ mod tests {
             }),
         );
         assert!(matches!(
-            api_bad.configured(&scope, eval, settings).await,
+            api_bad
+                .configured(&scope, eval.clone(), settings.clone())
+                .await,
             Err(Error::Response)
+        ));
+
+        let (api_refusal_conf, _) = test_api(
+            settings.clone(),
+            Some("sk-systemone"),
+            Duration::ZERO,
+            json!({
+                "answers": {
+                    "effort_tier": {
+                        "type": "refusal",
+                        "confidence": 0.91
+                    },
+                    "needs_deep": { "type": "noul", "noul": 0.1 },
+                    "complexity": {
+                        "type": "score",
+                        "score": 0.0,
+                        "probabilities": { "0": 1.0, "1": 0.0, "2": 0.0 }
+                    }
+                },
+                "usage": { "input_tokens": 100 }
+            }),
+        );
+        let res_refusal = api_refusal_conf
+            .configured(&scope, eval, settings)
+            .await
+            .expect("jev refusal with confidence");
+        assert!(matches!(
+            res_refusal.answers.get("effort_tier"),
+            Some(Answer::Refusal)
         ));
     }
 }
