@@ -583,6 +583,24 @@ test('editing block tags across comments preserves the comments and the rest of 
   assert.equal(updateFrontmatterTags(raw, []), start + rest);
 });
 
+test('clearing tags keeps standalone comments out of preceding block scalars', () => {
+  for (const [key, header, value] of [
+    ['status', '|-', 'done'],
+    ['title', '>-', 'Plan'],
+  ]) {
+    const start = `---\r\n${key}: ${header}\r\n  ${value}\r\n`;
+    const end = 'priority: high\r\n  # other\r\n---\r\nBody\r\n';
+    const raw = start + 'tags:\r\n  - alpha\r\n  # keep\r\n  - beta\r\n' + end;
+    const last = updateFrontmatterTags(raw, ['beta']);
+    assert.equal(last, start + 'tags: [beta]\r\n  # keep\r\n' + end);
+    for (const source of [raw, last]) {
+      const cleared = updateFrontmatterTags(source, []);
+      assert.equal(parseFrontmatterMeta(cleared)[key], value);
+      assert.equal(cleared, start + '# keep\r\n' + end);
+    }
+  }
+});
+
 test('quoted inline tags containing " # " and "," round-trip losslessly across parse and update', () => {
   const withHash = '---\ntags: [ux, "x # y"] # keep comment\n---\n# Body';
   assert.deepEqual(parseFrontmatterMeta(withHash).tags, ['ux', 'x # y']);
