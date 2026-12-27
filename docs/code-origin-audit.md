@@ -61,7 +61,6 @@ and original-request ownership model; no upstream implementation or tests are co
 ### Source archive non-text inventory
 
 - `assets/logo.png`: Product artwork reproduced by `scripts/generate-logo.py` from its vector geometry; Apache-2.0.
-- `assets/screenshots/*.png`: First-party Apache Maka product screenshots captured on an isolated local workspace (`maka-mock-ai`) for README documentation; Apache-2.0.
 - `products/maka/desktop-shell/maka.ico`: Windows multi-resolution icon derived from `assets/logo.png` in [#6446](https://github.com/apache/maka/pull/6446); seven PNG images at 16–256 pixels, embedded by `windows.rc`; Apache-2.0.
 - `products/maka/workbench/app/assets/maka.png`: Byte-identical copy of `assets/logo.png`, bundled with the workbench application's composer; Apache-2.0.
 - `website/src/assets/incubator.png`: Unmodified Apache Incubator trademark artwork from https://www.apache.org/logos/res/incubator/default.png.

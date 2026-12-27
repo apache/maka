@@ -1705,7 +1705,7 @@ impl Owner {
             Some(SessionNotifyMode::None) => None,
             None => {
                 if !is_room
-                    && !(self.settings.bot && self.bot.is(&input.session_id))
+                    && !(self.settings.baka && self.baka.is(&input.session_id))
                     && scope
                         .identity
                         .agent()

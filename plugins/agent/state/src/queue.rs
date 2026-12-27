@@ -532,16 +532,16 @@ impl PreparedEnqueue {
         self.execute_with_command(c, command)
     }
 
-    /// Execute a Bot inline choice response inside its atomic settlement transaction,
+    /// Execute a Baka inline choice response inside its atomic settlement transaction,
     /// refreshing queue revision and active Run head (falling back to Followup if the
     /// target Run stopped or completed). Returns `(prepared, steered)`.
-    pub fn execute_for_bot_choice(
+    pub fn execute_for_baka_choice(
         &self,
         c: &Connection,
     ) -> Result<(Prepared<QueueCommit>, bool), StoreError> {
         let mut command = self.command.clone();
         let steered = if matches!(command.edit, QueueEdit::Enqueue { .. }) {
-            sql::refresh_bot_choice_enqueue(c, &self.session, &mut command)?
+            sql::refresh_baka_choice_enqueue(c, &self.session, &mut command)?
         } else {
             false
         };

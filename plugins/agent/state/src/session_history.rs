@@ -54,8 +54,8 @@ pub(crate) use sql::{
     RUNS_REPLAY_COVERED_REV_SQL,
 };
 pub(crate) use sql::{
-    HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
-    read_prefix_digest,
+    HistoryBatchCursor, chain as chain_prefix_digest, encode_prefix_digest, index_new_fact,
+    index_queue, index_retained_known, read_prefix_digest, seed as seed_prefix_digest,
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { BrowserOpenRequest, BrowserPollOutput, BrowserSnapshotOutput } from './contract.ts';
+import type { BrowserOpenEvent, BrowserOpenRequest, BrowserWatchInput } from './contract.ts';
 import {
   type BrowserState,
   createInitialBrowserState,
@@ -302,17 +302,18 @@ export class ScopedBrowserStore {
   }
 }
 
+export interface BrowserOpenStreamLike {
+  next(): Promise<BrowserOpenEvent | null>;
+  close(): Promise<void>;
+}
+
 export interface BrowserControlClientLike {
-  query(method: 'snapshot', input: Record<string, never>): Promise<BrowserSnapshotOutput | null>;
-  query(
-    method: 'pollOpenRequests',
-    input: { readonly afterSeq: number; readonly bootId?: string; readonly timeoutMs?: number },
-  ): Promise<BrowserPollOutput | null>;
+  subscribe(method: 'watchOpenRequests', input: BrowserWatchInput): Promise<BrowserOpenStreamLike>;
 }
 
 /**
- * Stateful long-poll synchronizer for host BrowserOpen requests.
- * - Delivers pending requests queued prior to UI activation on initial sync.
+ * Stateful subscription synchronizer for host BrowserOpen events.
+ * - Delivers pending requests queued prior to UI activation on the initial event.
  * - Detects host restarts via `bootId` mismatch (including when post-restart `seq === cursor`)
  *   as well as `seq < cursor` fallback.
  */
@@ -320,59 +321,33 @@ export class BrowserOpenSyncState {
   bootId: string | null = null;
   cursor = 0;
 
-  async syncInitial(
-    control: BrowserControlClientLike,
-    onBatch: (bootId: string, requests: readonly BrowserOpenRequest[]) => void,
-  ): Promise<void> {
-    const snap = await control.query('snapshot', {});
-    if (!snap) return;
-    this.consumePayload(snap, onBatch);
-  }
-
-  async pollOnce(
-    control: BrowserControlClientLike,
-    timeoutMs: number,
-    onBatch: (bootId: string, requests: readonly BrowserOpenRequest[]) => void,
-  ): Promise<{ readonly receivedCount: number; readonly restarted: boolean }> {
-    const reply = await control.query('pollOpenRequests', {
+  nextWatchInput(): BrowserWatchInput {
+    return {
       afterSeq: this.cursor,
       ...(this.bootId ? { bootId: this.bootId } : {}),
-      timeoutMs,
-    });
-    if (!reply) {
-      return { receivedCount: 0, restarted: false };
-    }
+    };
+  }
 
+  openSubscription(control: BrowserControlClientLike): Promise<BrowserOpenStreamLike> {
+    return control.subscribe('watchOpenRequests', this.nextWatchInput());
+  }
+
+  consumeEvent(
+    payload: BrowserOpenEvent,
+    onBatch: (bootId: string, requests: readonly BrowserOpenRequest[]) => void,
+  ): { readonly receivedCount: number; readonly restarted: boolean } {
     const replyBoot =
-      typeof reply.bootId === 'string' && reply.bootId.length > 0 ? reply.bootId : this.bootId;
+      typeof payload.bootId === 'string' && payload.bootId.length > 0
+        ? payload.bootId
+        : this.bootId;
     const bootChanged = this.bootId !== null && replyBoot !== null && replyBoot !== this.bootId;
-    const seqReset = typeof reply.seq === 'number' && reply.seq < this.cursor;
+    const seqReset = typeof payload.seq === 'number' && payload.seq < this.cursor;
 
     if (bootChanged || seqReset) {
       this.bootId = replyBoot;
       this.cursor = 0;
-      if (Array.isArray(reply.requests) && reply.requests.length > 0) {
-        this.consumePayload(reply, onBatch);
-        return { receivedCount: reply.requests.length, restarted: true };
-      }
-      const snap = await control.query('snapshot', {});
-      if (snap) {
-        const count = Array.isArray(snap.requests) ? snap.requests.length : 0;
-        this.consumePayload(snap, onBatch);
-        return { receivedCount: count, restarted: true };
-      }
-      return { receivedCount: 0, restarted: true };
     }
 
-    const receivedCount = Array.isArray(reply.requests) ? reply.requests.length : 0;
-    this.consumePayload(reply, onBatch);
-    return { receivedCount, restarted: false };
-  }
-
-  private consumePayload(
-    payload: BrowserSnapshotOutput | BrowserPollOutput,
-    onBatch: (bootId: string, requests: readonly BrowserOpenRequest[]) => void,
-  ): void {
     const effectiveBootId =
       typeof payload.bootId === 'string' && payload.bootId.length > 0
         ? payload.bootId
@@ -392,6 +367,11 @@ export class BrowserOpenSyncState {
     ) {
       this.cursor = Math.floor(payload.seq);
     }
+
+    return {
+      receivedCount: requests.length,
+      restarted: bootChanged || seqReset,
+    };
   }
 }
 
