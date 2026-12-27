@@ -476,11 +476,11 @@ impl Owner {
             else {
                 return Err("scheduler_discovery_plan_required".into());
             };
-            if !self.settings.bot
+            if !self.settings.baka
                 || !self.settings.scheduled_tasks
-                || !self.bot.is(&target.session_id)
+                || !self.baka.is(&target.session_id)
             {
-                return Err("discovery_requires_bot".into());
+                return Err("discovery_requires_baka".into());
             }
             let saved = match &task_id {
                 Some(id) => scheduler.change_basis(id).await?,

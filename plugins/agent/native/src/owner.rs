@@ -63,13 +63,13 @@ mod rooms;
 mod send;
 pub(crate) mod session_tools;
 use send::NativeMutation;
-mod bot;
+mod baka;
 mod channels;
 mod cleanup_driver;
 mod cleanup_source;
 mod driver;
 mod driver_cleanup;
-mod driver_model;
+pub(crate) mod driver_model;
 mod external_setup;
 mod files;
 mod fork;
@@ -102,7 +102,7 @@ pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
 #[cfg(test)]
-pub(in crate::owner) mod settings_test_support;
+pub(crate) mod settings_test_support;
 pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;
@@ -197,6 +197,7 @@ struct Control {
 #[derive(Clone)]
 struct PreparingRun {
     run: maka_agent_facts::durable::RunId,
+    client_mcp: Option<crate::mcp::ClientGeneration>,
     cancellation: CancellationToken,
     completion: futures_util::future::Shared<
         BoxFuture<'static, maka_plugin_core::operation::OperationCleanup>,
@@ -332,13 +333,17 @@ pub(crate) struct Owner {
     pub(super) durable: maka_agent_state::Store,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
+    #[cfg(test)]
+    baka_wake_stop: CancellationToken,
+    #[cfg(test)]
+    baka_wake_stopped: tokio::sync::watch::Sender<bool>,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) progress: worker_progress::Registry,
     pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
     pub recall: Arc<recall::Recall>,
     scheduler: Arc<scheduler::Scheduler>,
     todo: Arc<todo::Todo>,
-    bot: Arc<bot::Bot>,
+    baka: Arc<baka::Baka>,
     goals: Arc<goal::Goals>,
     prompt_handoffs: Arc<driver_model::PromptHandoffs>,
     auxiliary: auxiliary::Auxiliary,
@@ -396,6 +401,8 @@ pub(crate) struct Owner {
     pub(crate) retiring: CancellationToken,
     acp_probe: crate::executor::external::AcpProbeSlot,
     acp_probe_next: std::sync::atomic::AtomicU64,
+    acp_connection_test: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    acp_connection_test_next: std::sync::atomic::AtomicU64,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -565,7 +572,7 @@ impl Owner {
             // Managed execution owns one ordinary Session, not Root-wide producers or tools.
             settings.goals = false;
             settings.scheduled_tasks = false;
-            settings.bot = false;
+            settings.baka = false;
         }
         let prefix = maka_agent_authority::session_namespace(
             &persistence.source().state_domain,
@@ -682,18 +689,18 @@ impl Owner {
         if settings.goals {
             additional.extend(goals.tools());
         }
-        let bot = Arc::new(bot::Bot::new(persistence.store().clone(), prefix.clone()));
-        // Bot identity must be known before activation schedules queued work.
-        if let Err(error) = bot.load().await {
+        let baka = Arc::new(baka::Baka::new(persistence.store().clone(), prefix.clone()));
+        // Baka identity must be known before activation schedules queued work.
+        if let Err(error) = baka.load().await {
             return Err(initialization::InitializationError::owned(
-                format!("agent_bot_unavailable: {error}"),
+                format!("agent_baka_unavailable: {error}"),
                 configuration,
                 None,
                 persistence.store().clone(),
             ));
         }
-        if settings.bot {
-            additional.extend(bot.tools());
+        if settings.baka {
+            additional.extend(baka.tools());
         }
         additional.push(image_generation::declaration());
         additional.push(video_view::declaration());
@@ -719,9 +726,9 @@ impl Owner {
             .map(|tool| tool.definition.clone())
             .collect();
         let always_visible: Vec<_> = [
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
-            bot::SLEEP,
+            baka::SEND_USER,
+            baka::DISMISS_CHOICE,
+            baka::SLEEP,
             image_generation::NAME,
             video_view::NAME,
         ]
@@ -777,7 +784,7 @@ impl Owner {
         };
         let credentials = crate::model::Credentials {
             #[cfg(test)]
-            observation: None,
+            observation: resources.model_observation,
             executor: models.clone(),
             router: inference_router,
             inventory: Arc::new(crate::model::codex_inventory::Authority::new(
@@ -849,7 +856,7 @@ impl Owner {
             auxiliary,
             prompt_handoffs: Arc::default(),
             todo,
-            bot,
+            baka,
             progress: Default::default(),
             quick_tools: Arc::default(),
             scheduler,
@@ -862,6 +869,10 @@ impl Owner {
             durable,
             services: context.services().clone(),
             wake_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            baka_wake_stop: CancellationToken::new(),
+            #[cfg(test)]
+            baka_wake_stopped: tokio::sync::watch::channel(true).0,
             physical_changes: tokio::sync::watch::channel(()).0,
             prefix,
             data_source,
@@ -914,6 +925,8 @@ impl Owner {
             retiring: CancellationToken::new(),
             acp_probe: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             acp_probe_next: std::sync::atomic::AtomicU64::new(0),
+            acp_connection_test: Arc::new(Mutex::new(None)),
+            acp_connection_test_next: std::sync::atomic::AtomicU64::new(0),
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(
@@ -1184,8 +1197,8 @@ impl Owner {
         if native {
             Self::apply_native_access(&mut caller);
         }
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
@@ -1196,8 +1209,8 @@ impl Owner {
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
             permissions: caller.permissions,
-            // The Bot delegates workers; its own conversational tool list is not their ceiling.
-            tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
+            // The Baka delegates workers; its own conversational tool list is not their ceiling.
+            tools: if self.settings.baka && self.baka.is(&invocation.session_id) {
                 None
             } else {
                 caller.tools
@@ -1355,10 +1368,10 @@ impl Owner {
                 ),
             };
         let mut tools = intersect_tools(input.tools, tool_ceiling);
-        // SendUser and sleep follow Bot identity, never a requested tool list.
+        // SendUser and sleep follow Baka identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
             names.iter().any(|name| {
-                name == bot::SEND_USER || name == bot::DISMISS_CHOICE || name == bot::SLEEP
+                name == baka::SEND_USER || name == baka::DISMISS_CHOICE || name == baka::SLEEP
             })
         }) {
             return Ok(creation::PreparedCreation::Rejected(
@@ -1423,7 +1436,7 @@ impl Owner {
                 (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Directory { path } => {
-                if matches!(purpose, creation::Purpose::Bot { .. }) {
+                if matches!(purpose, creation::Purpose::Baka { .. }) {
                     let root = self
                         .store
                         .owned_root()
@@ -1905,20 +1918,21 @@ impl Owner {
         allowed_tools: Option<&[String]>,
         editing: Option<maka_agent_facts::execution::EditingTools>,
     ) -> crate::tools::Declarations {
-        let bot = session.is_some_and(|session| self.bot.is(session));
+        let baka = session.is_some_and(|session| self.baka.is(session));
         let investigation =
             session.is_some_and(|id| self.scheduler.investigation_profile(id).is_some());
         let excluded: Vec<_> = catalog
             .definitions()
             .map(|definition| definition.name.as_str())
             .filter(|name| {
-                let bot_only =
-                    *name == bot::SEND_USER || *name == bot::DISMISS_CHOICE || *name == bot::SLEEP;
+                let baka_only = *name == baka::SEND_USER
+                    || *name == baka::DISMISS_CHOICE
+                    || *name == baka::SLEEP;
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
-                    || (memory && (!self.settings.scheduled_tasks || !(bot || investigation)))
-                    || (bot_only && !bot)
-                    || (!bot_only
+                    || (memory && (!self.settings.scheduled_tasks || !(baka || investigation)))
+                    || (baka_only && !baka)
+                    || (!baka_only
                         && allowed_tools.is_some_and(|allowed| {
                             !allowed.iter().any(|allowed| allowed.as_str() == *name)
                         }))
@@ -2028,7 +2042,7 @@ impl Owner {
             owner.cleanup_workers.wait().await;
             let scheduler = owner.scheduler.finish().await;
             let todo = owner.todo.finish().await;
-            let bot = owner.bot.finish().await;
+            let baka = owner.baka.finish().await;
             let goals = owner.goals.finish().await;
             let executors = owner.executors.finish().await;
             let auxiliary = owner.auxiliary.resources.finish().await;
@@ -2050,7 +2064,7 @@ impl Owner {
                 .and(mcp)
                 .and(scheduler)
                 .and(todo)
-                .and(bot)
+                .and(baka)
                 .and(goals)
                 .and(executors)
                 .and(auxiliary.map_err(|error| error.to_string()))

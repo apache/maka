@@ -391,9 +391,9 @@ mod tests {
             source_messages: vec![],
         };
         for (mut text, identity) in [
-            (bot::bot_prompt(Language::EN, &[], None), "You are Baka"),
+            (baka::baka_prompt(Language::EN, &[], None), "You are Baka"),
             (
-                bot::ordinary_prompt(Language::EN, &bot::prompt_settings(), None, false),
+                baka::ordinary_prompt(Language::EN, &baka::prompt_settings(), None, false),
                 "You are Maka",
             ),
         ] {

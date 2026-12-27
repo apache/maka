@@ -237,26 +237,13 @@ impl Owner {
                 async move { observer.wait().await.map_err(|error| error.to_string()) }.boxed(),
             ));
         }
-        if let Some(preparing) = runs.preparing.get(session) {
-            let run = preparing.run;
-            let cancellation = preparing.cancellation.clone();
+        if let Some(preparing) = runs
+            .preparing
+            .get(session)
+            .filter(|preparing| preparing.client_mcp == Some(generation))
+        {
             let completion = preparing.completion.clone();
-            drop(runs);
-            let view = self
-                .durable
-                .frontier(run)
-                .await
-                .map_err(|error| error.to_string())?;
-            if view.spec.owner != self.run_owner() || view.spec.session_id != session {
-                return Err("agent_original_work_identity_changed".into());
-            }
-            let catalog = self
-                .mcp_projects
-                .catalog(view.spec.mcp_revision.as_deref())?;
-            if catalog.client_mcp != Some(generation) {
-                return Ok(None);
-            }
-            cancellation.cancel();
+            preparing.cancellation.cancel();
             return Ok(Some(
                 async move {
                     match completion.await {
@@ -336,9 +323,12 @@ impl Owner {
         if !failures.is_empty() {
             return Err(failures.join("; "));
         }
+        let root = self
+            .store
+            .owned_root()
+            .map_err(|_| "agent_root_unavailable")?;
         self.mcp_projects.remove_client(session, generation);
-        self.mcp_projects.prune().await?;
-        self.wake_notify.notify_one();
-        Ok(())
+        root.capability_source_changed();
+        self.mcp_projects.prune().await
     }
 }
