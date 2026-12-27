@@ -27,7 +27,6 @@ import type {
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
-  ThinkingLevel,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { SettingsRpc } from './rpc';
 
@@ -115,31 +114,6 @@ export function roleBackendFromChoice(choice: AgentModelChoice): RoleBackend {
       settings: {
         ...sel.selection.settings,
         thinkingLevel: null,
-      },
-    },
-  };
-}
-
-export function roleBackendThinking(backend: RoleBackend | null): ThinkingLevel | null {
-  if (!backend) return null;
-  if (backend.kind === 'model') return backend.thinkingLevel ?? null;
-  return (backend.selection.settings.thinkingLevel as ThinkingLevel | null | undefined) ?? null;
-}
-
-export function withRoleBackendThinking(
-  backend: RoleBackend,
-  level: ThinkingLevel | null,
-): RoleBackend {
-  if (backend.kind === 'model') {
-    return { ...backend, thinkingLevel: level };
-  }
-  return {
-    kind: 'executor',
-    selection: {
-      ...backend.selection,
-      settings: {
-        ...backend.selection.settings,
-        thinkingLevel: level,
       },
     },
   };

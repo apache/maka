@@ -20,6 +20,7 @@
 import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Popover } from 'nsh/base';
 import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/src/index.js';
+import { sameDraftWorkspace } from '../../../../plugins/agent/conversations/ui/draftPermissions';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -99,10 +100,21 @@ export function RoleSelect(props: {
   const host = useHost();
   const open = signal(false);
   const roles = signal<RoleSummary[]>([]);
+  const loading = signal(false);
   const hovered = signal<RoleSummary | null>(null);
   let alive = true;
   let watchHandle: { close(): Promise<void> } | null = null;
   let watchGen = 0;
+  let loadedWorkspace: AgentWorkspaceSelection | null | undefined = undefined;
+
+  const sameRoleWorkspace = (
+    a: AgentWorkspaceSelection | null | undefined,
+    b: AgentWorkspaceSelection | null,
+  ) => {
+    if (a === undefined) return false;
+    if (a === null || b === null) return a === b;
+    return sameDraftWorkspace(a, b);
+  };
 
   const stopWatch = () => {
     ++watchGen;
@@ -120,12 +132,29 @@ export function RoleSelect(props: {
     const ws = props.workspace();
     const isOpen = open();
     stopWatch();
+    const workspaceChanged = !sameRoleWorkspace(loadedWorkspace, ws);
+    if (workspaceChanged) {
+      roles.set([]);
+      hovered.set(null);
+      loadedWorkspace = undefined;
+    }
     if (!isOpen) {
       hovered.set(null);
+      loading.set(false);
       return;
     }
+    if (workspaceChanged) loading.set(true);
     const gen = ++watchGen;
     const input = ws ? { workspace: ws } : {};
+    const applySnapshot = (nextRoles: RoleSummary[]) => {
+      if (!alive || gen !== watchGen) return;
+      loadedWorkspace = ws;
+      roles.set(nextRoles.filter((r) => !r.overridden));
+      loading.set(false);
+    };
+    const clearLoading = () => {
+      if (alive && gen === watchGen) loading.set(false);
+    };
     if (typeof host.subscribe === 'function') {
       void host
         .subscribe('agent', 'watchRoles', input)
@@ -140,10 +169,12 @@ export function RoleSelect(props: {
               while (alive && gen === watchGen) {
                 const next = await sub.next();
                 if (next === null || !alive || gen !== watchGen) break;
-                roles.set(next.roles.filter((r) => !r.overridden));
+                applySnapshot(next.roles);
               }
             } catch {
               // ignore transient watch closure
+            } finally {
+              clearLoading();
             }
           };
           void pump();
@@ -151,18 +182,14 @@ export function RoleSelect(props: {
         .catch(() => {
           void host
             .query('agent', 'roles', input)
-            .then((view) => {
-              if (alive && gen === watchGen) roles.set(view.roles.filter((r) => !r.overridden));
-            })
-            .catch(() => {});
+            .then((view) => applySnapshot(view.roles))
+            .catch(() => clearLoading());
         });
     } else {
       void host
         .query('agent', 'roles', input)
-        .then((view) => {
-          if (alive && gen === watchGen) roles.set(view.roles.filter((r) => !r.overridden));
-        })
-        .catch(() => {});
+        .then((view) => applySnapshot(view.roles))
+        .catch(() => clearLoading());
     }
   });
 
@@ -383,7 +410,7 @@ export function RoleSelect(props: {
                     paddingVertical: 10,
                   }}
                 >
-                  {tr('No roles yet.')}
+                  {loading() ? tr('Loading…') : tr('No roles yet.')}
                 </Text>
               </If>
             </View>

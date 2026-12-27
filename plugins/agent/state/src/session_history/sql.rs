@@ -1772,6 +1772,25 @@ impl<'a> RunContentAtCut<'a> {
         Ok(())
     }
 
+    pub(super) fn has_content(&mut self, reference: &ContentRef) -> Result<bool, StoreError> {
+        reference.validate().map_err(invalid)?;
+        let row: Option<i64> = self
+            .lookup
+            .query_row(
+                params![
+                    self.owner,
+                    self.session,
+                    self.run,
+                    self.through,
+                    reference.digest,
+                    bind_u64(reference.bytes)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some())
+    }
+
     pub(super) fn with_content<T>(
         &mut self,
         reference: &ContentRef,

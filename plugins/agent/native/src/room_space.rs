@@ -2438,15 +2438,15 @@ mod tests {
             .await
             .unwrap();
         let seat = SpaceSeatDescriptor {
-            seat_id: "bot".into(),
-            actor_id: "bot".into(),
+            seat_id: "baka".into(),
+            actor_id: "baka".into(),
             member_id: "home".into(),
             display_name: "Commander".into(),
             kind: "agent".into(),
         };
         let command =
             |target| host.act_raw(&seat, None, "aim".into(), json!({"target":target}), None);
-        let observe = || async { host.observe_raw("bot").await.unwrap().unwrap() };
+        let observe = || async { host.observe_raw("baka").await.unwrap().unwrap() };
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             for target in [1, 6] {
                 assert_eq!(command(target).await.unwrap()["ok"], true);

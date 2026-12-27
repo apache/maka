@@ -532,6 +532,7 @@ export function NewChatSheet(props: {
             when={workspaces().length > 0}
             else={
               <GroupRow
+                multiline
                 title={
                   !eligible(targetRootId())
                     ? tr('Offline')
@@ -573,6 +574,7 @@ export function NewChatSheet(props: {
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
+              multiline
               value={
                 !advanced()
                   ? roles().find((role) => role.slug === selectedRoleSlug())?.name

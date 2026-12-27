@@ -100,10 +100,10 @@ pub(crate) async fn landmarks(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let bot_turn_labels = owner
-        .bot_turn_landmark_labels(&input.session_id, &scope.cancellation)
+    let baka_turn_labels = owner
+        .baka_turn_landmark_labels(&input.session_id, &scope.cancellation)
         .await?;
-    let extra_turns: Vec<&str> = bot_turn_labels.keys().map(String::as_str).collect();
+    let extra_turns: Vec<&str> = baka_turn_labels.keys().map(String::as_str).collect();
     let landmarks = tree
         .landmarks(64, &extra_turns, scope.cancellation.clone())
         .await
@@ -132,7 +132,7 @@ pub(crate) async fn landmarks(
                     landmark
                         .turn_id
                         .as_deref()
-                        .and_then(|turn_id| bot_turn_labels.get(turn_id))
+                        .and_then(|turn_id| baka_turn_labels.get(turn_id))
                         .cloned()
                         .unwrap_or_default()
                 } else {

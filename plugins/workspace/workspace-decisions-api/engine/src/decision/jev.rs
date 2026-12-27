@@ -40,18 +40,21 @@ enum Answer {
         score: f64,
         confidence: f64,
         probabilities: BTreeMap<String, f64>,
-        legend: BTreeMap<String, Value>,
+        legend: Option<BTreeMap<String, Value>>,
     },
+    Refusal,
 }
 #[derive(Deserialize)]
 struct Response {
-    model: String,
+    #[serde(default)]
+    model: Option<String>,
     answers: BTreeMap<String, Answer>,
     usage: Usage,
 }
 #[derive(Deserialize)]
 struct Usage {
     input_tokens: u64,
+    #[serde(default)]
     output_tokens: u64,
 }
 
@@ -105,7 +108,11 @@ pub(super) fn encode(model: &str, input: &Evaluation) -> Result<Value, Error> {
     }
     Ok(json!({"model":model,"state":input.input,"questions":questions}))
 }
-pub(super) fn decode(bytes: &[u8], input: &Evaluation) -> Result<EvaluationResult, Error> {
+pub(super) fn decode(
+    model: &str,
+    bytes: &[u8],
+    input: &Evaluation,
+) -> Result<EvaluationResult, Error> {
     let wire: Response = serde_json::from_slice(bytes).map_err(|_| Error::Response)?;
     let mut answers = BTreeMap::new();
     for (id, a) in wire.answers {
@@ -149,6 +156,19 @@ pub(super) fn decode(bytes: &[u8], input: &Evaluation) -> Result<EvaluationResul
                     });
                 }
                 values.sort_by_key(|p| p.value);
+                let legend = legend.unwrap_or_else(|| {
+                    levels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, level)| {
+                            let value = level
+                                .description
+                                .clone()
+                                .unwrap_or_else(|| Value::String(level.label.clone()));
+                            (i.to_string(), value)
+                        })
+                        .collect()
+                });
                 super::Answer::Score {
                     score,
                     confidence,
@@ -156,11 +176,15 @@ pub(super) fn decode(bytes: &[u8], input: &Evaluation) -> Result<EvaluationResul
                     legend,
                 }
             }
+            Answer::Refusal => super::Answer::Refusal,
         };
         answers.insert(id, answer);
     }
     Ok(EvaluationResult {
-        model: wire.model,
+        model: wire
+            .model
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| model.to_owned()),
         answers,
         usage: super::Usage {
             input_tokens: wire.usage.input_tokens,

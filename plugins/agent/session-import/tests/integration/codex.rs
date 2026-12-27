@@ -349,6 +349,60 @@ async fn read_exact(
 }
 
 #[tokio::test]
+async fn codex_titles_a_chat_with_what_the_user_typed() {
+    let message = |role: &str, text: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":text}]}});
+    // The prompt of another chat, the instructions of Codex and Maka and the environment come
+    // before the first question.
+    let added = [
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_1","name":"create_thread","output":"Review the patch"}}),
+        message("developer", "<permissions instructions>\nRead-only"),
+        message(
+            "user",
+            "# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nBe brief\n</INSTRUCTIONS>",
+        ),
+        message(
+            "user",
+            "<environment_context>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+        message(
+            "user",
+            "<maka_system_instructions>\nBe brief\n</maka_system_instructions>",
+        ),
+    ];
+    let question = "Look for a match";
+    let events = [
+        json!({"type":"event_msg","payload":{"type":"user_message","message":question}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":question}]}}}),
+    ];
+    for event in events {
+        let mut rows = vec![meta()];
+        rows.extend(added.clone());
+        rows.extend([message("user", "What the model gets"), event]);
+        let raw = lines(rows);
+        let (exact, sink) = read_exact(&raw, "source").await.unwrap();
+        assert_eq!(exact.title, question);
+        assert_eq!(sink.messages.len(), 6, "everything stays in the chat");
+        assert_eq!(read(&raw, "source").await.unwrap().title, question);
+    }
+
+    // Without its event the question itself has to do, even if a later turn has an event.
+    for question in [question, "# AGENTS.md instructions are missing here"] {
+        let mut rows = vec![meta()];
+        rows.extend(added.clone());
+        rows.push(message("user", question));
+        let raw = lines(rows.clone());
+        assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+        rows.extend([
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found"}]}}),
+            message("user", "Explain the second line"),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Explain the second line"}}),
+        ]);
+        let raw = lines(rows);
+        assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+    }
+}
+
+#[tokio::test]
 async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_items() {
     let part1 = lines(vec![
         meta(),

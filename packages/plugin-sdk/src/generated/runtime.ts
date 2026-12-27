@@ -96,6 +96,8 @@ export type RuntimeProtocol =
   | AgentExternalAgents
   | AgentExternalAcpCandidatesRead
   | AgentExternalAcpCandidates
+  | AgentExternalAcpTestRead
+  | AgentExternalAcpTestResult
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -109,7 +111,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
-  | BotChoiceAutoExpire
+  | BakaChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -1109,6 +1111,23 @@ export type AgentExternalModels =
       kind: 'error';
       detail: string;
     };
+export type AgentExternalAcpTestResult =
+  | {
+      kind: 'connected';
+      protocolVersion: string;
+      agent?: string | null;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'unsupported';
+      detail: string;
+    }
+  | {
+      kind: 'failed';
+      detail: string;
+    };
 export type ExternalTaskId = string;
 /**
  * Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).
@@ -1412,7 +1431,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
-export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
+export type BakaChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -2100,8 +2119,8 @@ export type SettingsPreferencesMutation =
       value: DictationPolicy;
     }
   | {
-      kind: 'bot_choice_auto_expire';
-      value: BotChoiceAutoExpire;
+      kind: 'baka_choice_auto_expire';
+      value: BakaChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -5022,7 +5041,7 @@ export type MessageOrigin =
       objective: string;
     }
   | {
-      kind: 'bot_worker';
+      kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
     }
@@ -5675,6 +5694,9 @@ export type HostRequest =
       value: unknown;
     }
   | {
+      operation: 'waitCancelled';
+    }
+  | {
       operation: 'call';
       import: string;
       provider?: number;
@@ -5885,6 +5907,11 @@ export interface QuoteRef {
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
   transcript?: ForwardedTranscript | null;
+  /**
+   * True when this quote represents a single-target direct reply to a specific message
+   * (distinct from ordinary multi-passage quotes and comments).
+   */
+  isReply?: boolean;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -6556,10 +6583,10 @@ export interface AgentConfiguration {
    */
   todo?: boolean;
   /**
-   * Enable the Bot mode: one persistent Session that reaches its user only
+   * Enable the Baka mode: one persistent Session that reaches its user only
    * through `SendUser`, with a Host-owned outbox.
    */
-  bot?: boolean;
+  baka?: boolean;
   /**
    * Generate a bounded auxiliary title for automatically named conversations.
    */
@@ -7003,6 +7030,13 @@ export interface AgentExternalAcpCandidate {
   args: string[];
   configuredId?: string | null;
 }
+export interface AgentExternalAcpTestRead {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
+}
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
  * No path, invocation or conversation key is authority.
@@ -7204,6 +7238,7 @@ export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;
@@ -7636,7 +7671,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
-  botChoiceAutoExpire?: BotChoiceAutoExpire;
+  bakaChoiceAutoExpire?: BakaChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -8547,7 +8582,7 @@ export interface AgentScheduledSummary {
   approved: boolean;
   status: Status;
   /**
-   * A Bot-created one-time discovery that no longer needs approval.
+   * A Baka-created one-time discovery that no longer needs approval.
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
@@ -9892,6 +9927,7 @@ export interface HistoryQuote {
   truncated: boolean;
   note?: HistoryNote | null;
   forwarded?: HistoryTranscriptRef | null;
+  isReply?: boolean;
 }
 /**
  * Bounded display preview of a user comment attached to a quote.

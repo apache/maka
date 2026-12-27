@@ -54,7 +54,7 @@ function systemActionLabel(id: TraySystemActionId): string {
       return tr('New conversation');
     case 'quick-launcher':
       return tr('Quick launcher');
-    case 'maka-bot':
+    case 'maka-baka':
       return tr('Baka');
     case 'settings':
       return tr('Settings');
@@ -85,7 +85,7 @@ function knownQuickToolLabel(key: string): string {
       return tr('Quick Links');
     case 'quick-library-ui/snippets/snippets':
       return tr('Text Snippets');
-    case 'quick-chat-ui/tool/bot':
+    case 'quick-chat-ui/tool/baka':
       return tr('Baka');
     case 'quick-chat-ui/tool/sessions':
       return tr('Session chat');

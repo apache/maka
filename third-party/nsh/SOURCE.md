@@ -161,6 +161,13 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   link-only matches as prose hits) and mark `Inline::Code` pills atomically.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
+  `TextView.virtualized` allows opting out of parent-viewport list
+  virtualization while keeping `sourceId` text anchors, `contentStyle` spacing
+  and padding, and non-circular flex layout for block images inside
+  shrink-to-fit containers (desktop and terminal); `Core::check_attachments`
+  clears cached `attachment_width` when an attachment's layout dirties so
+  asynchronously sized images inside shrink-to-fit text blocks expand to their
+  loaded width before re-clamping.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List `viewabilityConfig.viewportInset` excludes floating chrome from the
@@ -315,6 +322,15 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   allow selecting per-surface native registries so guest surfaces never
   inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
   keep event and JNI batch encodings aligned.
+- **Windows DirectWrite text contrast:** `nsh-platform-windows` keeps Windows'
+  native `1.8` gamma and `0.5` enhanced-contrast floors and aligns grayscale
+  enhanced contrast with ClearType contrast so dark-on-light CJK strokes are
+  not over-bolded while still honoring higher ClearType Tuner values.
+- **Markdown heading-after-rule part:** `nsh-base`'s `TextView` exposes
+  `Part::HeadingAfterRule` (`headingAfterRule` in generated UI declarations)
+  when a heading immediately follows a horizontal rule (`Before::Rule`),
+  letting chat Markdown stylesheets tighten the rule-to-heading gap without
+  changing ordinary heading spacing.
 
 ## Maintenance and verification
 

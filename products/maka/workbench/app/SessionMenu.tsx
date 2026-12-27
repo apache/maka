@@ -47,7 +47,7 @@ export type SessionMenuAction =
   | 'restore';
 
 export function SessionMenuItems(props: {
-  session: SessionActionTarget;
+  session: SessionActionTarget | undefined;
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
   onMarkRead?: (() => void) | undefined;
@@ -57,7 +57,10 @@ export function SessionMenuItems(props: {
   groupActionDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
-  const session = props.session;
+  const archived = () => Boolean(props.session?.archived);
+  const pinned = () => Boolean(props.session?.pinned);
+  const appliedRole = () => Boolean(props.session?.appliedRole);
+  const hasSystemPrompt = () => Boolean(props.session?.hasSystemPrompt);
   const Item = (item: {
     action: SessionMenuAction;
     label: string;
@@ -109,16 +112,16 @@ export function SessionMenuItems(props: {
           icon="split"
         />
       </If>
-      <If when={!!session.appliedRole}>
+      <If when={appliedRole()}>
         <Item action="role" label={tr('Applied role')} text={tr('Applied role')} icon="bot" />
       </If>
-      <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedRole}>
+      <If when={props.childrenAvailable || props.besideAvailable || appliedRole()}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
       <If when={Boolean(props.onMarkRead)}>
         <MenuItem
           accessibilityLabel={tr('Mark conversation as read')}
-          disabled={session.archived || Boolean(props.markReadDisabled)}
+          disabled={archived() || Boolean(props.markReadDisabled)}
           onSelect={() => props.onMarkRead?.()}
           style={{ ...menuRowStyle(), minWidth: 220 }}
           hoverStyle={menuRowHoverStyle()}
@@ -132,13 +135,13 @@ export function SessionMenuItems(props: {
         </MenuItem>
       </If>
       <Item
-        action={session.pinned ? 'unpin' : 'pin'}
-        label={session.pinned ? tr('Unpin conversation') : tr('Pin conversation')}
-        text={session.pinned ? tr('Unpin') : tr('Pin')}
+        action={pinned() ? 'unpin' : 'pin'}
+        label={pinned() ? tr('Unpin conversation') : tr('Pin conversation')}
+        text={pinned() ? tr('Unpin') : tr('Pin')}
         icon="pin"
-        disabled={session.archived}
+        disabled={archived()}
       />
-      <If when={Boolean(props.onMoveToGroup) && !session.archived}>
+      <If when={Boolean(props.onMoveToGroup) && !archived()}>
         <MenuItem
           accessibilityLabel={tr('Move to group')}
           disabled={Boolean(props.groupActionDisabled)}
@@ -154,7 +157,7 @@ export function SessionMenuItems(props: {
           </Text>
         </MenuItem>
       </If>
-      <If when={Boolean(props.onRemoveFromGroup) && !session.archived}>
+      <If when={Boolean(props.onRemoveFromGroup) && !archived()}>
         <MenuItem
           accessibilityLabel={tr('Remove from group')}
           disabled={Boolean(props.groupActionDisabled)}
@@ -175,32 +178,30 @@ export function SessionMenuItems(props: {
         label={tr('Rename conversation')}
         text={tr('Rename…')}
         icon="edit"
-        disabled={session.archived}
+        disabled={archived()}
       />
       <Item
-        action={session.archived ? 'restore' : 'archive'}
-        label={session.archived ? tr('Restore conversation') : tr('Archive conversation')}
-        text={session.archived ? tr('Restore') : tr('Archive')}
-        icon={session.archived ? 'latest' : 'archive'}
+        action={archived() ? 'restore' : 'archive'}
+        label={archived() ? tr('Restore conversation') : tr('Archive conversation')}
+        text={archived() ? tr('Restore') : tr('Archive')}
+        icon={archived() ? 'latest' : 'archive'}
       />
       <MenuSeparator style={menuSeparatorStyle()} />
       <Item action="fork" label={tr('Fork conversation')} text={tr('Fork…')} icon="fork" />
       <Item
         action="system_prompt"
-        label={
-          session.hasSystemPrompt ? tr('Edit session prompt (custom)') : tr('Edit session prompt')
-        }
+        label={hasSystemPrompt() ? tr('Edit session prompt (custom)') : tr('Edit session prompt')}
         text={tr('Session prompt…')}
-        detail={session.hasSystemPrompt ? tr('Custom') : undefined}
+        detail={hasSystemPrompt() ? tr('Custom') : undefined}
         icon="note"
-        disabled={session.archived}
+        disabled={archived()}
       />
       <Item
         action="compaction_prompt"
         label={tr('Edit conversation compaction prompt')}
         text={tr('Compaction prompt…')}
         icon="compaction"
-        disabled={session.archived}
+        disabled={archived()}
       />
       <MenuSeparator style={menuSeparatorStyle()} />
       <Item
