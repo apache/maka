@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { sessionMentions } from './sessionMentions';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -36,7 +35,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
-import { steerMenuKeys } from './steerQueue';
+import { indexSteers } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -803,7 +802,7 @@ type SendAttempt = {
   address?: ReturnType<typeof roomAddress>;
 };
 
-type ComposerSend = ComposerSubmission &
+export type ComposerSend = ComposerSubmission &
   (
     | { state: 'sending'; attempt: SendAttempt; messageId?: string }
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
@@ -867,15 +866,6 @@ onRecoveredSend((receipt) => {
   });
 });
 
-export function sendPreview(draft: DraftContent) {
-  return (
-    trimHostWhitespace(sessionMentions(draft.input.text).text) ||
-    draft.quotes[0]?.reference.text ||
-    draft.links[0]?.title ||
-    ''
-  );
-}
-
 export function createConversationController(
   rootId: string,
   initialSession: AgentSession,
@@ -920,9 +910,9 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
-  const steerKeys = computed(() => steerMenuKeys(queue(), activeHostInfo(rootId)?.generation));
+  const queuedSteers = computed(() => indexSteers(queue(), activeHostInfo(rootId)?.generation));
   const editableMessage = (id: string) =>
-    steerKeys().has(id) || queuedMessages().some((row) => row.messageId === id);
+    queuedSteers().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
@@ -1671,7 +1661,7 @@ export function createConversationController(
       queueSnapshot.set({ generation, value });
       // A watched steer is authoritative even if Confirm's reply never arrives.
       // Retain its local draft until delivery or cancellation is known.
-      const steering = steerKeys();
+      const steering = queuedSteers();
       if (steering.size)
         updateSends((sends) =>
           sends.map((send) => {
@@ -3097,7 +3087,7 @@ export function createConversationController(
     error,
     queue,
     queuedMessages,
-    steerKeys,
+    queuedSteers,
     editableMessage,
     steeringMessages,
     pendingSends,

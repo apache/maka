@@ -18,14 +18,31 @@
  */
 
 import type { AgentQueue } from '../bridge';
+import { trimHostWhitespace } from '../hostText.ts';
+import type { ComposerSend } from './chat';
+import { sessionMentions } from './sessionMentions.ts';
 
-export function steerMenuKeys(queue: AgentQueue | undefined, generation: number | undefined) {
-  const keys = new Map<string, string>();
+export function indexSteers(queue: AgentQueue | undefined, generation: number | undefined) {
+  const steers = new Map<string, { preview: string; menuKey: string }>();
   if (queue && generation !== undefined) {
-    for (const { kind, origin, messageId } of queue.entries) {
+    for (const { kind, origin, messageId, preview } of queue.entries) {
       if (kind === 'steering' && origin == null)
-        keys.set(messageId, `${generation}:${queue.revision}:${messageId}`);
+        steers.set(messageId, { preview, menuKey: `${generation}:${queue.revision}:${messageId}` });
     }
   }
-  return keys;
+  return steers;
+}
+
+export function pendingSendBubble(send: ComposerSend, steers: ReturnType<typeof indexSteers>) {
+  if (send.state === 'queued' && send.delivery === 'steer') {
+    const steer = steers.get(send.messageId);
+    if (steer) return steer;
+  }
+  const { draft } = send;
+  const preview =
+    trimHostWhitespace(sessionMentions(draft.input.text).text) ||
+    draft.quotes[0]?.reference.text ||
+    draft.links[0]?.title ||
+    '';
+  return { preview, menuKey: undefined };
 }
