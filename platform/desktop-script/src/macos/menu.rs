@@ -599,6 +599,65 @@ pub fn same_command(button: &str, item: &str) -> bool {
     !fold(button).is_empty() && fold(button) == fold(item)
 }
 
+/// What a listing and a path call an app's icon in the menu bar. The icon has no name of its own.
+pub const ICON: &str = "menu bar icon";
+
+/// The app's icons at the right of the menu bar, each with its name for a path.
+fn icons(app: &Element) -> Vec<(String, Element)> {
+    let bar = app
+        .get("AXExtrasMenuBar")
+        .ok()
+        .and_then(|raw| raw.element());
+    let items = bar
+        .and_then(|bar| bar.get("AXChildren").ok())
+        .map(|raw| raw.elements())
+        .unwrap_or_default();
+    let is_icon = |element: &Element| {
+        element
+            .get("AXRole")
+            .ok()
+            .and_then(|raw| raw.text())
+            .is_some_and(|role| role == "AXMenuBarItem")
+    };
+    let name = |at: usize| {
+        if at == 0 {
+            ICON.to_owned()
+        } else {
+            format!("{ICON} {}", at + 1)
+        }
+    };
+    items
+        .into_iter()
+        .filter(is_icon)
+        .enumerate()
+        .map(|(at, icon)| (name(at), icon))
+        .collect()
+}
+
+pub fn has_icon(app: &Element) -> bool {
+    first_icon(app).is_some()
+}
+
+pub fn first_icon(app: &Element) -> Option<Element> {
+    icons(app).into_iter().next().map(|(_, icon)| icon)
+}
+
+/// The panel that hangs from an icon of the app in the menu bar. It is none of the app's windows.
+pub fn panel(app: &Element) -> Option<Element> {
+    let bar = app.get("AXExtrasMenuBar").ok()?.element()?;
+    let role = |element: &Element| {
+        element
+            .get("AXRole")
+            .ok()
+            .and_then(|raw| raw.text())
+            .unwrap_or_default()
+    };
+    let below = bar.get("AXChildren").ok()?.elements();
+    below
+        .into_iter()
+        .find(|element| role(element) == "AXPopover")
+}
+
 /// Finds the item at the end of a path such as File, New.
 pub fn find(app: &Element, info: &App, path: &[Wanted]) -> Result<Item, Missing> {
     let attributes = Attributes::new(&ROW);
@@ -648,8 +707,27 @@ pub fn find(app: &Element, info: &App, path: &[Wanted]) -> Result<Item, Missing>
         .and_then(|raw| raw.element())
         .map(|bar| children(&bar))
         .unwrap_or_default();
+    let icons = icons(app);
+    // An app without a Dock icon may have no menu bar of its own.
+    let bare = level.is_empty();
     let mut found: Option<Item> = None;
     let mut depth = 0;
+    let icon_item = |(title, element): &(String, Element)| Item {
+        element: element.clone(),
+        title: title.clone(),
+        enabled: true,
+        id: String::new(),
+        shortcut: None,
+    };
+    if let Some(icon) = path.first().and_then(|wanted| {
+        icons
+            .iter()
+            .find(|(title, _)| fold(title) == fold(&wanted.name))
+    }) {
+        level = children(&icon.1).iter().flat_map(&children).collect();
+        found = Some(icon_item(icon));
+        depth = 1;
+    }
     while let Some(wanted) = path.get(depth) {
         let (mut items, rows) = read(level);
         // The app's own menu carries its localized name.
@@ -682,13 +760,31 @@ pub fn find(app: &Element, info: &App, path: &[Wanted]) -> Result<Item, Missing>
                     found = Some(menu);
                     continue;
                 }
+                let mut menus: Vec<Vec<String>> = icons
+                    .iter()
+                    .map(|(_, icon)| {
+                        read(children(icon).iter().flat_map(&children).collect())
+                            .0
+                            .into_iter()
+                            .map(|item| item.title)
+                            .collect()
+                    })
+                    .collect();
+                // The search leaves out the first menu, which is the system's in the menu bar.
+                menus.insert(0, Vec::new());
+                if let Some(at) = menu_with(&menus, wanted) {
+                    let icon = &icons[at - 1];
+                    level = children(&icon.1).iter().flat_map(&children).collect();
+                    found = Some(icon_item(icon));
+                    continue;
+                }
             }
             let menu = found.as_ref().map_or("", |item| item.title.as_str());
             return Err(Missing {
                 name: wanted.name.clone(),
                 submenu: false,
                 siblings: siblings(menu, &rows, &window_titles(app)),
-                certain: !items.is_empty(),
+                certain: !items.is_empty() || bare && !icons.is_empty(),
                 items: Vec::new(),
             });
         };
@@ -796,12 +892,35 @@ pub fn list(app: &Element, goal: &str) -> Vec<Menu> {
         .map(|bar| children(&bar))
         .unwrap_or_default();
     let mut menus = Vec::new();
-    for (index, element) in bar.iter().enumerate().skip(1) {
-        let title = element
-            .get("AXTitle")
-            .ok()
-            .and_then(|raw| raw.text())
-            .unwrap_or_default();
+    let icons = icons(app);
+    let titled = bar.iter().enumerate().skip(1).map(|(index, element)| {
+        (
+            index,
+            element
+                .get("AXTitle")
+                .ok()
+                .and_then(|raw| raw.text())
+                .unwrap_or_default(),
+            element,
+        )
+    });
+    for (index, title, element) in titled.chain(
+        icons
+            .iter()
+            .map(|(title, element)| (usize::MAX, title.clone(), element)),
+    ) {
+        if index == usize::MAX && children(element).is_empty() {
+            menus.push(Menu {
+                items: vec![Entry {
+                    title: format!("(opens a panel: menu {title:?})"),
+                    enabled: true,
+                    ..Entry::default()
+                }],
+                title,
+                more: 0,
+            });
+            continue;
+        }
         let (mut entries, more) = items(&children(element), MOST_ITEMS);
         // The system fills the submenus of the app's own menu and of the menus with Open, Save,
         // Close and Minimize when they are first asked for: services, recent documents, sharing.

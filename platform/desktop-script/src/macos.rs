@@ -425,6 +425,8 @@ pub struct MacDesktop {
     sent: Option<(Element, Vec<(String, String)>)>,
     /// When the last click pressed a button of a page: a dialog of the page may answer it.
     button_pressed: Option<Instant>,
+    /// The commands that this goal chose in the menu of an icon in the menu bar.
+    icon_commands: Vec<String>,
     /// The controls beside the main part of a page that a line of this goal was refused once.
     beside_told: RefCell<Vec<String>>,
     shown_at: RefCell<Option<String>>,
@@ -588,6 +590,7 @@ impl MacDesktop {
             began_at: RefCell::new(None),
             beside_told: RefCell::new(Vec::new()),
             button_pressed: None,
+            icon_commands: Vec::new(),
             sent: None,
             made_buttons: RefCell::new(Vec::new()),
             goal_began: None,
@@ -832,8 +835,15 @@ impl MacDesktop {
         let own = focused.element().or_else(|| main.element());
         let windows = with_own(windows.elements(), [focused.element(), main.element()]);
         let has_keyboard = own.is_some();
+        let hanging = || {
+            target
+                .app
+                .no_dock_icon
+                .then(|| menu::panel(&target.element))
+                .flatten()
+        };
         Ok(Front {
-            window: own.or_else(|| windows.first().cloned()),
+            window: own.or_else(|| windows.first().cloned()).or_else(hanging),
             has_keyboard,
             windows,
             focused: element.element(),
@@ -1241,7 +1251,12 @@ impl MacDesktop {
         {
             return;
         }
-        if let Some(target) = self.target.as_mut().filter(|target| !target.reopened) {
+        // An app in the menu bar shows a window when its icon is used.
+        if let Some(target) = self
+            .target
+            .as_mut()
+            .filter(|target| !target.reopened && !target.app.no_dock_icon)
+        {
             target.reopened = true;
             apps::reopen(&target.app);
         }
@@ -1446,11 +1461,16 @@ impl MacDesktop {
                 self.ask_for_window();
             }
             let Some(snapshot) = snapshot else {
-                if late {
-                    return Err(Stop::new(format!(
-                        "{} has no window",
-                        self.target()?.app.name
-                    )));
+                let icon = if settled || late {
+                    self.only_icon()
+                } else {
+                    None
+                };
+                if late || icon.is_some() {
+                    return Err(Stop::near(
+                        format!("{} has no window", self.target()?.app.name),
+                        icon.unwrap_or_default(),
+                    ));
                 }
                 self.wait_for_news(seen, None);
                 continue;
@@ -1903,6 +1923,9 @@ impl MacDesktop {
             return Ok(());
         }
         let app = app.clone();
+        if self.only_icon().is_some() {
+            return self.show_icon_menu(gate);
+        }
         let permit = Permit::to_open(gate, &app.localized).map_err(Stop::for_person)?;
         apps::present(&app, &permit).map_err(|error| {
             Stop::new(format!(
@@ -1910,6 +1933,32 @@ impl MacDesktop {
                 app.localized
             ))
         })
+    }
+
+    /// Opens the menu or the panel of the app's icon in the menu bar for the person: the app has
+    /// nothing else to show, and to bring it to the front would only take the keyboard away.
+    fn show_icon_menu(&mut self, gate: &mut Gate) -> Result<(), Stop> {
+        let Some(icon) = self
+            .target
+            .as_ref()
+            .and_then(|target| menu::first_icon(&target.element))
+        else {
+            return Ok(());
+        };
+        let reach = Reach {
+            role: "AXMenuBarItem".into(),
+            name: menu::ICON.into(),
+            ..Reach::app(Act::Click, &self.app_name())
+        };
+        let Answer::Go(permit) = self.permit(gate, reach)? else {
+            return Ok(());
+        };
+        // The app answers only when the menu closes again.
+        icon.set_timeout(0.4);
+        match icon.perform("AXPress", &permit) {
+            Ok(()) | Err(AxFailure::NoAnswer) => Ok(()),
+            Err(_) => Err(Stop::new("the icon in the menu bar takes no press")),
+        }
     }
 
     /// Waits until the target app shows a window with something in it. Some apps, TextEdit among
@@ -1924,11 +1973,34 @@ impl MacDesktop {
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.nodes.len() > 1)
                 || Instant::now() > ready
+                || self.only_icon().is_some()
             {
                 return Ok(());
             }
             self.wait_for_news(seen, snapshot.as_deref());
         }
+    }
+
+    /// What a model is told of an app that is an icon in the menu bar and shows no window now.
+    fn only_icon(&self) -> Option<String> {
+        const MENUS: usize = 600;
+        let target = self
+            .target
+            .as_ref()
+            .filter(|target| target.app.no_dock_icon)?;
+        if self.front_window().is_some() || !menu::has_icon(&target.element) {
+            return None;
+        }
+        let name = &target.app.name;
+        let menus = menu::render(
+            name,
+            &menu::list(&target.element, self.goal.as_deref().unwrap_or("")),
+            MENUS,
+        );
+        Some(format!(
+            "app {name:?} runs as an icon in the menu bar. It has no window now, and that is no fault: its commands are in the menu of the icon, as menu \"{} > Settings\", and a command may open a window. A command that ran and shows no window has worked all the same: never choose it a second time, end with say. A goal that only opens the app is done\n{menus}",
+            menu::ICON
+        ))
     }
 
     fn click(&mut self, selector: &Selector, gate: &mut Gate) -> Result<Outcome, Stop> {
@@ -4160,6 +4232,18 @@ impl MacDesktop {
                         return Err(Stop::new(reason));
                     }
                     self.check_selection_made()?;
+                    let of_icon = self.target()?.app.no_dock_icon;
+                    if of_icon
+                        && self.icon_commands.contains(&item.title)
+                        && !self
+                            .said()
+                            .is_some_and(|said| guard::asks_for_several(&said))
+                    {
+                        return Err(Stop::new(format!(
+                            "{:?} was chosen before for this goal and the app took it. An app in the menu bar often shows nothing of what it does, and what its windows show may be old. It was not chosen again: end with say and tell that it was started",
+                            item.title
+                        )));
+                    }
                     let chosen = Reach {
                         role: "AXMenuItem".into(),
                         name: item.title.clone(),
@@ -4180,6 +4264,9 @@ impl MacDesktop {
                     }
                     match item.element.perform("AXPress", &permit) {
                         Ok(()) | Err(AxFailure::NoAnswer) => {
+                            if of_icon && !item.title.starts_with(menu::ICON) {
+                                self.icon_commands.push(item.title);
+                            }
                             self.pending = Some(Pending::new(Kind::Navigation, at));
                             return Ok(Outcome::Done);
                         }
@@ -4304,7 +4391,19 @@ impl MacDesktop {
         if guard::lists_windows(path) {
             return None;
         }
-        guard::switch_unasked(&said, title, marked, to)
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.app.no_dock_icon)
+            && title != menu::ICON
+            && guard::icon_command_unasked(&said, title)
+        {
+            return Some(format!(
+                "the goal only asks something, and {title:?} is an act. It was not chosen. Answer from what is shown, or end with stop"
+            ));
+        }
+        guard::opposite_state(&said, title, marked, to)
+            .or_else(|| guard::switch_unasked(&said, title, marked, to))
     }
 
     /// Stops a command that acts on the selected text when the keys of the line before it were to
@@ -5046,8 +5145,28 @@ impl MacDesktop {
         }
     }
 
+    /// As `only_icon`, once a window that the last command may be opening has had its time.
+    fn told_of_icon(&mut self) -> Option<String> {
+        loop {
+            let seen = self.signals.count();
+            let told = self.only_icon()?;
+            if self
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.at.elapsed() >= pending.limit())
+            {
+                self.pending = None;
+                return Some(told);
+            }
+            self.wait_for_news(seen, None);
+        }
+    }
+
     fn read_window(&mut self) -> Result<Outcome, Stop> {
         self.catch_up();
+        if let Some(told) = self.told_of_icon() {
+            return Ok(Outcome::Outline(told));
+        }
         self.wait_for_window()?;
         let deadline = Instant::now() + PATIENCE;
         let mut last = String::new();
@@ -5078,6 +5197,9 @@ impl MacDesktop {
     /// `look "text"`. The window is read when it has come to rest, as for `look`.
     fn find_in_window(&mut self, text: &str) -> Result<Outcome, Stop> {
         self.catch_up();
+        if let Some(told) = self.told_of_icon() {
+            return Ok(Outcome::Outline(told));
+        }
         self.wait_for_window()?;
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -5098,6 +5220,20 @@ impl MacDesktop {
                         room_for(&snapshot),
                         name,
                     )
+                });
+                // The text may be the title of the window: then all of the window is what it names.
+                let title = snapshot.nodes[0].name().to_lowercase();
+                let titled = names.iter().any(|name| {
+                    !name.trim().is_empty() && title.contains(&name.trim().to_lowercase())
+                });
+                let found = found.or_else(|| {
+                    titled.then(|| {
+                        self.outline_and_panes(
+                            &self.app_name(),
+                            &snapshot.nodes,
+                            room_for(&snapshot),
+                        )
+                    })
                 });
                 // The text may be the name of a menu or of a command: the menus that say it are
                 // shown whole, with the items that the usual listing cuts.
@@ -5424,10 +5560,8 @@ impl Desktop for MacDesktop {
             // Asking which app is in front waits for a connection to the window server.
             let front = input::front_pid();
             // When this process may see one app only, the goal is about that app.
-            let only = match &running[..] {
-                [only] => Some(only),
-                _ => None,
-            };
+            let mut seen = running.iter();
+            let only = seen.next().filter(|_| seen.next().is_none());
             named.extend(
                 running
                     .iter()
@@ -5468,6 +5602,10 @@ impl Desktop for MacDesktop {
             };
             if is_named && window.as_ref().is_some_and(loading) {
                 window = self.await_loaded(LOADING).ok().flatten().or(window);
+            }
+            if let Some(told) = window.is_none().then(|| self.only_icon()).flatten() {
+                parts.push(told);
+                continue;
             }
             let limits = window.as_ref().map_or(&OUTLINE, |window| room_for(window));
             parts.push(self.outline_and_panes(
@@ -5798,6 +5936,7 @@ impl Desktop for MacDesktop {
         self.selected_by_keys = false;
         self.button_pressed = None;
         self.sent = None;
+        self.icon_commands.clear();
         self.made_buttons.borrow_mut().clear();
         self.goal_began = Some(Instant::now());
         self.shown_at.replace(None);
@@ -6093,7 +6232,11 @@ fn seconds(time: Duration) -> String {
 }
 
 fn running_line(apps: &[App]) -> String {
-    let mut names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+    let mut names: Vec<&str> = apps
+        .iter()
+        .filter(|app| !app.no_dock_icon)
+        .map(|app| app.name.as_str())
+        .collect();
     names.sort_unstable();
     names.dedup();
     format!("open apps: {}", names.join(", "))

@@ -42,6 +42,8 @@ pub struct App {
     pub localized: String,
     pub bundle_id: String,
     pub path: PathBuf,
+    /// It has no Dock icon: it is an icon in the menu bar, or works unseen.
+    pub no_dock_icon: bool,
 }
 
 impl App {
@@ -86,7 +88,8 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The apps with a Dock icon that are running now. Asks the kernel for the processes, because
+/// The apps that are running now: those with a Dock icon, and those of the person that live in
+/// the menu bar. The system's own, such as the Dock and Spotlight, are no apps to a person. Asks the kernel for the processes, because
 /// NSWorkspace's own list is refreshed only by a main run loop, which a command line does not have.
 pub fn running() -> Vec<App> {
     let mut pids = vec![0i32; 4096];
@@ -120,7 +123,12 @@ fn app_with_pid(pid: i32) -> Option<App> {
         return None;
     }
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
-    if app.activationPolicy() != NSApplicationActivationPolicy::Regular || app.isTerminated() {
+    let no_dock_icon = match app.activationPolicy() {
+        NSApplicationActivationPolicy::Regular => false,
+        NSApplicationActivationPolicy::Accessory if !executable.starts_with("/System/") => true,
+        _ => return None,
+    };
+    if app.isTerminated() {
         return None;
     }
     let path = PathBuf::from(app.bundleURL()?.path()?.to_string());
@@ -139,6 +147,7 @@ fn app_with_pid(pid: i32) -> Option<App> {
             .map(|id| id.to_string())
             .unwrap_or_default(),
         path,
+        no_dock_icon,
     })
 }
 
@@ -148,7 +157,10 @@ pub fn is_running(pid: i32) -> bool {
 }
 
 pub fn find_running(name: &str) -> Option<App> {
-    running().into_iter().find(|app| app.answers_to(name))
+    running()
+        .into_iter()
+        .filter(|app| app.answers_to(name))
+        .min_by_key(|app| app.no_dock_icon)
 }
 
 fn installed() -> Vec<PathBuf> {

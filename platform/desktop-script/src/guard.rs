@@ -2124,6 +2124,26 @@ pub fn only_asks(goal: &str) -> bool {
     let asks = goal
         .trim_end_matches(|c: char| c.is_whitespace() || "\"'”’)）".contains(c))
         .ends_with(['?', '？']);
+    // Words of a question without its mark, unless they go on to ask for an act.
+    let tells = ["tell me ", "what ", "which ", "how "]
+        .iter()
+        .any(|word| goal.starts_with(word))
+        && ![" and ", " then ", " turn ", " set "]
+            .iter()
+            .any(|word| goal.contains(word));
+    let forbids = [
+        "不要修改",
+        "不要改",
+        "别改",
+        "do not change any",
+        "don't change any",
+        "without changing any",
+    ]
+    .iter()
+    .any(|words| goal.contains(words));
+    if tells || forbids {
+        return true;
+    }
     asks && !REQUESTS.iter().any(|word| {
         if word.is_ascii() {
             !places(&goal, word).is_empty()
@@ -2131,6 +2151,106 @@ pub fn only_asks(goal: &str) -> bool {
             goal.contains(word)
         }
     })
+}
+
+/// Says why a line must not switch a menu item: the goal names the item and asks for the other
+/// state. A model that sees "Dark Frames [on]" for "turn on Dark Frames" turns it off.
+/// `to` is the state that the line asks for; a plain press of a marked item takes the mark away.
+pub fn opposite_state(goal: &str, item: &str, marked: bool, to: Option<bool>) -> Option<String> {
+    const ON: &[&str] = &[
+        "turn on",
+        "switch on",
+        "enable",
+        "activate",
+        "打开",
+        "开启",
+        "启用",
+    ];
+    const OFF: &[&str] = &[
+        "turn off",
+        "switch off",
+        "disable",
+        "deactivate",
+        "关闭",
+        "关掉",
+        "关上",
+        "停用",
+        "禁用",
+    ];
+    let state = to.or(marked.then_some(false))?;
+    let goal = goal.to_lowercase();
+    let item = item.trim().trim_end_matches(['…', '.']).to_lowercase();
+    let at = goal.find(&item).filter(|_| !item.is_empty())?;
+    let parted = |on: bool| {
+        goal.contains("turn ")
+            && !places(&goal[at + item.len()..], if on { "on" } else { "off" }).is_empty()
+    };
+    let says = |words: &[&str]| {
+        words.iter().any(|word| {
+            if word.is_ascii() {
+                !places(&goal, word).is_empty()
+            } else {
+                goal.contains(word)
+            }
+        })
+    };
+    let (on, off) = (says(ON) || parted(true), says(OFF) || parted(false));
+    if on == off || on == state {
+        return None;
+    }
+    let (wanted, is) = if on { ("on", marked) } else { ("off", !marked) };
+    let left = if is {
+        format!("it is {wanted} already, so nothing is left to do for it")
+    } else {
+        format!("write {wanted}")
+    };
+    Some(format!(
+        "the goal asks for {item:?} to be {wanted}, and this line would switch it {}: {left}",
+        if on { "off" } else { "on" }
+    ))
+}
+
+/// Says why a goal that only asks must not choose a command in the menu of an icon in the menu
+/// bar. Such a menu holds acts, as "Record Window", that show no sign and carry no mark, and
+/// only a command that shows something can help to answer.
+pub fn icon_command_unasked(goal: &str, item: &str) -> bool {
+    const SHOWS: &[&str] = &[
+        "show",
+        "open",
+        "view",
+        "about",
+        "settings",
+        "preferences",
+        "history",
+        "显示",
+        "打开",
+        "查看",
+        "关于",
+        "设置",
+        "偏好",
+        "历史",
+        "账户",
+        "帐户",
+    ];
+    let item = item.trim().to_lowercase();
+    only_asks(goal)
+        && !item.ends_with(['…', '.'])
+        && !SHOWS.iter().any(|word| {
+            if word.is_ascii() {
+                !places(&item, word).is_empty()
+            } else {
+                item.contains(word)
+            }
+        })
+}
+
+/// Whether the goal may ask for one act more than once: it has a number or a word for it.
+pub fn asks_for_several(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    let words = ["twice", "two", "three", "again", "times", "each", "every"]
+        .iter()
+        .any(|word| !places(&goal, word).is_empty());
+    words || goal.contains(|c: char| c.is_ascii_digit() || "两三四五六七八九十次再每".contains(c))
 }
 
 /// Words that ask for an app to be opened or shown.
@@ -2305,6 +2425,61 @@ mod tests {
         // The same word in another menu is a command.
         assert!(withheld(goal, &line("menu \"File > Pay\"")).is_some());
         assert!(withheld(goal, &line("menu \"文件 > 付款\"")).is_some());
+    }
+
+    #[test]
+    fn a_switch_is_not_put_into_the_state_that_the_goal_does_not_ask_for() {
+        let refused = |goal: &str, marked: bool, to: Option<bool>| {
+            opposite_state(goal, "Dark Frames", marked, to).is_some()
+        };
+        assert!(refused(
+            "Turn on Dark Frames in TrayMenu",
+            true,
+            Some(false)
+        ));
+        assert!(refused("Turn Dark Frames on", true, None));
+        assert!(refused("关闭 Dark Frames", false, Some(true)));
+        assert!(!refused("Turn on Dark Frames", false, None));
+        assert!(!refused("Turn on Dark Frames", false, Some(true)));
+        assert!(!refused("Turn off Dark Frames", true, None));
+        assert!(!refused("Turn on the ruler", true, Some(false)));
+        assert!(!refused(
+            "Turn on Dark Frames, record, then turn off Dark Frames",
+            true,
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn a_question_chooses_only_what_shows_something_in_an_icons_menu() {
+        let goal = "What do the settings say about the theme?";
+        assert!(
+            icon_command_unasked(goal, "Record Window") && icon_command_unasked(goal, "录制窗口")
+        );
+        assert!(
+            !icon_command_unasked(goal, "Show Capture History")
+                && !icon_command_unasked(goal, "设置…")
+        );
+        assert!(!icon_command_unasked("Record a window", "Record Window"));
+    }
+
+    #[test]
+    fn words_that_only_ask_or_forbid_a_change_are_a_question() {
+        for goal in [
+            "Which theme is on?",
+            "Tell me what the Settings say about the theme",
+            "读出它的菜单，不要修改任何东西",
+        ] {
+            assert!(only_asks(goal), "{goal}");
+        }
+        for goal in [
+            "Turn on dark mode",
+            "Tell me the theme and turn it off",
+            "Can you turn sync on?",
+            "打开深色模式",
+        ] {
+            assert!(!only_asks(goal), "{goal}");
+        }
     }
 
     #[test]
