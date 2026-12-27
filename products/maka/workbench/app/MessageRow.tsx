@@ -218,6 +218,7 @@ type MessageRowToggle = {
 export function MessageRow({
   item,
   bakaChat,
+  paneWidth,
   retrySpec,
   localQuickReply,
   compactChat,
@@ -266,6 +267,8 @@ export function MessageRow({
   item: () => Row;
   /** Desktop main-view Baka chat layout: soft right-aligned user bubble without border/shadow. */
   bakaChat?(): boolean;
+  /** Available row content width (px) before MessageRow's own onLayout fires. */
+  paneWidth?(): number;
   fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
@@ -406,8 +409,16 @@ export function MessageRow({
         const userBodyOverflow = signal(false);
         // Measure only the full-width outer row container (78% max bubble width), never the
         // shrink-wrapped inner bubble, to avoid false folding or expand/collapse oscillation.
-        const maxUserBubbleWidth = () =>
-          userRowWidth() > 0 ? Math.floor(userRowWidth() * 0.78) : 0;
+        const effectiveUserRowWidth = () => {
+          const measured = userRowWidth();
+          if (measured > 0) return measured;
+          const pane = paneWidth?.();
+          return pane !== undefined && pane > 0 ? pane : 0;
+        };
+        const maxUserBubbleWidth = () => {
+          const width = effectiveUserRowWidth();
+          return width > 0 ? Math.floor(width * 0.78) : 0;
+        };
         const userPresentation = computed(() => userMessagePresentation(row()));
         const userMarkdownVirtualized = computed(
           () =>

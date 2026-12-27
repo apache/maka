@@ -1085,6 +1085,16 @@ export function Conversation(props: ConversationProps) {
     (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
     platform.os !== 'web';
   const readingSize = signal({ width: 640, height: 192 });
+  const readingSizeMeasured = signal(false);
+  const readingRowWidth = () =>
+    readingSizeMeasured()
+      ? Math.max(
+          0,
+          Math.min(readingSize().width, readingColumn.maxWidth) -
+            readingColumn.paddingLeft -
+            readingColumn.paddingRight,
+        )
+      : 0;
   let historyOffset = 0;
   let historyMaxOffset = 0;
   let historyLayoutMeasured = false;
@@ -10274,6 +10284,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               bakaChat={bakaMainChat}
+              paneWidth={readingRowWidth}
               item={row}
               retrySpec={rowRetrySpec(row)}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
@@ -10541,7 +10552,10 @@ export function Conversation(props: ConversationProps) {
       <View
         onFocusIn={() => focused.set(true)}
         onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
+        onLayout={({ bounds: frame }) => {
+          readingSize.set(frame.size);
+          readingSizeMeasured.set(true);
+        }}
         style={{
           flexShrink: 1,
           minHeight: 0,
@@ -10949,6 +10963,7 @@ export function Conversation(props: ConversationProps) {
               ref={list}
               onLayout={({ bounds: frame }) => {
                 readingSize.set(frame.size);
+                readingSizeMeasured.set(true);
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
