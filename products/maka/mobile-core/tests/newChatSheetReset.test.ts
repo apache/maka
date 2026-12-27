@@ -262,6 +262,7 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     rootId,
     hostName: rootId.toUpperCase(),
   }));
+  const online = signal(hosts);
   const projectCalls: string[] = [];
   const createCalls: Array<Record<string, any>> = [];
   const haptics: string[] = [];
@@ -280,8 +281,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   (globalThis as any).__newChatTest = {
     activeHostInfo: (id: string) =>
-      hosts.some((h) => h.rootId === id) ? { generation: 1 } : undefined,
-    connectedHosts: () => hosts.map((host) => ({ host, connection: {} })),
+      online().some((h) => h.rootId === id) ? { generation: 1 } : undefined,
+    connectedHosts: () => online().map((host) => ({ host, connection: {} })),
     hostById: (id: string) => hosts.find((h) => h.rootId === id),
     savedHosts: () => hosts,
     selectedScopeRootId: scope,
@@ -338,6 +339,7 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   return {
     scope,
+    online,
     projectCalls,
     createCalls,
     haptics,
@@ -353,6 +355,48 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     },
   };
 }
+
+test('New Chat prefers the originating computer only while it is online', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  env.scope.set('host-c');
+  const open = signal(false);
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      preferredRootId: 'host-b',
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: () => {},
+    }),
+  );
+
+  try {
+    const start = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(start);
+    const startChat = async () => {
+      open.set(true);
+      await flushMicrotasks();
+      start.props.onPress();
+      await flushMicrotasks();
+    };
+    await startChat();
+    env.online.set(env.online().filter((host) => host.rootId !== 'host-b'));
+    await startChat();
+
+    assert.deepEqual(
+      env.createCalls.map((call) => call.rootId),
+      ['host-b', 'host-c'],
+    );
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
 
 test('external close resets NewChatSheet fields without calling onClose and re-selects scope default host on reopen', async () => {
   const { NewChatSheet, signal, __mountRoot } = await loadSheet();
