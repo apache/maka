@@ -588,8 +588,13 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     {
         start -= leading_parens.min(excess_closers(first, '(', ')'));
     }
-    let raw = trim_link_punctuation(&text[start..end]);
-    (start, start + raw.len())
+    let raw = &text[start..end];
+    let mut len = trim_link_punctuation(raw).len();
+    // An unmatched ')' in the path can make a valid MSVC location look unbalanced.
+    if raw[len..].starts_with(')') && paren_location(&raw[..=len]).is_some() {
+        len += 1;
+    }
+    (start, start + len)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1081,6 +1086,8 @@ mod tests {
             ("", "(shop)/page.tsx", ":12:3", ":fn main() {"),
             ("((", "(shop)/[id]/page.tsx", ":12:3", "))."),
             ("(", r"C:\src\(shop)\main.ts", "(12,3)", "):"),
+            ("", r"C:\src\1)Intro\main.ts", "(12,3)", ": error TS2322"),
+            ("(", r"C:\src\1)Intro\main.ts", "(12)", "):"),
             ("", "src/[id].tsx", ":12:3", ""),
             ("", "[id]/page.ts", ":12:3", ""),
             ("at \"", r"C:\src\a bc\main.ts", ":12:3", "\" end"),
@@ -1133,7 +1140,7 @@ mod tests {
             );
             let expected = match location {
                 "" => (None, None),
-                ":12" => (Some(12), None),
+                ":12" | "(12)" => (Some(12), None),
                 ":12:1" => (Some(12), Some(1)),
                 ":12:33" => (Some(12), Some(33)),
                 ":17" => (Some(17), None),
