@@ -132,7 +132,7 @@ impl HistoryDataSource {
         &self,
         run: RunId,
         turn: &str,
-        include_bot_metadata: bool,
+        include_baka_metadata: bool,
         include_thinking: bool,
     ) -> Result<Option<CompletedWork>, StoreError> {
         match self {
@@ -143,7 +143,7 @@ impl HistoryDataSource {
                         cut: cut.clone(),
                         run,
                         turn: turn.to_owned(),
-                        include_bot_metadata,
+                        include_baka_metadata,
                         include_thinking,
                     })
                     .await
@@ -241,6 +241,25 @@ impl HistoryDataSource {
                     .await
             }
             Self::Snapshot(source) => source.request(run, step).await,
+        }
+    }
+    pub async fn all_contents_available(
+        &self,
+        run: RunId,
+        references: Vec<ContentRef>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            Self::Live { history, cut } => {
+                history
+                    .query_hot(queries::AllContentsAvailableAt(
+                        history.namespace.clone(),
+                        cut.clone(),
+                        run,
+                        references,
+                    ))
+                    .await
+            }
+            Self::Snapshot(source) => source.all_contents_available(run, references).await,
         }
     }
     pub async fn with_content<T: Send + 'static>(

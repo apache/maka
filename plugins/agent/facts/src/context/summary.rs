@@ -27,6 +27,6 @@ pub fn default_compaction_prompt(language: Language) -> &'static str {
     crate::i18n::summary::compaction_prompt(language)
 }
 
-pub fn default_bot_compaction_prompt(language: Language) -> &'static str {
-    crate::i18n::summary::bot_compaction_prompt(language)
+pub fn default_baka_compaction_prompt(language: Language) -> &'static str {
+    crate::i18n::summary::baka_compaction_prompt(language)
 }

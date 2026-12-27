@@ -175,7 +175,7 @@ export function createResources(
     onToggle?(open: boolean): void;
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
-    botSession?(): string | null;
+    bakaSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -423,7 +423,7 @@ export function createResources(
       sessionId,
       options.sessions(),
       options.hideWorkspaceTools,
-      options.botSession?.() ?? null,
+      options.bakaSession?.() ?? null,
     );
 
   const terminalBackingSession = computed(() => terminalBackingFor(session()));
@@ -1560,8 +1560,8 @@ export function createResources(
 
   const terminalSessions = () => {
     const mounted = options.sessions();
-    const bot = options.botSession?.();
-    return bot && !mounted.includes(bot) ? [...mounted, bot] : mounted;
+    const baka = options.bakaSession?.();
+    return baka && !mounted.includes(baka) ? [...mounted, baka] : mounted;
   };
 
   const terminals = createTerminals(host, {

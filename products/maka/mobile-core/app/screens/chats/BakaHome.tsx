@@ -27,11 +27,12 @@ import {
   hostById,
   hostConnectionProgress,
   hostStatusText,
+  manualHostConnection,
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
 } from '../../state/hostPool';
-import { openHostBot, type ScopedSession } from '../../state/sessions';
+import { openHostBaka, type ScopedSession } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
@@ -148,7 +149,7 @@ export function BakaHome(props: {
       current = false;
     });
     failed.set(false);
-    const request = untracked(() => openHostBot(id, hostById(id)!.hostName, epoch));
+    const request = untracked(() => openHostBaka(id, hostById(id)!.hostName, epoch));
     request.then(
       (item) => {
         if (current && props.active() && generation() === epoch && root() === id) props.open(item);
@@ -164,7 +165,7 @@ export function BakaHome(props: {
     const id = root();
     if (!id) return openAddComputerFlow();
     if (generation() !== undefined) retry.update((n) => n + 1);
-    else if (hostById(id)?.mirrored) retryDisconnectedHosts(id);
+    else if (hostById(id)?.mirrored && !manualHostConnection(id)) retryDisconnectedHosts(id);
     else void connectSavedHost(id);
   };
   const unavailable = () => !!activeHostInfo(root() ?? '') && generation() === undefined;

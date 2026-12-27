@@ -616,7 +616,7 @@ function GoalField(props: {
         style={{
           ...type.body,
           minHeight: props.multiline ? spacing.rowMinHeight * 2 : spacing.rowMinHeight,
-          maxHeight: props.multiline ? spacing.rowMinHeight * 3 : undefined,
+          maxHeight: props.multiline && props.value ? spacing.rowMinHeight * 3 : undefined,
           minWidth: spacing.rowMinHeight,
           backgroundColor: token('surface-elevated'),
           placeholderColor: token('glass-muted'),

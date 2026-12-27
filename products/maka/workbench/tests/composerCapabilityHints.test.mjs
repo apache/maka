@@ -212,10 +212,10 @@ test('capabilityHintsAllowed honors predictions.enabled and predictions.ordinary
 
   assert.equal(capabilityHintsAllowed(null, 'workspace'), false);
   assert.equal(capabilityHintsAllowed(disabled, 'workspace'), false);
-  assert.equal(capabilityHintsAllowed(disabled, 'makabot'), false);
-  assert.equal(capabilityHintsAllowed(allEnabled, 'makabot'), true);
+  assert.equal(capabilityHintsAllowed(disabled, 'makabaka'), false);
+  assert.equal(capabilityHintsAllowed(allEnabled, 'makabaka'), true);
   assert.equal(capabilityHintsAllowed(allEnabled, 'workspace'), true);
-  assert.equal(capabilityHintsAllowed(ordinaryOnly, 'makabot'), false);
+  assert.equal(capabilityHintsAllowed(ordinaryOnly, 'makabaka'), false);
   assert.equal(capabilityHintsAllowed(ordinaryOnly, 'workspace'), true);
 });
 
@@ -244,9 +244,9 @@ test('capability hint dismissal persists via Storage, never loops back, and dedu
   await restarted.ready();
   assert.equal(restarted.pick('workspace', 'pending/100', translateEn), null);
   assert.equal(restarted.pick('workspace', 'pending/100', translateZh), null);
-  const botHint = restarted.pick('makabot', 'bot-1', translateEn);
-  assert.ok(botHint);
-  assert.ok(capabilityHintIdFromSource(botHint.sourceTurnId)?.startsWith('makabot.'));
+  const bakaHint = restarted.pick('makabaka', 'baka-1', translateEn);
+  assert.ok(bakaHint);
+  assert.ok(capabilityHintIdFromSource(bakaHint.sourceTurnId)?.startsWith('makabaka.'));
 
   const stored = JSON.parse(storage.data.get(COMPOSER_HINTS_STORAGE_KEY));
   assert.equal(stored.dismissed.length, workspaceCount);

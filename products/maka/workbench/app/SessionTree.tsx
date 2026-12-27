@@ -321,15 +321,12 @@ export function SessionTree(props: {
                   };
                   actions.set(menu);
                 };
-                const menuItems = () => {
-                  const target = actionTarget(session());
-                  return (
-                    <SessionMenuItems
-                      session={target}
-                      select={(action) => showActions(target, action)}
-                    />
-                  );
-                };
+                const menuItems = () => (
+                  <SessionMenuItems
+                    session={actionTarget(session())}
+                    select={(action) => showActions(actionTarget(session()), action)}
+                  />
+                );
                 const branch = () => branches().get(session().id);
                 const leaf = () => branch()?.page?.sessions.length === 0 && !branch()?.page?.after;
                 const caption = () => {
