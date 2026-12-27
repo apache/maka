@@ -585,11 +585,12 @@ function createSpace() {
         return s ? snap(s) : null;
       }
       if (op === 'act') {
+        const {target, count, failSnapshot} = arg.params || {};
+        const events = target ? {[target]:Array.from({length:count},
+          (_,i) => ({kind:'move', payload:{seq:i+1}}))} : {};
         if (arg.action === 'emit') {
-          const {target, count, failSnapshot} = arg.params;
           if (failSnapshot) failSnapshotFor = target;
-          const batch = Array.from({length:count}, (_,i) => ({kind:'move', payload:{seq:i+1}}));
-          return {reply:{ok:true}, events:{[target]:batch}};
+          return {reply:{ok:true}, events};
         }
         pot += Number(arg.params?.amount || 0);
         seq += 1;
@@ -598,7 +599,7 @@ function createSpace() {
         return {
           reply: { type: 'action_result', requestId: arg.requestId, ok: true, result: { pot } },
           snapshots,
-          events: {},
+          events,
           datagrams: [],
           wake: arg.params?.wake || [],
         };
@@ -988,6 +989,40 @@ export default createSpace();
             serde_json::from_slice(&rx.read_frame(4096).await?.unwrap())?;
         assert_eq!(fresh["droppedEventCount"], 0);
         assert_eq!(fresh["events"], json!([]));
+
+        let mut read = async || -> Result<serde_json::Value> {
+            tx.write_frame(observe).await?;
+            Ok(serde_json::from_slice(
+                &rx.read_frame(16384).await?.unwrap(),
+            )?)
+        };
+        let (during, bet) = tokio::join!(
+            read(),
+            guest.space_act(
+                poker_seat(),
+                "guest-agent-sess",
+                "bet",
+                json!({"amount": 5, "target":target, "count":65}),
+                Some("t2"),
+            )
+        );
+        assert!(bet?.ok);
+        let during = during?;
+        let after = read().await?;
+        assert_eq!(after["turn"], "t3");
+        assert_eq!(after["view"]["pot"], 30);
+        let batch = if during["turn"] == "t2" {
+            assert_eq!(during, fresh);
+            &after
+        } else {
+            assert_eq!(during["turn"], after["turn"]);
+            assert_eq!(during["view"], after["view"]);
+            assert_eq!(after["events"], json!([]));
+            assert_eq!(after["droppedEventCount"], 0);
+            &during
+        };
+        assert_eq!(batch["events"], json!(moves(2, 65)));
+        assert_eq!(batch["droppedEventCount"], 1);
 
         let result = guest
             .space_act(

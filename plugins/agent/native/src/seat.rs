@@ -113,9 +113,7 @@ where
     }
 
     pub async fn wake(&mut self, inbox: &mpsc::Sender<SeatWake>) -> Result<(), String> {
-        self.authorize(&["seat.observe", "seat.events"]).await?;
-        let observation = self.session.observe().await.map_err(|e| e.to_string())?;
-        let events = self.events().await?;
+        let (observation, events) = self.observe_with_events().await?;
         let permit = inbox.reserve().await.map_err(|e| e.to_string())?;
         permit.send(SeatWake {
             room: self.room.clone(),
@@ -141,6 +139,14 @@ where
     async fn observe(&mut self) -> Result<Observation, String> {
         self.authorize(&["seat.observe"]).await?;
         self.session.observe().await.map_err(|e| e.to_string())
+    }
+
+    async fn observe_with_events(&mut self) -> Result<(Observation, SeatEventBatch), String> {
+        self.authorize(&["seat.observe", "seat.events"]).await?;
+        self.session
+            .observe_with_events()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn act(

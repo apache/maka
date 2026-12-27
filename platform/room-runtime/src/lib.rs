@@ -248,6 +248,9 @@ impl SeatEventBatch {
 pub trait SeatSession {
     type Error;
     fn observe(&mut self) -> impl Future<Output = Result<Observation, Self::Error>> + Send;
+    fn observe_with_events(
+        &mut self,
+    ) -> impl Future<Output = Result<(Observation, SeatEventBatch), Self::Error>> + Send;
     fn act(
         &mut self,
         action: SeatAction,

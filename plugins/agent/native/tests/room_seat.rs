@@ -114,15 +114,34 @@ impl Authority for Counter {
     }
 }
 
+impl Game {
+    fn observation(&self) -> Observation {
+        Observation {
+            turn: Some(self.turn.to_string()),
+            state: json!({"count":self.count}),
+        }
+    }
+
+    fn events(&self) -> SeatEventBatch {
+        let mut batch = SeatEventBatch::default();
+        batch.push(SeatEvent {
+            name: "count".into(),
+            payload: json!(self.count),
+        });
+        batch
+    }
+}
+
 impl SeatSession for Player {
     type Error = &'static str;
 
     async fn observe(&mut self) -> Result<Observation, Self::Error> {
+        Ok(self.game.lock().unwrap().observation())
+    }
+
+    async fn observe_with_events(&mut self) -> Result<(Observation, SeatEventBatch), Self::Error> {
         let game = self.game.lock().unwrap();
-        Ok(Observation {
-            turn: Some(game.turn.to_string()),
-            state: json!({"count":game.count}),
-        })
+        Ok((game.observation(), game.events()))
     }
 
     async fn act(
@@ -151,12 +170,7 @@ impl SeatSession for Player {
     }
 
     async fn events(&mut self) -> Result<SeatEventBatch, Self::Error> {
-        let mut batch = SeatEventBatch::default();
-        batch.push(SeatEvent {
-            name: "count".into(),
-            payload: json!(self.game.lock().unwrap().count),
-        });
-        Ok(batch)
+        Ok(self.game.lock().unwrap().events())
     }
 }
 

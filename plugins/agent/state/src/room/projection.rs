@@ -18,7 +18,7 @@
  */
 
 pub use super::core::SelfAgentBinding;
-use super::core::{RosterEntry, agent_id, home_roster, member_id, participant_id};
+use super::core::{RosterEntry, RosterScope, agent_id, home_roster, member_id, participant_id};
 use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
@@ -854,7 +854,7 @@ pub(super) fn roster(
     owner: &str,
     room: &str,
 ) -> Result<Vec<RosterEntry>, StoreError> {
-    let mut members = home_roster(db, owner, room)?;
+    let mut members = home_roster(db, owner, room, RosterScope::Visible)?;
     let mut guests = db.prepare_cached(
         "SELECT membership_id,human_display_name,agent_title,human_avatar_id,agent_avatar_id FROM agent_room_chat_members
          WHERE owner=? AND room=? AND status='active' ORDER BY membership_id",

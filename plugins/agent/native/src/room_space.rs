@@ -921,16 +921,26 @@ impl SpaceInstance {
             .await?;
         let join_id = {
             let mut seats = self.seats.lock().unwrap();
-            let fresh = || JoinedSeat {
-                join_id: SeatJoinId(self.next_join_id.fetch_add(1, Ordering::Relaxed)),
-                route: None,
-                pending_events: SeatEventBatch::default(),
-            };
-            let joined = seats.entry(seat.seat_id.clone()).or_insert_with(fresh);
+            let next_join = || SeatJoinId(self.next_join_id.fetch_add(1, Ordering::Relaxed));
+            let joined = seats
+                .entry(seat.seat_id.clone())
+                .or_insert_with(|| JoinedSeat {
+                    join_id: next_join(),
+                    route: None,
+                    pending_events: SeatEventBatch::default(),
+                });
             if let Some(previous) = &joined.route
                 && previous.removed()?
             {
-                *joined = fresh();
+                if matches!(previous.target, AgentTarget::Guest { .. })
+                    || previous
+                        .removal
+                        .binding_changed()
+                        .map_err(|e| e.to_string())?
+                {
+                    joined.pending_events = SeatEventBatch::default();
+                }
+                joined.join_id = next_join();
             }
             joined.route = route;
             joined.join_id
@@ -942,8 +952,31 @@ impl SpaceInstance {
     }
 
     pub async fn observe_raw(&self, seat_id: &str) -> Result<Option<Value>, String> {
+        let guard = self.call_lock.lock().await;
+        self.observe_locked(&guard, seat_id).await
+    }
+
+    pub async fn observe_with_events(
+        &self,
+        seat_id: &str,
+        join_id: SeatJoinId,
+    ) -> Result<(Value, SeatEventBatch), String> {
+        let guard = self.call_lock.lock().await;
+        let snapshot = self
+            .observe_locked(&guard, seat_id)
+            .await?
+            .ok_or("Seat snapshot unavailable")?;
+        let events = self.take_events(seat_id, join_id)?;
+        Ok((snapshot, events))
+    }
+
+    async fn observe_locked(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        seat_id: &str,
+    ) -> Result<Option<Value>, String> {
         let value = self
-            .host_call("observe", json!({ "seatId": seat_id }))
+            .host_call_locked(guard, "observe", json!({ "seatId": seat_id }))
             .await?;
         if value.is_null() {
             Ok(None)
@@ -1742,10 +1775,10 @@ impl RoomSpaceHub {
                         }
                         let Some(inst) = weak_inst.upgrade() else { break };
                         let next_join = SeatJoinId(inst.next_join_id.load(Ordering::Relaxed));
-                        if let Ok(core) = rooms.core(&room_id).await {
+                        if let Ok(actors) = rooms.bound_space_actors(&room_id).await {
                             let mut active_seats: HashSet<String> = HashSet::new();
                             active_seats.insert("human:owner".into());
-                            for actor in &core.actors {
+                            for actor in &actors {
                                 let member = actor.principal.member.as_str();
                                 let aid = actor.principal.actor.as_str();
                                 active_seats.insert(format!("{member}:{aid}"));
@@ -1861,13 +1894,18 @@ pub struct HubSeatSession {
 }
 
 impl HubSeatSession {
-    async fn join(&mut self) -> Result<(), String> {
-        self.join_id = Some(
-            self.instance
-                .join_seat(&self.seat, Some(self.route.clone()))
-                .await?,
-        );
-        Ok(())
+    async fn join(&mut self) -> Result<SeatJoinId, String> {
+        let join = self
+            .instance
+            .join_seat(&self.seat, Some(self.route.clone()))
+            .await?;
+        self.join_id = Some(join);
+        Ok(join)
+    }
+
+    fn observation(state: Value) -> Observation {
+        let turn = state.get("turn").and_then(Value::as_str).map(str::to_owned);
+        Observation { turn, state }
     }
 }
 
@@ -1881,14 +1919,16 @@ impl SeatSession for HubSeatSession {
             .observe_raw(&self.seat.seat_id)
             .await?
             .ok_or_else(|| "Seat snapshot unavailable".to_owned())?;
-        let turn = snapshot
-            .get("turn")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Ok(Observation {
-            turn,
-            state: snapshot,
-        })
+        Ok(Self::observation(snapshot))
+    }
+
+    async fn observe_with_events(&mut self) -> Result<(Observation, SeatEventBatch), String> {
+        let join = self.join().await?;
+        let (snapshot, events) = self
+            .instance
+            .observe_with_events(&self.seat.seat_id, join)
+            .await?;
+        Ok((Self::observation(snapshot), events))
     }
 
     async fn act(
@@ -2103,14 +2143,14 @@ impl Owner {
                 return Ok(out);
             }
         };
-        let obs = match seat.observe().await {
-            Ok(obs) => obs,
+        let (obs, batch) = match seat.observe_with_events().await {
+            Ok(result) => result,
             Err(err) => {
                 seat.revoke();
                 return Err(err);
             }
         };
-        let (events, dropped) = seat.events().await?.into_parts();
+        let (events, dropped) = batch.into_parts();
         let snap = obs.state;
         let space_id = snap
             .get("spaceId")

@@ -112,7 +112,8 @@ function createPokerHost() {
         return {
           reply: { type: 'action_result', ok: true, result: { pot: state.pot }, currentTurn: 't' + state.seq },
           snapshots,
-          events: {},
+          events: Object.fromEntries(ids.map(id => [id, Array.from({length:65},
+            (_,i) => ({kind:'move', payload:{turn:'t'+state.seq, n:i+1}}))])),
           datagrams: [],
           wake: [state.turnSeat],
         };
@@ -331,18 +332,97 @@ async fn agent_seat_observes_private_cards_validates_turns_and_revokes_on_unmoun
         .unwrap();
     assert!(matches!(out_of_turn, ActionResult::Rejected(ref r) if r.contains("illegal_action")));
 
-    // Valid bet advances turn
-    let ok = alice
-        .act(
+    let (during, bet) = tokio::join!(
+        bob.observe_with_events(),
+        alice.act(
             SeatAction {
                 name: "bet".into(),
                 input: json!({"amount": 50}),
             },
             Some("t1".into()),
         )
+    );
+    assert!(matches!(bet.unwrap(), ActionResult::Accepted(ref v) if v["result"]["pot"] == 50));
+    let check_moves = |batch: SeatEventBatch| {
+        let (events, dropped) = batch.into_parts();
+        assert_eq!(dropped, 1);
+        assert!(
+            events
+                .into_iter()
+                .map(|event| event.payload)
+                .eq((2..=65).map(|n| json!({"turn":"t2","n":n})))
+        );
+    };
+    let (during, first) = during.unwrap();
+    let (after, second) = bob.observe_with_events().await.unwrap();
+    assert_eq!(after.turn.as_deref(), Some("t2"));
+    assert_eq!(after.state["view"]["pot"], 50);
+    assert_eq!(after.state["legalActions"][0]["action"], "bet");
+    if during == bob_obs {
+        assert_eq!(first.into_parts(), (Default::default(), 0));
+        check_moves(second);
+    } else {
+        assert_eq!(during, after);
+        check_moves(first);
+        assert_eq!(second.into_parts(), (Default::default(), 0));
+    }
+
+    let seat: SpaceSeatDescriptor =
+        serde_json::from_value(alice_obs.state["seat"].clone()).unwrap();
+    let target = AgentTarget::Local {
+        session: "agent-alice".into(),
+    };
+    let removal = rooms
+        .subscribe_agent_removal("room-1", "home", &target)
+        .unwrap();
+    let old = instance
+        .ensure_agent_joined(&seat, target, removal)
         .await
         .unwrap();
-    assert!(matches!(ok, ActionResult::Accepted(ref v) if v["result"]["pot"] == 50));
+    store
+        .set_session_archived::<serde_json::Value>("agent-alice", true, 4)
+        .await
+        .unwrap();
+    let is_alice = |actor: &maka_agent_facts::room::ActorProfile| {
+        actor.principal.member.as_str() == "home" && actor.principal.actor.as_str() == seat.actor_id
+    };
+    assert!(
+        !rooms
+            .core("room-1")
+            .await
+            .unwrap()
+            .actors
+            .iter()
+            .any(is_alice)
+    );
+    assert!(
+        rooms
+            .bound_space_actors("room-1")
+            .await
+            .unwrap()
+            .iter()
+            .any(is_alice)
+    );
+    assert!(
+        instance
+            .observe_with_events(&seat.seat_id, old)
+            .await
+            .is_err()
+    );
+    store
+        .set_session_archived::<serde_json::Value>("agent-alice", false, 5)
+        .await
+        .unwrap();
+    assert!(alice.observe_with_events().await.is_err());
+    let mut alice = open_agent("agent-alice").await;
+    assert_eq!(alice.observe().await.unwrap().turn.as_deref(), Some("t2"));
+    assert!(
+        instance
+            .observe_with_events(&seat.seat_id, old)
+            .await
+            .is_err()
+    );
+    check_moves(alice.observe_with_events().await.unwrap().1);
 
     // Unmount poker space -> AgentSeat immediately denies further observe/act
     data.write(rooms.set_layout_statement("room-1".into(), RoomLayout::chat()))

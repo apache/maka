@@ -343,10 +343,6 @@ async fn handle_guest_agent_observe(
 ) -> std::result::Result<Value, String> {
     let (seat, principal, join_id) =
         join_guest_agent_seat(instance, rooms, peer, open, session_id).await?;
-    let snapshot = instance
-        .observe_raw(&seat.seat_id)
-        .await?
-        .ok_or("Seat snapshot unavailable")?;
     let current = rooms
         .seat_target(
             &open.room,
@@ -359,7 +355,8 @@ async fn handle_guest_agent_observe(
     if current != *binding {
         return Err("Seat binding changed".into());
     }
-    let (events, dropped) = instance.take_events(&seat.seat_id, join_id)?.into_parts();
+    let (snapshot, batch) = instance.observe_with_events(&seat.seat_id, join_id).await?;
+    let (events, dropped) = batch.into_parts();
     let events: Vec<Value> = events
         .into_iter()
         .map(|ev| json!({ "kind": ev.name, "payload": ev.payload }))

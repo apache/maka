@@ -127,8 +127,23 @@ fn layout(db: &Connection, owner: &str, room: &str) -> Result<RoomLayout, StoreE
 
 fn snapshot(db: &Connection, owner: &str, room: &str) -> Result<RoomCore, StoreError> {
     let layout = layout(db, owner, room)?;
+    let actors = room_actors(db, owner, room, RosterScope::Visible)?;
+    Ok(RoomCore { layout, actors })
+}
+
+pub(super) enum RosterScope {
+    Visible,
+    Bound,
+}
+
+fn room_actors(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    scope: RosterScope,
+) -> Result<Vec<ActorProfile>, StoreError> {
     let mut actors = Vec::new();
-    for entry in home_roster(db, owner, room)? {
+    for entry in home_roster(db, owner, room, scope)? {
         let actor = member_id(room, &entry.address);
         let member = match entry
             .address
@@ -176,7 +191,7 @@ fn snapshot(db: &Connection, owner: &str, room: &str) -> Result<RoomCore, StoreE
             });
         }
     }
-    Ok(RoomCore { layout, actors })
+    Ok(actors)
 }
 
 pub(super) fn validate_session_id(id: &str) -> Result<&str, StoreError> {
@@ -305,6 +320,16 @@ impl RoomStore {
         let room = room.to_owned();
         self.data
             .query(Read(move |db: &Connection| snapshot(db, &owner, &room)))
+            .await
+    }
+
+    pub async fn bound_space_actors(&self, room: &str) -> Result<Vec<ActorProfile>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let room = room.to_owned();
+        self.data
+            .query(Read(move |db: &Connection| {
+                room_actors(db, &owner, &room, RosterScope::Bound)
+            }))
             .await
     }
 
@@ -460,6 +485,7 @@ pub(super) fn home_roster(
     db: &Connection,
     owner: &str,
     room: &str,
+    scope: RosterScope,
 ) -> Result<Vec<RosterEntry>, StoreError> {
     let (owner_name, owner_avatar_id): (Option<String>, Option<String>) = db
         .query_row("SELECT owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?", params![owner, room], |row| {
@@ -480,7 +506,7 @@ pub(super) fn home_roster(
                 COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(s.configuration->>'title'), '')),
                 m.avatar_id
          FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
-         WHERE m.owner=?1 AND m.session=?2 AND s.archived=0 AND NOT EXISTS(
+         WHERE m.owner=?1 AND m.session=?2 AND (s.archived=0 OR ?3) AND NOT EXISTS(
              SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          UNION ALL
          SELECT 'maka://root/'||member_root||'/session/'||member_session,
@@ -490,7 +516,7 @@ pub(super) fn home_roster(
          WHERE owner=?1 AND session=?2
          ORDER BY 1",
     )?;
-    let mut rows = agents.query(params![owner, room])?;
+    let mut rows = agents.query(params![owner, room, matches!(scope, RosterScope::Bound)])?;
     while let Some(row) = rows.next()? {
         let address: String = row.get(0)?;
         let name = row
@@ -517,16 +543,15 @@ pub enum AgentTarget {
 #[derive(Clone)]
 pub struct AgentRemoval {
     binding: maka_event_log::SessionSubscription,
-    membership: Option<maka_event_log::SessionSubscription>,
+    authority: maka_event_log::SessionSubscription,
 }
 
 impl AgentRemoval {
     pub fn has_changed(&self) -> Result<bool, StoreError> {
-        if let Some(member) = &self.membership
-            && member.has_changed()?
-        {
-            return Ok(true);
-        }
+        Ok(self.authority.has_changed()? || self.binding_changed()?)
+    }
+
+    pub fn binding_changed(&self) -> Result<bool, StoreError> {
         self.binding.has_changed()
     }
 }
@@ -538,16 +563,19 @@ impl RoomStore {
         member: &str,
         target: &AgentTarget,
     ) -> Result<AgentRemoval, StoreError> {
-        let (route, membership) = match target {
-            AgentTarget::Local { session } => (local_member_route(room, session), None),
+        let (route, authority) = match target {
+            AgentTarget::Local { session } => (
+                local_member_route(room, session),
+                self.data.subscribe_session_deactivation(session)?,
+            ),
             AgentTarget::Guest { session, .. } => (
                 guest_agent_route(member, session),
-                Some(self.data.subscribe_session(&member_route(member))?),
+                self.data.subscribe_session(&member_route(member))?,
             ),
         };
         Ok(AgentRemoval {
             binding: self.data.subscribe_session(&route)?,
-            membership,
+            authority,
         })
     }
 
