@@ -3251,7 +3251,7 @@ export function ChatScreen(
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
       animation={props.bakaHome ? 'none' : undefined}
-      hidesBottomBarWhenPushed={!props.bakaHome}
+      hidesBottomBarWhenPushed
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
