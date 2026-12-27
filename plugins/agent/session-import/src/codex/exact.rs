@@ -229,7 +229,7 @@ pub async fn read(
     let mut calls = BTreeMap::new();
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
-    let mut first_input = None;
+    let mut first_input: Option<(TurnKey, String)> = None;
     let mut readable = false;
     while let Some(raw) = rows.next().await {
         let mut messages = Vec::new();
@@ -237,7 +237,14 @@ pub async fn read(
             let turn = turns.observe(row, raw.number)?;
             if let Some((priority, category, item)) = category(row) {
                 let retained = plan.active.contains(&turn);
-                if title.is_none() && retained && category == "user" && row["type"] == "event_msg" {
+                // A question without its event still comes before the events of later turns.
+                let first = first_input.as_ref().is_none_or(|(first, _)| *first == turn);
+                if title.is_none()
+                    && first
+                    && retained
+                    && category == "user"
+                    && row["type"] == "event_msg"
+                {
                     title = typed(item).map(|text| crate::transcript::title(&text));
                 }
                 let preferred = matches!(category, "tool" | "context")
@@ -299,8 +306,12 @@ pub async fn read(
                                     && first_input.is_none()
                                     && let ExactPart::Input { content, .. } = part
                                     && !content.text.trim().is_empty()
+                                    && !added(&content.text)
                                 {
-                                    first_input = Some(crate::transcript::title(&content.text));
+                                    first_input = Some((
+                                        turn.clone(),
+                                        crate::transcript::title(&content.text),
+                                    ));
                                 }
                             }
                         }
@@ -410,7 +421,10 @@ pub async fn read(
                                     && let ExactPart::Input { content, .. } = &part
                                     && !content.text.trim().is_empty()
                                 {
-                                    first_input = Some(crate::transcript::title(&content.text));
+                                    first_input = Some((
+                                        turn.clone(),
+                                        crate::transcript::title(&content.text),
+                                    ));
                                 }
                                 parts.push((HistoricalRole::Context, part));
                             }
@@ -508,7 +522,9 @@ pub async fn read(
             session_id: expected.into(),
         },
         cwd,
-        title: title.or(first_input).unwrap_or_else(|| expected.into()),
+        title: title
+            .or(first_input.map(|(_, text)| text))
+            .unwrap_or_else(|| expected.into()),
         fingerprint,
     })
 }
@@ -590,6 +606,18 @@ fn typed(item: &Value) -> Option<String> {
         .filter_map(|block| block.as_str().or(block.get("text").and_then(Value::as_str)))
         .collect();
     (!text.trim().is_empty() && !crate::synthetic::instructions(&text)).then_some(text)
+}
+
+/// Codex writes these in the user's name in front of the first question.
+fn added(text: &str) -> bool {
+    [
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<recommended_plugins>",
+        "<user_instructions>",
+    ]
+    .iter()
+    .any(|start| text.trim_start().starts_with(start))
 }
 
 fn blocks(value: &Value) -> Vec<&Value> {

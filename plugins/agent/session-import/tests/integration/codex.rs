@@ -375,8 +375,18 @@ async fn codex_titles_a_chat_with_what_the_user_typed() {
         assert_eq!(read(&raw, "source").await.unwrap().title, question);
     }
 
-    // Without the event the first message in the user's name has to do, but never an instruction.
-    let raw = lines(vec![meta(), added[0].clone(), message("user", question)]);
+    // Without its event the question itself has to do, even if a later turn has an event.
+    let mut rows = vec![meta()];
+    rows.extend(added);
+    rows.push(message("user", question));
+    let raw = lines(rows.clone());
+    assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+    rows.extend([
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found"}]}}),
+        message("user", "Explain the second line"),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Explain the second line"}}),
+    ]);
+    let raw = lines(rows);
     assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
 }
 
