@@ -1064,6 +1064,121 @@ async fn desktop_composer_previews_markdown_and_sends_its_source() {
     fixture.finish().await;
 }
 
+async fn saved_draft(client: &Client, fixture: &Fixture) -> maka_app_client::Draft {
+    client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn desktop_with_saved_draft(
+    fixture: &Fixture,
+    text: &str,
+) -> (Desktop, maka_app_client::Draft) {
+    select_fixture_model(fixture).await;
+    let desktop = Desktop::open(fixture, &fixture.address).await;
+    desktop.type_text(text).await;
+    desktop
+        .wait(
+            "the initial draft did not persist",
+            super::support::wait_draft(&desktop.client, &fixture.session, text),
+        )
+        .await;
+    let draft = saved_draft(&desktop.client, fixture).await;
+    (desktop, draft)
+}
+
+async fn desktop_retry_preserves_another_clients_newer_draft() {
+    let fixture = Fixture::open().await;
+    let (desktop, draft) = desktop_with_saved_draft(&fixture, "STALE_MESSAGE").await;
+    let other = fixture.client().await;
+    let newer = other
+        .save_draft(
+            "agent",
+            &fixture.session,
+            super::support::EDITOR,
+            Some(draft.revision),
+            "NEWER_DRAFT".into(),
+        )
+        .await
+        .unwrap();
+    assert!(newer.revision > draft.revision);
+    desktop.submit().await;
+    desktop.control("Dismiss messages").await;
+    desktop.press("Messages").await;
+    desktop.press("Retry message").await;
+
+    desktop
+        .until("retry did not report the draft conflict", || {
+            assert_eq!(fixture.request_count(), 0, "stale retry reached provider");
+            (desktop.controls("Retry message").is_empty()
+                && !desktop.controls("Dismiss messages").is_empty())
+            .then_some(())
+        })
+        .await;
+    desktop.press("Messages").await;
+    desktop.control("Retry message").await;
+    desktop.control("Edit message in composer").await;
+    let saved = saved_draft(&other, &fixture).await;
+    assert_eq!(saved.revision, newer.revision);
+    assert_eq!(saved.text, newer.text);
+    assert!(
+        desktop
+            .client
+            .pending_operations("agent", &fixture.session, super::support::EDITOR)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.request_count(), 0);
+    other.close().await.unwrap();
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_retry_sends_after_transient_draft_save_failure() {
+    let mut fixture = Fixture::open().await;
+    let (desktop, draft) = desktop_with_saved_draft(&fixture, "RETRY_THIS_MESSAGE").await;
+    let mut disk = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(fixture.directory.path().join("client.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_draft_save BEFORE UPDATE OF text ON drafts
+         WHEN NEW.consumed = 0 BEGIN SELECT RAISE(ABORT, 'transient draft save failure'); END",
+    )
+    .execute(&mut disk)
+    .await
+    .unwrap();
+    desktop.submit().await;
+    desktop.control("Dismiss messages").await;
+    desktop.press("Messages").await;
+    desktop.control("Retry message").await;
+    let saved = saved_draft(&desktop.client, &fixture).await;
+    assert_eq!(saved.revision, draft.revision);
+    assert_eq!(saved.text, draft.text);
+    assert_eq!(fixture.request_count(), 0);
+
+    sqlx::query("DROP TRIGGER fail_draft_save")
+        .execute(&mut disk)
+        .await
+        .unwrap();
+    disk.close().await.unwrap();
+    desktop.press("Retry message").await;
+    let request = desktop.request(&mut fixture).await;
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "user");
+    assert_eq!(message["content"], draft.text);
+    desktop.finish_turn(request).await;
+    assert_eq!(fixture.request_count(), 1);
+    assert!(saved_draft(&desktop.client, &fixture).await.text.is_empty());
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot() {
     let mut fixture = images_fixture().await;
     let (path, bytes) = image_file(&fixture);
@@ -1908,8 +2023,7 @@ enum ForwardDestination {
     Split,
 }
 
-async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestination) -> Desktop {
-    let split = matches!(destination, ForwardDestination::Split);
+async fn select_fixture_model(fixture: &Fixture) {
     let client = fixture.client().await;
     let selected = mutate(
         &client,
@@ -1926,6 +2040,11 @@ async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestina
     .await;
     assert_eq!(selected["kind"], "committed", "{selected}");
     client.close().await.unwrap();
+}
+
+async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestination) -> Desktop {
+    let split = matches!(destination, ForwardDestination::Split);
+    select_fixture_model(fixture).await;
     let desktop = Desktop::open_at(
         fixture,
         &fixture.address,
@@ -5369,6 +5488,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
     "desktop_composer_click_and_ime_follow_the_text_after_a_mention",
     "desktop_composer_previews_markdown_and_sends_its_source",
+    "desktop_retry_preserves_another_clients_newer_draft",
+    "desktop_retry_sends_after_transient_draft_save_failure",
     "desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot",
     "desktop_continues_a_failed_run_without_duplicating_the_user_message",
     "desktop_history_anchors_keep_the_reader_off_live_output_until_latest",
@@ -5431,6 +5552,12 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_composer_previews_markdown_and_sends_its_source" => {
             runtime.block_on(desktop_composer_previews_markdown_and_sends_its_source())
+        }
+        "desktop_retry_preserves_another_clients_newer_draft" => {
+            runtime.block_on(desktop_retry_preserves_another_clients_newer_draft())
+        }
+        "desktop_retry_sends_after_transient_draft_save_failure" => {
+            runtime.block_on(desktop_retry_sends_after_transient_draft_save_failure())
         }
         "desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot" => runtime
             .block_on(

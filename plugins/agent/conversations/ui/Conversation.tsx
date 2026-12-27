@@ -6091,7 +6091,9 @@ export function Conversation(props: ConversationProps) {
         if (savingFailed()) {
           const stored = await loadDraft(client);
           if (!ownsReservation()) return false;
-          draftRevision = stored.revision;
+          if (stored.revision !== draftRevision) {
+            throw new UiError('The draft could not be saved; it has not been sent.');
+          }
           savingFailed.set(false);
           pendingDraft = frozen.edit;
         }
