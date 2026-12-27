@@ -1095,5 +1095,7 @@
   "Custom relay": "사용자 지정 릴레이",
   "Connect with custom relay": "사용자 지정 릴레이로 연결",
   "This device has no camera. Paste a Maka Server invitation link instead.": "이 기기에는 카메라가 없습니다. 대신 Maka Server 초대 링크를 붙여넣으세요.",
-  "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "이 기기에는 카메라가 없습니다. 대신 컴퓨터의 설정 → 원격 연결에서 복사한 링크를 붙여넣으세요."
+  "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "이 기기에는 카메라가 없습니다. 대신 컴퓨터의 설정 → 원격 연결에서 복사한 링크를 붙여넣으세요.",
+  "Message {name}\u2026": "{name}에 메시지 보내기…",
+  "What can I help you with?": "무엇을 도와드릴까요?"
 }

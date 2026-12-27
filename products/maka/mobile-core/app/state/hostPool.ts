@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
 import {
   followScanLink,
@@ -31,6 +32,8 @@ import {
   lifecycle,
   network,
   openUrl,
+  Storage,
+  platform,
   signal,
   untracked,
   UrlScheme,
@@ -70,6 +73,20 @@ import { hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
 
+const bookmarkKey = 'maka.ios.lastConversation';
+let launchComputer: string | undefined;
+export const initialComputer = () => launchComputer;
+let savedConversation: string | null = null;
+export function rememberConversation(next: string | null) {
+  if (savedConversation === next) return;
+  savedConversation = next;
+  const write = next ? Storage.setItem(bookmarkKey, next) : Storage.removeItem(bookmarkKey);
+  void write.catch((cause) => {
+    console.warn('Could not save the last conversation', cause);
+    if (savedConversation === next) savedConversation = null;
+  });
+}
+
 const bootstrapped = signal(false);
 const bootstrapError = signal<string | null>(null);
 
@@ -88,6 +105,7 @@ let manualWebSocketRoot: string | undefined;
 
 type DeepLink =
   | SessionLink
+  | { target: 'restoreMirror'; generation: number; saved: string }
   | { target: 'roomInvite'; uri: string }
   | { target: 'activity' | 'chats' | 'newChat' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
@@ -95,6 +113,18 @@ const deepLinkRequest = signal<DeepLink | null>(null);
 
 export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
   deepLinkRequest.set({ target: 'session', ...target });
+}
+
+export function resumeConversation(saved: string | null, server: HostStateSnapshot['server']) {
+  const last = restoreConversation(saved, savedHosts(), server);
+  if (last?.target === 'restoreMirror') {
+    deepLinkRequest.set(last);
+    return;
+  }
+  deepLinkRequest.set(
+    last?.sessionId && !manualHostConnection(last.rootId) ? { target: 'session', ...last } : null,
+  );
+  return last?.rootId;
 }
 
 export const currentDeepLink = () => deepLinkRequest();
@@ -908,10 +938,20 @@ export function startHostPool() {
   });
 
   setInterval(refreshDirectory, 15_000);
-  void bootstrap().then(
-    ({ pendingUri, ...initial }) => {
+  const bookmark =
+    platform.os === 'ios'
+      ? Storage.getItem(bookmarkKey).catch((cause) => {
+          console.warn('Could not read the last conversation', cause);
+          return null;
+        })
+      : null;
+  void Promise.all([bootstrap(), bookmark]).then(
+    ([{ pendingUri, ...initial }, saved]) => {
       applySnapshot(initial);
+      savedConversation = saved;
       if (pendingUri) handleIncomingUrl(pendingUri);
+      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen())
+        launchComputer = resumeConversation(saved, initial.server);
       bootstrapped.set(true);
       refreshDirectory();
     },

@@ -1226,7 +1226,6 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 }
 
 export function ChatListScreen(props: {
-  onPending?: () => void;
   onBaka?: (rootId: string) => void;
   active: () => boolean;
   bottomPadding: number;
@@ -1692,9 +1691,6 @@ export function ChatListScreen(props: {
         },
       ];
     return [
-      ...(props.onPending
-        ? [{ key: 'pending', symbol: 'tray', label: tr('Pending'), onPress: props.onPending }]
-        : []),
       {
         key: 'compose',
         symbol: 'square.and.pencil',
@@ -1868,7 +1864,9 @@ export function ChatListScreen(props: {
               !selection.editingLayout() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
-              scopedBakas().length > 0 &&
+              (props.onBaka
+                ? scopedBakas().some((baka) => !!bakaReadTarget(baka))
+                : scopedBakas().length > 0) &&
               (category() === 'all' || category() === 'agent')
             }
           >
