@@ -1278,13 +1278,11 @@ impl Owner {
             }
         };
         let view = loop {
-            let frontier = self.durable.frontier(run).await;
+            let frontier = self.durable.frontier(run);
             #[cfg(test)]
-            let frontier = frontier.and_then(|view| {
-                e2e_tests::BusyRead::Frontier.check(&session)?;
-                Ok(view)
-            });
-            match frontier {
+            let frontier =
+                e2e_tests::BusyRead::Frontier.read(&session, frontier, std::convert::identity);
+            match frontier.await {
                 Ok(view) => break view,
                 Err(error) => {
                     let error = RunError::from(error);
@@ -1338,7 +1336,13 @@ impl Owner {
             drop(activity.take());
             let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
-            if !transient || retries == DRIVER_RETRY_DELAYS.len() {
+            if !transient {
+                break (result, cleanup);
+            }
+            if cancellation.is_cancelled() {
+                break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+            }
+            if retries == DRIVER_RETRY_DELAYS.len() {
                 break (result, cleanup);
             }
             tokio::select! {
@@ -1361,13 +1365,14 @@ impl Owner {
                 Ok::<_, maka_event_log::StoreError>(match fresh {
                     Some(fresh) => {
                         let guard = super::cleanup_driver::DriverActivity(fresh.clone());
-                        let current = self.durable.frontier(run).await?;
+                        let frontier = self.durable.frontier(run);
                         #[cfg(test)]
-                        if let Err(error) = e2e_tests::BusyRead::RetryFrontier.check(&session) {
-                            cancellation.cancelled().await;
-                            return Err(error);
-                        }
-                        Some((fresh, guard, current))
+                        let frontier = e2e_tests::BusyRead::RetryFrontier.read(
+                            &session,
+                            frontier,
+                            std::convert::identity,
+                        );
+                        Some((fresh, guard, frontier.await?))
                     }
                     None => None,
                 })
@@ -1390,6 +1395,8 @@ impl Owner {
                 Err(error) => break (Err(error.into()), cleanup),
             }
         };
+        #[cfg(test)]
+        e2e_tests::observe_driver_exit(&result);
         let result = match result {
             Err(error)
                 if !taken_over

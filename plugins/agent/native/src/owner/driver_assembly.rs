@@ -360,16 +360,20 @@ impl Owner {
             self.require_execution(session)
                 .await
                 .map_err(RunError::InvalidInput)?;
-            match engine
-                .current_authority_unavailable(
-                    claim.clone(),
-                    stage.clone(),
-                    diagnostic.clone(),
-                    &self.revision.activation,
-                    UnixMillis(now().try_into().expect("Unix milliseconds")),
-                )
-                .await
-            {
+            let result = engine.current_authority_unavailable(
+                claim.clone(),
+                stage.clone(),
+                diagnostic.clone(),
+                &self.revision.activation,
+                UnixMillis(now().try_into().expect("Unix milliseconds")),
+            );
+            #[cfg(test)]
+            let result = super::queue::e2e_tests::BusyRead::CurrentAuthority.read(
+                session,
+                result,
+                RunError::from,
+            );
+            match result.await {
                 Err(RunError::PublicationUncertain {
                     publication,
                     source,
@@ -400,9 +404,14 @@ impl Owner {
             {
                 return Ok(DriverExit::Retired { run: view.run });
             }
+            let current = self.mutable_session(&view.spec.session_id);
             #[cfg(test)]
-            super::queue::e2e_tests::BusyRead::DriverSession.check(&view.spec.session_id)?;
-            let current = match self.mutable_session(&view.spec.session_id).await {
+            let current = super::queue::e2e_tests::BusyRead::DriverSession.read(
+                &view.spec.session_id,
+                current,
+                |_| "agent_store_unavailable".to_owned(),
+            );
+            let current = match current.await {
                 Ok(current) => current,
                 Err(error) => {
                     let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
