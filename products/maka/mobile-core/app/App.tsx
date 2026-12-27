@@ -114,6 +114,12 @@ import {
   type SkillTarget,
 } from './screens/settings/SkillsSettingsScreen';
 import { GeneralSettingsScreen } from './screens/settings/GeneralSettingsScreen';
+import {
+  PromptTemplateEditor,
+  PromptTemplatesSettingsScreen,
+  type PromptTemplateTarget,
+  type PromptTemplatesTarget,
+} from './screens/settings/PromptTemplatesSettingsScreen';
 import { ModelsSettingsScreen, ProviderPicker } from './screens/settings/ModelsSettingsScreen';
 import {
   ConnectionFormScreen,
@@ -202,6 +208,8 @@ type SettingsRoute =
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
   | { name: 'memory'; rootId: string; target: MemoryTarget }
+  | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
+  | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
   | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -1216,6 +1224,27 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'promptTemplates')
+      return (
+        <PromptTemplatesSettingsScreen
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          target={route.target}
+          open={(target) =>
+            settingsNav.push({ name: 'promptTemplate', rootId: route.rootId, target })
+          }
+        />
+      );
+    if (route.name === 'promptTemplate')
+      return (
+        <PromptTemplateEditor
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          target={route.target}
+        />
+      );
     if (route.name === 'memory')
       return (
         <MemoryEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
@@ -1320,6 +1349,9 @@ function MainTabShell() {
         case 'general':
           return (
             <GeneralSettingsScreen
+              openTemplates={(target) =>
+                settingsNav.push({ name: 'promptTemplates', rootId: route.rootId, target })
+              }
               active={active}
               rootId={route.rootId}
               onBack={back}

@@ -68,6 +68,8 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Inline requests | Preserve the focused request across reorder. On replacement, keep actions disabled through handoff, including under Reduce Motion. Update the position and result in place; never animate a decision into the next button. |
 | Selection and receipts | Tick only a changed user selection or settled page, never frame updates, sheet motion or scroll offsets. Acknowledge a current send once. Feedback is optional and independent of Reduce Motion. |
 | Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
+| Prompt template list and editor | Push from General, then push New or Edit. UIKit owns Back, interactive pop and cancellation, Save, keyboard, the pin menu, discard and delete alerts, and pull-to-refresh, including Reduce Motion. Use the same named actions for touch, keyboard and VoiceOver; no hover. |
+| Template changes | Use the settings row pressed fill (`motion.release`), search clear and error transitions (`motion.indicatorIn`/`indicatorOut`), instant with Reduce Motion. Keep validation, busy state, counts, pin labels, filtered or deleted rows and Baka shortcuts in place on each snapshot in both modes. No continuous motion. |
 | Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |
 
 Room invitation entry uses the existing native menu, alert and Room info sheet. The
