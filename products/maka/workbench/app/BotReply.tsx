@@ -294,6 +294,7 @@ export function BotReply(props: {
   highlightedChoiceKey?: () => string | null;
   onNavigateChoice?: (target: BotOpenChoiceLike) => void;
   registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
+  registerMessageRef?: (sequence: number, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -479,8 +480,27 @@ export function BotReply(props: {
                 send: (prompt) => props.retrySpec!.send(prompt, message()),
               }
             : undefined;
+          let messageNode: ViewRef | null = null;
+          if (props.registerMessageRef) {
+            cleanup(() => {
+              if (messageNode) {
+                const previous = messageNode;
+                messageNode = null;
+                props.registerMessageRef!(message().sequence, null, previous);
+              }
+            });
+          }
           const itemBody = (
             <View
+              ref={
+                props.registerMessageRef
+                  ? (node) => {
+                      const previous = messageNode;
+                      messageNode = node;
+                      props.registerMessageRef!(message().sequence, node, previous);
+                    }
+                  : undefined
+              }
               class={
                 !reduceMotion()
                   ? `group transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`

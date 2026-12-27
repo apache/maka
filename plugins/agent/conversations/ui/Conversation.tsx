@@ -1116,9 +1116,14 @@ export function Conversation(props: ConversationProps) {
   const highlightedAnchor = signal<string | null>(null);
   const highlightedBotSequence = signal<number | null>(null);
   let botSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
+  const botMessageNodes = new Map<number, ViewRef>();
+  let botReplyJumpSeq = 0;
+  let pendingBotReplyRefine: { sequence: number; jumpSeq: number } | null = null;
+  let botReplyRefineTimer: ReturnType<typeof setTimeout> | undefined;
   const returnJumpOffset = signal<number | null>(null);
   cleanup(() => {
     clearTimeout(botSequenceHighlight);
+    clearTimeout(botReplyRefineTimer);
   });
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(anchorHighlight));
@@ -5169,6 +5174,9 @@ export function Conversation(props: ConversationProps) {
   let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
+    pendingBotReplyRefine = null;
+    clearTimeout(botReplyRefineTimer);
+    botReplyJumpSeq += 1;
     cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
@@ -5584,6 +5592,65 @@ export function Conversation(props: ConversationProps) {
     }
     returnJumpOffset.set(savedOffset);
   };
+  const measureAndScrollBotMessage = async (
+    node: ViewRef,
+    jumpSeq: number,
+    fallbackAnchor: string | null,
+  ): Promise<boolean> => {
+    if (!alive || jumpSeq !== botReplyJumpSeq || !list || platform.idiom === 'terminal') {
+      return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
+    }
+    const [viewportBounds, messageBounds] = await Promise.all([
+      list.measure().catch(() => null),
+      node.measure().catch(() => null),
+    ]);
+    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
+    const offset =
+      viewportBounds && messageBounds
+        ? computeChoiceScrollOffset({
+            currentOffset: historyOffset,
+            maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
+            viewportTop: viewportBounds.pagePosition.y,
+            viewportHeight: viewportBounds.bounds.size.height,
+            cardTop: messageBounds.pagePosition.y,
+          })
+        : null;
+    if (offset !== null) {
+      historyScrollInput = 'idle';
+      batch(() => {
+        historyFollowPaused.set(true);
+        innerReader.set(null);
+      });
+      if (Math.abs(offset - historyOffset) > 4) {
+        list.scrollToOffset({ offset, animated: !reduceMotion() });
+      }
+      return true;
+    }
+    return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
+  };
+  const registerBotMessageRef = (
+    sequence: number,
+    node: ViewRef | null,
+    previous?: ViewRef | null,
+  ) => {
+    if (node) {
+      botMessageNodes.set(sequence, node);
+      if (
+        pendingBotReplyRefine !== null &&
+        pendingBotReplyRefine.sequence === sequence &&
+        pendingBotReplyRefine.jumpSeq === botReplyJumpSeq
+      ) {
+        const refine = pendingBotReplyRefine;
+        pendingBotReplyRefine = null;
+        clearTimeout(botReplyRefineTimer);
+        botReplyRefineTimer = setTimeout(() => {
+          void measureAndScrollBotMessage(node, refine.jumpSeq, null);
+        }, 40);
+      }
+    } else if (!previous || botMessageNodes.get(sequence) === previous) {
+      botMessageNodes.delete(sequence);
+    }
+  };
   const jumpToQuoteTarget = async (quote: QuoteRef | HistoryQuote) => {
     if (!alive) return;
     const sourceSessionId =
@@ -5620,7 +5687,35 @@ export function Conversation(props: ConversationProps) {
         const loaded = await loadOlder();
         if (!loaded) break;
       }
-      if (!alive || !showAnchor(turnAnchor, false)) {
+      if (!alive || !displayKeys().includes(turnAnchor)) {
+        notice.set(tr('Original message is unavailable'));
+        return;
+      }
+      const jumpSeq = ++botReplyJumpSeq;
+      pendingBotReplyRefine = null;
+      clearTimeout(botReplyRefineTimer);
+      const mountedNode = platform.idiom !== 'terminal' ? botMessageNodes.get(seq) : undefined;
+      let jumped = false;
+      if (mountedNode) {
+        jumped = await measureAndScrollBotMessage(mountedNode, jumpSeq, turnAnchor);
+      } else {
+        if (platform.idiom !== 'terminal') {
+          pendingBotReplyRefine = { sequence: seq, jumpSeq };
+        }
+        jumped = showAnchor(turnAnchor, false);
+        if (jumped && platform.idiom !== 'terminal') {
+          const newlyMounted = botMessageNodes.get(seq);
+          if (newlyMounted) {
+            pendingBotReplyRefine = null;
+            clearTimeout(botReplyRefineTimer);
+            botReplyRefineTimer = setTimeout(() => {
+              void measureAndScrollBotMessage(newlyMounted, jumpSeq, null);
+            }, 40);
+          }
+        }
+      }
+      if (!alive || !jumped) {
+        if (!alive) return;
         notice.set(tr('Original message is unavailable'));
         return;
       }
@@ -10413,6 +10508,7 @@ export function Conversation(props: ConversationProps) {
                   formerBot() ? undefined : (target) => void jumpToBotChoice(target)
                 }
                 registerChoiceCardRef={formerBot() ? undefined : registerChoiceCardRef}
+                registerMessageRef={registerBotMessageRef}
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}
