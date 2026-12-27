@@ -2038,6 +2038,7 @@ export function ChatListScreen(props: {
                       alignItems: 'center',
                       gap: 6,
                       marginHorizontal: spacing.pageX,
+                      marginTop: 8,
                       paddingHorizontal: 12,
                       borderRadius: spacing.pillRadius,
                       backgroundColor: token('primary-tint'),
