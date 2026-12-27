@@ -881,10 +881,8 @@ export function ChatScreen(
   const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
-  const openQueue = () => {
-    queueExpanded.set(true);
-    composerSheet.set('pending');
-  };
+  const queueEditor = signal<QueueEdit | null>(null);
+  const pendingSheet = computed(() => composerSheet() === 'pending' || !!queueEditor());
   const followLatest = signal(!ctrl.isRoom());
   const showMessageDetails = signal(false);
   const detailOverride = signal<string | null>(null);
@@ -1166,6 +1164,7 @@ export function ChatScreen(
       );
   const composerAvailable = () =>
     props.active() &&
+    !pendingSheet() &&
     !selection.active() &&
     picker() === null &&
     !attachments?.picking() &&
@@ -1285,7 +1284,7 @@ export function ChatScreen(
     inputRef.focus();
     insertComposer(edit, edit.text);
   };
-  const canSendTemplate = () => !pickerBlocked() && ctrl.canSendTemplate();
+  const canSendTemplate = () => !pendingSheet() && !pickerBlocked() && ctrl.canSendTemplate();
   const sendTemplate = (text: string) => {
     const target = picker();
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
@@ -1338,9 +1337,37 @@ export function ChatScreen(
     });
   };
 
+  let pendingVisit = 0;
+  const openPending = () => {
+    pendingVisit++;
+    inputRef?.commitComposition();
+    inputRef?.blur();
+    unbindComposerSend();
+    composerSheet.set('pending');
+  };
+  const openQueue = () => {
+    queueExpanded.set(true);
+    openPending();
+  };
+  const editQueuedMessage = async (messageId: string) => {
+    if (!props.active() || dictation.active() || ctrl.queueBusy() || queueEditor()) return;
+    openQueue();
+    const visit = pendingVisit;
+    const base = await ctrl.readQueuedMessage(messageId);
+    if (base && visit === pendingVisit && props.active() && composerSheet() === 'pending')
+      queueEditor.set({ messageId, base, text: base.message });
+  };
+  const closeQueueEditor = () => {
+    batch(() => {
+      queueEditor.set(null);
+      composerSheet.set(null);
+      ctrl.clearQueueError();
+    });
+  };
+
   const runActions = () => {
     const target = ctrl.runTarget();
-    if (sideDraft || !target || ctrl.runControlBusy()) return null;
+    if (sideDraft || !target || ctrl.runControlBusy() || pendingSheet()) return null;
     // Native menus can outlive the binding that opened them. Fence the item ID
     // itself, so selecting A's item can never resolve to B's handler.
     const id = JSON.stringify(target);
@@ -1697,7 +1724,6 @@ export function ChatScreen(
 
   const availableHeight = signal(windowSize().height);
   const hasReferences = () => !ctrl.isRoom() && !!(quotes().length || links().length);
-  const queueEditor = signal<QueueEdit | null>(null);
   const hasQueueDock = () => !!(ctrl.queuedMessages().length || queueEditor() || ctrl.queueError());
   const hasDeliveryDock = () => !!(ctrl.pendingSends().length || ctrl.steeringMessages().length);
   const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
@@ -1936,7 +1962,7 @@ export function ChatScreen(
     !composerSheet() &&
     moving() === null;
   const inlineAvailable = () => chatUnobstructed() && network().online && !searching();
-  const deckAvailable = () => inlineAvailable() && !computer() && !queueEditor();
+  const deckAvailable = () => inlineAvailable() && !computer();
   const previewRun = () =>
     platform.os === 'ios' &&
     inlineAvailable() &&
@@ -2155,7 +2181,6 @@ export function ChatScreen(
     composerAvailable() &&
     !dictation.active() &&
     !composing() &&
-    !queueEditor() &&
     !ctrl.sending();
   // The file page covers this chat during lift. Only the destination requires it to be active.
   const fileDragScope = computed(() =>
@@ -3988,26 +4013,16 @@ export function ChatScreen(
         </If>
       </Button>
     );
-    const inlineQueue = () => !compact() || !!queueEditor();
     const inlineDock = () =>
-      !sideDraft &&
-      composerSheet() !== 'pending' &&
-      (hasDeliveryDock() || (inlineQueue() && hasQueueDock()));
+      !sideDraft && !pendingSheet() && (hasDeliveryDock() || (!compact() && hasQueueDock()));
     const inputMaxHeight = () => {
       if (!compact()) return inputLimit();
       const remaining =
         availableHeight() -
         transcriptReserve() -
-        (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0) -
-        (inlineDock() && queueEditor() ? pendingDockLimits.queue : 0);
+        (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0);
       return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
     };
-    effect(() => {
-      // A keyboard-only resize must not reparent the focused editor.
-      // An actual rotation to a short page may move it to the sheet.
-      if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
-        composerSheet.set('pending');
-    });
     const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
@@ -4077,7 +4092,7 @@ export function ChatScreen(
             ]
           : []),
         ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
-        ...(!sideDraft && hasQueueDock() && !inlineQueue()
+        ...(!sideDraft && hasQueueDock()
           ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
           : []),
         ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
@@ -4152,7 +4167,7 @@ export function ChatScreen(
       return {
         kind: 'send',
         run,
-        enabled: ctrl.canDeliver() && !composing(),
+        enabled: !pendingSheet() && ctrl.canDeliver() && !composing(),
       } as const;
     });
     const actionKey = computed(() => {
@@ -4336,8 +4351,10 @@ export function ChatScreen(
         sessionId={sessionId}
         editor={queueEditor}
         inSheet={inSheet}
-        showQueue={hasQueueDock() && (inSheet || inlineQueue())}
-        onOpenPending={() => composerSheet.set('pending')}
+        showQueue={hasQueueDock() && (inSheet || !compact())}
+        onOpenPending={openPending}
+        onEdit={editQueuedMessage}
+        onCloseEditor={closeQueueEditor}
         compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
@@ -4743,9 +4760,7 @@ export function ChatScreen(
                       if (props.active() && generation() === source)
                         choiceFeedback.show({ title, accepted });
                     }}
-                    disabled={
-                      !inlineAvailable() || !!computer() || !!queueEditor() || session().archived
-                    }
+                    disabled={!inlineAvailable() || !!computer() || session().archived}
                   />
                 )}
               </Each>
@@ -5272,7 +5287,7 @@ export function ChatScreen(
               ref={composerDrop}
               testID="chat-composer-input"
               accessible={false}
-              onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
+              onPress={pendingSheet() || sideDraft?.busy() ? undefined : () => inputRef?.focus()}
               style={{
                 ...glassSurfaceStyle(24),
                 ...(!useLiquidGlass() &&
@@ -5365,7 +5380,7 @@ export function ChatScreen(
                           ? tr('Message {name}…', { name: hostName() })
                           : tr('Message…')
                   }
-                  disabled={sideDraft?.busy()}
+                  disabled={pendingSheet() || sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
                   onFocus={() => {
                     closeSearch();
@@ -5889,9 +5904,9 @@ export function ChatScreen(
           </ChatSheet>
         </If>
 
-        <If when={composerSheet() === 'pending'}>
+        <If when={props.active() && pendingSheet()}>
           <ChatSheet
-            title={tr('Pending')}
+            title={queueEditor() ? tr('Edit queued message') : tr('Pending')}
             scrollId="chat-pending-sheet-scroll"
             editing={!!queueEditor()}
             onClose={() => composerSheet.set(null)}
