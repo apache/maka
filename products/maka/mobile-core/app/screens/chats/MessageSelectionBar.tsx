@@ -35,13 +35,14 @@ const target = {
 export function MessageCheckbox(props: {
   sender: string;
   position: number;
+  overlay: boolean;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
 }) {
   return (
     <Button
-      style={target}
+      style={props.overlay ? { ...target, position: 'absolute', left: 0 } : target}
       accessibilityLabel={
         (props.selected ? tr('Deselect message') : tr('Select message')) +
         ': ' +

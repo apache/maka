@@ -18,6 +18,8 @@
  */
 
 import type { ScrollRef, ViewRef } from 'nsh';
+import type { AgentHistoryChunk } from '../../bridge';
+import { compareHistoryRows } from '../../state/earlierPages.ts';
 import {
   frameStep,
   strokeModel,
@@ -77,13 +79,46 @@ export function nearbyRows(start: number, radius: number, row: (index: number) =
   };
 }
 
+export function scrollViewport(
+  ref: Pick<ScrollRef, 'scrollTo' | 'measure'>,
+  offset: () => number,
+  insets: StrokeViewport['insets'],
+): StrokeViewport {
+  return {
+    ref,
+    insets,
+    async measure() {
+      const box = await ref.measure();
+      if (!box) return;
+      const top = box.pagePosition.y;
+      return { top, bottom: top + box.bounds.size.height, offset: offset() };
+    },
+  };
+}
+
+type HistoryStart = Pick<AgentHistoryChunk, 'order' | 'offset'>;
+
+// List compensates a prepend by changing the offset without moving the visible messages.
+export function finishOnPrepend(
+  previous: HistoryStart | undefined,
+  current: HistoryStart | undefined,
+  stroke: { finish(): void } | undefined,
+) {
+  if (!stroke || !previous || !current || previous === current) return;
+  const order = compareHistoryRows(current, previous);
+  if (order < 0 || (order === 0 && current.offset < previous.offset)) stroke.finish();
+}
+
+// Only a stroke that starts a new selection owns its cancellation.
+export type StrokeSelection = (keys: string[]) => void | (() => void);
+
 export function scrollingSelectionStroke(
   start: Finger[],
   width: number,
   viewport: StrokeViewport,
   rows: (at?: number) => Row[],
   enabled: () => boolean,
-  select: (keys: string[]) => void,
+  select: StrokeSelection,
 ) {
   const candidate = strokeModel(start, width);
   if (!candidate) return;
@@ -94,7 +129,10 @@ export function scrollingSelectionStroke(
   let measuring = false;
   let stale = false;
   let frames: Frame[] = [];
+  let discard: (() => void) | undefined;
   let measuredAt = 0;
+  let measuredTop: number;
+  let measuredBottom: number;
   let top: number;
   let bottom: number;
 
@@ -104,9 +142,16 @@ export function scrollingSelectionStroke(
     lastFrame = undefined;
   }
 
-  function cancel() {
+  function finish() {
+    discard = undefined;
     model.cancel();
     stop();
+  }
+
+  function cancel() {
+    const undo = discard;
+    finish();
+    undo?.();
   }
 
   function advance(time: number) {
@@ -126,13 +171,14 @@ export function scrollingSelectionStroke(
 
   function apply() {
     if (model.cancelled || measuring || !frames.length || !model.hasRange) return;
-    if (!enabled()) return cancel();
+    if (!enabled()) return stop();
     const insets = viewport.insets();
     const { keys, entering } = model.select(frames, top, bottom, insets);
     if (keys.length) {
-      select(keys);
+      const undo = select(keys);
+      if (undo) discard = undo;
       if (measuring || model.cancelled) return;
-      if (entering && enabled()) return void measure();
+      if ((entering || undo) && enabled()) return void measure();
     }
     if (model.next(model.speed(top, bottom, insets), enabled()) === 'stop') return stop();
     if (tick === undefined) tick = requestAnimationFrame(advance);
@@ -177,15 +223,22 @@ export function scrollingSelectionStroke(
     if (
       !frames.length ||
       (initial &&
-        !frames.some((row) => row.key !== undefined && row.top <= origin && row.bottom >= origin))
+        (frames.length < 2 ||
+          !frames.some(
+            (row) => row.key !== undefined && row.top <= origin && row.bottom >= origin,
+          )))
     )
       return cancel();
     top = box.top;
     bottom = box.bottom;
     measuredAt = box.offset;
+    measuredTop = Infinity;
+    measuredBottom = -Infinity;
     for (const frame of frames) {
       frame.top += measuredAt;
       frame.bottom += measuredAt;
+      measuredTop = Math.min(measuredTop, frame.top);
+      measuredBottom = Math.max(measuredBottom, frame.bottom);
     }
     if (initial) model.initialize(measuredAt);
     else model.scroll(measuredAt);
@@ -195,6 +248,10 @@ export function scrollingSelectionStroke(
   void measure();
   return {
     cancel,
+    finish,
+    get cancelled() {
+      return model.cancelled;
+    },
     layout: () => void measure(),
     scroll(y: number) {
       if (model.cancelled) return;
@@ -203,7 +260,13 @@ export function scrollingSelectionStroke(
         return;
       }
       if (!model.scroll(y)) return;
-      if (Math.abs(y - measuredAt) >= Math.min(44, (bottom - top) / 4)) void measure();
+      const focus = y + model.finger!;
+      if (
+        focus < measuredTop ||
+        focus >= measuredBottom ||
+        Math.abs(y - measuredAt) >= Math.min(44, (bottom - top) / 4)
+      )
+        void measure();
       else apply();
     },
     move(points: Finger[]) {
