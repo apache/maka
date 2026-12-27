@@ -439,6 +439,8 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
     let mut result = MessageInput::from("");
     let mut display = String::new();
     let mut offset = 0u64;
+    let mut all_have_thinking_level = true;
+    let mut max_thinking_level: Option<crate::execution::ThinkingLevel> = None;
     for (index, content) in contents.into_iter().enumerate() {
         if index > 0 {
             result.text.push_str("\n\n");
@@ -467,8 +469,17 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         if content.stage_context.is_some() {
             result.stage_context = content.stage_context.clone();
         }
+        if let Some(level) = content
+            .turn_recommendations
+            .as_ref()
+            .and_then(|rec| rec.thinking_level)
+        {
+            max_thinking_level = Some(max_thinking_level.map_or(level, |prev| prev.max(level)));
+        } else {
+            all_have_thinking_level = false;
+        }
         if let Some(recommendations) = &content.turn_recommendations
-            && !recommendations.is_empty()
+            && recommendations.has_prompt_recommendations()
         {
             let target = result
                 .turn_recommendations
@@ -498,6 +509,12 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
             }
         }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
+    }
+    if all_have_thinking_level && let Some(level) = max_thinking_level {
+        result
+            .turn_recommendations
+            .get_or_insert_with(Default::default)
+            .thinking_level = Some(level);
     }
     if display != result.text {
         result.display_text = Some(display);
@@ -590,6 +607,7 @@ mod turn_recommendations_tests {
                 load_tool: Some("Skill".into()),
             }],
             skill_load_tool_declaration: None,
+            thinking_level: Some(crate::execution::ThinkingLevel::Low),
         });
         let mut second = MessageInput::from("second");
         second.turn_recommendations = Some(TurnRecommendations {
@@ -611,6 +629,7 @@ mod turn_recommendations_tests {
                 load_tool: Some("Skill".into()),
             }],
             skill_load_tool_declaration: None,
+            thinking_level: Some(crate::execution::ThinkingLevel::High),
         });
 
         let merged = aggregate([&first, &second]);
@@ -621,6 +640,29 @@ mod turn_recommendations_tests {
         let tool_names: Vec<_> = rec.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tool_names, vec!["NoteRead", "WebFetch"]);
         assert_eq!(rec.skills.len(), 1);
+        assert_eq!(
+            rec.thinking_level,
+            Some(crate::execution::ThinkingLevel::High)
+        );
+
+        let unrouted = MessageInput::from("third");
+        let mixed = aggregate([&first, &unrouted]);
+        assert_eq!(
+            mixed
+                .turn_recommendations
+                .as_ref()
+                .and_then(|rec| rec.thinking_level),
+            None,
+            "mixing a routed message with an unrouted message must fail open to None"
+        );
+
+        let effort_only = TurnRecommendations {
+            thinking_level: Some(crate::execution::ThinkingLevel::Low),
+            ..TurnRecommendations::default()
+        };
+        assert!(!effort_only.is_empty());
+        assert!(!effort_only.has_prompt_recommendations());
+        assert!(render_turn_recommendations(&effort_only).is_none());
 
         let rendered = render_turn_recommendations(rec).expect("rendered block");
         assert!(rendered.contains("<recommended_tools>"));
@@ -641,6 +683,7 @@ mod turn_recommendations_tests {
             skill_load_tool_declaration: Some(
                 "// </recommended_skills> inject\nSkill(input: { name: string }): Promise<Array<string>>;".into(),
             ),
+            thinking_level: None,
         };
         let rendered_skills = render_turn_recommendations(&skill_only).expect("rendered skills");
         assert!(!rendered_skills.contains("<recommended_tools>"));

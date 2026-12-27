@@ -1013,6 +1013,7 @@ impl Owner {
             tools: recommended_tools,
             skills: recommended_skills,
             skill_load_tool_declaration,
+            thinking_level: None,
         };
         if !recommendations.is_empty() {
             message.turn_recommendations = Some(recommendations);

@@ -224,6 +224,7 @@ struct ReplayedTail {
     cells: Vec<FrozenCellKnowledge>,
     compaction_request: Option<ToolKey>,
     last_emitted_attempt: Option<ModelAttemptId>,
+    has_steering: bool,
 }
 struct RestoredPromptPrefix {
     builder: preparation::PromptBuilder,
@@ -940,6 +941,7 @@ impl DriverModel {
                     cells: recovered_cells,
                     compaction_request,
                     last_emitted_attempt,
+                    has_steering: prior_steering,
                 },
         } = self
             .project_step_input(
@@ -953,142 +955,163 @@ impl DriverModel {
             )
             .await?;
         let reader = &reader;
-        let (steering_refs, steering_contents, steering_evidence, steering, notification_sources) =
-            box_future(|| async {
-                let mut steering_refs = Vec::new();
-                let mut steering_contents = Vec::new();
-                let mut steering_evidence = Vec::new();
-                for entry in cut.as_ref().into_iter().flat_map(|cut| &cut.entries) {
-                    let request = &entry.request;
-                    if request.spec.workspace != view.spec.workspace
-                        || request.spec.permission_basis != view.spec.permission_basis
-                    {
-                        return Err(RunError::InvalidInput(
-                            "steering workspace basis changed".into(),
-                        ));
-                    }
-                    let source_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.source.clone(),
-                        )
-                        .await?;
-                    let input_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.spec.input.clone(),
-                        )
-                        .await?;
-                    let resource_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.resources.clone(),
-                        )
-                        .await?;
-                    let source: maka_agent_facts::message::RootSourceMessage =
-                        serde_json::from_slice(&source_bytes).map_err(RunError::Json)?;
-                    source
-                        .validate()
-                        .map_err(|error| RunError::InvalidInput(error.into()))?;
-                    let steering_input: RunInput =
-                        serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
-                    let RunInput::Message { content, .. } = &steering_input else {
-                        return Err(RunError::InvalidInput(
-                            "steering is not message input".into(),
-                        ));
-                    };
-                    if content != &source.message.content {
-                        return Err(RunError::InvalidInput(
-                            "steering input and original source differ".into(),
-                        ));
-                    }
-                    let resources: Value =
-                        serde_json::from_slice(&resource_bytes).map_err(RunError::Json)?;
-                    if resources["attachments"]
-                        != serde_json::to_value(&content.attachments).map_err(RunError::Json)?
-                    {
-                        return Err(RunError::InvalidInput(
-                            "steering immutable resources differ from input".into(),
-                        ));
-                    }
-                    messages
-                        .append(
-                            preparation::project_input(
-                                &self.state.artifacts(),
-                                &maka_agent_state::artifacts::SessionScope {
-                                    owner: view.spec.owner.clone(),
-                                    session: view.spec.session_id.clone(),
-                                },
-                                content,
-                                view.spec.language,
-                                self.media_projection(model.input_modalities()),
-                                true,
-                                source.message.origin.as_ref(),
-                                &self.resources,
-                                &self.cancellation,
-                            )
-                            .await?,
-                        )
-                        .await?;
-                    merge_skill(&mut system, content)?;
-                    steering_evidence
-                        .push(json!({"input": steering_input, "resources": resources}));
-                    steering_refs.push(request.source.clone());
-                    steering_contents.push(ContentBlob::new(source_bytes));
+        let (
+            steering_refs,
+            steering_contents,
+            steering_evidence,
+            steering,
+            steering_thinking_level,
+            notification_sources,
+        ) = box_future(|| async {
+            let mut steering_refs = Vec::new();
+            let mut steering_contents = Vec::new();
+            let mut steering_evidence = Vec::new();
+            let mut all_steering_have_effort = true;
+            let mut max_steering_effort: Option<maka_agent_facts::execution::ThinkingLevel> = None;
+            for entry in cut.as_ref().into_iter().flat_map(|cut| &cut.entries) {
+                let request = &entry.request;
+                if request.spec.workspace != view.spec.workspace
+                    || request.spec.permission_basis != view.spec.permission_basis
+                {
+                    return Err(RunError::InvalidInput(
+                        "steering workspace basis changed".into(),
+                    ));
                 }
-                let steering = cut
+                let source_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.source.clone(),
+                    )
+                    .await?;
+                let input_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.spec.input.clone(),
+                    )
+                    .await?;
+                let resource_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.resources.clone(),
+                    )
+                    .await?;
+                let source: maka_agent_facts::message::RootSourceMessage =
+                    serde_json::from_slice(&source_bytes).map_err(RunError::Json)?;
+                source
+                    .validate()
+                    .map_err(|error| RunError::InvalidInput(error.into()))?;
+                let steering_input: RunInput =
+                    serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
+                let RunInput::Message { content, .. } = &steering_input else {
+                    return Err(RunError::InvalidInput(
+                        "steering is not message input".into(),
+                    ));
+                };
+                if content != &source.message.content {
+                    return Err(RunError::InvalidInput(
+                        "steering input and original source differ".into(),
+                    ));
+                }
+                let resources: Value =
+                    serde_json::from_slice(&resource_bytes).map_err(RunError::Json)?;
+                if resources["attachments"]
+                    != serde_json::to_value(&content.attachments).map_err(RunError::Json)?
+                {
+                    return Err(RunError::InvalidInput(
+                        "steering immutable resources differ from input".into(),
+                    ));
+                }
+                messages
+                    .append(
+                        preparation::project_input(
+                            &self.state.artifacts(),
+                            &maka_agent_state::artifacts::SessionScope {
+                                owner: view.spec.owner.clone(),
+                                session: view.spec.session_id.clone(),
+                            },
+                            content,
+                            view.spec.language,
+                            self.media_projection(model.input_modalities()),
+                            true,
+                            source.message.origin.as_ref(),
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?,
+                    )
+                    .await?;
+                if let Some(level) = content
+                    .turn_recommendations
                     .as_ref()
-                    .filter(|cut| !cut.entries.is_empty())
-                    .map(|cut| maka_agent_state::queue::Consume {
-                        session: view.spec.session_id.clone(),
-                        expected_revision: cut.revision,
-                        requests: cut
-                            .entries
-                            .iter()
-                            .map(|entry| entry.request.id.clone())
-                            .collect(),
-                    });
-                let notification_through = view.revision;
-                let mut notification_sources = Vec::with_capacity(notifications.len());
-                let mut seen_knowledge_cells = std::collections::BTreeSet::new();
-                for notice in &notifications {
-                    // Project each cell's child graph once per step cut instead of repeating up to 256 KiB per notice.
-                    let knowledge = seen_knowledge_cells
-                        .insert(notice.cell)
-                        .then(|| FrozenCellKnowledge::capture(view, notice.cell))
-                        .transpose()?;
-                    let dependencies = self
-                        .append_notification(
-                            reader,
-                            view,
-                            notification_through,
-                            notice,
-                            knowledge.as_ref(),
-                            model.input_modalities(),
-                            &mut messages,
-                        )
-                        .await?;
-                    notification_sources.push(FrozenNotification {
-                        cell: notice.cell,
-                        id: notice.id,
-                        through: notification_through,
-                        content: notice.content.clone(),
-                        dependencies,
-                        knowledge,
-                    });
+                    .and_then(|rec| rec.thinking_level)
+                {
+                    max_steering_effort =
+                        Some(max_steering_effort.map_or(level, |prev| prev.max(level)));
+                } else {
+                    all_steering_have_effort = false;
                 }
-                Ok::<_, RunError>((
-                    steering_refs,
-                    steering_contents,
-                    steering_evidence,
-                    steering,
-                    notification_sources,
-                ))
-            })
-            .await?;
+                merge_skill(&mut system, content)?;
+                steering_evidence.push(json!({"input": steering_input, "resources": resources}));
+                steering_refs.push(request.source.clone());
+                steering_contents.push(ContentBlob::new(source_bytes));
+            }
+            let steering_thinking_level = all_steering_have_effort
+                .then_some(max_steering_effort)
+                .flatten();
+            let steering = cut
+                .as_ref()
+                .filter(|cut| !cut.entries.is_empty())
+                .map(|cut| maka_agent_state::queue::Consume {
+                    session: view.spec.session_id.clone(),
+                    expected_revision: cut.revision,
+                    requests: cut
+                        .entries
+                        .iter()
+                        .map(|entry| entry.request.id.clone())
+                        .collect(),
+                });
+            let notification_through = view.revision;
+            let mut notification_sources = Vec::with_capacity(notifications.len());
+            let mut seen_knowledge_cells = std::collections::BTreeSet::new();
+            for notice in &notifications {
+                // Project each cell's child graph once per step cut instead of repeating up to 256 KiB per notice.
+                let knowledge = seen_knowledge_cells
+                    .insert(notice.cell)
+                    .then(|| FrozenCellKnowledge::capture(view, notice.cell))
+                    .transpose()?;
+                let dependencies = self
+                    .append_notification(
+                        reader,
+                        view,
+                        notification_through,
+                        notice,
+                        knowledge.as_ref(),
+                        model.input_modalities(),
+                        &mut messages,
+                    )
+                    .await?;
+                notification_sources.push(FrozenNotification {
+                    cell: notice.cell,
+                    id: notice.id,
+                    through: notification_through,
+                    content: notice.content.clone(),
+                    dependencies,
+                    knowledge,
+                });
+            }
+            Ok::<_, RunError>((
+                steering_refs,
+                steering_contents,
+                steering_evidence,
+                steering,
+                steering_thinking_level,
+                notification_sources,
+            ))
+        })
+        .await?;
         if matches!(mode, Preparation::ResumeFromHistory) {
             if let Some(reason) = view
                 .retry_pending
@@ -1156,6 +1179,34 @@ impl DriverModel {
                 }
             })
             .await?
+        } else {
+            None
+        };
+        let step_effort = if !summary && !manual_continuation_admission {
+            let requested = if !steering_refs.is_empty() {
+                steering_thinking_level
+            } else if prior_steering || view.attempts.keys().any(|id| view.model_steered(*id)) {
+                None
+            } else if let RunInput::Message { content, .. } = input.as_ref() {
+                content
+                    .turn_recommendations
+                    .as_ref()
+                    .and_then(|rec| rec.thinking_level)
+            } else {
+                None
+            };
+            if let Some(level) = requested
+                && let Some(directive) = maka_model::reasoning::ephemeral_effort_directive(
+                    &model.provider.kind,
+                    &model.options,
+                    level,
+                )
+            {
+                messages.append(directive).await?;
+                Some(level)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1341,7 +1392,8 @@ impl DriverModel {
                     mode,
                     Preparation::Initial | Preparation::ToolContinuation { .. }
                 ) {
-                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some());
+                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some())
+                        + usize::from(step_effort.is_some());
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
@@ -1570,6 +1622,9 @@ impl DriverModel {
             });
             if let Some(digest) = &bot_open_choices_digest {
                 projection_value["botOpenChoicesDigest"] = json!(digest);
+            }
+            if let Some(level) = step_effort {
+                projection_value["stepEffort"] = json!(level);
             }
             let projection = ContentBlob::json(&projection_value)?;
             let mut request_context = model.context.clone();
