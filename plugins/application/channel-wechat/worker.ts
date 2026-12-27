@@ -115,7 +115,7 @@ export interface OutboxItemRecord {
   accountId: string;
   generation: number;
   inboxSequence?: number;
-  botOutboxSequence: number;
+  bakaOutboxSequence: number;
   chunkIndex: number;
   conversationId: string;
   senderId: string;

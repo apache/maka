@@ -412,9 +412,10 @@ test('disposing owner cleans up timer and ignores stale timeout callbacks', () =
   assert.equal(opens, 0);
 });
 
-test('isPendingDeepLink matches session and newChat only', () => {
+test('sessions, new chats and mirror restores are cancellable pending links', () => {
   assert.equal(isPendingDeepLink({ target: 'session' }), true);
   assert.equal(isPendingDeepLink({ target: 'newChat' }), true);
+  assert.equal(isPendingDeepLink({ target: 'restoreMirror' }), true);
   for (const target of [
     'chats',
     'activity',

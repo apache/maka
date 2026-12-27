@@ -56,9 +56,9 @@ final class ActivityManager {
                 await Self.end(activities)
                 return
             }
-            let finished = activities.filter { Self.state($0).finished }
-            let active = activities.filter { !Self.state($0).finished }
-            let current = active.filter { Self.state($0).expiresAt > now }
+            let unfinished = activities.filter { !Self.state($0).finished }
+            let reusable = unfinished.filter { Self.canUpdate($0) }
+            let current = reusable.filter { Self.state($0).expiresAt > now }
             if current.isEmpty { self.inheritedWaiting = nil }
             // After relaunch the catalog has not yet identified the old waiting hosts.
             let inherited = partial && (self.inheritedWaiting ?? current.contains { Self.state($0).hasWaiting })
@@ -66,26 +66,26 @@ final class ActivityManager {
             let historical = inherited || offlineWaiting
             if running + waiting == 0 && !historical {
                 if !partial && UIApplication.shared.applicationState == .background {
-                    if finished.isEmpty, let activity = current.first {
+                    let hasFinished = activities.contains { Self.state($0).finished }
+                    if !hasFinished, let activity = current.first {
                         let state = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: observedAt, finished: true)
                         if #available(iOS 16.2, *) {
                             await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .default)
                         } else {
                             await activity.end(using: state, dismissalPolicy: .default)
                         }
-                        await Self.end(active.filter { $0.id != activity.id })
+                        await Self.end(unfinished.filter { $0.id != activity.id })
                     } else {
-                        await Self.end(active)
+                        await Self.end(unfinished)
                     }
                 } else {
                     await Self.end(activities)
                 }
                 return
             }
-            await Self.end(finished)
             let state = MakaActivity.ContentState(running: running, waiting: waiting, observedAt: observedAt, finished: false, offlineWaiting: historical)
-            let activity = current.first ?? active.first
-            await Self.end(active.filter { $0.id != activity?.id })
+            let activity = current.first ?? reusable.first
+            await Self.end(activities.filter { $0.id != activity?.id })
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: state.expiresAt)
                 if let activity {
@@ -136,7 +136,7 @@ final class ActivityManager {
         for activity in activities {
             let state = Self.state(activity)
             if state.finished { continue }
-            if state.expiresAt <= now {
+            if !Self.canUpdate(activity) || state.expiresAt <= now {
                 expired.append(activity)
             } else {
                 next = min(next ?? .distantFuture, state.expiresAt)
@@ -159,6 +159,12 @@ final class ActivityManager {
         }
         expiry = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private static func canUpdate(_ activity: Activity<MakaActivity>) -> Bool {
+        let state = activity.activityState
+        if #available(iOS 16.2, *), state == .stale { return true }
+        return state == .active
     }
 
     private static func state(_ activity: Activity<MakaActivity>) -> MakaActivity.ContentState {

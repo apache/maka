@@ -506,6 +506,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       return;
     }
     if (completion.composing()) return;
+    const owner = props.session();
+    if (owner && owner.editable()) {
+      const replyIndex = owner.quotes().findIndex((quote) => Boolean(quote.isReply));
+      if (replyIndex >= 0) {
+        owner.removeQuote(replyIndex);
+        return;
+      }
+    }
     const suggestion = suggestedMessage();
     const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
     if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);

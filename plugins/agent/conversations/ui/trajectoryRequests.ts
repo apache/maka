@@ -137,8 +137,15 @@ export function createTrajectoryRequests(props: {
 
   return computed<ScopedTrajectoryRequest[]>(() => {
     const cached = traces();
-    return [...sources()].flatMap(([key, source]) =>
-      (cached.get(key)?.requests ?? []).map((request) => ({ turnKey: source.turnKey, request })),
-    );
+    return [...sources()].flatMap(([key, source]) => {
+      const trace = cached.get(key);
+      if (!trace) return [];
+      return trace.requests.map((request) => ({
+        turnKey: source.turnKey,
+        request,
+        position: source.position,
+        through: trace.through,
+      }));
+    });
   });
 }

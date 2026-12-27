@@ -279,7 +279,7 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
             _dir,
             root,
             store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop: stop,
@@ -328,7 +328,7 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
                 json!({
                     "id": account_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key],
+                    "installationId": [baka_key],
                     "providerPackage": "maka.channel.telegram",
                     "channelKind": "telegram",
                     "enabled": true,
@@ -495,7 +495,7 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
         wait_until(Duration::from_secs(8), || async {
             let conn = rusqlite::Connection::open(&settings_db_path).unwrap();
             let mut stmt = conn
-                .prepare("SELECT bot_outbox_sequence, status FROM channel_outbox WHERE account_id = ? ORDER BY bot_outbox_sequence ASC")
+                .prepare("SELECT baka_outbox_sequence, status FROM channel_outbox WHERE account_id = ? ORDER BY baka_outbox_sequence ASC")
                 .unwrap();
             let rows: Vec<(i64, String)> = stmt
                 .query_map([account_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
