@@ -236,6 +236,21 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Whether `element`, read as `node`, is one of those that it stands under. Some apps give an
+    /// element as a part of its own parts, and a walk down such a tree has no end.
+    fn is_above(&self, parent: Option<usize>, node: &Node, element: &Element) -> bool {
+        let above = |index: &usize| self.nodes[*index].parent;
+        let mut depth = 0;
+        std::iter::successors(parent, above).any(|index| {
+            let other = &self.nodes[index];
+            depth += 1;
+            depth > MAX_DEPTH
+                || other.role == node.role
+                    && other.frame == node.frame
+                    && self.elements[index] == *element
+        })
+    }
+
     pub fn position(&self, element: &Element) -> Option<usize> {
         self.elements.iter().position(|other| other == element)
     }
@@ -353,6 +368,8 @@ const LONG_LIST: usize = 24;
 /// The options of a popup that are read. Each costs a round trip, and a list of countries has 200.
 pub const MAX_OPTIONS: usize = 40;
 const MAX_NODES: usize = 6000;
+/// Far more than an app nests, and far less than fills the stack of a thread.
+const MAX_DEPTH: usize = 300;
 /// The most columns of a table whose titles are read.
 const MAX_COLUMNS: usize = 24;
 
@@ -545,6 +562,10 @@ impl Reader {
             role,
             ..Node::default()
         };
+        if out.is_above(parent, &node, element) {
+            out.partial = true;
+            return Ok(());
+        }
         if node.is_secure() {
             node.value = None;
         }

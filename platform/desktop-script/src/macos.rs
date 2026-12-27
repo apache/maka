@@ -417,6 +417,8 @@ pub struct MacDesktop {
     /// what happens in it, and only a look shows that something changed.
     drawn: Cell<bool>,
     eyes: picture::Eyes,
+    /// The last press at a place of a picture was on what the line calls a password field.
+    pressed_a_secret: bool,
     /// The address of the page that the browser showed when the goal began, and the address that
     /// it showed last: none while it shows no page.
     began_at: RefCell<Option<String>>,
@@ -613,6 +615,7 @@ impl MacDesktop {
             paged: Cell::new(false),
             drawn: Cell::new(false),
             eyes: picture::Eyes::default(),
+            pressed_a_secret: false,
             began_at: RefCell::new(None),
             beside_told: RefCell::new(Vec::new()),
             button_pressed: None,
@@ -1455,6 +1458,10 @@ impl MacDesktop {
                 "say what stands there after the place: click at 192,250 \"Name\"",
             ));
         }
+        // Without the texts of the picture, the line's own name for the field is what tells.
+        if purpose == Purpose::Click {
+            self.pressed_a_secret = picture::names_a_secret(name);
+        }
         let snapshot = self
             .snapshot(false, COPY)?
             .ok_or_else(|| Stop::new("there is no window to press in"))?;
@@ -1477,6 +1484,9 @@ impl MacDesktop {
         can: Option<&dyn Fn(&Snapshot, usize) -> bool>,
     ) -> Result<(Arc<Snapshot>, usize), Stop> {
         self.catch_up();
+        if purpose == Purpose::Click {
+            self.pressed_a_secret = false;
+        }
         if let Some(at) = selector.at {
             return self.locate_at(at, &selector.name, purpose);
         }
@@ -2589,7 +2599,7 @@ impl MacDesktop {
             self.snapshot(false, COPY)?.filter(|now| now.is_drawn())
         }
         .map(|now| {
-            secret = picture::asks_for_secret(&now.nodes);
+            secret = self.pressed_a_secret || picture::asks_for_secret(&now.nodes);
             (picture::shows_end(&now.nodes, text), now)
         });
         let drawn = shown.is_some();

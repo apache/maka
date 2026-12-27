@@ -748,29 +748,33 @@ pub fn shows_end(nodes: &[Node], text: &str) -> usize {
 }
 
 /// The words that stand beside a field for a secret.
+const SECRETS: &[&str] = &[
+    "密码",
+    "密碼",
+    "验证码",
+    "驗證碼",
+    "口令",
+    "password",
+    "passcode",
+    "passwort",
+    "mot de passe",
+    "contraseña",
+    "パスワード",
+    "비밀번호",
+];
+
+pub fn names_a_secret(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.chars().count() <= 24 && SECRETS.iter().any(|secret| text.contains(secret))
+}
+
+/// Whether a text of the picture names a field for a secret.
 pub fn asks_for_secret(nodes: &[Node]) -> bool {
-    const SECRETS: &[&str] = &[
-        "密码",
-        "密碼",
-        "验证码",
-        "驗證碼",
-        "口令",
-        "password",
-        "passcode",
-        "passwort",
-        "mot de passe",
-        "contraseña",
-        "パスワード",
-        "비밀번호",
-    ];
     nodes
         .iter()
         .filter(|node| node.drawn.is_some())
         .filter_map(Node::value_text)
-        .any(|text| {
-            let text = text.to_lowercase();
-            text.chars().count() <= 24 && SECRETS.iter().any(|secret| text.contains(secret))
-        })
+        .any(|text| names_a_secret(&text))
 }
 
 /// The picture of one window without its shadow, in the screen's own resolution.
