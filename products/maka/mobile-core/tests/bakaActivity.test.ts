@@ -77,22 +77,34 @@ test('a Baka status never interpolates tool arguments, arbitrary labels or thoug
   );
 });
 
-test('history presents one safe action per call, retaining a failed result', () => {
+test('Baka history keeps worker receipts in order while merging tool results and excluding prose', () => {
+  const receipt = {
+    key: 'receipt',
+    first: {
+      role: 'user',
+      field: 'body',
+      origin: { kind: 'session_completion', sessionId: 'worker' },
+    },
+    text: 'Worker finished',
+  } as HistoryRow;
   const rows = [
+    { first: { role: 'assistant', field: 'body' }, text: 'progress' },
     { first: { field: 'thinking' }, text: 'private reasoning' },
     {
       first: {
         tool: { toolUseId: 'a', call: { name: 'Shell', title: { fallback: 'private command' } } },
       },
     },
+    receipt,
     { first: { tool: { toolUseId: 'a', result: { isError: true } } }, text: 'stderr' },
     { first: { tool: { toolUseId: 'b', call: { name: 'unknown private text' } } } },
   ] as HistoryRow[];
   assert.deepEqual(
     bakaHistorySteps(rows, (key) => key),
     [
-      { kind: 'tool', key: 'a', label: 'Run command', isError: true },
-      { kind: 'tool', key: 'b', label: 'Tool call', isError: false },
+      { kind: 'tool', key: 'tool:a', label: 'Run command', isError: true },
+      { kind: 'body', key: 'body:receipt', row: receipt, projected: false },
+      { kind: 'tool', key: 'tool:b', label: 'Tool call', isError: false },
     ],
   );
 });
