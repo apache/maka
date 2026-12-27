@@ -3033,8 +3033,12 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
     if !replaced {
         let offset = raw.len() - body.len();
         let first = body.trim_start();
-        if first.starts_with("# ") || first.starts_with("#\t") {
-            let start = raw.len() - first.len();
+        let start = raw.len() - first.len();
+        let indent = raw[offset..start].rsplit('\n').next().unwrap();
+        if indent.len() <= 3
+            && indent.bytes().all(|b| b == b' ')
+            && (first.starts_with("# ") || first.starts_with("#\t"))
+        {
             next.replace_range(
                 start..start + first.lines().next().unwrap().len(),
                 &format!("# {title}"),
@@ -3377,6 +3381,22 @@ mod tests {
         assert_eq!(
             retitle("---\ntags: []\n---\nText", "New").unwrap(),
             "---\ntags: []\n---\n# New\n\nText"
+        );
+    }
+
+    #[test]
+    fn retitle_preserves_leading_indented_code() {
+        let prefix = "---\r\ntags: [one]\r\n---\r\n";
+        for indent in ["    ", "\t", "  \t"] {
+            let body = format!("{indent}# sample\r\n{indent}echo OK\r\n\r\n# Real\r\n");
+            assert_eq!(
+                retitle(&format!("{prefix}{body}"), "New").unwrap(),
+                format!("{prefix}# New\r\n\r\n{body}")
+            );
+        }
+        assert_eq!(
+            retitle("\n   #\tOld\nText", "New").unwrap(),
+            "\n   # New\nText"
         );
     }
 
