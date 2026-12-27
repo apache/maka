@@ -219,6 +219,7 @@ import {
   type Selection,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
+import { canUsePinnedPrompts, type TemplateSource } from '../../state/chatObservation';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { editMentionText, replaceMentionText, sessionMentions } from '../../state/sessionMentions';
@@ -1235,10 +1236,10 @@ export function ChatScreen(
     const target = picker();
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
-    deliverTemplate(text);
+    deliverTemplate('picker', text);
   };
-  const deliverTemplate = (text: string) => {
-    void ctrl.sendTemplate(text).then((sent) => {
+  const deliverTemplate = (source: TemplateSource, text: string) => {
+    void ctrl.sendTemplate(source, text).then((sent) => {
       if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
@@ -4252,6 +4253,7 @@ export function ChatScreen(
       canShowBakaBar() &&
       composerAvailable() &&
       canSendTemplate() &&
+      canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
       !bakaTasks().length &&
@@ -5053,7 +5055,7 @@ export function ChatScreen(
                   inputRef.focus();
                   insertComposer({ start: 0, end: 0 }, text);
                 }}
-                onSend={deliverTemplate}
+                onSend={(text) => deliverTemplate('bakaPin', text)}
               />
             </If>
             <PredictionRow

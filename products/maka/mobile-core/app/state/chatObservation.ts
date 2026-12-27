@@ -29,6 +29,13 @@ export function currentObservation(
   return snapshot.value;
 }
 
-export function templateDelivery(observation: AgentObservation | null) {
-  return observation && !observation.run && !observation.session.archived ? 'queue' : null;
+export type TemplateSource = 'picker' | 'bakaPin';
+
+export function canUsePinnedPrompts(observation: AgentObservation | null) {
+  return !!observation && !observation.run && !observation.session.archived;
+}
+
+export function templateDelivery(source: TemplateSource, observation: AgentObservation | null) {
+  if (source === 'picker') return 'steer';
+  return canUsePinnedPrompts(observation) ? 'queue' : null;
 }

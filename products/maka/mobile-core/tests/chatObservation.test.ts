@@ -24,21 +24,23 @@ import { currentObservation, templateDelivery } from '../app/state/chatObservati
 
 const idle = { through: 10, session: { archived: false } } as AgentObservation;
 
-test('template sends need an idle observation from the connected generation', () => {
+test('pinned template sends need an idle observation from the connected generation', () => {
   const previous = { generation: 1, value: idle };
-  assert.equal(templateDelivery(currentObservation(null, 1)), null);
-  assert.equal(templateDelivery(currentObservation(previous, undefined)), null);
-  assert.equal(templateDelivery(currentObservation(previous, 2)), null);
+  assert.equal(templateDelivery('bakaPin', currentObservation(null, 1)), null);
+  assert.equal(templateDelivery('bakaPin', currentObservation(previous, undefined)), null);
+  assert.equal(templateDelivery('bakaPin', currentObservation(previous, 2)), null);
 
   const current = { generation: 2, value: idle };
   const oldTip = { generation: 1, through: 20 };
-  assert.equal(templateDelivery(currentObservation(current, 2, oldTip)), 'queue');
+  const observed = currentObservation(current, 2, oldTip);
+  assert.equal(templateDelivery('bakaPin', observed), 'queue');
+  assert.equal(templateDelivery('picker', observed), 'steer');
 });
 
-test('a template menu loses its send action as soon as watch advances past idle', () => {
+test('a pinned template menu loses its send action as soon as watch advances past idle', () => {
   const tip = { generation: 1, through: 11 };
   const delivery = (value: AgentObservation) =>
-    templateDelivery(currentObservation({ generation: 1, value }, 1, tip));
+    templateDelivery('bakaPin', currentObservation({ generation: 1, value }, 1, tip));
 
   assert.equal(delivery(idle), null);
   const running = {
@@ -47,5 +49,6 @@ test('a template menu loses its send action as soon as watch advances past idle'
     run: { runId: 'r', turnId: 't', backend: 'model', state: 'running' },
   } as const;
   assert.equal(delivery(running), null);
+  assert.equal(templateDelivery('picker', running), 'steer');
   assert.equal(delivery({ ...idle, through: 12 }), 'queue');
 });

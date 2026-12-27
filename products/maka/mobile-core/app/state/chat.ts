@@ -18,7 +18,6 @@
  */
 
 import { sessionMentions } from './sessionMentions';
-import { currentObservation, templateDelivery } from './chatObservation';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -81,6 +80,7 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { currentObservation, templateDelivery, type TemplateSource } from './chatObservation';
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
@@ -2241,12 +2241,11 @@ export function createConversationController(
     const snapshot = captureDraft(rootId, sessionId);
     return snapshot ? submit(snapshot, delivery) : false;
   };
-  const availableTemplateDelivery = () =>
-    active() && !isRoom() && !sending() && !runControlBusy()
-      ? templateDelivery(settledObservation())
-      : null;
-  const sendTemplate = async (text: string) => {
-    const delivery = availableTemplateDelivery();
+  const canSendTemplate = () =>
+    active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
+  const sendTemplate = async (source: TemplateSource, text: string) => {
+    if (!canSendTemplate()) return false;
+    const delivery = templateDelivery(source, settledObservation());
     if (!delivery) return false;
     return submit({ input: { text }, quotes: [], links: [], attachments: [] }, delivery);
   };
@@ -3093,7 +3092,7 @@ export function createConversationController(
     historyFence,
     readHistoryDetail,
     sendMessage,
-    canSendTemplate: () => availableTemplateDelivery() !== null,
+    canSendTemplate,
     sendTemplate,
     runTarget,
     stoppingTarget,
