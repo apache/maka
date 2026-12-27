@@ -262,11 +262,15 @@ impl EventLog {
                 )?;
                 let (outcome, changed) = apply_archived(&tx, &id, expected, archived, now)?;
                 if changed {
+                    let affected_rooms = super::removal::bump_rooms_containing_member(&tx, &id)?;
                     tx.commit().map_err(StoreError::CommitUnknown)?;
                     if archived {
                         commits.sessions_deactivated();
                     } else {
                         commits.metadata();
+                    }
+                    if !affected_rooms.is_empty() {
+                        commits.with_sessions(affected_rooms).metadata();
                     }
                 }
                 Ok(outcome)

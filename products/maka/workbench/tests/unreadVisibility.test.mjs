@@ -45,35 +45,35 @@ function makeSession(id, overrides = {}) {
   };
 }
 
-test('collectUnread aligns badge count with non-archived sessions and Bot outbox', () => {
+test('collectUnread aligns badge count with non-archived sessions and Baka outbox', () => {
   const sessions = [
     makeSession('s-1', { hasUnread: true }),
     makeSession('s-2', { hasUnread: false }),
     makeSession('s-archived', { archived: true, hasUnread: true }),
-    makeSession('s-bot', { hasUnread: true }),
+    makeSession('s-baka', { hasUnread: true }),
   ];
 
-  const withBotUnread = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+  const withBakaUnread = collectUnread(sessions, {
+    isBaka: true,
+    sessionId: 's-baka',
     through: 5,
     readThrough: 3,
   });
-  assert.equal(withBotUnread.count, 2);
+  assert.equal(withBakaUnread.count, 2);
   assert.deepEqual(
-    withBotUnread.sessions.map((s) => s.id),
+    withBakaUnread.sessions.map((s) => s.id),
     ['s-1'],
   );
-  assert.deepEqual(withBotUnread.bot, { sessionId: 's-bot', through: 5 });
+  assert.deepEqual(withBakaUnread.baka, { sessionId: 's-baka', through: 5 });
 
-  const botRead = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+  const bakaRead = collectUnread(sessions, {
+    isBaka: true,
+    sessionId: 's-baka',
     through: 5,
     readThrough: 5,
   });
-  assert.equal(botRead.count, 1);
-  assert.equal(botRead.bot, null);
+  assert.equal(bakaRead.count, 1);
+  assert.equal(bakaRead.baka, null);
 });
 
 test('withinLimit keeps unread sessions past the project fold visible along with nested children', () => {
@@ -252,14 +252,14 @@ test('projectUnreadSessions includes pinned unread sessions owned by the project
   );
 });
 
-test('collectUnread excludes Bot session using fallback identity while Bot outbox stream is null', () => {
+test('collectUnread excludes Baka session using fallback identity while Baka outbox stream is null', () => {
   const sessions = [
-    makeSession('s-bot', { hasUnread: true }),
+    makeSession('s-baka', { hasUnread: true }),
     makeSession('s-user', { hasUnread: true }),
   ];
   const summary = collectUnread(sessions, {
-    isBot: false,
-    sessionId: 's-bot',
+    isBaka: false,
+    sessionId: 's-baka',
     through: 0,
     readThrough: 0,
   });
@@ -268,16 +268,16 @@ test('collectUnread excludes Bot session using fallback identity while Bot outbo
     summary.sessions.map((s) => s.id),
     ['s-user'],
   );
-  assert.equal(summary.bot, null);
+  assert.equal(summary.baka, null);
 });
 
-test('filterNotificationSessions and collectUnread silence Bot descendants and ordinary unpinned children', () => {
+test('filterNotificationSessions and collectUnread silence Baka descendants and ordinary unpinned children', () => {
   const sessions = [
-    makeSession('s-bot', { activity: 'idle', hasUnread: true }),
-    makeSession('bot-worker', { parentSessionId: 's-bot', activity: 'waiting', hasUnread: true }),
-    makeSession('bot-grandchild', {
-      parentSessionId: 'bot-worker',
-      ancestorIds: ['bot-worker', 's-bot'],
+    makeSession('s-baka', { activity: 'idle', hasUnread: true }),
+    makeSession('baka-worker', { parentSessionId: 's-baka', activity: 'waiting', hasUnread: true }),
+    makeSession('baka-grandchild', {
+      parentSessionId: 'baka-worker',
+      ancestorIds: ['baka-worker', 's-baka'],
       activity: 'idle',
       hasUnread: true,
     }),
@@ -303,12 +303,12 @@ test('filterNotificationSessions and collectUnread silence Bot descendants and o
   ];
 
   assert.deepEqual(
-    filterNotificationSessions(sessions, 's-bot').map((s) => s.id),
+    filterNotificationSessions(sessions, 's-baka').map((s) => s.id),
     ['s-root', 'child-waiting', 'child-pinned'],
   );
   const summary = collectUnread(sessions, {
-    isBot: true,
-    sessionId: 's-bot',
+    isBaka: true,
+    sessionId: 's-baka',
     through: 4,
     readThrough: 2,
   });
@@ -316,7 +316,7 @@ test('filterNotificationSessions and collectUnread silence Bot descendants and o
     summary.sessions.map((s) => s.id),
     ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
   );
-  assert.deepEqual(summary.bot, { sessionId: 's-bot', through: 4 });
+  assert.deepEqual(summary.baka, { sessionId: 's-baka', through: 4 });
 });
 
 test('collectUnread excludes sessions with explicit null or empty tailMessageId', () => {

@@ -51,7 +51,7 @@ macro_rules! room_origins_sql {
 macro_rules! activity_origins_sql {
     () => {
         concat!(
-            "'session','session_completion','automation','bot_worker','discovery_report','discovery',",
+            "'session','session_completion','automation','baka_worker','discovery_report','discovery',",
             room_origins_sql!()
         )
     };
@@ -165,7 +165,7 @@ impl Query for LivePositions {
             && c.prepare_cached(ROOM_USER_SQL)?
                 .exists(params![namespace_id, through])?;
         let allowed_turns = match transcript {
-            TranscriptFilter::BotChat { send_user_turns }
+            TranscriptFilter::BakaChat { send_user_turns }
                 if has_room && !send_user_turns.is_empty() =>
             {
                 Some(send_user_turns.as_ref())
@@ -313,6 +313,24 @@ impl Query for RequestAt {
     type Output = RequestSpec;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::request_preparation(c, &self.0, &self.1, self.2, self.3).map(|(request, _)| request)
+    }
+}
+pub(super) struct AllContentsAvailableAt(
+    pub(super) HistoryNamespace,
+    pub(super) HistoryCut,
+    pub(super) RunId,
+    pub(super) Vec<ContentRef>,
+);
+impl Query for AllContentsAvailableAt {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut content = sql::RunContentAtCut::new(c, &self.0, &self.1, self.2)?;
+        for reference in &self.3 {
+            if !content.has_content(reference)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -499,7 +517,7 @@ pub(super) struct CompletedWorkAt {
     pub(super) cut: HistoryCut,
     pub(super) run: RunId,
     pub(super) turn: String,
-    pub(super) include_bot_metadata: bool,
+    pub(super) include_baka_metadata: bool,
     pub(super) include_thinking: bool,
 }
 
@@ -541,14 +559,14 @@ pub fn extract_attachment_ids(text: &str) -> Vec<String> {
     ids
 }
 
-pub(crate) const BOT_RUN_SLEPT_INDEXED_SQL: &str = "SELECT EXISTS(
+pub(crate) const BAKA_RUN_SLEPT_INDEXED_SQL: &str = "SELECT EXISTS(
                 SELECT 1
                 FROM agent_session_history h INDEXED BY agent_session_history_run_fk
                 WHERE h.run=?1 AND h.sequence<=?2 AND h.namespace_id=?3
                   AND h.tool_start=1 AND h.tool_name='sleep'
              )";
 
-pub(crate) const BOT_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
+pub(crate) const BAKA_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
                       CASE WHEN h.tool_name IS NULL AND h.kind='model_observed'
                            THEN json_extract(maka_content_text(b.payload,b.encoding),'$.fact.part.call.name')
                            ELSE NULL END
@@ -559,14 +577,14 @@ pub(crate) const BOT_RUN_SLEPT_LEGACY_SQL: &str = r#"SELECT h.tool_name,
                WHERE h.run=?1 AND h.sequence<=?2 AND h.namespace_id=?3 AND h.tool_start=1
                ORDER BY h.sequence DESC LIMIT 1"#;
 
-fn bot_run_slept(
+fn baka_run_slept(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     run: &str,
     through: i64,
 ) -> Result<bool, StoreError> {
     let indexed: bool = c
-        .prepare_cached(BOT_RUN_SLEPT_INDEXED_SQL)?
+        .prepare_cached(BAKA_RUN_SLEPT_INDEXED_SQL)?
         .query_row(params![run, through, namespace_id], |row| row.get(0))?;
     if indexed {
         return Ok(true);
@@ -574,7 +592,7 @@ fn bot_run_slept(
     // Legacy rows written before tool_name population: sleep is DirectOnly + FinishTurn,
     // so it can only appear as the run's last tool_start; inspect at most that 1 record.
     let last_tool: Option<(Option<String>, Option<String>)> = c
-        .prepare_cached(BOT_RUN_SLEPT_LEGACY_SQL)?
+        .prepare_cached(BAKA_RUN_SLEPT_LEGACY_SQL)?
         .query_row(params![run, through, namespace_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
@@ -585,15 +603,15 @@ fn bot_run_slept(
     ))
 }
 
-type BotTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
+type BakaTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
 
-fn bot_turn_worker_metadata(
+fn baka_turn_worker_metadata(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
     run: &str,
     through: i64,
-) -> Result<BotTurnWorkerMetadata, StoreError> {
+) -> Result<BakaTurnWorkerMetadata, StoreError> {
     let mut stmt = c.prepare_cached(
         r#"SELECT d.origin_json,
                   maka_content_text(d.body,d.body_encoding),
@@ -624,7 +642,7 @@ fn bot_turn_worker_metadata(
             continue;
         };
         let sender = match &origin {
-            maka_agent_facts::message::MessageOrigin::BotWorker { session_id, .. }
+            maka_agent_facts::message::MessageOrigin::BakaWorker { session_id, .. }
             | maka_agent_facts::message::MessageOrigin::DiscoveryReport { session_id }
             | maka_agent_facts::message::MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
@@ -791,7 +809,7 @@ pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = concat!(
                    FROM visible"#
 );
 
-pub(crate) const BOT_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
+pub(crate) const BAKA_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
                       CASE WHEN h.kind='model_observed'
                            THEN coalesce(
                              json_extract(maka_content_text(b.payload,b.encoding),
@@ -808,7 +826,7 @@ pub(crate) const BOT_TURN_ASSISTANT_PHASE_SQL: &str = r#"SELECT h.attempt=?5,
                WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
                  AND d.transcript_visible=1 AND d.role='"assistant"' AND d.internal=0"#;
 
-fn bot_turn_assistant_phase_counts(
+fn baka_turn_assistant_phase_counts(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
@@ -816,7 +834,7 @@ fn bot_turn_assistant_phase_counts(
     through: i64,
     attempt: &str,
 ) -> Result<(u64, u64, u64), StoreError> {
-    let mut stmt = c.prepare_cached(BOT_TURN_ASSISTANT_PHASE_SQL)?;
+    let mut stmt = c.prepare_cached(BAKA_TURN_ASSISTANT_PHASE_SQL)?;
     let mut rows = stmt.query(params![namespace_id, turn, through, run, attempt])?;
     let mut earlier_non_commentary = 0u64;
     let mut final_non_commentary = 0u64;
@@ -887,12 +905,12 @@ impl Query for CompletedWorkAt {
                 },
             )?;
         // Ordinary sessions stay 100% metadata-only (zero BLOB decompression).
-        // Bot turns with candidate non-internal assistant rows inspect each candidate once
+        // Baka turns with candidate non-internal assistant rows inspect each candidate once
         // so commentary + sleep turns keep a visible folded WorkGroup anchor.
         let mut non_step_other = failure_or_compaction + earlier_output + final_output;
-        if self.include_bot_metadata && earlier_output + final_output > 0 {
+        if self.include_baka_metadata && earlier_output + final_output > 0 {
             let (earlier_non_commentary, final_non_commentary, commentary) =
-                bot_turn_assistant_phase_counts(
+                baka_turn_assistant_phase_counts(
                     c,
                     namespace_id,
                     &self.turn,
@@ -909,7 +927,7 @@ impl Query for CompletedWorkAt {
                 return Ok(None);
             }
             None
-        } else if self.include_bot_metadata
+        } else if self.include_baka_metadata
             && non_step_other == 0
             && thoughts + tools + messages > 0
             && min_step_seq
@@ -931,13 +949,14 @@ impl Query for CompletedWorkAt {
         } else {
             return Ok(None);
         };
-        let slept = if self.include_bot_metadata && tools > 0 {
-            bot_run_slept(c, namespace_id, &run, through)?
+        let slept = if self.include_baka_metadata && tools > 0 {
+            baka_run_slept(c, namespace_id, &run, through)?
         } else {
             false
         };
-        let (reported_worker, reported_attachments) = if self.include_bot_metadata && messages > 0 {
-            bot_turn_worker_metadata(c, namespace_id, &self.turn, &run, through)?
+        let (reported_worker, reported_attachments) = if self.include_baka_metadata && messages > 0
+        {
+            baka_turn_worker_metadata(c, namespace_id, &self.turn, &run, through)?
         } else {
             (None, Vec::new())
         };

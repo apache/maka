@@ -142,6 +142,79 @@ impl Statement for BeginJoin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedGuestBinding {
+    pub membership_id: String,
+    pub is_default: bool,
+}
+
+/// Remove a deleted local session from agent_joined_room_actors inside the removal
+/// transaction, cancelling unsettled guest wakes for default seats and returning active
+/// collaborative memberships that also need remote unbind/detach synchronization.
+pub fn detach_removed_local_session_in_tx(
+    db: &Connection,
+    session: &str,
+    at: i64,
+) -> Result<(bool, Vec<RemovedGuestBinding>), StoreError> {
+    let mut stmt = db.prepare_cached(
+        "SELECT a.join_id, r.membership_id, a.is_default, r.state, r.mode
+         FROM agent_joined_room_actors a
+         JOIN agent_joined_remote_rooms r ON r.join_id = a.join_id
+         WHERE a.local_session_id = ?1 AND r.membership_id IS NOT NULL
+         ORDER BY r.membership_id ASC, a.is_default DESC",
+    )?;
+    let rows: Vec<(String, String, bool, String, String)> = stmt
+        .query_map([session], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut changed = false;
+    let mut remote_sync = Vec::new();
+    for (join_id, membership_id, is_default, state, mode) in rows {
+        if is_default {
+            let wakes = db.execute(
+                "UPDATE agent_room_guest_wakes
+                 SET terminal=COALESCE(terminal,'\"cancelled\"'),settled=1
+                 WHERE membership_id=? AND settled=0",
+                [&membership_id],
+            )?;
+            changed |= wakes > 0;
+        }
+        let deleted = db.execute(
+            "DELETE FROM agent_joined_room_actors
+             WHERE join_id=?1 AND local_session_id=?2 AND is_default=?3",
+            params![join_id, session, i64::from(is_default)],
+        )?;
+        if deleted > 0 {
+            changed = true;
+            if state == "active" {
+                db.execute(
+                    "UPDATE agent_joined_remote_rooms SET updated_at=?1 WHERE membership_id=?2",
+                    params![at, membership_id],
+                )?;
+                if mode == "collaborate" {
+                    remote_sync.push(RemovedGuestBinding {
+                        membership_id,
+                        is_default,
+                    });
+                }
+            }
+        }
+    }
+    let leftover = db.execute(
+        "DELETE FROM agent_joined_room_actors WHERE local_session_id=?1",
+        [session],
+    )?;
+    changed |= leftover > 0;
+    Ok((changed, remote_sync))
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum JoinedState {
     Active,
@@ -219,6 +292,25 @@ impl Query for Joined {
             key_file: row.get(7)?,
             local_session_id: row.get(8)?,
         }))
+    }
+}
+
+/// Non-default local sessions currently attached to a joined remote Room.
+pub struct AttachedLocalSessions(pub String);
+impl Query for AttachedLocalSessions {
+    type Output = Vec<String>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT a.local_session_id
+             FROM agent_joined_room_actors a
+             JOIN agent_joined_remote_rooms r ON r.join_id = a.join_id
+             WHERE r.membership_id = ?1 AND a.is_default = 0
+             ORDER BY a.local_session_id ASC",
+        )?;
+        Ok(stmt
+            .query_map([self.0], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 }
 

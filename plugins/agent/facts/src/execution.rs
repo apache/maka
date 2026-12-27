@@ -45,7 +45,9 @@ pub use behavior::BehaviorId;
 mod tool_policy;
 pub use tool_policy::{CodeLanguage, EditingTools};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingLevel {
     Off,

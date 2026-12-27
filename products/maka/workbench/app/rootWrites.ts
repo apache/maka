@@ -24,9 +24,9 @@ export type RootWriteMethod =
   | 'create'
   | 'send'
   | 'respond'
-  | 'openBot'
+  | 'openBaka'
   | 'markRead'
-  | 'markBotRead'
+  | 'markBakaRead'
   | 'import';
 
 export type RootWrite<M extends RootWriteMethod> = Readonly<{

@@ -30,7 +30,6 @@ export function BakaPrompts(props: {
   rootId: string;
   generation: number | undefined;
   visible: boolean;
-  canSend: boolean;
   onInsert: (text: string) => void;
   onSend: (text: string) => void;
 }) {
@@ -144,10 +143,10 @@ export function BakaPrompts(props: {
                   preview={item()}
                   rootId={rootId}
                   generation={generation}
-                  canSend={props.canSend}
+                  canSend={current()}
                   onInsert={insert}
                   onSend={(text) => {
-                    if (!current() || !props.canSend || preview() !== item()) return;
+                    if (!current() || preview() !== item()) return;
                     preview.set(null);
                     props.onSend(text);
                   }}

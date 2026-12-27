@@ -151,6 +151,30 @@ fn csv_opens_as_table_by_default_switches_to_source_and_preserves_mode_on_reload
 }
 
 #[test]
+fn undoing_a_line_deletion_keeps_mixed_line_endings_clean_on_blur() {
+    let mut app = start_csv_viewer_app(Idiom::Desktop);
+    app.wait_for("text:APAC").unwrap();
+    app.press("role:button[Open Raw CSV]").unwrap();
+    app.wait_for("label:Captured file text").unwrap();
+    app.press("role:button[Find in file]").unwrap();
+    app.press("role:button[Close find]").unwrap();
+    app.press_keys(&["cmd+up", "down", "shift+down", "backspace"])
+        .unwrap();
+    app.wait_for("text:Modified raw CSV").unwrap();
+
+    app.press_key("cmd+z").unwrap();
+    app.press("role:button[Find in file]").unwrap();
+    app.wait_for("role:button[Close find]").unwrap();
+    assert!(app.shows("idle"), "undo must not save on blur");
+
+    app.press("role:button[Close find]").unwrap();
+    app.press_key("cmd+shift+z").unwrap();
+    app.wait_for("text:Modified raw CSV").unwrap();
+    app.press("role:button[Find in file]").unwrap();
+    app.wait_for("text:Saved raw CSV").unwrap();
+}
+
+#[test]
 fn csv_large_table_uses_pagination_window_and_scrolls_smoothly_in_quickjs() {
     let mut app = start_csv_viewer_app(Idiom::Desktop);
 

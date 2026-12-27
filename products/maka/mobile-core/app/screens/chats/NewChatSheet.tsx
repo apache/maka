@@ -127,14 +127,10 @@ export function NewChatSheet(props: {
 
   effect(() => {
     if (!props.open || targetRootId()) return;
-    if (props.preferredRootId) {
-      initialRootId = props.preferredRootId;
-      targetRootId.set(initialRootId);
-      return;
-    }
     const scope = untracked(selectedScopeRootId);
     const hosts = eligibleHosts();
     const preferred =
+      hosts.find(({ host }) => host.rootId === props.preferredRootId) ??
       hosts.find(({ host }) => host.rootId === scope) ??
       hosts.find(({ host }) => host.rootId === lastUsedRootId) ??
       hosts[0];
@@ -538,6 +534,7 @@ export function NewChatSheet(props: {
             when={workspaces().length > 0}
             else={
               <GroupRow
+                multiline
                 title={
                   !eligible(targetRootId())
                     ? tr('Offline')
@@ -579,6 +576,7 @@ export function NewChatSheet(props: {
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
+              multiline
               value={
                 !advanced()
                   ? roles().find((role) => role.slug === selectedRoleSlug())?.name

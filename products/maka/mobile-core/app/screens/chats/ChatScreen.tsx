@@ -73,10 +73,14 @@ import {
 import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { BotChoiceCard } from '../../ui/BotChoiceCard';
-import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
+import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
+import { ApprovalDeck, type ApprovalReceipt, type PendingCardAnchor } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
+import {
+  thinkingLevel as backendThinking,
+  withThinkingLevel,
+} from '../../../../workbench/app/modelSelectionCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import { formatFilePath } from '../../state/filePath';
@@ -87,7 +91,6 @@ import {
   assembleHistoryRows,
   isCompleteHistoryRow,
   backendKey,
-  displayModelKey,
   clearDraftQuotes,
   coalesceHistoryRows,
   compareHistoryRows,
@@ -109,6 +112,7 @@ import {
   type SendDelivery,
 } from '../../state/chat';
 import { choiceMenuItems, modelOption } from '../../state/modelMenu';
+import { resolveModelSelection } from '../../state/modelSelection';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -128,11 +132,11 @@ import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
-  markHostBotRead,
+  markHostBakaRead,
   markSessionRead,
-  botChoices,
-  restartHostBot,
-  scopedBots,
+  bakaChoices,
+  restartHostBaka,
+  scopedBakas,
   watchSideQuestions,
   type ScopedSession,
 } from '../../state/sessions';
@@ -220,9 +224,15 @@ import {
   type Selection,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
+import { canUsePinnedPrompts, type TemplateSource } from '../../state/chatObservation';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
-import { editMentionText, replaceMentionText, sessionMentions } from '../../state/sessionMentions';
+import {
+  draftCompletion,
+  editMentionText,
+  insertMentionText,
+  sessionMentions,
+} from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   exceedsQuoteLimit,
@@ -251,14 +261,14 @@ import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import {
-  botBefore,
-  botRows,
-  prependBotPage,
-  visibleBotRead,
-  watchBotTail,
-  type BotOutbox,
-  type BotWindow,
-} from './botTranscript';
+  bakaBefore,
+  bakaRows,
+  prependBakaPage,
+  visibleBakaRead,
+  watchBakaTail,
+  type BakaOutbox,
+  type BakaWindow,
+} from './bakaTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
@@ -268,7 +278,7 @@ import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
-import { insertWorkerReferenceDraft } from '../../../../workbench/app/botWorkerStatus';
+import { insertWorkerReferenceDraft } from '../../../../workbench/app/bakaWorkerStatus';
 import { BakaPrompts } from './BakaPrompts';
 import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -811,7 +821,7 @@ export function ChatScreen(
         onNewChat: () => void;
         onShowChats: () => void;
         onStepChat: (step: -1 | 1) => void;
-        onBotRestarted: (item: ScopedSession) => void;
+        onBakaRestarted: (item: ScopedSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
@@ -834,7 +844,7 @@ export function ChatScreen(
           ) => void;
         };
         mainChat?: never;
-        onBotRestarted?: never;
+        onBakaRestarted?: never;
         onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
@@ -859,7 +869,7 @@ export function ChatScreen(
     pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
   );
   const choiceFeedback = approvalFeedback<{ title: string; accepted: boolean }>();
-  const choices = computed(() => (pending ? [] : botChoices(rootId, sessionId)));
+  const choices = computed(() => (pending ? [] : bakaChoices(rootId, sessionId)));
   const hasInteractions = () =>
     choices().length > 0 ||
     choiceFeedback.outcome() !== null ||
@@ -935,7 +945,7 @@ export function ChatScreen(
   });
   const resolvedTitle = () => {
     const title = session().title;
-    return isBot() && !title ? 'Baka' : title;
+    return isBaka() && !title ? 'Baka' : title;
   };
   const backTitle = () => {
     if (pending) return tr('Side Question');
@@ -956,21 +966,21 @@ export function ChatScreen(
     return side() && showContext() ? resolvedTitle() : backTitle();
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
-  const isBot = computed(
+  const isBaka = computed(
     () =>
-      ctrl.isBot() ||
-      scopedBots().some(
+      ctrl.isBaka() ||
+      scopedBakas().some(
         (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
       ),
   );
-  const assistantName = () => (isBot() ? 'Baka' : 'Maka');
+  const assistantName = () => (isBaka() ? 'Baka' : 'Maka');
   const subtitleLine = () =>
     resolveChatSubtitleLine({
       forking: ctrl.forking(),
       pendingMainTitle: pending?.request.main.session.title,
       mainChatTitle: props.mainChat?.session.title,
       side: side(),
-      isBot: isBot(),
+      isBaka: isBaka(),
       hostName: hostName(),
       workspacePath: session().workspace?.path,
       multiHost: !props.bakaHome && savedHosts().length > 1,
@@ -983,83 +993,83 @@ export function ChatScreen(
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
-  const botPage = signal<{ generation: number; outbox: BotWindow }>();
-  const bot = computed(() => {
-    const page = botPage();
+  const bakaPage = signal<{ generation: number; outbox: BakaWindow }>();
+  const baka = computed(() => {
+    const page = bakaPage();
     if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
       return page;
   });
-  const botConnection = computed(() =>
-    props.active() && lifecycle() === 'active' && network().online && isBot()
+  const bakaConnection = computed(() =>
+    props.active() && lifecycle() === 'active' && network().online && isBaka()
       ? generation()
       : undefined,
   );
   effect(() => {
-    const connection = botConnection();
+    const connection = bakaConnection();
     if (connection == null) return;
     cleanup(
-      watchHost<BotOutbox>(
+      watchHost<BakaOutbox>(
         rootId,
         connection,
         crypto.randomUUID(),
-        'watchBotOutbox',
+        'watchBakaOutbox',
         { sessionId, tail: true },
         (tail) => {
-          const outbox = watchBotTail(bot()?.outbox, tail, ctrl.chunks());
-          botPage.set({ generation: connection, outbox });
+          const outbox = watchBakaTail(baka()?.outbox, tail, ctrl.chunks());
+          bakaPage.set({ generation: connection, outbox });
         },
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
   });
-  const botCursor = computed(() => {
-    const page = bot();
+  const bakaCursor = computed(() => {
+    const page = baka();
     if (
       page &&
-      page.generation === botConnection() &&
+      page.generation === bakaConnection() &&
       ctrl.historyFence()?.generation === page.generation
     )
-      return botBefore(page.outbox, ctrl.chunks());
+      return bakaBefore(page.outbox, ctrl.chunks());
   });
-  const botFailure = signal<{ generation: number; before: number }>();
-  const botEarlierFailed = () => {
-    const failed = botFailure();
-    return failed && failed.generation === botConnection() && failed.before === botCursor();
+  const bakaFailure = signal<{ generation: number; before: number }>();
+  const bakaEarlierFailed = () => {
+    const failed = bakaFailure();
+    return failed && failed.generation === bakaConnection() && failed.before === bakaCursor();
   };
   const loadingEarlier = () =>
-    ctrl.loadingEarlier() || (botCursor() != null && !botEarlierFailed());
+    ctrl.loadingEarlier() || (bakaCursor() != null && !bakaEarlierFailed());
   effect(() => {
-    const before = botCursor();
-    const connection = botConnection();
-    if (before == null || connection == null || botEarlierFailed()) return;
+    const before = bakaCursor();
+    const connection = bakaConnection();
+    if (before == null || connection == null || bakaEarlierFailed()) return;
     let current = true;
     cleanup(() => {
       current = false;
     });
     void untracked(() =>
-      hostQuery<BotOutbox>('agent', 'botOutbox', { sessionId, before }, rootId, connection),
+      hostQuery<BakaOutbox>('agent', 'bakaOutbox', { sessionId, before }, rootId, connection),
     )
       .then((older) => {
         if (!current) return;
-        const page = bot();
+        const page = baka();
         if (!page || page.generation !== connection) return;
         if (older.sessionId !== sessionId) {
-          botPage.set(undefined);
+          bakaPage.set(undefined);
           return;
         }
-        const outbox = prependBotPage(page.outbox, before, older);
-        botPage.set({ generation: connection, outbox });
+        const outbox = prependBakaPage(page.outbox, before, older);
+        bakaPage.set({ generation: connection, outbox });
       })
       .catch((cause) => {
         if (!current) return;
-        botFailure.set({ generation: connection, before });
+        bakaFailure.set({ generation: connection, before });
         console.warn('Could not load earlier Baka messages', cause);
       });
   });
   const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
   const replies = computed(() => {
-    const page = bot();
-    return page && botRows(page.generation, page.outbox.messages);
+    const page = baka();
+    return page && bakaRows(page.generation, page.outbox.messages);
   });
   const turns = computed(() => groupHistoryTurns(historyRows(), replies()));
   const hasMoreBefore = ctrl.hasMoreBefore;
@@ -1087,14 +1097,20 @@ export function ChatScreen(
   const composerSource = () => (sideDraft ? sideDraft.text() : draft().input.text);
   const display = computed(() => sessionMentions(composerSource()));
   const composerText = () => display().text;
-  let insertion: { value: string; source: string } | undefined;
+  const editComposer = (text: string) =>
+    sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+  let insertion: ReturnType<typeof insertMentionText>;
   const insertComposer = (range: Selection, text: string) => {
     if (!inputRef) return;
-    const insert = text.replace(/\r\n?/g, '\n');
-    const source = replaceMentionText(display(), range, insert);
-    insertion = { source, value: sessionMentions(source).text };
+    const current = display();
+    insertion = insertMentionText(current, range, text, editComposer);
+    if (!insertion) {
+      inputRef.setSelection(range.end, range.end);
+      return current.text;
+    }
     inputRef.setSelection(range.start, range.end);
-    inputRef.insertText(sessionMentions(insert).text);
+    inputRef.insertText(insertion.insert);
+    return insertion.value;
   };
   const referenceTask = (task: AgentSession) => {
     if (
@@ -1115,8 +1131,6 @@ export function ChatScreen(
     inputRef.focus();
     if (inserted) insertComposer({ start: end, end }, next.slice(source.length));
   };
-  const editComposer = (text: string) =>
-    sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
@@ -1127,7 +1141,7 @@ export function ChatScreen(
     choiceFeedback.clear();
   });
   const moving = signal<number | null>(null);
-  const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
+  const canMove = () => !pending && canMoveToGroup(ctrl.nonBakaSession());
   effect(() => {
     const target = moving();
     if (target !== null && (!props.active() || target !== generation() || !canMove()))
@@ -1252,7 +1266,7 @@ export function ChatScreen(
     inputRef?.blur();
   };
   const composerCommands = () => [
-    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).composerCommand
+    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).composerCommand
       ? [{ trigger: navigationTriggers.files, title: tr('Files'), run: openFiles }]
       : []),
     {
@@ -1284,10 +1298,10 @@ export function ChatScreen(
     const target = picker();
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
-    deliverTemplate(text);
+    deliverTemplate('picker', text);
   };
-  const deliverTemplate = (text: string) => {
-    void ctrl.sendTemplate(text).then((sent) => {
+  const deliverTemplate = (source: TemplateSource, text: string) => {
+    void ctrl.sendTemplate(source, text).then((sent) => {
       if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
@@ -1513,7 +1527,7 @@ export function ChatScreen(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
   );
-  const canFork = () => canBranch() && !!ctrl.nonBotSession();
+  const canFork = () => canBranch() && !!ctrl.nonBakaSession();
   const forkDisabled = () => ctrl.forking() || !!ctrl.selectingModel();
   const fork = (anchor: SideAnchor | null) => {
     if (!canFork() || forkDisabled() || !props.onFamily) return;
@@ -1671,7 +1685,8 @@ export function ChatScreen(
   };
   const liveActivity = computed<ActivityEntry[]>(() => {
     const preview = ctrl.livePreview();
-    if (isBot()) return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
+    if (isBaka())
+      return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
     return preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
@@ -1679,7 +1694,7 @@ export function ChatScreen(
     );
   });
   const bakaStatus = computed(() => {
-    if (!isBot()) return;
+    if (!isBaka()) return;
     const run = ctrl.observation()?.run;
     if (!run || !isRunning()) return;
     const waiting = ctrl
@@ -1718,20 +1733,8 @@ export function ChatScreen(
 
   const showContext = () => !searching() && !compact() && !keyboardFrame().height;
   const backend = ctrl.selectedBackend;
-  const selectedModelKey = () => {
-    const selected = backend();
-    return selected && displayModelKey(selected);
-  };
-  const selectedModel = computed(() => {
-    const key = selectedModelKey();
-    return ctrl
-      .models()
-      .find(
-        ({ selection, aliases }) =>
-          displayModelKey(selection) === key ||
-          aliases?.some((alias) => displayModelKey(alias) === key),
-      );
-  });
+  const modelSelection = computed(() => resolveModelSelection(backend(), ctrl.models()));
+  const selectedModel = () => modelSelection()?.choice;
   const modelLocked = () =>
     !hostOnline() || !!ctrl.selectingModel() || ctrl.sending() || ctrl.continueRequestBusy();
   const currentModelLabel = () => {
@@ -1796,20 +1799,7 @@ export function ChatScreen(
     const supported = selectedModel()?.thinkingLevels ?? [];
     return backend()?.kind === 'model' ? supported.filter(isThinkingLevel) : supported;
   });
-  const confirmedThinking = () => {
-    const selected = backend();
-    const choice = selectedModel();
-    if (!selected || !choice) return null;
-    const alias = choice.aliases?.find(
-      (candidate) => displayModelKey(candidate) === selectedModelKey(),
-    );
-    return (
-      (selected.kind === 'model'
-        ? selected.thinkingLevel
-        : (selected.selection.settings.thinkingLevel ??
-          (alias?.kind === 'executor' ? alias.selection.settings.thinkingLevel : null))) ?? null
-    );
-  };
+  const confirmedThinking = () => backendThinking(modelSelection()?.backend ?? null);
   const thinkingOpen = signal(false);
   const thinkingStops = computed(() => [null, ...levels()]);
   // A retained slider must not carry a drag across a different target or stop list.
@@ -1864,25 +1854,8 @@ export function ChatScreen(
     const pending: ThinkingPreview = { level, context, saving: phase === 'commit' };
     preview.set(pending);
     if (!pending.saving) return;
-    const selected = backend()!;
-    const canonical = selectedModel()!.selection;
     try {
-      if (selected.kind === 'model' && (level === null || isThinkingLevel(level))) {
-        const { thinkingLevel: _, ...model } = selected;
-        await ctrl.selectModel(level === null ? model : { ...model, thinkingLevel: level });
-      } else if (canonical.kind === 'executor') {
-        const {
-          executor,
-          settings: { thinkingLevel: _, ...settings },
-        } = canonical.selection;
-        await ctrl.selectModel({
-          kind: 'executor',
-          selection: {
-            executor,
-            settings: { ...settings, ...(level !== null && { thinkingLevel: level }) },
-          },
-        });
-      }
+      await ctrl.selectModel(withThinkingLevel(modelSelection()!.backend, level));
     } finally {
       if (preview() === pending) preview.set(null);
     }
@@ -2361,7 +2334,7 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
-    if (isBot() || !props.onOpenProjectFiles) return;
+    if (isBaka() || !props.onOpenProjectFiles) return;
     closeSearch();
     inputRef?.blur();
     props.onOpenProjectFiles(
@@ -2405,7 +2378,7 @@ export function ChatScreen(
       !familyOpen() &&
       !goalOpen(),
     input: () => inputRef,
-    text: composerText,
+    display,
     source: composerSource,
     insert: insertComposer,
     backend: ctrl.selectedBackend,
@@ -2424,9 +2397,10 @@ export function ChatScreen(
       composerSheet()
     )
       return null;
-    const text = composerText();
     const range = suggestions.caret();
-    return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
+    return range && validSelection(composerText(), range)
+      ? draftCompletion(display(), range, roomMentionAt)
+      : null;
   });
   const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {
@@ -2834,7 +2808,7 @@ export function ChatScreen(
                 activity={activity()}
                 history={{
                   summary: historyActivitySummary(props.turn),
-                  bakaTurn: isBot() ? props.turn : undefined,
+                  bakaTurn: isBaka() ? props.turn : undefined,
                   expanded: expanded(),
                   detail: detail(),
                   onToggle: () => toggleActivity(props.turn.activityKey),
@@ -2997,19 +2971,19 @@ export function ChatScreen(
   const restarting = signal(false);
   const restartTarget = computed(() => {
     const live = ctrl.observation()?.session;
-    if (!props.onBotRestarted || !live || live.archived || live.id !== sessionId) return;
-    const bot = scopedBots().find((entry) => entry.host.rootId === rootId);
-    if (bot?.outbox?.activeSessionId !== sessionId) return;
+    if (!props.onBakaRestarted || !live || live.archived || live.id !== sessionId) return;
+    const baka = scopedBakas().find((entry) => entry.host.rootId === rootId);
+    if (baka?.outbox?.activeSessionId !== sessionId) return;
     return {
       rootId,
-      hostName: bot.host.hostName,
-      generation: bot.generation,
+      hostName: baka.host.hostName,
+      generation: baka.generation,
       sessionId,
       expectedRevision: live.revision,
     };
   });
-  const restartId = () => 'restart-bot:' + JSON.stringify(restartTarget());
-  const restartBot = async (id: string) => {
+  const restartId = () => 'restart-baka:' + JSON.stringify(restartTarget());
+  const restartBaka = async (id: string) => {
     const target = restartTarget();
     if (!target || restarting() || id !== restartId()) return;
     const active = () => props.active() && !props.covered && generation() === target.generation;
@@ -3031,8 +3005,8 @@ export function ChatScreen(
       });
       if (action !== 'restart' || !active()) return;
       if (!current()) return showToast(tr('Refresh and try again.'));
-      const next = await restartHostBot(target, current);
-      if (active()) props.onBotRestarted?.(next);
+      const next = await restartHostBaka(target, current);
+      if (active()) props.onBakaRestarted?.(next);
     } catch (cause) {
       if (props.active()) showToast(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -3063,7 +3037,7 @@ export function ChatScreen(
           icon: 'magnifyingglass',
           disabled: dictation.active(),
         },
-        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem
+        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
@@ -3175,7 +3149,7 @@ export function ChatScreen(
       return;
     }
     if (id === 'select-messages') return startSelecting();
-    if (id.startsWith('restart-bot:')) return void restartBot(id);
+    if (id.startsWith('restart-baka:')) return void restartBaka(id);
     closeSearch();
     if (id.startsWith('child:')) {
       const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
@@ -3186,7 +3160,7 @@ export function ChatScreen(
     }
     switch (id) {
       case 'files':
-        if (isBot()) return;
+        if (isBaka()) return;
         return openFiles();
       case computerAction()?.id:
         computer.set(computer() ? null : previewRun());
@@ -3271,7 +3245,7 @@ export function ChatScreen(
                     onPress: () => openDetails(),
                   },
                 ]
-              : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
+              : showChatFilesEntry({ isRoom: false, isBaka: isBaka() }).headerButton
                 ? [
                     {
                       key: 'files',
@@ -3351,7 +3325,7 @@ export function ChatScreen(
 
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem}>
+      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem}>
         <Button
           accessibilityLabel={tr('Files & Changes')}
           style={{
@@ -3447,7 +3421,7 @@ export function ChatScreen(
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
       animation={props.bakaHome ? 'none' : undefined}
-      hidesBottomBarWhenPushed={!props.bakaHome}
+      hidesBottomBarWhenPushed
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -3682,13 +3656,13 @@ export function ChatScreen(
       });
     });
 
-    let lastBotRead: { generation: number; through: number } | undefined;
+    let lastBakaRead: { generation: number; through: number } | undefined;
     effect(() => {
-      if (!inlineAvailable() || props.covered || !isBot() || !ctrl.historyLoaded()) return;
-      const page = bot();
+      if (!inlineAvailable() || props.covered || !isBaka() || !ctrl.historyLoaded()) return;
+      const page = baka();
       if (!page || liveFence()?.generation !== page.generation) return;
       const rows = transcript();
-      const through = visibleBotRead(
+      const through = visibleBakaRead(
         page.generation,
         sessionId,
         page.outbox,
@@ -3696,13 +3670,13 @@ export function ChatScreen(
       );
       if (
         !through ||
-        (lastBotRead?.generation === page.generation && lastBotRead.through >= through)
+        (lastBakaRead?.generation === page.generation && lastBakaRead.through >= through)
       )
         return;
       const request = { generation: page.generation, through };
-      lastBotRead = request;
-      void untracked(() => markHostBotRead({ rootId, sessionId, ...request })).catch((cause) => {
-        if (lastBotRead === request) lastBotRead = undefined;
+      lastBakaRead = request;
+      void untracked(() => markHostBakaRead({ rootId, sessionId, ...request })).catch((cause) => {
+        if (lastBakaRead === request) lastBakaRead = undefined;
         console.warn('Could not mark Baka as read', cause);
       });
     });
@@ -4364,17 +4338,58 @@ export function ChatScreen(
     const showPins = () =>
       canShowBakaBar() &&
       composerAvailable() &&
-      !session().archived &&
+      canSendTemplate() &&
+      canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
       !bakaTasks().length &&
-      !isRunning() &&
       !hasContent() &&
-      !predictionVisible() &&
-      !ctrl.sending();
+      !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
-    const showPending = () => canShowBakaBar() && showLatest() && pendingCount() > 0;
+    const choiceAnchor = signal<PendingCardAnchor>();
+    const deckAnchor = signal<PendingCardAnchor>();
+    const footerHeight = signal(0);
+    const contentHeight = signal(0);
+    const scrollY = signal(0);
+    const firstPending = () => (choices().length ? choiceAnchor() : deckAnchor());
+    // Footer children report positions relative to the footer, not to the List.
+    const footerTop = () => contentHeight() - transcriptBottom() - tailGap() - footerHeight();
+    const pendingDirection = computed(() => {
+      if (!canShowBakaBar() || !pendingCount()) return;
+      const anchor = firstPending();
+      if (!anchor) return;
+      const top = footerTop() + anchor.top - scrollY();
+      if (top < transcriptTop() - 1) return 'up';
+      if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
+    });
+    const showPending = () => !!pendingDirection();
     const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
+    const pendingLabel = () =>
+      tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
+    const jumpToPending = () => {
+      const list = transcriptRef();
+      const anchor = firstPending();
+      if (!list || !anchor || !showPending()) return;
+      pagingDrag = undefined;
+      cancelJump();
+      clearSections();
+      followLatest.set(false);
+      const animated = !reduceMotion() && !screenReaderEnabled();
+      const index = transcript().length - 1;
+      // Pin to the last row's trailing edge so measuring virtual rows can't move the target.
+      if (index >= 0) {
+        list.scrollToIndex({
+          index,
+          viewPosition: 1,
+          viewOffset: transcriptTop() - pageHeight() - transcriptGap - anchor.top,
+          animated,
+        });
+      } else {
+        list.scrollToOffset({ offset: footerTop() + anchor.top - transcriptTop(), animated });
+      }
+      const heading = anchor.heading();
+      if (heading && screenReaderEnabled()) setAccessibilityFocus(heading);
+    };
     function BottomDock(dock: { children?: JSX.Element }) {
       return (
         <View
@@ -4488,6 +4503,7 @@ export function ChatScreen(
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
+            if (props.bakaHome) contentHeight.set(size.height);
             folded.set(reading.contentHeight(folded(), size.height));
           }}
           onScrollDragStart={({ offset }) => {
@@ -4506,6 +4522,7 @@ export function ChatScreen(
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
             if (ctrl.isRoom() && !openedTranscript) return;
+            if (props.bakaHome) scrollY.set(offset.y);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -4638,7 +4655,7 @@ export function ChatScreen(
                 when={
                   !searching() &&
                   !ctrl.roomWindow() &&
-                  (botEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
+                  (bakaEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
                 }
               >
                 <View style={{ alignItems: 'center' }}>
@@ -4647,7 +4664,7 @@ export function ChatScreen(
                     variant="quiet"
                     compact
                     onPress={() =>
-                      botEarlierFailed() ? botFailure.set(undefined) : startEarlier(true)
+                      bakaEarlierFailed() ? bakaFailure.set(undefined) : startEarlier(true)
                     }
                   />
                 </View>
@@ -4655,7 +4672,12 @@ export function ChatScreen(
             </View>
           }
           footer={
-            <View style={{ gap: 16 }}>
+            <View
+              onLayout={
+                props.bakaHome ? ({ bounds }) => footerHeight.set(bounds.size.height) : undefined
+              }
+              style={{ gap: 16 }}
+            >
               <If when={ctrl.roomWindow()?.page.after}>
                 {(id) => (
                   <ActionButton
@@ -4669,12 +4691,12 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={!isBot() || bakaStatus()}>
+                  <If when={!isBaka() || bakaStatus()}>
                     <CollapsibleActivity
                       activity={liveActivity()}
                       live={{
                         bakaStatus: bakaStatus(),
-                        waiting: isBot()
+                        waiting: isBaka()
                           ? bakaStatus() === 'Waiting for your response'
                           : ctrl.observation()?.run?.state === 'waiting_for_user' ||
                             ctrl.pendingInteractions().length > 0,
@@ -4725,8 +4747,9 @@ export function ChatScreen(
                 of={choices()}
                 key={(card) => card.generation + ':' + card.sequence + ':' + card.choices.id}
               >
-                {(card) => (
-                  <BotChoiceCard
+                {(card, index) => (
+                  <BakaChoiceCard
+                    onAnchor={props.bakaHome && index() === 0 ? choiceAnchor.set : undefined}
                     rootId={rootId}
                     sessionId={sessionId}
                     card={card()}
@@ -4746,6 +4769,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
@@ -4806,7 +4830,7 @@ export function ChatScreen(
                         when={(row() as DisplayTurn).goalObjective !== undefined}
                         else={
                           <If
-                            when={(row() as DisplayTurn).botText}
+                            when={(row() as DisplayTurn).bakaText}
                             else={
                               <AgentTranscriptItem
                                 turn={row() as DisplayTurn}
@@ -5141,11 +5165,12 @@ export function ChatScreen(
           <If when={showPending()}>
             <Button
               testID="baka-pending"
-              accessibilityLabel={tr('Waiting for your response')}
-              onPress={jumpToLatest}
+              accessibilityLabel={pendingLabel()}
+              onPress={jumpToPending}
               style={{
                 ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
-                minHeight: spacing.rowMinHeight,
+                minHeight: platform.os === 'android' ? 48 : spacing.rowMinHeight,
+                paddingHorizontal: 14,
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -5153,10 +5178,20 @@ export function ChatScreen(
                 marginBottom: 6,
               }}
             >
-              <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
-                {tr('{count} waiting', { count: formatCount(pendingCount()) })}
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  flexShrink: 1,
+                  color: token('glass-foreground'),
+                }}
+              >
+                {pendingLabel()}
               </Text>
-              <Icon name="arrowDown" size={15} color={token('glass-muted')} />
+              <View
+                style={{ transform: [{ rotate: pendingDirection() === 'up' ? '180deg' : '0deg' }] }}
+              >
+                <Icon name="arrowDown" size={15} color={token('glass-muted')} />
+              </View>
             </Button>
           </If>
           <If when={showTasks()}>
@@ -5168,15 +5203,12 @@ export function ChatScreen(
                 rootId={rootId}
                 generation={generation()}
                 visible={showPins()}
-                canSend={canSendTemplate()}
                 onInsert={(text) => {
                   if (!inputRef || pickerBlocked() || composerText()) return;
                   inputRef.focus();
                   insertComposer({ start: 0, end: 0 }, text);
                 }}
-                onSend={(text) => {
-                  if (canSendTemplate()) deliverTemplate(text);
-                }}
+                onSend={(text) => deliverTemplate('bakaPin', text)}
               />
             </If>
             <PredictionRow
@@ -5370,12 +5402,13 @@ export function ChatScreen(
                   }}
                   onChange={({ value }) =>
                     batch(() => {
-                      const source =
-                        insertion?.value === value
-                          ? insertion.source
-                          : editMentionText(display(), value, suggestions.selection());
+                      const pending = insertion;
                       insertion = undefined;
-                      editComposer(source);
+                      if (pending?.value === value) {
+                        editComposer(pending.source);
+                        return;
+                      }
+                      editComposer(editMentionText(display(), value, suggestions.selection()));
                       suggestions.changed(value);
                     })
                   }
@@ -5597,7 +5630,8 @@ export function ChatScreen(
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If
                   when={
-                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).keyboardAccessory
+                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() })
+                      .keyboardAccessory
                   }
                 >
                   <View
