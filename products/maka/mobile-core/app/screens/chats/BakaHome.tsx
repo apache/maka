@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Text, View, signal, token, untracked } from 'nsh';
+import { cleanup, computed, effect, platform, Text, View, signal, token, untracked } from 'nsh';
 import { NavPage, MenuButton } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
-import { tr } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -32,11 +32,11 @@ import {
   retryDisconnectedHosts,
   savedHosts,
 } from '../../state/hostPool';
-import { openHostBaka, type ScopedSession } from '../../state/sessions';
+import { connectedBakas, openHostBaka, type ScopedSession } from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
-import { ActionButton, EmptyState, Icon } from '../../ui';
+import { ActionButton, EmptyState, Icon, StatusDot } from '../../ui';
 
 export function chatsButton(onPress: () => void) {
   return { key: 'chats', symbol: 'bubble.left.and.bubble.right', label: tr('Chats'), onPress };
@@ -44,10 +44,15 @@ export function chatsButton(onPress: () => void) {
 
 export function pendingButton(onPress: () => void) {
   const count = totalPendingCount();
+  const badge = count ? formatCount(count) : undefined;
   return {
     key: 'pending',
     symbol: count ? 'tray.full.fill' : 'tray',
-    label: count ? tr('Pending') + ' (' + count + ')' : tr('Pending'),
+    badge,
+    label:
+      badge && Number.parseInt(platform.version, 10) < 26
+        ? tr('Pending') + ' (' + badge + ')'
+        : tr('Pending'),
     onPress,
   };
 }
@@ -59,10 +64,19 @@ export function BakaTitle(props: {
   choose: (id: string) => void;
 }) {
   const name = () => hostById(props.rootId)?.hostName ?? 'Baka';
+  const unreadElsewhere = computed(() => {
+    const roots = new Set<string>();
+    for (const { host, generation, outbox, unread } of connectedBakas()) {
+      if (unread && host.rootId !== props.rootId && outbox?.generation === generation)
+        roots.add(host.rootId);
+    }
+    return roots;
+  });
   return (
     <MenuButton
       title={tr('Computer')}
       accessibilityLabel={tr('Computer: {name}', { name: name() })}
+      accessibilityHint={unreadElsewhere().size ? tr('Has unread chats') : undefined}
       items={[
         {
           id: 'computers',
@@ -70,13 +84,13 @@ export function BakaTitle(props: {
           inline: true,
           items: savedHosts().map((host) => {
             const waiting = pendingCountForHost(host.rootId);
-            const status = hostStatusText(host.rootId);
+            const status = [hostStatusText(host.rootId)];
+            if (unreadElsewhere().has(host.rootId)) status.push(tr('Unread'));
+            if (waiting) status.push(tr('{count} waiting', { count: waiting }));
             return {
               id: host.rootId,
               label: host.hostName,
-              subtitle: waiting
-                ? status + ' · ' + tr('{count} waiting', { count: waiting })
-                : status,
+              subtitle: status.join(' · '),
               checked: props.rootId === host.rootId,
               singleSelection: true,
             };
@@ -105,6 +119,9 @@ export function BakaTitle(props: {
           >
             {savedHosts().length === 1 ? 'Baka' : name()}
           </Text>
+          <If when={unreadElsewhere().size}>
+            <StatusDot kind="unread" size={7} />
+          </If>
           <Icon name="chevronDown" size={14} color={token('glass-muted')} />
         </View>
         <If when={props.status}>
