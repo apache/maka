@@ -27,6 +27,7 @@ import {
   hostById,
   hostConnectionProgress,
   hostStatusText,
+  manualHostConnection,
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
@@ -164,7 +165,7 @@ export function BakaHome(props: {
     const id = root();
     if (!id) return openAddComputerFlow();
     if (generation() !== undefined) retry.update((n) => n + 1);
-    else if (hostById(id)?.mirrored) retryDisconnectedHosts(id);
+    else if (hostById(id)?.mirrored && !manualHostConnection(id)) retryDisconnectedHosts(id);
     else void connectSavedHost(id);
   };
   const unavailable = () => !!activeHostInfo(root() ?? '') && generation() === undefined;
