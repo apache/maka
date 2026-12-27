@@ -1553,7 +1553,9 @@ function SourceEditorView(props: {
     );
   }
 
-  const originalText = computed(() => props.view().rows.originalText());
+  const originalText = computed(() => model.buffer()?.original ?? props.view().rows.originalText());
+  const editorValue = (text: string) => text.replace(/\r\n?/g, '\n');
+  const originalValue = computed(() => editorValue(originalText()));
   const fullText = () => model.buffer()?.text ?? originalText();
   const activeSelection = computed(() => {
     if (preview()) return null;
@@ -2180,9 +2182,14 @@ function SourceEditorView(props: {
                   });
                 }}
                 readOnly={model.readOnly}
-                value={fullText().replace(/\r\n?/g, '\n')}
+                value={editorValue(fullText())}
                 onChange={({ value }) => {
-                  if (!model.readOnly) model.edit(sourceLineEndings(fullText(), value));
+                  if (model.readOnly) return;
+                  model.edit(
+                    value === originalValue()
+                      ? originalText()
+                      : sourceLineEndings(fullText(), value),
+                  );
                 }}
                 onBlur={() => {
                   if (!model.readOnly) void model.save();
