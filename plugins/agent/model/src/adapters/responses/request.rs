@@ -83,15 +83,17 @@ fn field(options: &Option<Value>, namespace: &str, key: &str) -> Option<String> 
         .as_str()
         .map(str::to_owned)
 }
+fn option_field<'a>(space: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    space
+        .get(camel)
+        .filter(|value| !value.is_null())
+        .or_else(|| space.get(snake).filter(|value| !value.is_null()))
+}
 fn system_reasoning_effort(options: &Option<Value>, namespace: &str) -> Result<Option<String>> {
     let Some(space) = options.as_ref().and_then(|value| value.get(namespace)) else {
         return Ok(None);
     };
-    let Some(value) = space
-        .get("reasoningEffort")
-        .or_else(|| space.get("reasoning_effort"))
-        .filter(|value| !value.is_null())
-    else {
+    let Some(value) = option_field(space, "reasoningEffort", "reasoning_effort") else {
         return Ok(None);
     };
     match value.as_str() {
@@ -108,10 +110,7 @@ fn cache_breakpoint(
     let Some(space) = options.as_ref().and_then(|value| value.get(namespace)) else {
         return Ok(None);
     };
-    let Some(value) = space
-        .get("promptCacheBreakpoint")
-        .or_else(|| space.get("prompt_cache_breakpoint"))
-        .filter(|value| !value.is_null())
+    let Some(value) = option_field(space, "promptCacheBreakpoint", "prompt_cache_breakpoint")
     else {
         return Ok(None);
     };
@@ -758,5 +757,263 @@ mod tests {
 
         assert_eq!(static_body["reasoning"]["effort"], "high");
         assert_eq!(static_body["input"], Value::Array(streamed));
+    }
+
+    async fn encode_streamed(
+        kind: ProviderKind,
+        options: &Value,
+        messages: &[Message],
+    ) -> Result<Vec<Value>> {
+        let provider = ProviderConfig {
+            remote: None,
+            image_input: None,
+            adapter: None,
+            connection_id: None,
+            capabilities: Default::default(),
+            kind,
+            model: "gpt-6.1-sol".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            auth: ProviderAuth::ApiKey("test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
+        };
+        let encoding = WireEncoding::new(Language::EN, &provider, options, &[])
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let res = ModelPreparationResources::new(PreparationPolicy::default())
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let recipes = Arc::new(GeneratedMessages::new(messages));
+        let wire = encoding
+            .prepare_source(recipes, res)
+            .await
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let mut cursor = wire.source.open(0);
+        let mut streamed = Vec::new();
+        let mut buf: Option<Vec<u8>> = None;
+        while let Some(chunk) = cursor
+            .next()
+            .await
+            .map_err(|error| Error::Invalid(error.to_string()))?
+        {
+            if chunk.item_start {
+                buf = Some(Vec::new());
+            }
+            if let Some(current) = buf.as_mut() {
+                current.extend_from_slice(&chunk.bytes);
+            }
+            if chunk.item_end
+                && let Some(bytes) = buf.take()
+                && !bytes.is_empty()
+            {
+                streamed.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            }
+        }
+        Ok(streamed)
+    }
+
+    #[tokio::test]
+    async fn static_and_streaming_match_for_null_aliases_null_namespace_replay_and_multipart() {
+        let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+        let replay_with_encrypted = serde_json::to_value(
+            wire::replay::capture(&json!({
+                "type": "message",
+                "id": "msg_replay_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    { "type": "output_text", "annotations": [], "text": "Part A" },
+                    { "type": "encrypted_content", "encrypted_content": "enc_blob_1" }
+                ]
+            }))
+            .expect("capture replay with encrypted content"),
+        )
+        .unwrap();
+        let replay_encrypted_only = serde_json::to_value(
+            wire::replay::capture(&json!({
+                "type": "message",
+                "id": "msg_replay_2",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    { "type": "encrypted_content", "encrypted_content": "enc_only" }
+                ]
+            }))
+            .expect("capture encrypted-only replay"),
+        )
+        .unwrap();
+
+        let messages = vec![
+            Message::System {
+                content: "Null namespace ignored".into(),
+                provider_options: Some(json!({ "openai": null })),
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "Snake fallback".into(),
+                    provider_options: Some(json!({
+                        "openai": {
+                            "promptCacheBreakpoint": null,
+                            "prompt_cache_breakpoint": { "mode": "explicit" }
+                        }
+                    })),
+                }],
+                provider_options: Some(json!({ "openai": null })),
+            },
+            Message::Assistant {
+                content: vec![
+                    AssistantPart::Text {
+                        text: "First part".into(),
+                        provider_options: None,
+                    },
+                    AssistantPart::Text {
+                        text: "Part A".into(),
+                        provider_options: Some(json!({
+                            "openai": { "responsesReplay": replay_with_encrypted }
+                        })),
+                    },
+                ],
+                provider_options: Some(json!({
+                    "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+                })),
+            },
+            Message::Assistant {
+                content: vec![AssistantPart::Text {
+                    text: String::new(),
+                    provider_options: Some(json!({
+                        "openai": {
+                            "responsesReplay": replay_encrypted_only,
+                            "promptCacheBreakpoint": { "mode": "explicit" }
+                        }
+                    })),
+                }],
+                provider_options: None,
+            },
+            {
+                let Message::Tool { mut content, .. } =
+                    Message::tool("call_1", "Shell", ToolOutput::Text("first".into()))
+                else {
+                    unreachable!();
+                };
+                let Message::Tool {
+                    content: second, ..
+                } = Message::tool("call_2", "Shell", ToolOutput::Text("second".into()))
+                else {
+                    unreachable!();
+                };
+                content.extend(second);
+                Message::Tool {
+                    content,
+                    provider_options: Some(json!({
+                        "openai": {
+                            "promptCacheBreakpoint": null,
+                            "prompt_cache_breakpoint": { "mode": "explicit" }
+                        }
+                    })),
+                }
+            },
+            Message::System {
+                content: String::new(),
+                provider_options: Some(json!({
+                    "openai": {
+                        "reasoningEffort": null,
+                        "reasoning_effort": "low"
+                    }
+                })),
+            },
+        ];
+
+        let static_body = Request {
+            language: Language::EN,
+            model: "gpt-6.1-sol",
+            prompt: &messages,
+            tools: &[],
+            tool_choice: ToolChoiceMode::Auto,
+            options: &options,
+            max_output_tokens: None,
+            plaintext: None,
+        }
+        .encode()
+        .expect("static responses encode");
+
+        let streamed = encode_streamed(ProviderKind::OpenaiResponses, &options, &messages)
+            .await
+            .expect("streaming responses encode");
+        assert_eq!(static_body["input"], Value::Array(streamed.clone()));
+
+        assert_eq!(
+            streamed[1]["content"][0]["prompt_cache_breakpoint"],
+            json!({ "mode": "explicit" })
+        );
+        assert!(
+            streamed[2]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert_eq!(
+            streamed[3]["content"][0]["prompt_cache_breakpoint"],
+            json!({ "mode": "explicit" })
+        );
+        assert_eq!(
+            streamed[3]["content"][1],
+            json!({ "type": "encrypted_content", "encrypted_content": "enc_blob_1" })
+        );
+        assert!(streamed[4].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            streamed[4]["content"][0],
+            json!({ "type": "encrypted_content", "encrypted_content": "enc_only" })
+        );
+        assert!(streamed[5].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            streamed[6]["prompt_cache_breakpoint"],
+            json!({ "mode": "explicit" })
+        );
+        assert_eq!(
+            streamed[7],
+            json!({ "type": "configuration_update", "reasoning": { "effort": "low" } })
+        );
+
+        let plaintext = PlaintextResponses {
+            reasoning_replay: PlaintextReasoningReplay::PlaintextContent,
+            compatibility: None,
+        };
+        let open_options = json!({ "openResponses": { "reasoningEffort": "high" } });
+        let open_messages = vec![
+            Message::System {
+                content: "Null openResponses namespace".into(),
+                provider_options: Some(json!({ "openResponses": null })),
+            },
+            Message::System {
+                content: String::new(),
+                provider_options: Some(json!({
+                    "openResponses": {
+                        "reasoningEffort": null,
+                        "reasoning_effort": "minimal"
+                    }
+                })),
+            },
+        ];
+        let static_open = Request {
+            language: Language::EN,
+            model: "gpt-6.1-sol",
+            prompt: &open_messages,
+            tools: &[],
+            tool_choice: ToolChoiceMode::Auto,
+            options: &open_options,
+            max_output_tokens: None,
+            plaintext: Some(plaintext),
+        }
+        .encode()
+        .expect("static openResponses encode");
+        let streamed_open = encode_streamed(
+            ProviderKind::OpenResponses(plaintext),
+            &open_options,
+            &open_messages,
+        )
+        .await
+        .expect("streaming openResponses encode");
+        assert_eq!(static_open["input"], Value::Array(streamed_open));
     }
 }

@@ -157,7 +157,7 @@ impl TryFrom<AnswerWire> for Answer {
                 noul: None,
                 choice: None,
                 score: None,
-                confidence: None,
+                confidence: _,
                 probabilities: None,
                 legend: None,
             } => Ok(Self::Refusal),

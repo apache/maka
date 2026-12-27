@@ -966,8 +966,7 @@ impl DriverModel {
             let mut steering_refs = Vec::new();
             let mut steering_contents = Vec::new();
             let mut steering_evidence = Vec::new();
-            let mut all_steering_have_effort = true;
-            let mut max_steering_effort: Option<maka_agent_facts::execution::ThinkingLevel> = None;
+            let mut steering_efforts = maka_agent_facts::message::ThinkingLevelBatch::default();
             for entry in cut.as_ref().into_iter().flat_map(|cut| &cut.entries) {
                 let request = &entry.request;
                 if request.spec.workspace != view.spec.workspace
@@ -1043,24 +1042,18 @@ impl DriverModel {
                         .await?,
                     )
                     .await?;
-                if let Some(level) = content
-                    .turn_recommendations
-                    .as_ref()
-                    .and_then(|rec| rec.thinking_level)
-                {
-                    max_steering_effort =
-                        Some(max_steering_effort.map_or(level, |prev| prev.max(level)));
-                } else {
-                    all_steering_have_effort = false;
-                }
+                steering_efforts.push(
+                    content
+                        .turn_recommendations
+                        .as_ref()
+                        .and_then(|rec| rec.thinking_level),
+                );
                 merge_skill(&mut system, content)?;
                 steering_evidence.push(json!({"input": steering_input, "resources": resources}));
                 steering_refs.push(request.source.clone());
                 steering_contents.push(ContentBlob::new(source_bytes));
             }
-            let steering_thinking_level = all_steering_have_effort
-                .then_some(max_steering_effort)
-                .flatten();
+            let steering_thinking_level = steering_efforts.finish();
             let steering = cut
                 .as_ref()
                 .filter(|cut| !cut.entries.is_empty())
@@ -1185,13 +1178,15 @@ impl DriverModel {
         let step_effort = if !summary && !manual_continuation_admission {
             let requested = if !steering_refs.is_empty() {
                 steering_thinking_level
-            } else if prior_steering || view.attempts.keys().any(|id| view.model_steered(*id)) {
-                None
-            } else if let RunInput::Message { content, .. } = input.as_ref() {
-                content
+            } else if let RunInput::Message { content, .. } = input.as_ref()
+                && let Some(level) = content
                     .turn_recommendations
                     .as_ref()
                     .and_then(|rec| rec.thinking_level)
+                && !prior_steering
+                && !view.attempts.keys().any(|id| view.model_steered(*id))
+            {
+                Some(level)
             } else {
                 None
             };
