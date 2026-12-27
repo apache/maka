@@ -115,6 +115,8 @@ pub fn catalog() -> Value {
         root::<maka_agent_api::external::ExternalAgents>(&mut g),
         root::<maka_agent_api::external::ExternalAcpCandidatesRead>(&mut g),
         root::<maka_agent_api::external::ExternalAcpCandidates>(&mut g),
+        root::<maka_agent_api::external::ExternalAcpTestRead>(&mut g),
+        root::<maka_agent_api::external::ExternalAcpTestResult>(&mut g),
         root::<maka_agent_api::executor::Execute>(&mut g),
         root::<maka_agent_api::executor::setup::Input>(&mut g),
         root::<maka_agent_api::executor::setup::Action>(&mut g),

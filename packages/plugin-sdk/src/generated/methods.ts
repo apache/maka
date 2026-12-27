@@ -7755,6 +7755,11 @@ export interface ServiceMethods {
         prompt: string | null;
       };
     };
+    testExternalAcpAgent: {
+      mode: 'mutation';
+      input: Runtime.AgentExternalAcpTestRead;
+      output: Runtime.AgentExternalAcpTestResult;
+    };
     testScheduleScript: {
       mode: 'mutation';
       input: {
