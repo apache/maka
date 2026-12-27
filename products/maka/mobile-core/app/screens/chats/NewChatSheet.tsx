@@ -574,6 +574,7 @@ export function NewChatSheet(props: {
           <InsetGroup elevated>
             <GroupRow
               title={tr('Advanced options')}
+              multiline
               value={
                 !advanced()
                   ? roles().find((role) => role.slug === selectedRoleSlug())?.name
