@@ -64,6 +64,10 @@ export type BotTranscriptMessage = {
   choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
+  /** Structured worker session id when this message reports a background worker. */
+  workerSessionId?: string | null;
+  /** Optional user message id in this Bot session that this message explicitly replies to. */
+  replyToMessageId?: string | null;
 };
 
 export const botPartPrefix = (sequence: number) => `${sequence}:`;
@@ -87,6 +91,77 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
   return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
 }
 
+const REPLY_EXCERPT_MAX_CHARS = 120;
+const REPLY_CONTEXT_MAX_CHARS = 400;
+
+export function parseBotMessageSequence(sourceMessageId?: string | null): number | null {
+  if (!sourceMessageId) return null;
+  const match = /^bot\/(\d+)$/.exec(sourceMessageId.trim());
+  if (!match) return null;
+  const sequence = Number(match[1]);
+  return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
+}
+
+function sliceCompleteUtf16(text: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return '';
+  if (text.length <= maxCodeUnits) return text;
+  let end = maxCodeUnits;
+  const last = text.charCodeAt(end - 1);
+  // Avoid ending on an unpaired high surrogate whose low surrogate sits at `end`.
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/** Produce a compact single-line summary for reply excerpts (avoids re-rendering full code blocks). */
+export function summarizeTextExcerpt(raw: string, maxChars = REPLY_EXCERPT_MAX_CHARS): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lines = trimmed.split(/\r\n|\r|\n/);
+  const firstNonEmptyIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return '';
+  const firstLine = lines[firstNonEmptyIdx]!.trim();
+  const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)/.exec(firstLine);
+  if (fenceMatch) {
+    const lang = fenceMatch[2]?.trim() || 'code';
+    const nextCodeLine =
+      lines
+        .slice(firstNonEmptyIdx + 1)
+        .find((line) => line.trim().length > 0 && !/^(`{3,}|~{3,})\s*$/.test(line.trim()))
+        ?.trim() ?? '';
+    const summary = nextCodeLine ? `${lang}: ${nextCodeLine}` : `[${lang}]`;
+    return summary.length > maxChars
+      ? `${sliceCompleteUtf16(summary, maxChars - 1).trimEnd()}…`
+      : summary;
+  }
+  const cleaned = firstLine
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>\s?/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const candidate = cleaned || firstLine.replace(/\s+/g, ' ').trim();
+  return candidate.length > maxChars
+    ? `${sliceCompleteUtf16(candidate, maxChars - 1).trimEnd()}…`
+    : candidate;
+}
+
+export function summarizeBotReplyExcerpt(message: BotTranscriptMessage): string {
+  const textSummary = summarizeTextExcerpt(message.text);
+  if (textSummary) return textSummary;
+  if (message.choices?.prompt?.trim()) {
+    return summarizeTextExcerpt(message.choices.prompt);
+  }
+  const atts = message.attachments;
+  if (atts && atts.length > 0) {
+    return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
+  }
+  return '';
+}
+
 export function quoteBotMessage(
   message: BotTranscriptMessage,
   sessionId: string,
@@ -100,6 +175,36 @@ export function quoteBotMessage(
     sourceMessageId: `bot/${message.sequence}`,
     sourceTurnId: message.turnId,
     source: { sessionId, sessionName: name, capturedAt: at, truncated: false },
+  };
+}
+
+export function replyToBotMessage(
+  message: BotTranscriptMessage,
+  sessionId: string,
+  name: string,
+  at: number,
+  workerTitle?: string,
+): QuoteRef | null {
+  const excerpt = summarizeBotReplyExcerpt(message);
+  if (!excerpt) return null;
+  const fullText = message.text.trim() || excerpt;
+  const truncated = fullText.length > REPLY_CONTEXT_MAX_CHARS;
+  const text = truncated
+    ? `${sliceCompleteUtf16(fullText, REPLY_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
+    : fullText;
+  const label = workerTitle?.trim() ? `${name} · ${workerTitle.trim()}` : name;
+  return {
+    text,
+    label,
+    sourceMessageId: `bot/${message.sequence}`,
+    sourceTurnId: message.turnId,
+    isReply: true,
+    source: {
+      sessionId,
+      sessionName: name,
+      capturedAt: at,
+      truncated,
+    },
   };
 }
 
@@ -137,6 +242,7 @@ export function createBotTranscriptCore(
   /** Whether this Session is the Bot now; a replaced Bot is read once and not watched. */
   let current = identity === 'bot';
   let byTurn: ReadonlyMap<string, BotTranscriptMessage[]> = new Map();
+  let workerIds: ReadonlySet<string> = new Set();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
@@ -212,6 +318,31 @@ export function createBotTranscriptCore(
     }
     if (updated) changed();
     return updated;
+  };
+
+  const recordWorkerIds = (messages: readonly BotTranscriptMessage[]) => {
+    let next: Set<string> | null = null;
+    for (const message of messages) {
+      if (!message.turnId) continue;
+      const id = message.workerSessionId?.trim();
+      if (!id || workerIds.has(id)) continue;
+      if (next === null) next = new Set(workerIds);
+      next.add(id);
+    }
+    if (next !== null) workerIds = next;
+  };
+
+  const rebuildWorkerIds = (turns: ReadonlyMap<string, BotTranscriptMessage[]>) => {
+    const next = new Set<string>();
+    for (const list of turns.values()) {
+      for (const message of list) {
+        const id = message.workerSessionId?.trim();
+        if (id) next.add(id);
+      }
+    }
+    if (next.size !== workerIds.size || [...next].some((id) => !workerIds.has(id))) {
+      workerIds = next;
+    }
   };
 
   const mergeMessages = (
@@ -303,6 +434,8 @@ export function createBotTranscriptCore(
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
+        if (rebuild) rebuildWorkerIds(turns);
+        else recordWorkerIds(page.messages);
         latest = last ? preserveKnownResolution(last) : null;
         if (rebuild) {
           if (rebuildMinAt !== null) {
@@ -341,6 +474,7 @@ export function createBotTranscriptCore(
         if (page.messages.length > 0) {
           const merged = mergeMessages(byTurn, latest, page.messages);
           byTurn = merged.turns;
+          recordWorkerIds(page.messages);
           latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
           cursor = merged.maxSequence;
           if (merged.minAt !== null) {
@@ -429,6 +563,9 @@ export function createBotTranscriptCore(
     }
   };
 
+  const rangeCoveredBefore = (timestamp: number | null): boolean =>
+    nextBefore === null || (timestamp !== null && earliestAt !== null && earliestAt < timestamp);
+
   const loadOlderPage = async (): Promise<boolean> => {
     await whenInitialSynced;
     if (!alive || !tailPagingSupported || nextBefore === null) return false;
@@ -439,10 +576,16 @@ export function createBotTranscriptCore(
         const page = await host.query('agent', 'botOutbox', { before: beforeCursor, sessionId });
         if (!alive || !page.isBot) return false;
         const nextOlder = page.nextBefore ?? null;
-        nextBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
-        if (page.messages.length === 0) return false;
+        const updatedBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
+        const cursorCleared = nextBefore !== null && updatedBefore === null;
+        nextBefore = updatedBefore;
+        if (page.messages.length === 0) {
+          if (cursorCleared) changed();
+          return false;
+        }
         const merged = mergeMessages(byTurn, latest, page.messages);
         byTurn = merged.turns;
+        recordWorkerIds(page.messages);
         latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
         if (merged.minAt !== null) {
           earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
@@ -451,8 +594,10 @@ export function createBotTranscriptCore(
         return true;
       } catch (reason) {
         if (isTailPagingUnsupportedError(reason)) {
+          const hadBefore = nextBefore !== null;
           tailPagingSupported = false;
           nextBefore = null;
+          if (hadBefore) changed();
         }
         return false;
       }
@@ -491,11 +636,11 @@ export function createBotTranscriptCore(
   ): Promise<void> => {
     const active = () => alive && (options?.isActive ? options.isActive() : true);
     if (!active()) return;
-    if (initialSynced && (nextBefore === null || (earliestAt !== null && earliestAt < timestamp))) {
+    if (initialSynced && rangeCoveredBefore(timestamp)) {
       return;
     }
     await whenInitialSynced;
-    while (active() && nextBefore !== null && (earliestAt === null || earliestAt >= timestamp)) {
+    while (active() && !rangeCoveredBefore(timestamp)) {
       const loaded = await loadOlderPage();
       if (!loaded) break;
     }
@@ -659,8 +804,11 @@ export function createBotTranscriptCore(
     outboxStatus: (): BotOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
+    workerSessionIds: (): ReadonlySet<string> => workerIds,
     latest: () => latest,
     hasMoreBefore: () => nextBefore !== null,
+    coversBefore: (timestamp: number | null): boolean =>
+      outboxStatus === 'ready' && rangeCoveredBefore(timestamp),
     loadOlder: loadOlderPage,
     ensureTurnLoaded,
     ensureCoveredBefore,
@@ -799,6 +947,28 @@ export function resolveBotHiddenTailAnchorKey(
 
 type BotActivity = 'awake' | 'slept';
 
+export function rowStartTimestamp(row: Pick<Row, 'timestamp' | 'timing'>): number | null {
+  const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
+  const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
+  if (ts !== null && started !== null) return Math.min(ts, started);
+  return ts ?? started;
+}
+
+export function botTurnStartTimestamps(
+  rows: Iterable<Pick<Row, 'position' | 'turnId' | 'importedTurn' | 'timestamp' | 'timing'>>,
+): Map<string, number> {
+  const starts = new Map<string, number>();
+  for (const row of rows) {
+    const key = historyTurnKey(row);
+    if (key === undefined) continue;
+    const start = rowStartTimestamp(row);
+    if (start === null) continue;
+    const previous = starts.get(key);
+    if (previous === undefined || start < previous) starts.set(key, start);
+  }
+  return starts;
+}
+
 export function botTurnActivity(
   rows: Iterable<Pick<Row, 'position' | 'turnId' | 'role' | 'tool' | 'work' | 'foldedWork'>>,
 ) {
@@ -854,6 +1024,106 @@ export function reportedWorker(
     if (row.foldedWork?.reportedWorker) return row.foldedWork.reportedWorker;
   }
   return undefined;
+}
+
+export type BotReplyMessageGroup = {
+  /** Stable key anchored to the first message sequence in this group. */
+  readonly key: string;
+  /** Explicit structured worker session id for this group, or undefined for ordinary Baka / discovery. */
+  readonly workerSessionId: string | undefined;
+  readonly messages: readonly BotTranscriptMessage[];
+};
+
+/**
+ * Splits one Bot Turn's `SendUser` messages into visual attribution groups.
+ *
+ * Explicit per-message `workerSessionId` is the single source of truth (so grouping
+ * stays deterministic across pagination and never infers attribution from lossy folded
+ * turn-level worker summaries):
+ * - Adjacent messages sharing the same `workerSessionId` (or both ordinary) share one header.
+ * - Independent worker reports within the same `turnId` split into separate groups.
+ * - Discovery messages stay unattributed to a worker header (they keep their own action button).
+ */
+export function groupBotReplyMessages(
+  messages: readonly BotTranscriptMessage[],
+): BotReplyMessageGroup[] {
+  if (messages.length === 0) return [];
+  const groups: {
+    key: string;
+    workerSessionId: string | undefined;
+    isDiscovery: boolean;
+    messages: BotTranscriptMessage[];
+  }[] = [];
+
+  for (const message of messages) {
+    const isDiscovery = Boolean(message.discovery);
+    const workerSessionId = isDiscovery ? undefined : message.workerSessionId?.trim() || undefined;
+    const prev = groups[groups.length - 1];
+    if (prev && prev.workerSessionId === workerSessionId && prev.isDiscovery === isDiscovery) {
+      prev.messages.push(message);
+    } else {
+      groups.push({
+        key: `${message.sequence}:${workerSessionId ?? (isDiscovery ? 'discovery' : 'baka')}`,
+        workerSessionId,
+        isDiscovery,
+        messages: [message],
+      });
+    }
+  }
+
+  return groups.map(({ key, workerSessionId, messages: groupMessages }) => ({
+    key,
+    workerSessionId,
+    messages: groupMessages,
+  }));
+}
+
+export type BotReplyMessageLayout = {
+  /** Zero-based index of the attribution group containing this message. */
+  readonly groupIndex: number;
+  /** Explicit structured worker session id for this message's group, or undefined. */
+  readonly workerSessionId: string | undefined;
+  /** True for the first message of the group. */
+  readonly isGroupStart: boolean;
+  /** True for the first visible message of the group (where the group header renders). */
+  readonly isFirstVisibleInGroup: boolean;
+  /** True for the last message of the group. */
+  readonly isLastInGroup: boolean;
+  /** True when any message in this group is a proactive discovery report. */
+  readonly groupHasDiscovery: boolean;
+  /** Timestamp of the first visible message in this group, if any. */
+  readonly groupFirstVisibleAt: number | undefined;
+};
+
+/**
+ * Derives flat per-message attribution and spacing metadata keyed by `sequence` so UI lists
+ * can stay mounted with a stable per-message `sequence` key across upward pagination.
+ */
+export function describeBotReplyMessages(
+  messages: readonly BotTranscriptMessage[],
+  isVisible: (message: BotTranscriptMessage) => boolean,
+): Map<number, BotReplyMessageLayout> {
+  const groups = groupBotReplyMessages(messages);
+  const layout = new Map<number, BotReplyMessageLayout>();
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+    const group = groups[groupIndex]!;
+    const groupHasDiscovery = group.messages.some((message) => Boolean(message.discovery));
+    const firstVisible = group.messages.find(isVisible);
+    const lastIndex = group.messages.length - 1;
+    for (let index = 0; index < group.messages.length; index += 1) {
+      const message = group.messages[index]!;
+      layout.set(message.sequence, {
+        groupIndex,
+        workerSessionId: group.workerSessionId,
+        isGroupStart: index === 0,
+        isFirstVisibleInGroup: firstVisible?.sequence === message.sequence,
+        isLastInGroup: index === lastIndex,
+        groupHasDiscovery,
+        groupFirstVisibleAt: firstVisible?.at,
+      });
+    }
+  }
+  return layout;
 }
 
 /** Source attribution comes from the delivered report in the same turn. */

@@ -776,6 +776,9 @@ impl ActivationRuntime {
             HostRequest::Emit { .. } => {
                 Err("emit is only available inside a subscription or mutation handler".into())
             }
+            HostRequest::WaitCancelled => {
+                Err("waitCancelled is only available inside a request handler".into())
+            }
             HostRequest::Metadata { .. } | HostRequest::Read { .. } => {
                 Err("resource metadata/read is only available inside a request handler".into())
             }
@@ -985,9 +988,12 @@ impl Handler for Service {
             .map_err(|error| HandlerError::Unknown {
                 diagnostic: error.to_string(),
             })?;
+            let cancel = context.scope().cancellation.child_token();
+            let _cancel_on_drop = CancelOnDrop(cancel.clone());
             let streams = Arc::new(RequestStreams::default());
             let request = Arc::new(Request {
                 context,
+                cancel,
                 runtime: runtime.clone(),
                 streams: streams.clone(),
                 completion: Mutex::new(None),
@@ -1022,8 +1028,16 @@ impl Handler for Service {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct Request {
     context: Context,
+    cancel: CancellationToken,
     runtime: Arc<ActivationRuntime>,
     streams: Arc<RequestStreams>,
     completion: Mutex<Option<(Value, StateChange)>>,
@@ -1047,6 +1061,13 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
                     let state = self.context.prepare_state(mutations)?;
                     *completion = Some((value.clone(), state));
                     Ok(Box::pin(async move { Ok(value) }) as BoxFuture<'static, Result<Value>>)
+                }
+                HostRequest::WaitCancelled => {
+                    let cancel = self.cancel.clone();
+                    Ok(Box::pin(async move {
+                        cancel.cancelled().await;
+                        Ok(Value::Null)
+                    }) as BoxFuture<'static, Result<Value>>)
                 }
                 operation => self
                     .runtime

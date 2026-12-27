@@ -379,7 +379,7 @@ export function ModelSettings(props: {
   const initialAnchor = parseImportSettingsPage(props.input.page)
     ? undefined
     : props.input.page?.split('#')[1];
-  if (initialAnchor) highlight(initialAnchor);
+  const pendingInitialAnchor = signal<string | null>(initialAnchor ?? null);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -426,6 +426,18 @@ export function ModelSettings(props: {
       pending.set(row);
     });
   };
+  effect(() => {
+    const initial = pendingInitialAnchor();
+    const registration = navigation();
+    if (!initial || !registration || registration.key !== contributed()?.key) return;
+    untracked(() => {
+      pendingInitialAnchor.set(null);
+      const id = registration.value.revealTarget
+        ? registration.value.revealTarget(initial)
+        : initial;
+      if (id) highlight(id);
+    });
+  });
   effect(() => {
     const row = pending();
     const registration = navigation();

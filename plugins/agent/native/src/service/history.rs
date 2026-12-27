@@ -38,9 +38,12 @@ pub(super) use navigation::{landmarks, search};
 mod data;
 mod imported;
 mod projection;
+mod request_context;
 mod session_source;
 mod source;
 mod stream;
+
+pub(super) use request_context::read as request_context;
 
 pub(crate) use media::{
     AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,
@@ -3865,6 +3868,194 @@ mod readable_context_tail_tests {
             timing.executor_usage.as_ref().unwrap().tokens.input_tokens,
             Some(80)
         );
+    }
+
+    #[tokio::test]
+    async fn executor_history_projects_external_steering_admitted_message_and_quotes() {
+        use maka_agent_facts::{
+            durable::{ExecutionIdentity, FactId, Trigger},
+            external_steering::{ExternalSteeringEvent, ExternalSteeringKey},
+            input::{DeliveredMessage, QuoteRef},
+            message::{MessageDisposition, Placement, RootSourceMessage, aggregate},
+        };
+        use maka_agent_state::{
+            external_steering::{ExternalSteeringSource, ExternalSteeringSpec},
+            queue::{
+                Consume, Placement as QueuePlacement, PreparedRequest, QueueCommand, QueueEdit,
+                RequestId,
+            },
+            session_history::source_tree::{SourceItem, SourceTree},
+        };
+
+        let mut fx = Fixture::open().await;
+        let (claim, head, task, _) =
+            append_executor_outputs(&mut fx, "opening external turn", []).await;
+        let run = claim.run();
+        let run_source = fx.history.run_source(run).await.unwrap();
+
+        let steered_id = "m-ext-steer-visible".to_owned();
+        let mut steered_input = MessageInput::from("mid-turn steered follow-up".to_owned());
+        steered_input.quotes = Some(vec![QuoteRef {
+            source_message_id: Some("bot/1".into()),
+            text: "quoted snippet".into(),
+            label: Some("Baka".into()),
+            source_turn_id: None,
+            is_reply: false,
+            source: None,
+            note: None,
+            transcript: None,
+        }]);
+        let root_source = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: steered_id.clone(),
+                submitted_content_digest: steered_input.content_digest().unwrap(),
+                content: steered_input.clone(),
+                origin: None,
+            },
+            unprepared_content: steered_input.clone(),
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let source_blob = ContentBlob::json(&root_source).unwrap();
+        let resources = ContentBlob::json(&json!([])).unwrap();
+        let queued_input = ContentBlob::json(&RunInput::Message {
+            content: steered_input,
+            request_fingerprint: None,
+            source_messages: vec![root_source.clone()],
+        })
+        .unwrap();
+        let mut queued_spec = run_source.spec.clone();
+        queued_spec.trigger = Trigger::Message {
+            message_id: steered_id.clone(),
+        };
+        queued_spec.input = queued_input.reference().clone();
+
+        let request = RequestId("req-ext-steer-proj".into());
+        let revision = fx
+            .store
+            .queue()
+            .read(fx.session.clone())
+            .await
+            .unwrap()
+            .revision;
+        fx.store
+            .queue()
+            .execute(
+                fx.session.clone(),
+                QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(50),
+                    expected_revision: revision,
+                    edit: QueueEdit::Enqueue {
+                        request: Box::new(PreparedRequest {
+                            id: request.clone(),
+                            message_id: steered_id.clone(),
+                            spec: queued_spec,
+                            source: source_blob.reference().clone(),
+                            resources: resources.reference().clone(),
+                            required_tools: Default::default(),
+                            enqueue_memory_epoch: None,
+                        }),
+                        placement: QueuePlacement::Steering {
+                            run,
+                            expected_head: head,
+                        },
+                    },
+                },
+                vec![
+                    fx.dummy.clone(),
+                    source_blob.clone(),
+                    resources.clone(),
+                    queued_input,
+                ],
+            )
+            .await
+            .unwrap();
+
+        let prefix = fx
+            .store
+            .queue()
+            .steering(fx.session.clone(), run)
+            .await
+            .unwrap();
+        let aggregated = ContentBlob::json(&aggregate(
+            [root_source.into_attributed_input(Language::EN)].iter(),
+        ))
+        .unwrap();
+        let key = ExternalSteeringKey {
+            task,
+            steering: uuid::Uuid::new_v4(),
+        };
+        let descriptor = ContentBlob::json(&ExternalSteeringSpec {
+            schema_version: SCHEMA_VERSION,
+            execution: ExecutionIdentity {
+                session_id: fx.session.clone(),
+                turn_id: run_source.spec.turn_id.clone(),
+                run_id: run,
+            },
+            key,
+            consume: Consume {
+                session: fx.session.clone(),
+                requests: vec![request],
+                expected_revision: prefix.revision,
+            },
+            sources: vec![ExternalSteeringSource {
+                request: prefix.entries[0].request.id.clone(),
+                source: source_blob.reference().clone(),
+                resources: resources.reference().clone(),
+            }],
+            input: aggregated.reference().clone(),
+        })
+        .unwrap();
+        fx.append(
+            &claim,
+            head,
+            vec![
+                Fact::ExternalSteering {
+                    event: ExternalSteeringEvent::Prepared {
+                        key,
+                        descriptor: descriptor.reference().clone(),
+                    },
+                },
+                Fact::ExternalSteering {
+                    event: ExternalSteeringEvent::Admitted { key },
+                },
+            ],
+            vec![source_blob, resources, aggregated, descriptor],
+        )
+        .await;
+
+        let (_, rows) = history_page(&fx.history, P::Start, V::Chat).await;
+        let steered = rows
+            .iter()
+            .find(|row| row.message_id.as_deref() == Some(steered_id.as_str()))
+            .expect("steered ExternalSteering::Admitted user message must project in Chat history");
+        assert_eq!(steered.role, wire::Role::User);
+        assert_eq!(steered.text, "mid-turn steered follow-up");
+        assert_eq!(steered.quotes.len(), 1);
+        assert_eq!(steered.quotes[0].text, "quoted snippet");
+
+        // Verify `projection::input_quotes` resolves quotes from the ExternalSteering::Admitted position.
+        let cut = cut(&fx.history, None).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let item = tree.item(&steered.position).await.unwrap();
+        let data = tree
+            .source_for_path(
+                steered.position.path(),
+                source::snapshot_id(&steered.position),
+            )
+            .await
+            .unwrap();
+        let SourceItem::Canonical(canonical) = item else {
+            panic!("expected canonical source item");
+        };
+        let quotes = projection::input_quotes(&data, &canonical, &steered.position)
+            .await
+            .expect("input_quotes must succeed for ExternalSteering::Admitted position");
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].text, "quoted snippet");
     }
 
     #[tokio::test]

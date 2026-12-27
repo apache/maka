@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
+import { platform, Text, View } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import { controlWellRadius, darkBackground, lookChoice, type Look } from './look';
+import { controlWellRadius, darkBackground, lookChoice, resolveSansFont, type Look } from './look';
 import {
   codeTextStyle,
   fontSizes,
@@ -46,7 +46,7 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
   const { sheetElevation } = lookDepth(props.look, props.dark);
   const sampleTextStyle = () => ({
     ...secondaryTextStyle,
-    fontFamily: props.look()?.cssVars.theme['font-sans'] ?? 'system-ui',
+    fontFamily: resolveSansFont(props.look(), platform.os, platform.idiom) ?? 'system-ui',
     letterSpacing: letterSpacing(),
   });
   const line = (text: string, color: string, extra: object = {}) => (
@@ -131,13 +131,8 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
     props.look,
     props.dark,
   );
-  const {
-    sheetElevation,
-    floatingElevation,
-    raisedControlStyle,
-    segmentedThumbStyle,
-    sidebarSelectedRowStyle,
-  } = lookDepth(props.look, props.dark);
+  const { sheetElevation, floatingElevation, segmentedThumbStyle, sidebarSelectedRowStyle } =
+    lookDepth(props.look, props.dark);
   const high = () => {
     const value = props.look();
     return !!value && lookChoice(value, 'contrast') === 'high';
@@ -145,7 +140,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
   const layer = (state: State) => ink(stateAlphaOf(state, darkBackground(C.panel), high()));
   const font = () => ({
-    fontFamily: props.look()?.cssVars.theme['font-sans'] ?? 'system-ui',
+    fontFamily: resolveSansFont(props.look(), platform.os, platform.idiom) ?? 'system-ui',
     letterSpacing: letterSpacing(),
   });
   const label = (value: string, color: string, extra: object = {}) => (
@@ -241,7 +236,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
               paddingHorizontal: 8,
               paddingVertical: 5,
               borderRadius: radius(8),
-              ...raisedControlStyle(),
+              backgroundColor: 'transparent',
             }}
           >
             <Icon name="edit" size={12} color={C.text} />

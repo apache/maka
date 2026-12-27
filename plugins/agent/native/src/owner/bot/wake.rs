@@ -53,14 +53,14 @@ struct WatchedSessionMeta {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WakePassOutcome {
+pub(super) struct WakePassOutcome {
     awaiting_completions: bool,
     needs_poll_retry: bool,
 }
 
 impl Bot {
     /// Record the watch for `worker`, keeping what was already reported.
-    async fn watch_mutation(&self, worker: &str) -> Result<Mutation, StoreError> {
+    pub(super) async fn watch_mutation(&self, worker: &str) -> Result<Mutation, StoreError> {
         let key = watch_key(worker);
         let record = self.storage.read(key.clone()).await?;
         let revision = record.as_ref().map(|record| record.revision);
@@ -193,13 +193,35 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
+    pub(super) async fn stop_bot_wake(&self) {
+        self.bot_wake_stop.cancel();
+        let mut stopped = self.bot_wake_stopped.subscribe();
+        let _ = stopped.wait_for(|done| *done).await;
+    }
+
     pub(in crate::owner) fn start_bot_wake(self: &Arc<Self>) {
         if !self.settings.bot {
             return;
         }
+        #[cfg(test)]
+        self.bot_wake_stopped.send_replace(false);
         let owner = self.clone();
         self.background(move |stop| async move {
             use maka_event_log::CommitTopic;
+
+            #[cfg(test)]
+            struct StopGuard(tokio::sync::watch::Sender<bool>);
+            #[cfg(test)]
+            impl Drop for StopGuard {
+                fn drop(&mut self) {
+                    self.0.send_replace(true);
+                }
+            }
+            #[cfg(test)]
+            let _stop_guard = StopGuard(owner.bot_wake_stopped.clone());
+            #[cfg(test)]
+            let wake_stop = owner.bot_wake_stop.clone();
 
             let mut commits = owner.store.subscribe_topic(CommitTopic::BotWatches);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
@@ -216,20 +238,17 @@ impl Owner {
                 if stop.is_cancelled() {
                     return;
                 }
-                let Some(producer) = owner.producer().await else {
+                #[cfg(test)]
+                if wake_stop.is_cancelled() {
                     return;
-                };
-                let result = async {
-                    owner.bot.load().await.map_err(|error| error.to_string())?;
-                    owner.wake_bot_pass().await
                 }
-                .await;
-                drop(producer);
+                let result = owner.run_bot_wake_pass().await;
                 let outcome = match result {
-                    Ok(outcome) => {
+                    Ok(Some(outcome)) => {
                         previous_error = None;
                         outcome
                     }
+                    Ok(None) => return,
                     Err(error) => {
                         if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
                             eprintln!("Bot worker wake: {error}");
@@ -241,27 +260,101 @@ impl Owner {
                         }
                     }
                 };
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(POLL), if outcome.needs_poll_retry => {},
-                    result = commits.changed() => if result.is_err() { return; },
-                    result = runs.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
-                    result = completions.changed(), if outcome.awaiting_completions => if result.is_err() { return; },
-                    result = interactions.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
-                    result = registration.changed() => if result.is_err() { return; },
+                #[cfg(test)]
+                if wake_stop.is_cancelled() {
+                    return;
+                }
+                let wait_next = async {
+                    tokio::select! {
+                        () = stop.cancelled() => false,
+                        () = tokio::time::sleep(POLL), if outcome.needs_poll_retry => true,
+                        result = commits.changed() => result.is_ok(),
+                        result = runs.changed(), if owner.bot.session().is_some() => result.is_ok(),
+                        result = completions.changed(), if outcome.awaiting_completions => result.is_ok(),
+                        result = interactions.changed(), if owner.bot.session().is_some() => result.is_ok(),
+                        result = registration.changed() => result.is_ok(),
+                    }
+                };
+                #[cfg(test)]
+                let should_continue = tokio::select! {
+                    () = wake_stop.cancelled() => false,
+                    keep_going = wait_next => keep_going,
+                };
+                #[cfg(not(test))]
+                let should_continue = wait_next.await;
+                if !should_continue {
+                    return;
                 }
                 // Coalesce a burst of completed worker runs.
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {},
+                let coalesce = async {
+                    tokio::select! {
+                        () = stop.cancelled() => false,
+                        () = tokio::time::sleep(Duration::from_millis(250)) => true,
+                    }
+                };
+                #[cfg(test)]
+                let keep_going = tokio::select! {
+                    () = wake_stop.cancelled() => false,
+                    ok = coalesce => ok,
+                };
+                #[cfg(not(test))]
+                let keep_going = coalesce.await;
+                if !keep_going {
+                    return;
                 }
             }
         });
     }
 
+    /// Runs a Bot wake pass while ensuring external dynamic-effort classification
+    /// executes outside `producer_gate`, then reacquires the lock and revalidates state.
+    pub(super) async fn run_bot_wake_pass(
+        self: &Arc<Self>,
+    ) -> Result<Option<WakePassOutcome>, String> {
+        let Some(producer) = self.producer().await else {
+            return Ok(None);
+        };
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let mut effort_requests = Vec::new();
+        let collect_pass = match self.dynamic_effort_language().await {
+            Some(language) => crate::owner::decisions::EffortPass::Collect {
+                language,
+                requests: &mut effort_requests,
+            },
+            None => crate::owner::decisions::EffortPass::None,
+        };
+        let pass1 = self.wake_bot_pass_inner(collect_pass).await;
+        drop(producer);
+        if effort_requests.is_empty() {
+            return pass1.map(Some);
+        }
+        let efforts = self.classify_notification_efforts(effort_requests).await;
+        let Some(producer) = self.producer().await else {
+            return Ok(None);
+        };
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let pass2 = self
+            .wake_bot_pass_inner(crate::owner::decisions::EffortPass::Apply(&efforts))
+            .await;
+        drop(producer);
+        match (pass2, pass1) {
+            (Ok(outcome), Ok(_)) => Ok(Some(outcome)),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        }
+    }
+
     /// Report each finished worker run to the Bot once. A Bot that is busy keeps the
     /// report pending; it is retried on the next pass.
+    #[cfg(test)]
     async fn wake_bot_pass(self: &Arc<Self>) -> Result<WakePassOutcome, String> {
+        self.wake_bot_pass_inner(crate::owner::decisions::EffortPass::None)
+            .await
+    }
+
+    async fn wake_bot_pass_inner(
+        self: &Arc<Self>,
+        mut effort_pass: crate::owner::decisions::EffortPass<'_>,
+    ) -> Result<WakePassOutcome, String> {
         let Some(bot) = self.bot.session() else {
             return Ok(WakePassOutcome::default());
         };
@@ -453,8 +546,38 @@ impl Owner {
             };
             let run_label = run.to_string();
             let inline = self.run_result(&worker, run, &terminal).await.inline();
+            let origin = MessageOrigin::BotWorker {
+                session_id: worker.clone(),
+                run_id: Some(run),
+            };
+            if let crate::owner::decisions::EffortPass::Collect { language, requests } =
+                effort_pass.reborrow()
+                && let Some(model) = route.model.as_ref()
+                && Self::model_supports_dynamic_effort(model)
+                && self
+                    .durable
+                    .queue()
+                    .entry(bot.clone(), RequestId(identity.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                let message: MessageInput =
+                    (worker_message(language, &worker, &title, &run_label, result)
+                        + inline.as_str())
+                    .into();
+                requests.push(crate::owner::decisions::NotificationEffortRequest {
+                    recipient: bot.clone(),
+                    identity,
+                    model: model.clone(),
+                    origin,
+                    message,
+                });
+                continue;
+            }
+            let effort = effort_pass.applied(&bot, &identity);
             let Some(admission) = self
-                .prepare_notification(
+                .prepare_notification_with_effort(
                     &source,
                     &route,
                     &identity,
@@ -462,10 +585,8 @@ impl Owner {
                         worker_message(language, &worker, &title, &run_label, result)
                             + inline.as_str()
                     },
-                    MessageOrigin::BotWorker {
-                        session_id: worker.clone(),
-                        run_id: Some(run),
-                    },
+                    origin,
+                    effort,
                 )
                 .await?
             else {
@@ -544,8 +665,32 @@ impl Owner {
                 }
             };
             let run_label = run.to_string();
+            let origin = MessageOrigin::BotWorker {
+                session_id: worker.clone(),
+                run_id: Some(run),
+            };
+            if let crate::owner::decisions::EffortPass::Collect { language, requests } =
+                effort_pass.reborrow()
+                && let Some(model) = route.model.as_ref()
+                && Self::model_supports_dynamic_effort(model)
+            {
+                let message: MessageInput =
+                    crate::owner::completions::interaction_attention_message(
+                        language, &worker, &request, &run_label,
+                    )
+                    .into();
+                requests.push(crate::owner::decisions::NotificationEffortRequest {
+                    recipient: bot.clone(),
+                    identity,
+                    model: model.clone(),
+                    origin,
+                    message,
+                });
+                continue;
+            }
+            let effort = effort_pass.applied(&bot, &identity);
             let Some(admission) = self
-                .prepare_notification(
+                .prepare_notification_with_effort(
                     &source,
                     &route,
                     &identity,
@@ -554,10 +699,8 @@ impl Owner {
                             language, &worker, &request, &run_label,
                         )
                     },
-                    MessageOrigin::BotWorker {
-                        session_id: worker.clone(),
-                        run_id: Some(run),
-                    },
+                    origin,
+                    effort,
                 )
                 .await?
             else {
@@ -688,7 +831,13 @@ fn worker_message(
         WorkerResult::Failed => "failed",
         WorkerResult::Cancelled => "cancelled",
     };
-    maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker)
+    let mut text =
+        maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker);
+    text.push('\n');
+    text.push_str(&maka_agent_facts::i18n::bot::worker_attribution_hint(
+        language, worker,
+    ));
+    text
 }
 
 #[cfg(test)]
@@ -1825,6 +1974,7 @@ mod tests {
             w_active.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: active_shield,
             },
@@ -2097,6 +2247,7 @@ mod tests {
             w_running.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: running_shield,
             },
@@ -2137,6 +2288,7 @@ mod tests {
             w_comp_wait.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: comp_shield,
             },
@@ -2323,6 +2475,7 @@ mod tests {
             w_event.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: event_shield,
             },
@@ -2377,6 +2530,7 @@ mod tests {
             w_busy.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion,
             },

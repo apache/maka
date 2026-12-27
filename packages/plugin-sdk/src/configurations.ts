@@ -474,16 +474,16 @@ export const configurations = {
           },
           env: {
             type: 'object',
-            additionalProperties: {
-              type: 'string',
-              pattern: '^[^\\u0000]*$',
-            },
-            default: {},
             propertyNames: {
               type: 'string',
               pattern:
                 '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
             },
+            additionalProperties: {
+              type: 'string',
+              pattern: '^[^\\u0000]*$',
+            },
+            default: {},
           },
         },
         additionalProperties: false,

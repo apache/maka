@@ -575,3 +575,299 @@ test('TurnNavigation anchor resolution stays aligned with bot replies after quie
   assert.equal(grouped[0].key, 'quiet/q-1');
   assert.equal(grouped[0].followedByBotTurnId, 't-reply');
 });
+
+function spliceDiff(prevKeys, nextKeys) {
+  let start = 0;
+  let end = nextKeys.length;
+  let oldEnd = prevKeys.length;
+  while (start < end && start < oldEnd && nextKeys[start] === prevKeys[start]) start++;
+  while (end > start && oldEnd > start && nextKeys[end - 1] === prevKeys[oldEnd - 1]) {
+    end--;
+    oldEnd--;
+  }
+  return [start, oldEnd - start, end - start];
+}
+
+function displayKeysOf(items) {
+  return items.map((item) =>
+    item.kind === 'visible' || item.kind === 'work' ? item.item.key : item.key,
+  );
+}
+
+function quietKeysOf(items) {
+  return items.filter((item) => item.kind === 'quietSummary').map((item) => item.key);
+}
+
+test('quietSummary keeps a stable key across 64-turn 8-by-8 prepends and live appends without spliceFrom replacement', () => {
+  const allQuiet = Array.from({ length: 64 }, (_, index) =>
+    quietSlice(
+      `t-${index + 1}`,
+      index === 63
+        ? {
+            hasBotReply: true,
+            trailingVisible: [{ kind: 'bot', key: 'bot/t-64', turnId: 't-64' }],
+          }
+        : {},
+    ),
+  );
+
+  // Cold-start tail page: last 8 turns (t-57..t-64).
+  let prev = groupBotChatTurns({
+    turns: allQuiet.slice(56),
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+  });
+  const stableKey = prev[0].key;
+  assert.equal(stableKey, 'quiet/t-57');
+
+  // Prepend 8 older turns per page until all 64 turns are loaded.
+  for (let start = 48; start >= 0; start -= 8) {
+    const next = groupBotChatTurns({
+      turns: allQuiet.slice(start),
+      trailingWorkingPlaceholder: false,
+      isGroupExpanded: () => false,
+      isSingleTurnExpanded: () => false,
+      isSubTurnExpanded: () => false,
+      previousQuietGroupKeys: quietKeysOf(prev),
+    });
+    assert.equal(next[0].kind, 'quietSummary');
+    assert.equal(next[0].key, stableKey);
+    assert.equal(next[0].turnKeys.length, 64 - start);
+    assert.deepEqual(spliceDiff(displayKeysOf(prev), displayKeysOf(next)), [2, 0, 0]);
+    prev = next;
+  }
+
+  // Prepending an older visible user row before the 64-turn quiet run is a pure insert with zero deletes.
+  const withOlderVisible = groupBotChatTurns({
+    turns: [
+      quietSlice('t-0', {
+        leadingVisible: [{ kind: 'row', key: 'row/u-0' }],
+        hasSummary: false,
+        foldable: false,
+        bodyEntries: [],
+      }),
+      ...allQuiet,
+    ],
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: quietKeysOf(prev),
+  });
+  assert.equal(withOlderVisible[1].kind, 'quietSummary');
+  assert.equal(withOlderVisible[1].key, stableKey);
+  assert.deepEqual(spliceDiff(displayKeysOf(prev), displayKeysOf(withOlderVisible)), [0, 0, 1]);
+
+  // Live tail append on an open quiet run (no trailing bot reply yet) also preserves key stability in both directions.
+  const openQuiet = Array.from({ length: 64 }, (_, index) => quietSlice(`q-${index + 1}`));
+  let openPrev = groupBotChatTurns({
+    turns: openQuiet.slice(56),
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+  });
+  const openKey = openPrev[0].key;
+  assert.equal(openKey, 'quiet/q-57');
+
+  for (let start = 48; start >= 0; start -= 8) {
+    const next = groupBotChatTurns({
+      turns: openQuiet.slice(start),
+      trailingWorkingPlaceholder: false,
+      isGroupExpanded: () => false,
+      isSingleTurnExpanded: () => false,
+      isSubTurnExpanded: () => false,
+      previousQuietGroupKeys: quietKeysOf(openPrev),
+    });
+    assert.equal(next[0].key, openKey);
+    assert.deepEqual(spliceDiff(displayKeysOf(openPrev), displayKeysOf(next)), [1, 0, 0]);
+    openPrev = next;
+  }
+
+  // Append live quiet turns and an active trailing placeholder after the full 64-turn prepend.
+  const liveSlices = [...openQuiet];
+  for (let n = 65; n <= 68; n++) {
+    liveSlices.push(quietSlice(`q-${n}`));
+    const next = groupBotChatTurns({
+      turns: liveSlices,
+      trailingWorkingPlaceholder: n === 68,
+      isGroupExpanded: () => false,
+      isSingleTurnExpanded: () => false,
+      isSubTurnExpanded: () => false,
+      previousQuietGroupKeys: quietKeysOf(openPrev),
+    });
+    assert.equal(next[0].key, openKey);
+    assert.equal(next[0].turnKeys.length, n);
+    assert.deepEqual(spliceDiff(displayKeysOf(openPrev), displayKeysOf(next)), [1, 0, 0]);
+    openPrev = next;
+  }
+
+  // Expanding the group survives an older prepend: the summary stays mounted and only new sub-turns insert.
+  const expandedBefore = groupBotChatTurns({
+    turns: openQuiet.slice(56),
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: (key) => key === openKey,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: [openKey],
+  });
+  const expandedAfter = groupBotChatTurns({
+    turns: openQuiet.slice(48),
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: (key) => key === openKey,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: quietKeysOf(expandedBefore),
+  });
+  assert.equal(expandedAfter[0].key, openKey);
+  assert.deepEqual(
+    spliceDiff(displayKeysOf(expandedBefore), displayKeysOf(expandedAfter)),
+    [1, 0, 8],
+  );
+});
+
+test('quietSummary handles merges, splits, and single-turn transitions deterministically without key collisions', () => {
+  // Two separate quiet groups plus a third unmerged group.
+  const beforeMerge = groupBotChatTurns({
+    turns: [
+      quietSlice('t-1'),
+      quietSlice('t-2', {
+        trailingVisible: [{ kind: 'botNote', key: 'bot/t-2/note', turnId: 't-2' }],
+      }),
+      quietSlice('t-4'),
+      quietSlice('t-5', {
+        hasBotReply: true,
+        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+      }),
+      quietSlice('t-7'),
+      quietSlice('t-8'),
+    ],
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+  });
+  assert.deepEqual(quietKeysOf(beforeMerge), ['quiet/t-1', 'quiet/t-4', 'quiet/t-7']);
+
+  // When the first two groups merge via t-3, the merged group deterministically picks the tail-closer
+  // anchor (quiet/t-4) while the unmerged group keeps quiet/t-7 with no key collision.
+  const afterMerge = groupBotChatTurns({
+    turns: [
+      quietSlice('t-1'),
+      quietSlice('t-2'),
+      quietSlice('t-3'),
+      quietSlice('t-4'),
+      quietSlice('t-5', {
+        hasBotReply: true,
+        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+      }),
+      quietSlice('t-7'),
+      quietSlice('t-8'),
+    ],
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: quietKeysOf(beforeMerge),
+  });
+  assert.deepEqual(quietKeysOf(afterMerge), ['quiet/t-4', 'quiet/t-7']);
+
+  // Splitting a merged group (anchor quiet/t-4) when t-2 gains a reply gives the older half a fresh
+  // key (quiet/t-1) and preserves quiet/t-4 on the newer half without collision.
+  const afterSplit = groupBotChatTurns({
+    turns: [
+      quietSlice('t-1'),
+      quietSlice('t-2', {
+        hasBotReply: true,
+        trailingVisible: [{ kind: 'bot', key: 'bot/t-2', turnId: 't-2' }],
+      }),
+      quietSlice('t-3'),
+      quietSlice('t-4'),
+      quietSlice('t-5', {
+        hasBotReply: true,
+        trailingVisible: [{ kind: 'bot', key: 'bot/t-5', turnId: 't-5' }],
+      }),
+      quietSlice('t-7'),
+      quietSlice('t-8'),
+    ],
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: quietKeysOf(afterMerge),
+  });
+  const splitKeys = quietKeysOf(afterSplit);
+  assert.deepEqual(splitKeys, ['quiet/t-1', 'quiet/t-4', 'quiet/t-7']);
+  assert.equal(new Set(splitKeys).size, splitKeys.length);
+
+  // Demoting a group back to a single turn still switches from quiet/... to turn/... for clean remounts.
+  const demoted = groupBotChatTurns({
+    turns: [quietSlice('t-4')],
+    trailingWorkingPlaceholder: false,
+    isGroupExpanded: () => false,
+    isSingleTurnExpanded: () => false,
+    isSubTurnExpanded: () => false,
+    previousQuietGroupKeys: ['quiet/t-4'],
+  });
+  assert.equal(demoted.length, 1);
+  assert.equal(demoted[0].kind, 'summary');
+  assert.equal(demoted[0].key, 'turn/t-4');
+});
+
+test('switching to Trajectory and back to Chat preserves prepended quiet/q-9 key and expanded state', () => {
+  const allQuiet = Array.from({ length: 16 }, (_, index) => quietSlice(`q-${index + 1}`));
+  const expandedGroups = new Set();
+  let lastBotChat = undefined;
+
+  const projectBotChat = (turns) => {
+    const previousQuietGroupKeys = lastBotChat ? quietKeysOf(lastBotChat) : undefined;
+    lastBotChat = groupBotChatTurns({
+      turns,
+      trailingWorkingPlaceholder: false,
+      isGroupExpanded: (key) => expandedGroups.has(key),
+      isSingleTurnExpanded: () => false,
+      isSubTurnExpanded: () => false,
+      previousQuietGroupKeys,
+    });
+    return lastBotChat;
+  };
+
+  // Load tail q-9..q-16, prepend q-1..q-8, and expand the stable quiet/q-9 group.
+  const initial = projectBotChat(allQuiet.slice(8));
+  assert.equal(initial[0].kind, 'quietSummary');
+  assert.equal(initial[0].key, 'quiet/q-9');
+
+  const prepended = projectBotChat(allQuiet);
+  assert.equal(prepended[0].kind, 'quietSummary');
+  assert.equal(prepended[0].key, 'quiet/q-9');
+
+  expandedGroups.add('quiet/q-9');
+  const expandedInChat = projectBotChat(allQuiet);
+  assert.equal(expandedInChat[0].key, 'quiet/q-9');
+  assert.equal(expandedInChat.filter((item) => item.kind === 'quietTurn').length, 16);
+
+  // Switch to Trajectory (separate display branch; Bot Chat memo retains its previous output
+  // and quietGroupStates is not pruned against Trajectory entries).
+  let mode = 'trajectory';
+  const displayed = () =>
+    mode === 'trajectory'
+      ? allQuiet.map((slice) => ({
+          kind: 'trajectory-turn',
+          key: `trajectory-turn/${slice.turnKey}`,
+        }))
+      : projectBotChat(allQuiet);
+
+  assert.equal(displayed()[0].kind, 'trajectory-turn');
+  assert.equal(expandedGroups.has('quiet/q-9'), true);
+
+  // Switch back to Chat and re-project: key must remain quiet/q-9 (not reset to quiet/q-1)
+  // and all 16 expanded sub-turns must remain open.
+  mode = 'chat';
+  const backInChat = displayed();
+  assert.equal(backInChat[0].kind, 'quietSummary');
+  assert.equal(backInChat[0].key, 'quiet/q-9');
+  assert.equal(backInChat.filter((item) => item.kind === 'quietTurn').length, 16);
+  assert.equal(expandedGroups.has('quiet/q-9'), true);
+});

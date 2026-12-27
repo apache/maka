@@ -105,7 +105,8 @@
     "modality_video": "视频",
     "prompt_modality_partial": "当前模型原生支持{supported}，不支持{unsupported}。",
     "prompt_modality_text_only": "当前模型仅支持纯文本，不支持原生图片、音频、视频或 PDF。",
-    "worker_wake": "你派出的会话「{title}」（{worker}）这一轮{outcome, select, completed {已结束} failed {失败了} other {被停止了}}（执行编号 {invocation}）。它最后说的话和失败原因（如有）附在下面。据此决定是否告诉用户、是否继续派活；需要更多内容时再用会话读取工具查看。"
+    "worker_wake": "你派出的会话「{title}」（{worker}）这一轮{outcome, select, completed {已结束} failed {失败了} other {被停止了}}（执行编号 {invocation}）。它最后说的话和失败原因（如有）附在下面。据此决定是否告诉用户、是否继续派活；需要更多内容时再用会话读取工具查看。",
+    "worker_attribution_hint": "如果通过 SendUser 或 sleep.reply 向用户回报本任务结果，请在该条消息的 workerSessionId 字段填入 \"{worker}\"。"
   },
   "discovery": {
     "investigation_focused": "执行一次已授权的专题调查，围绕以下方向核查：",
@@ -202,7 +203,11 @@
     "run_page_script": "执行页面脚本",
     "upload_file": "上传文件",
     "download_file": "下载文件",
-    "computer_steps": "{count} 步"
+    "computer_steps": "{count} 步",
+    "add_memory": "添加记忆",
+    "update_memory": "更新记忆",
+    "delete_memory": "删除记忆",
+    "list_memories": "查看记忆"
   },
   "channel_interactive": {
     "approval_header": "[需要审批 #{id}]",

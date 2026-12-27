@@ -62,8 +62,8 @@ export type BotGroupedChatItem<TWork, TVisible> =
   | { kind: 'botWorking'; key: 'bot/working' };
 
 /** Distinct key prefix from single-turn `turn/<key>` so NSH <Each> remounts on kind transitions. */
-export function quietGroupKey(firstTurnKey: string): string {
-  return `quiet/${firstTurnKey}`;
+export function quietGroupKey(anchorTurnKey: string): string {
+  return `quiet/${anchorTurnKey}`;
 }
 
 /**
@@ -77,9 +77,39 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
   isGroupExpanded: (groupKey: string) => boolean;
   isSingleTurnExpanded: (turnKey: string) => boolean;
   isSubTurnExpanded: (turnKey: string) => boolean;
+  previousQuietGroupKeys?: ReadonlySet<string> | readonly string[];
 }): BotGroupedChatItem<TWork, TVisible>[] {
   const result: BotGroupedChatItem<TWork, TVisible>[] = [];
   let pending: BotQuietTurnSlice<TWork, TVisible>[] = [];
+  const previousGroupKeys = input.previousQuietGroupKeys
+    ? input.previousQuietGroupKeys instanceof Set
+      ? input.previousQuietGroupKeys
+      : new Set(input.previousQuietGroupKeys)
+    : undefined;
+  const claimedGroupKeys = new Set<string>();
+
+  const resolveGroupKey = (batch: readonly BotQuietTurnSlice<TWork, TVisible>[]): string => {
+    if (previousGroupKeys && previousGroupKeys.size > 0) {
+      // Reuse the anchor closest to the tail so both prepending older pages and appending
+      // live quiet turns keep the same NSH <Each> key; merges deterministically prefer the
+      // newer group without colliding with unrelated groups.
+      for (let i = batch.length - 1; i >= 0; i--) {
+        const candidate = quietGroupKey(batch[i]!.turnKey);
+        if (previousGroupKeys.has(candidate) && !claimedGroupKeys.has(candidate)) {
+          claimedGroupKeys.add(candidate);
+          return candidate;
+        }
+      }
+    }
+    for (const slice of batch) {
+      const candidate = quietGroupKey(slice.turnKey);
+      if (!claimedGroupKeys.has(candidate)) {
+        claimedGroupKeys.add(candidate);
+        return candidate;
+      }
+    }
+    return quietGroupKey(batch[0]!.turnKey);
+  };
 
   const flushPending = (options?: {
     followedByBotTurnId?: string;
@@ -108,7 +138,7 @@ export function groupBotChatTurns<TWork, TVisible>(input: {
       return;
     }
 
-    const groupKey = quietGroupKey(batch[0]!.turnKey);
+    const groupKey = resolveGroupKey(batch);
     result.push({
       kind: 'quietSummary',
       key: groupKey,

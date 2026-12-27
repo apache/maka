@@ -19,7 +19,7 @@
 
 mod controls;
 #[cfg(test)]
-mod e2e_tests;
+pub(super) mod e2e_tests;
 use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
 use super::scheduler::Retry;
 use super::*;
@@ -1157,6 +1157,11 @@ impl Owner {
                 return Ok(());
             }
         }
+        if !view.stopped && self.mcp_projects.client_closing(&view.spec.session_id) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        e2e_tests::wait_for_reservation(&view.spec.session_id).await;
         let cancellation = self.stop.child_token();
         let Some(claim) = self
             .durable
@@ -1189,16 +1194,18 @@ impl Owner {
                 ordered = owner.runs.ordered(&target) => Some(ordered),
             };
             let admitted = if let Some(ordered) = ordered {
-                let state = ordered.state().await;
-                let current = !state.closing
+                let client_mcp = owner.mcp_projects.ready_client(&target);
+                let mut state = ordered.state().await;
+                if !state.closing
                     && !token.is_cancelled()
-                    && state
-                        .preparing
-                        .get(&target)
-                        .is_some_and(|preparing| preparing.run == run);
-                drop(state);
-                drop(ordered);
-                current
+                    && let Some(preparing) =
+                        state.preparing.get_mut(&target).filter(|p| p.run == run)
+                {
+                    preparing.client_mcp = client_mcp;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1236,6 +1243,7 @@ impl Owner {
             session,
             PreparingRun {
                 run,
+                client_mcp: None,
                 cancellation,
                 completion,
             },
@@ -1271,7 +1279,11 @@ impl Owner {
             }
         };
         let view = loop {
-            match self.durable.frontier(run).await {
+            let frontier = self.durable.frontier(run);
+            #[cfg(test)]
+            let frontier =
+                e2e_tests::BusyRead::Frontier.read(&session, frontier, std::convert::identity);
+            match frontier.await {
                 Ok(view) => break view,
                 Err(error) => {
                     let error = RunError::from(error);
@@ -1326,16 +1338,21 @@ impl Owner {
             drop(activity.take());
             let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
-            if !transient || retries == DRIVER_RETRY_DELAYS.len() {
+            if !transient {
                 break (result, cleanup);
             }
-            let cancelled = tokio::select! {
+            if cancellation.is_cancelled() {
+                break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+            }
+            if retries == DRIVER_RETRY_DELAYS.len() {
+                break (result, cleanup);
+            }
+            tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => true,
-                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => false,
-            };
-            if cancelled {
-                break (Err(RunError::Cancelled), cleanup);
+                _ = cancellation.cancelled() => {
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
+                _ = tokio::time::sleep(DRIVER_RETRY_DELAYS[retries]) => {}
             }
             retries += 1;
             let retried = async {
@@ -1348,14 +1365,24 @@ impl Owner {
                     )
                     .await?;
                 Ok::<_, maka_event_log::StoreError>(match fresh {
-                    Some(fresh) => Some((fresh, self.durable.frontier(run).await?)),
+                    Some(fresh) => {
+                        let guard = super::cleanup_driver::DriverActivity(fresh.clone());
+                        let frontier = self.durable.frontier(run);
+                        #[cfg(test)]
+                        let frontier = e2e_tests::BusyRead::RetryFrontier.read(
+                            &session,
+                            frontier,
+                            std::convert::identity,
+                        );
+                        Some((fresh, guard, frontier.await?))
+                    }
                     None => None,
                 })
             }
             .await;
             match retried {
-                Ok(Some((fresh, current))) => {
-                    activity = Some(super::cleanup_driver::DriverActivity(fresh.clone()));
+                Ok(Some((fresh, guard, current))) => {
+                    activity = Some(guard);
                     claim = fresh;
                     revision = current.revision;
                     view = Some(current);
@@ -1364,17 +1391,22 @@ impl Owner {
                     taken_over = true;
                     break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
                 }
+                Err(_) if cancellation.is_cancelled() => {
+                    break (Ok(maka_agent_engine::DriverExit::Retired { run }), cleanup);
+                }
                 Err(error) => break (Err(error.into()), cleanup),
             }
         };
+        let settle_error = result.is_err()
+            && !taken_over
+            && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
+            && !self.stop.is_cancelled();
+        let cancelled = cancellation.is_cancelled();
         let result = match result {
-            Err(error)
-                if !taken_over
-                    && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
-                    && !self.stop.is_cancelled()
-                    && !cancellation.is_cancelled()
-                    && fails_run(&error) =>
-            {
+            Err(error) if settle_error && cancelled && transient_driver_error(&error) => {
+                Ok(maka_agent_engine::DriverExit::Retired { run })
+            }
+            Err(error) if settle_error && !cancelled && fails_run(&error) => {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
                 let cleanup_store =
                     super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
@@ -1406,6 +1438,8 @@ impl Owner {
             }
             result => result,
         };
+        #[cfg(test)]
+        e2e_tests::observe_driver_exit(&result);
         if matches!(&cleanup, super::driver_cleanup::ScopeCleanup::Unconfirmed) {
             tracing::error!(stage = "queue_cleanup_unconfirmed", cause = "cleanup_unconfirmed", consequence = "resources_retained", run_id = %run, session_id = %session, turn_id = %turn, activation = %self.revision.activation, outcome = ?result, "Agent original Root work remains unconfirmed");
         } else if let Err(error) = &result {
@@ -1517,7 +1551,7 @@ impl Owner {
         let mut unconfirmed = false;
         if cancelled {
             tracing::info!(%run, %error, stage, "Agent Run capability probe was cancelled");
-            pin = true;
+            probe_authority = true;
         } else if !fails_run(&error) {
             tracing::error!(
                 %run,
@@ -1598,7 +1632,7 @@ impl Owner {
                 }
             } else {
                 cleanup.finish();
-                pin = true;
+                probe_authority = true;
             }
         }
         drop(activity);

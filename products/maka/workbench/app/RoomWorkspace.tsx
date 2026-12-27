@@ -311,7 +311,7 @@ function SidebarRoomGlyph(props: {
   members: readonly AgentRoomMember[];
   pinned: boolean;
 }) {
-  const active = () => props.members.filter((m) => !m.unavailable).slice(0, 3);
+  const active = () => props.members.filter((m) => !m.unavailable && !m.archived).slice(0, 3);
   return (
     <If
       when={active().length > 0}
@@ -1699,8 +1699,14 @@ export function RoomTimeline(props: {
   const ownerAvatarId = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
+  const historicalParticipants = signal<Map<string, AgentRoomMember>>(new Map());
+  const allMembersById = computed(() => {
+    const merged = new Map(historicalParticipants());
+    for (const member of members()) merged.set(roomMemberId(member), member);
+    return merged;
+  });
   const name = (id: string) => {
-    const guestLabel = formatGuestMemberLabel(id, membersById(), {
+    const guestLabel = formatGuestMemberLabel(id, allMembersById(), {
       guest: tr('Guest'),
       guestAgent: tr('Guest agent'),
     });
@@ -1722,7 +1728,8 @@ export function RoomTimeline(props: {
       return props.name(id);
     }
     if (id === 'human') return roomOwnerLabel(membersById().get('human')?.title, guest.hostName);
-    return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
+    const member = membersById().get(id) ?? historicalParticipants().get(id);
+    return (member?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
   };
   const pinnedMessages = signal<AgentRoomMessage[]>([]);
   const before = signal<string | null>(null);
@@ -1934,32 +1941,50 @@ export function RoomTimeline(props: {
   };
 
   const map = () => new Map(messages().map((message) => [message.id, message]));
-  const historicalAvatars = signal<Map<string, string>>(new Map());
-  const rememberHistoricalAvatars = (list: readonly AgentRoomMember[] | undefined) => {
-    if (!list || list.length === 0) return;
-    let next: Map<string, string> | null = null;
-    const current = historicalAvatars();
-    for (const member of list) {
-      if (!member.avatarId) continue;
-      const key = roomMemberId(member);
-      if (current.get(key) === member.avatarId) continue;
-      if (!next) next = new Map(current);
-      next.set(key, member.avatarId);
+  const rememberHistoricalParticipants = (
+    list: readonly AgentRoomMember[] | undefined,
+    replace = false,
+  ) => {
+    if (!list || list.length === 0) {
+      if (replace && historicalParticipants().size > 0) historicalParticipants.set(new Map());
+      return;
     }
-    if (next) historicalAvatars.set(next);
+    const current = historicalParticipants();
+    let next: Map<string, AgentRoomMember> | null = replace ? new Map() : null;
+    for (const member of list) {
+      if (!member.unavailable) continue;
+      const key = roomMemberId(member);
+      if (next) {
+        next.set(key, member);
+        continue;
+      }
+      const prev = current.get(key);
+      if (
+        prev &&
+        prev.title === member.title &&
+        prev.ownerName === member.ownerName &&
+        prev.avatarId === member.avatarId
+      ) {
+        continue;
+      }
+      next = new Map(current);
+      next.set(key, member);
+    }
+    if (next) historicalParticipants.set(next);
   };
   const avatarId = (id: string): string | undefined => {
     if (id === 'human') {
       return ownerAvatarId() ?? membersById().get('human')?.avatarId ?? undefined;
     }
-    const member = membersById().get(id);
-    if (member) return member.avatarId ?? undefined;
-    return historicalAvatars().get(id) ?? undefined;
+    return (membersById().get(id) ?? historicalParticipants().get(id))?.avatarId ?? undefined;
   };
 
   const waitingMembers = () =>
     members().filter(
-      (m) => !m.unavailable && (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
+      (m) =>
+        !m.unavailable &&
+        !m.archived &&
+        (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
     );
 
   const read = async (position: HistoryPosition): Promise<AgentRoomHistoryPage> => {
@@ -2108,8 +2133,10 @@ export function RoomTimeline(props: {
   ) => {
     if (!alive) return;
     if (page.participants && page.participants.length > 0) {
-      rememberHistoricalAvatars(page.participants);
+      rememberHistoricalParticipants(page.participants, mode === 'replace');
       if (!guest) props.rememberParticipants?.(page.participants);
+    } else if (mode === 'replace') {
+      rememberHistoricalParticipants(undefined, true);
     }
     if (markLive) {
       const existingIds = new Set(messages().map((m) => m.id));
@@ -2317,7 +2344,7 @@ export function RoomTimeline(props: {
       const page = await read(position);
       if (!alive) return false;
       if (page.participants?.length) {
-        rememberHistoricalAvatars(page.participants);
+        rememberHistoricalParticipants(page.participants);
         if (!guest) props.rememberParticipants?.(page.participants);
       }
       for (const item of page.items) updated.set(item.id, item);

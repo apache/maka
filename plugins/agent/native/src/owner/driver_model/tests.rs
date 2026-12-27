@@ -2950,3 +2950,295 @@ async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     drop(state);
     close_opened_host(reopened).await;
 }
+
+#[tokio::test]
+async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_and_frozen_wire() {
+    let resources = ModelPreparationResources::new(
+        maka_capabilities::model_preparation::PreparationPolicy::default(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (prep_root, prep_lease, io) = test_preparation_io(dir.path()).await;
+    let mut provider = test_chat_provider_config();
+    provider.kind = maka_model::ProviderKind::OpenaiResponses;
+    provider.model = "gpt-6.1-sol".into();
+    let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+    let settings = maka_agent_engine::preparation::PromptSettings {
+        operation: maka_agent_facts::context::ModelOperation::Inference,
+        codex: None,
+        language: maka_agent_facts::language::Language::EN,
+        provider: &provider,
+        options: &options,
+        context_window: None,
+        tool_choice: maka_agent_facts::model::request::ToolChoiceMode::Auto,
+    };
+    let cancel = CancellationToken::new();
+    let encoding =
+        maka_model::WireEncoding::new(settings.language, settings.provider, settings.options, &[])
+            .unwrap();
+    let owner = maka_agent_facts::durable::RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+    };
+
+    // Turn 1: seed StepPromptPrefix BEFORE appending ephemeral open-choices and effort directive.
+    let mut b1 = preparation::PromptBuilder::new(io.clone(), resources.clone(), &cancel)
+        .await
+        .unwrap();
+    b1.append(maka_model::prompt::Message::user("quick ping"))
+        .await
+        .unwrap();
+    let prefix_state = b1
+        .snapshot_prefix()
+        .await
+        .unwrap()
+        .expect("prompt prefix snapshot");
+
+    b1.append(maka_model::prompt::Message::user(
+        "[Open user action cards]\n- id=D1",
+    ))
+    .await
+    .unwrap();
+    let low_directive = maka_model::reasoning::ephemeral_effort_directive(
+        &provider.kind,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Low,
+    )
+    .expect("low directive differs from high anchor");
+    b1.append(low_directive).await.unwrap();
+
+    let (mut p1, snap1) = preparation::prepare_dispatch_prompt(
+        b1,
+        &settings,
+        &cancel,
+        Arc::new("You are Baka.".into()),
+    )
+    .await
+    .unwrap();
+    let snap1 = snap1.expect("shared snapshot");
+    let wire1 = snap1
+        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 2, &cancel)
+        .await
+        .unwrap()
+        .expect("turn 1 reusable wire");
+    assert_eq!(
+        wire1.messages(),
+        2,
+        "only system + canonical user message belong in reusable wire prefix"
+    );
+    let frozen1 = FrozenWire::capture(&p1.model()).expect("capture turn 1 FrozenWire");
+    frozen1
+        .validate(&p1.model())
+        .expect("validate turn 1 FrozenWire");
+    let root1 = snap1
+        .prefix_identity(wire1.messages())
+        .await
+        .unwrap()
+        .expect("turn 1 prefix identity");
+    let handoff = wire_prefix::WirePrefixHandoff::from_parts(
+        owner.clone(),
+        "sess-effort".into(),
+        wire1,
+        root1,
+    );
+
+    // Turn 2: restore StepPromptPrefix (no stale ephemeral messages), append canonical turn 2 + medium directive.
+    let mut b2 = preparation::PromptBuilder::try_from_prefix(
+        io.clone(),
+        resources.clone(),
+        &cancel,
+        &prefix_state,
+    )
+    .await
+    .unwrap()
+    .expect("restore StepPromptPrefix");
+    b2.append(maka_model::prompt::Message::Assistant {
+        content: vec![maka_model::prompt::AssistantPart::Text {
+            text: "pong".into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    })
+    .await
+    .unwrap();
+    b2.append(maka_model::prompt::Message::user("check logs"))
+        .await
+        .unwrap();
+    let med_directive = maka_model::reasoning::ephemeral_effort_directive(
+        &provider.kind,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Medium,
+    )
+    .expect("medium directive differs from high anchor");
+    b2.append(med_directive).await.unwrap();
+
+    let (mut p2, snap2) = preparation::prepare_dispatch_prompt(
+        b2,
+        &settings,
+        &cancel,
+        Arc::new("You are Baka.".into()),
+    )
+    .await
+    .unwrap();
+    let snap2 = snap2.expect("shared snapshot");
+    let prior = handoff
+        .extend(&owner, "sess-effort", encoding.codec(), &snap2)
+        .await
+        .unwrap()
+        .expect("WirePrefixHandoff must reuse committed prefix across effort changes");
+    let wire2 = snap2
+        .prepare_chat_wire_with_ephemeral_tail(&mut p2, &settings, &[], Some(prior), 1, &cancel)
+        .await
+        .unwrap()
+        .expect("turn 2 reusable wire");
+    assert_eq!(wire2.reused_messages(), 2);
+    assert_eq!(wire2.messages(), 4);
+    let frozen2 = FrozenWire::capture(&p2.model()).expect("capture turn 2 FrozenWire");
+    frozen2
+        .validate(&p2.model())
+        .expect("validate turn 2 FrozenWire");
+
+    // Verify wire bytes end with configuration_update("medium") and contain no leaked turn-1 ephemeral tail.
+    let model2 = p2.model();
+    let prepared_wire = model2
+        .wire(maka_model::prompt::WireFormat::Responses)
+        .expect("prepared Responses wire");
+    let mut cursor = prepared_wire.open(0);
+    let mut items: Vec<Value> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    while let Some(chunk) = cursor.next().await.unwrap() {
+        if chunk.item_start {
+            current = Some(Vec::new());
+        }
+        if let Some(buf) = current.as_mut() {
+            buf.extend_from_slice(&chunk.bytes);
+        }
+        if chunk.item_end
+            && let Some(buf) = current.take()
+            && !buf.is_empty()
+        {
+            items.push(serde_json::from_slice(&buf).expect("valid Responses wire item"));
+        }
+    }
+    assert_eq!(items.len(), 5);
+    assert!(
+        !items[..4].iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("configuration_update")
+                || item.to_string().contains("[Open user action cards]")
+        }),
+        "turn 1 ephemeral tail must not leak into turn 2 prefix: {items:?}"
+    );
+    assert_eq!(
+        items[4],
+        json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
+    );
+
+    drop(snap1);
+    drop(snap2);
+    p1.close().await.unwrap();
+    p2.close().await.unwrap();
+    drop(prep_lease);
+    drop(prep_root);
+}
+
+#[test]
+fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
+    use crate::owner::decisions::effort::StepEscalationSignals;
+    use maka_agent_facts::execution::ThinkingLevel;
+    use maka_agent_facts::model::request::ProviderKind;
+
+    let full = [
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+    ];
+    let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
+    // Inactive (requested = None) must return early without scanning attempts or tools.
+    assert!(
+        select_step_effort(
+            None,
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when requested is None"),
+            || panic!("signals scan must not run when requested is None"),
+        )
+        .is_none()
+    );
+
+    // Non-canonical / unsupported endpoint (ephemeral_effort = false) must return early without scanning.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            false,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when ephemeral_effort is false"),
+            || panic!("signals scan must not run when ephemeral_effort is false"),
+        )
+        .is_none()
+    );
+
+    // Explicit Off anchor must return early before scanning attempts or signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (
+                &ProviderKind::OpenaiResponses,
+                &json!({ "openai": { "reasoningEffort": "none" } }),
+            ),
+            Some(ThinkingLevel::Off),
+            &full,
+            || panic!("attempt steering scan must not run when anchor is Off"),
+            || panic!("signals scan must not run when anchor is Off"),
+        )
+        .is_none()
+    );
+
+    // Zero-level model must return early before scanning attempts or tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            None,
+            &[],
+            || panic!("attempt steering scan must not run when model declares no thinking levels"),
+            || panic!("signals scan must not run when model declares no thinking levels"),
+        )
+        .is_none()
+    );
+
+    // Prior model steering cancels the turn recommendation before scanning tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || false,
+            || panic!("signals scan must not run when turn is ineligible due to prior steering"),
+        )
+        .is_none()
+    );
+
+    // Active canonical request computes signals and returns the expected directive.
+    let (level, _) = select_step_effort(
+        Some(ThinkingLevel::Low),
+        true,
+        (&ProviderKind::OpenaiResponses, &openai_high),
+        Some(ThinkingLevel::High),
+        &full,
+        || true,
+        || StepEscalationSignals {
+            prior_steps: 2,
+            ..Default::default()
+        },
+    )
+    .expect("active canonical request resolves step effort");
+    assert_eq!(level, ThinkingLevel::Medium);
+}

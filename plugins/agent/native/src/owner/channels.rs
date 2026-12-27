@@ -3477,7 +3477,8 @@ mod tests {
             );
         }
         if latest.contains("[Decision D") {
-            let summary = latest.lines().collect::<Vec<_>>().join(" | ");
+            let body = crate::owner::settings_test_support::strip_user_message_id_header(latest);
+            let summary = body.lines().collect::<Vec<_>>().join(" | ");
             return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
         }
         if latest.contains("D3 怎么画柱状图") {
@@ -4267,6 +4268,44 @@ mod tests {
             match self.admit(id, generation, who, text, token).await {
                 Admission::Accepted { sequence, .. } => sequence,
                 other => panic!("expected accepted inbound for {who}, got {other:?}"),
+            }
+        }
+
+        async fn accepted_dm(
+            &self,
+            id: Uuid,
+            generation: u64,
+            who: &str,
+            text: &str,
+            token: &str,
+        ) -> i64 {
+            let conversation_id = format!("conv-{who}");
+            match self
+                .config
+                .channel_admit(
+                    self.deployment,
+                    TEST_PROVIDER.into(),
+                    id,
+                    generation,
+                    Incoming {
+                        conversation_id: conversation_id.clone(),
+                        sender_id: format!("user-{who}"),
+                        external_message_id: format!("{who}-{token}"),
+                        text: text.into(),
+                        attachments: Vec::new(),
+                        reply_target: json!({
+                            "kind": "telegram",
+                            "chatId": conversation_id,
+                            "chatType": "private",
+                            "token": token,
+                        }),
+                    },
+                )
+                .await
+                .expect("admit DM inbound")
+            {
+                Admission::Accepted { sequence, .. } => sequence,
+                other => panic!("expected accepted DM inbound for {who}, got {other:?}"),
             }
         }
 
@@ -7298,7 +7337,7 @@ mod tests {
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
         let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "steerq", PairingDecision::Approved, None).await;
 
         // 1. Desktop creates open choice card D1 at sequence 1.
@@ -7331,7 +7370,7 @@ mod tests {
         // 3. IM sends ordinary message B ("queued message B"). Channel bridge submits it with
         //    delivery="queue", so it is `dispatched` in channel_inbox with TurnState::Pending.
         let seq_b = h
-            .accepted(ch, generation, "steerq", "queued message B", "tok-sq1")
+            .accepted_dm(ch, generation, "steerq", "queued message B", "tok-sq1")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7355,7 +7394,7 @@ mod tests {
         //    respondBotChoice steers into Run A; channel bridge MUST attach it to standard
         //    inbox tracking (NOT early-complete based on seq_b being submitted).
         let seq_choice = h
-            .accepted(ch, generation, "steerq", "D1 1", "tok-sq2")
+            .accepted_dm(ch, generation, "steerq", "D1 1", "tok-sq2")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7407,7 +7446,7 @@ mod tests {
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
         let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "dedup", PairingDecision::Approved, None).await;
 
         // 1. Desktop creates open choice card D1 at sequence 1.
@@ -7426,7 +7465,7 @@ mod tests {
 
         // 2. IM user starts Run A ("hold active run for steer choice") and pauses in flight.
         let seq_a = h
-            .accepted(
+            .accepted_dm(
                 ch,
                 generation,
                 "dedup",
@@ -7437,7 +7476,9 @@ mod tests {
         script.wait_held(1).await;
 
         // 3. Same IM user replies "D1 1", which steers into the SAME Run A (same turn_id + recipient).
-        let seq_choice = h.accepted(ch, generation, "dedup", "D1 1", "tok-dd2").await;
+        let seq_choice = h
+            .accepted_dm(ch, generation, "dedup", "D1 1", "tok-dd2")
+            .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let dispatched = h
@@ -7591,7 +7632,7 @@ mod tests {
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
         let bot = open_bot(&services).await;
-        let (ch, generation) = h.add_account().await;
+        let (ch, generation) = h.add_account_kind("telegram").await;
         h.pair(ch, "steernow", PairingDecision::Approved, None)
             .await;
 
@@ -7624,7 +7665,7 @@ mod tests {
 
         // 3. IM sends ordinary queued message B (inbox seq 1, delivery="queue" -> TurnState::Pending).
         let seq_b = h
-            .accepted(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
+            .accepted_dm(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
             .await;
         let msg_b_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7646,7 +7687,7 @@ mod tests {
 
         // 4. Same IM recipient sends "D1 1" (inbox seq 2), steered into Run A ahead of queued B.
         let seq_choice = h
-            .accepted(ch, generation, "steernow", "D1 1", "tok-sn2")
+            .accepted_dm(ch, generation, "steernow", "D1 1", "tok-sn2")
             .await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7876,6 +7917,7 @@ mod tests {
                     session.clone(),
                     crate::owner::PreparingRun {
                         run: maka_agent_facts::durable::RunId::new(),
+                        client_mcp: None,
                         cancellation: CancellationToken::new(),
                         completion,
                     },
@@ -8292,6 +8334,8 @@ mod tests {
                             choices: None,
                             at: 1_000,
                             turn_id: Some("other-turn".into()),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .expect("bot message 1"),
                     ),
@@ -8310,6 +8354,8 @@ mod tests {
                             choices: None,
                             at: 1_001,
                             turn_id: Some(later_turn_id),
+                            worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .expect("bot message 2"),
                     ),
@@ -8978,6 +9024,8 @@ mod tests {
                         choices: Some(mk_prompt(id)),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
+                        worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),
@@ -9163,6 +9211,8 @@ mod tests {
                         choices: Some(prompt),
                         at: old_at,
                         turn_id: Some("turn-1".into()),
+                        worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),

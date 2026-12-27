@@ -292,6 +292,8 @@ export interface ComposerSession<Element = unknown> {
   focusedQuote?(): number | null;
   /** Focus or clear inline comment editing for a draft quote. */
   focusQuote?(index: number | null): void;
+  /** Jump the conversation transcript to the source message referenced by a reply/quote. */
+  jumpToQuote?(quote: QuoteRef): void;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;

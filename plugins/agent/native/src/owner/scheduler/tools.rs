@@ -2594,6 +2594,33 @@ mod tests {
         .await
         .expect("script-triggered discovery should reach the worker");
         let prompt = seen_prompt.lock().await.clone().unwrap();
+        let origin_json = prompt
+            .lines()
+            .next()
+            .and_then(|line| {
+                maka_agent_facts::language::Language::all()
+                    .into_iter()
+                    .find_map(|lang| {
+                        line.strip_prefix(
+                            maka_agent_facts::message::MessageOrigin::prompt_header_prefix(lang),
+                        )
+                    })
+            })
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| {
+                panic!("expected discovery origin header in worker prompt: {prompt}")
+            });
+        let origin: serde_json::Value = serde_json::from_str(origin_json)
+            .unwrap_or_else(|err| panic!("invalid discovery origin header {origin_json}: {err}"));
+        assert_eq!(
+            origin,
+            json!({
+                "kind": "discovery",
+                "taskId": task_id,
+                "title": "Source watch",
+            }),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("Summary: watch.txt changed to changed shell=undefined"),
             "{prompt}"
@@ -2657,7 +2684,10 @@ mod tests {
     #[tokio::test]
     async fn bot_creates_paused_discovery_script_plan_until_user_approval() {
         let mock = mock_ai(Arc::default(), |_, request, _| async move {
-            if last_user(&request) == "create-source-watch" {
+            if crate::owner::settings_test_support::strip_user_message_id_header(last_user(
+                &request,
+            )) == "create-source-watch"
+            {
                 if tools_after_last_user(&request) == 0 {
                     return tool_call(
                         "create".into(),

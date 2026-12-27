@@ -509,6 +509,9 @@ impl Handler for Agent {
             "historyRequests" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::requests(&owner, context.scope(), decode(input)?).await?)
             }),
+            "historyRequestContext" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(history::request_context(&owner, context.scope(), decode(input)?).await?)
+            }),
             "historyTranscript" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::transcript(&owner, context.scope(), decode(input)?).await?)
             }),
@@ -823,6 +826,21 @@ impl Handler for Agent {
                 encode(
                     owner
                         .external_acp_candidates(input.probe, context.scope())
+                        .await?,
+                )
+            }),
+            "testExternalAcpAgent" => json_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                let input: maka_agent_api::external::ExternalAcpTestRead = decode(input)?;
+                encode(
+                    owner
+                        .test_external_acp_agent(
+                            input,
+                            context.caller().and_then(
+                                maka_host_runtime::application::Caller::authenticated_root,
+                            ),
+                            context.scope(),
+                        )
                         .await?,
                 )
             }),

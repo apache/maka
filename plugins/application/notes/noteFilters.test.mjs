@@ -457,6 +457,24 @@ test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and m
   );
 });
 
+test('editing quoted property keys updates the existing entry without adding a duplicate', () => {
+  const note =
+    '\uFEFF---\r\n"status": todo # keep\r\n' +
+    "'priority': low\r\n" +
+    '"Tags": [ux]\r\nmeta:\r\n  "status": nested\r\n...\r\n# Body\r\n';
+  assert.equal(updateFrontmatterStatus(note, 'done'), note.replace('todo', 'done'));
+  assert.equal(updateFrontmatterPriority(note, 'medium'), note.replace('low', 'medium'));
+  assert.equal(updateFrontmatterTags(note, ['ux', 'new']), note.replace('[ux]', '[ux, new]'));
+  assert.equal(extractFrontmatterStatus(note), 'todo');
+  const meta = parseFrontmatterMeta(note);
+  assert.equal(meta.priority, 'low');
+  assert.deepEqual(meta.tags, ['ux']);
+
+  const duplicate = "---\nstatus: todo\n'status': done\n---\n";
+  assert.equal(updateFrontmatterStatus(duplicate, 'draft'), "---\n'status': draft\n---\n");
+  assert.equal(updateFrontmatterStatus(duplicate, null), '---\n---\n');
+});
+
 test('extractFrontmatterStatus and updateFrontmatterStatus handle YAML null, indented comments, duplicates, and spaced colons', () => {
   // Unquoted null / ~ are treated as absent, while quoted literals stay explicit strings
   assert.equal(extractFrontmatterStatus('---\nstatus: null\n---\n# Body'), null);
@@ -566,6 +584,39 @@ test('unclosed quote never crosses unindented top-level fields even when later f
   assert.equal(parsed.title, 'Keep me');
   assert.equal(parsed.priority, 'P0');
   assert.deepEqual(parsed.tags, ['重要']);
+});
+
+test('editing block tags across comments preserves the comments and the rest of the note', () => {
+  const start = '\uFEFF---\r\ntitle: Keep\r\n';
+  const end = 'priority: high\r\n...\r\n# Body\r\n';
+  const raw = start + 'tags:\r\n  # first\r\n  - ux\r\n\r\n# keep\r\n  - pool\r\n' + end;
+  const rest = '  # first\r\n# keep\r\n' + end;
+  const { tags } = parseFrontmatterMeta(raw);
+  assert.equal(
+    updateFrontmatterTags(raw, [...tags, 'new']),
+    start + 'tags: [ux, pool, new]\r\n' + rest,
+  );
+  assert.deepEqual(tags, ['ux', 'pool']);
+  assert.equal(updateFrontmatterTags(raw, ['pool']), start + 'tags: [pool]\r\n' + rest);
+  assert.equal(updateFrontmatterTags(raw, []), start + rest);
+});
+
+test('clearing tags keeps standalone comments out of preceding block scalars', () => {
+  for (const [key, header, value] of [
+    ['status', '|-', 'done'],
+    ['title', '>-', 'Plan'],
+  ]) {
+    const start = `---\r\n${key}: ${header}\r\n  ${value}\r\n`;
+    const end = 'priority: high\r\n  # other\r\n---\r\nBody\r\n';
+    const raw = start + 'tags:\r\n  - alpha\r\n  # keep\r\n  - beta\r\n' + end;
+    const last = updateFrontmatterTags(raw, ['beta']);
+    assert.equal(last, start + 'tags: [beta]\r\n  # keep\r\n' + end);
+    for (const source of [raw, last]) {
+      const cleared = updateFrontmatterTags(source, []);
+      assert.equal(parseFrontmatterMeta(cleared)[key], value);
+      assert.equal(cleared, start + '# keep\r\n' + end);
+    }
+  }
 });
 
 test('quoted inline tags containing " # " and "," round-trip losslessly across parse and update', () => {
