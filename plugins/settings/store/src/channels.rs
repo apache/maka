@@ -317,6 +317,14 @@ pub enum Admission {
     StaleGeneration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelInboxOrigin {
+    pub channel_kind: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub reply_target: Value,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingInbox {
     pub sequence: i64,
@@ -390,7 +398,7 @@ pub struct OutboxItem {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_sequence: Option<i64>,
-    pub bot_outbox_sequence: u64,
+    pub baka_outbox_sequence: u64,
     pub chunk_index: u32,
     pub conversation_id: String,
     pub sender_id: String,
@@ -934,7 +942,7 @@ fn reset_proactive(
             "SELECT attachments_json FROM channel_outbox
              WHERE account_id = ?1 AND inbox_sequence IS NULL AND status = 'pending'
                AND attachments_json != '[]'
-               AND bot_session_id NOT LIKE ?4
+               AND baka_session_id NOT LIKE ?4
                AND (?2 IS NULL OR (conversation_id = ?2 AND sender_id = ?3))",
             params![id_str, conv, sender, &interaction_pattern],
         )?;
@@ -942,7 +950,7 @@ fn reset_proactive(
             "UPDATE channel_outbox SET text = '', attachments_json = '[]', status = 'failed_terminal',
              last_error = COALESCE(last_error, ?1), next_attempt_at = ?2, updated_at = ?2
              WHERE account_id = ?3 AND inbox_sequence IS NULL AND status = 'pending'
-               AND bot_session_id NOT LIKE ?6
+               AND baka_session_id NOT LIKE ?6
                AND (?4 IS NULL OR (conversation_id = ?4 AND sender_id = ?5))",
             params![reason, now, id_str, conv, sender, &interaction_pattern],
         )?;
@@ -973,14 +981,14 @@ fn evict_excess_proactive(
          WHERE account_id = ?1 AND conversation_id = ?2 AND sender_id = ?3
            AND inbox_sequence IS NULL AND status = 'pending'
            AND attachments_json != '[]'
-           AND bot_session_id NOT LIKE 'interaction:%'
+           AND baka_session_id NOT LIKE 'interaction:%'
            AND id < (
                SELECT MIN(first_id) FROM (
                    SELECT MIN(id) AS first_id FROM channel_outbox
                    WHERE account_id = ?1 AND conversation_id = ?2 AND sender_id = ?3
                      AND inbox_sequence IS NULL AND status = 'pending'
-                     AND bot_session_id NOT LIKE 'interaction:%'
-                   GROUP BY bot_session_id, bot_outbox_sequence
+                     AND baka_session_id NOT LIKE 'interaction:%'
+                   GROUP BY baka_session_id, baka_outbox_sequence
                    ORDER BY first_id DESC LIMIT ?4
                )
            )",
@@ -991,14 +999,14 @@ fn evict_excess_proactive(
          last_error = COALESCE(last_error, 'proactive_superseded'), next_attempt_at = ?1, updated_at = ?1
          WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
            AND inbox_sequence IS NULL AND status = 'pending'
-           AND bot_session_id NOT LIKE 'interaction:%'
+           AND baka_session_id NOT LIKE 'interaction:%'
            AND id < (
                SELECT MIN(first_id) FROM (
                    SELECT MIN(id) AS first_id FROM channel_outbox
                    WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
                      AND inbox_sequence IS NULL AND status = 'pending'
-                     AND bot_session_id NOT LIKE 'interaction:%'
-                   GROUP BY bot_session_id, bot_outbox_sequence
+                     AND baka_session_id NOT LIKE 'interaction:%'
+                   GROUP BY baka_session_id, baka_outbox_sequence
                    ORDER BY first_id DESC LIMIT ?5
                )
            )",
@@ -1019,14 +1027,14 @@ fn evict_excess_interactions(
          last_error = COALESCE(last_error, 'interaction_superseded'), next_attempt_at = ?1, updated_at = ?1
          WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
            AND inbox_sequence IS NULL AND status = 'pending'
-           AND bot_session_id LIKE 'interaction:%'
+           AND baka_session_id LIKE 'interaction:%'
            AND id < (
                SELECT MIN(first_id) FROM (
                    SELECT MIN(id) AS first_id FROM channel_outbox
                    WHERE account_id = ?2 AND conversation_id = ?3 AND sender_id = ?4
                      AND inbox_sequence IS NULL AND status = 'pending'
-                     AND bot_session_id LIKE 'interaction:%'
-                   GROUP BY bot_session_id, bot_outbox_sequence
+                     AND baka_session_id LIKE 'interaction:%'
+                   GROUP BY baka_session_id, baka_outbox_sequence
                    ORDER BY first_id DESC LIMIT ?5
                )
            )",
@@ -2167,6 +2175,35 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn channel_inbox_origin_for_operation(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<Option<ChannelInboxOrigin>> {
+        let operation_id = operation_id.to_string();
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT a.channel_kind, i.conversation_id, i.sender_id, i.reply_target
+                 FROM channel_inbox i
+                 JOIN channel_accounts a ON a.id = i.account_id
+                 WHERE i.operation_id = ?",
+            )?;
+            let mut rows = stmt.query([operation_id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let reply_target_raw: String = row.get(3)?;
+            let reply_target: Value = serde_json::from_str(&reply_target_raw)
+                .unwrap_or(Value::Object(Default::default()));
+            Ok(Some(ChannelInboxOrigin {
+                channel_kind: row.get(0)?,
+                conversation_id: row.get(1)?,
+                sender_id: row.get(2)?,
+                reply_target,
+            }))
+        })
+        .await
+    }
+
     pub async fn channel_inbox_authorized_respond_operation(
         &self,
         deployment: Uuid,
@@ -2217,7 +2254,7 @@ impl ConfigurationStore {
         id: Uuid,
         generation: u64,
         inbox_sequence: i64,
-        bot_outbox_sequence: u64,
+        baka_outbox_sequence: u64,
         text: String,
         attachments: Vec<ChannelAttachmentRef>,
     ) -> Result<bool> {
@@ -2226,8 +2263,8 @@ impl ConfigurationStore {
         {
             return Err(invalid());
         }
-        let bot_seq = i64::try_from(bot_outbox_sequence).map_err(|_| invalid())?;
-        if bot_seq <= 0 {
+        let baka_seq = i64::try_from(baka_outbox_sequence).map_err(|_| invalid())?;
+        if baka_seq <= 0 {
             return Err(invalid());
         }
         let chunks = if text.is_empty() {
@@ -2284,11 +2321,11 @@ impl ConfigurationStore {
                     let deleted = delete_unreferenced_media(tx, &id_str, &submitted_ids)?;
                     return Ok((false, deleted));
                 };
-                // Delivery-fact idempotency: for submitted Bot outbox chunks (agent_message_id IS NOT NULL),
-                // deliver each (account, conversation, sender, session, bot_outbox_sequence) at most once
+                // Delivery-fact idempotency: for submitted Baka outbox chunks (agent_message_id IS NOT NULL),
+                // deliver each (account, conversation, sender, session, baka_outbox_sequence) at most once
                 // regardless of inbox_sequence order (e.g. steered choices or Steer-now promotion).
                 // Synthetic interactive notices (agent_message_id IS NULL) keep per-inbox semantics.
-                if let (Some(bot_session), Some(_)) =
+                if let (Some(baka_session), Some(_)) =
                     (inbox_session.as_deref(), inbox_message.as_deref())
                 {
                     let already_delivered: bool = tx.query_row(
@@ -2301,30 +2338,30 @@ impl ConfigurationStore {
                              WHERE o.account_id = ?1
                                AND o.conversation_id = ?2
                                AND o.sender_id = ?3
-                               AND o.bot_outbox_sequence = ?4
+                               AND o.baka_outbox_sequence = ?4
                                AND (
                                    (o.inbox_sequence IS NOT NULL
                                     AND o.inbox_sequence <> ?5
                                     AND i2.session_id = ?6
                                     AND i2.agent_message_id IS NOT NULL)
                                    OR (o.inbox_sequence IS NULL
-                                       AND o.bot_session_id = ?6)
+                                       AND o.baka_session_id = ?6)
                                )
                          )",
                         params![
                             &id_str,
                             &conv,
                             &sender,
-                            bot_seq,
+                            baka_seq,
                             inbox_sequence,
-                            bot_session,
+                            baka_session,
                         ],
                         |r| r.get(0),
                     )?;
                     if already_delivered {
                         tx.execute(
                             "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), updated_at = ? WHERE sequence = ? AND account_id = ?",
-                            params![bot_seq, now, inbox_sequence, &id_str],
+                            params![baka_seq, now, inbox_sequence, &id_str],
                         )?;
                         let deleted = if !submitted_ids.is_empty() {
                             delete_unreferenced_media(tx, &id_str, &submitted_ids)?
@@ -2335,7 +2372,7 @@ impl ConfigurationStore {
                     }
                 }
                 let mut stmt = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO channel_outbox(account_id, generation, inbox_sequence, bot_outbox_sequence,
+                    "INSERT OR IGNORE INTO channel_outbox(account_id, generation, inbox_sequence, baka_outbox_sequence,
                      chunk_index, conversation_id, sender_id, reply_target, text, attachments_json, status, attempts, next_attempt_at, updated_at)
                      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
                 )?;
@@ -2350,7 +2387,7 @@ impl ConfigurationStore {
                         &id_str,
                         generation as i64,
                         inbox_sequence,
-                        bot_seq,
+                        baka_seq,
                         index as i64,
                         &conv,
                         &sender,
@@ -2366,7 +2403,7 @@ impl ConfigurationStore {
                 drop(stmt);
                 tx.execute(
                     "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), updated_at = ? WHERE sequence = ? AND account_id = ?",
-                    params![bot_seq, now, inbox_sequence, &id_str],
+                    params![baka_seq, now, inbox_sequence, &id_str],
                 )?;
                 let deleted = if inserted_chunk0 == 0 && !submitted_ids.is_empty() {
                     delete_unreferenced_media(tx, &id_str, &submitted_ids)?
@@ -2477,7 +2514,7 @@ impl ConfigurationStore {
                 AccountFence::Active { .. } => {}
             }
             let mut stmt = tx.prepare_cached(
-                "SELECT o.id, o.generation, o.inbox_sequence, o.bot_outbox_sequence, o.chunk_index,
+                "SELECT o.id, o.generation, o.inbox_sequence, o.baka_outbox_sequence, o.chunk_index,
                         o.conversation_id, o.sender_id, o.reply_target, o.text, o.attachments_json, o.attempts, o.last_error, o.updated_at
                  FROM channel_outbox o
                  JOIN channel_pairings p
@@ -2498,7 +2535,7 @@ impl ConfigurationStore {
                     account_id: id,
                     generation: crate::database::unsigned(r.get::<_, i64>(1)?)?,
                     inbox_sequence: r.get(2)?,
-                    bot_outbox_sequence: crate::database::unsigned(r.get::<_, i64>(3)?)?,
+                    baka_outbox_sequence: crate::database::unsigned(r.get::<_, i64>(3)?)?,
                     chunk_index: u32::try_from(r.get::<_, i64>(4)?).map_err(|_| invalid())?,
                     conversation_id: r.get(5)?,
                     sender_id: r.get(6)?,
@@ -2710,9 +2747,9 @@ impl ConfigurationStore {
         deployment: Uuid,
         id: Uuid,
         generation: u64,
-        bot_session_id: String,
+        baka_session_id: String,
     ) -> Result<Option<ProactiveTargets>> {
-        if !identifier(&bot_session_id) {
+        if !identifier(&baka_session_id) {
             return Err(invalid());
         }
         self.transaction(TransactionMode::Deferred, move |tx| {
@@ -2738,7 +2775,7 @@ impl ConfigurationStore {
                    AND decision = 'approved'
                    AND proactive_enabled = 1
                    AND reply_target <> '{}'",
-                params![&bot_session_id, &bot_session_id, id.to_string()],
+                params![&baka_session_id, &baka_session_id, id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let unanchored = usize::try_from(unanchored).map_err(|_| invalid())?;
@@ -2756,10 +2793,10 @@ impl ConfigurationStore {
         deployment: Uuid,
         id: Uuid,
         generation: u64,
-        bot_session_id: String,
+        baka_session_id: String,
         cursor: u64,
     ) -> Result<Option<u64>> {
-        if !identifier(&bot_session_id) {
+        if !identifier(&baka_session_id) {
             return Err(invalid());
         }
         let cursor = i64::try_from(cursor).map_err(|_| invalid())?;
@@ -2776,7 +2813,7 @@ impl ConfigurationStore {
                    AND proactive_enabled = 1
                    AND reply_target <> '{}'
                    AND (proactive_session_id IS NULL OR proactive_session_id <> ? OR proactive_outbox_cursor IS NULL)",
-                params![&bot_session_id, cursor, &id_str, &bot_session_id],
+                params![&baka_session_id, cursor, &id_str, &baka_session_id],
             )?;
             let min_cursor: Option<i64> = tx.query_row(
                 "SELECT MIN(proactive_outbox_cursor)
@@ -2787,7 +2824,7 @@ impl ConfigurationStore {
                    AND reply_target <> '{}'
                    AND proactive_session_id = ?
                    AND proactive_outbox_cursor IS NOT NULL",
-                params![&id_str, &bot_session_id],
+                params![&id_str, &baka_session_id],
                 |r| r.get(0),
             )?;
             min_cursor.map(crate::database::unsigned).transpose()
@@ -2800,14 +2837,14 @@ impl ConfigurationStore {
         deployment: Uuid,
         id: Uuid,
         generation: u64,
-        bot_session_id: String,
-        bot_outbox_sequence: u64,
+        baka_session_id: String,
+        baka_outbox_sequence: u64,
     ) -> Result<bool> {
-        if !identifier(&bot_session_id) {
+        if !identifier(&baka_session_id) {
             return Err(invalid());
         }
-        let bot_seq = i64::try_from(bot_outbox_sequence).map_err(|_| invalid())?;
-        if bot_seq <= 0 {
+        let baka_seq = i64::try_from(baka_outbox_sequence).map_err(|_| invalid())?;
+        if baka_seq <= 0 {
             return Err(invalid());
         }
         self.transaction(TransactionMode::Immediate, move |tx| {
@@ -2824,7 +2861,7 @@ impl ConfigurationStore {
                    AND proactive_session_id = ?
                    AND proactive_outbox_cursor IS NOT NULL
                    AND proactive_outbox_cursor < ?",
-                params![bot_seq, id.to_string(), &bot_session_id, bot_seq],
+                params![baka_seq, id.to_string(), &baka_session_id, baka_seq],
             )?;
             Ok(true)
         })
@@ -2837,19 +2874,19 @@ impl ConfigurationStore {
         deployment: Uuid,
         id: Uuid,
         generation: u64,
-        bot_session_id: String,
-        bot_outbox_sequence: u64,
+        baka_session_id: String,
+        baka_outbox_sequence: u64,
         text: String,
         attachments: Vec<ChannelAttachmentRef>,
     ) -> Result<bool> {
-        if !identifier(&bot_session_id)
+        if !identifier(&baka_session_id)
             || (text.is_empty() && attachments.is_empty())
             || attachments.len() > MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE
         {
             return Err(invalid());
         }
-        let bot_seq = i64::try_from(bot_outbox_sequence).map_err(|_| invalid())?;
-        if bot_seq <= 0 {
+        let baka_seq = i64::try_from(baka_outbox_sequence).map_err(|_| invalid())?;
+        if baka_seq <= 0 {
             return Err(invalid());
         }
         let chunks = if text.is_empty() {
@@ -2891,7 +2928,7 @@ impl ConfigurationStore {
                        AND proactive_outbox_cursor < ?
                      ORDER BY conversation_id, sender_id",
                 )?;
-                let mut rows = target_stmt.query(params![&id_str, &bot_session_id, bot_seq])?;
+                let mut rows = target_stmt.query(params![&id_str, &baka_session_id, baka_seq])?;
                 let mut targets = Vec::new();
                 while let Some(r) = rows.next()? {
                     targets.push((
@@ -2916,7 +2953,7 @@ impl ConfigurationStore {
                          WHERE o.account_id = ?1
                            AND o.conversation_id = ?2
                            AND o.sender_id = ?3
-                           AND o.bot_outbox_sequence = ?4
+                           AND o.baka_outbox_sequence = ?4
                            AND o.inbox_sequence IS NOT NULL
                            AND i.session_id = ?5
                            AND i.agent_message_id IS NOT NULL
@@ -2924,7 +2961,7 @@ impl ConfigurationStore {
                 )?;
                 let mut insert_stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO channel_outbox(
-                         account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
+                         account_id, generation, inbox_sequence, baka_session_id, baka_outbox_sequence,
                          chunk_index, conversation_id, sender_id, reply_target, text, attachments_json,
                          status, attempts, next_attempt_at, updated_at
                      )
@@ -2943,7 +2980,7 @@ impl ConfigurationStore {
                 let mut inserted_chunk0 = 0usize;
                 for (conv, sender, target) in targets {
                     let already_delivered: bool = delivered_stmt.query_row(
-                        params![&id_str, &conv, &sender, bot_seq, &bot_session_id],
+                        params![&id_str, &conv, &sender, baka_seq, &baka_session_id],
                         |r| r.get(0),
                     )?;
                     if !already_delivered {
@@ -2956,8 +2993,8 @@ impl ConfigurationStore {
                             let changed = insert_stmt.execute(params![
                                 &id_str,
                                 generation as i64,
-                                &bot_session_id,
-                                bot_seq,
+                                &baka_session_id,
+                                baka_seq,
                                 index as i64,
                                 &conv,
                                 &sender,
@@ -2972,11 +3009,11 @@ impl ConfigurationStore {
                         }
                     }
                     advance_stmt.execute(params![
-                        bot_seq,
+                        baka_seq,
                         &id_str,
                         &conv,
                         &sender,
-                        &bot_session_id
+                        &baka_session_id
                     ])?;
                     if !already_delivered {
                         let (count, ids) =
@@ -3094,8 +3131,8 @@ impl ConfigurationStore {
                        AND conversation_id = ?
                        AND sender_id = ?
                        AND inbox_sequence IS NULL
-                       AND bot_session_id = ?
-                       AND bot_outbox_sequence = 1
+                       AND baka_session_id = ?
+                       AND baka_outbox_sequence = 1
                        AND chunk_index = 0",
                     params![&id_str, &conversation_id, &sender_id, &interaction_key],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -3123,14 +3160,14 @@ impl ConfigurationStore {
                        AND conversation_id = ?
                        AND sender_id = ?
                        AND inbox_sequence IS NULL
-                       AND bot_session_id = ?
-                       AND bot_outbox_sequence = 1",
+                       AND baka_session_id = ?
+                       AND baka_outbox_sequence = 1",
                     params![&id_str, &conversation_id, &sender_id, &interaction_key],
                 )?;
             }
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO channel_outbox(
-                     account_id, generation, inbox_sequence, bot_session_id, bot_outbox_sequence,
+                     account_id, generation, inbox_sequence, baka_session_id, baka_outbox_sequence,
                      chunk_index, conversation_id, sender_id, reply_target, text,
                      status, attempts, next_attempt_at, updated_at
                  )
@@ -3192,8 +3229,8 @@ impl ConfigurationStore {
                        AND conversation_id = ?
                        AND sender_id = ?
                        AND inbox_sequence IS NULL
-                       AND bot_session_id = ?
-                       AND bot_outbox_sequence = 1",
+                       AND baka_session_id = ?
+                       AND baka_outbox_sequence = 1",
                     params![
                         id.to_string(),
                         &conversation_id,

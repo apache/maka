@@ -172,6 +172,8 @@ pub enum SessionTranscriptView {
     Raw,
     /// Return only Session status, Run state, pending interactions, and queue without transcript rows.
     StatusOnly,
+    /// Read one text body using sessionId and row with through. Continue by passing next unchanged.
+    Source,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -206,6 +208,41 @@ pub struct SessionRowLookup {
     pub field: HistoryField,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "view", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionSourceNext")]
+pub enum SessionSourceNext {
+    Source { cursor: String },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentSessionSourceRole")]
+pub enum SessionSourceRole {
+    User,
+    Assistant,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionSourcePage")]
+pub struct SessionSourcePage {
+    pub role: SessionSourceRole,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub text: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<SessionSourceNext>")]
+    pub next: Option<SessionSourceNext>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(rename = "AgentSessionReadResult")]
+pub enum SessionReadResult {
+    Overview(Box<SessionReadOutput>),
+    Source(SessionSourcePage),
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionReadInput")]
@@ -217,7 +254,7 @@ pub struct SessionReadInput {
     pub view: SessionTranscriptView,
     #[serde(default)]
     pub position: Option<SessionWindowPosition>,
-    /// Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
+    /// Opaque pagination token from beforeCursor, afterCursor or a source page's next.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Jump to or around a specific Room messageId.

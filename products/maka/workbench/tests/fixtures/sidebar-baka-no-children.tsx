@@ -71,29 +71,29 @@ function Fixture() {
   const baseNow = Date.now();
   const selected = signal<string | null>('s-main');
   const sessions = signal<BrowserSession[]>([makeSession('s-main', 'Main task', baseNow - 60_000)]);
-  const botWorkers: BrowserSession[] = [
+  const bakaWorkers: BrowserSession[] = [
     makeSession('bw-1', 'Review #8702', baseNow - 10_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'working',
     }),
     makeSession('bw-2', 'Approve #8703', baseNow - 20_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'waiting',
     }),
     makeSession('bw-3', 'Worker three', baseNow - 30_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'working',
     }),
     makeSession('bw-4', 'Worker four', baseNow - 40_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'working',
     }),
     makeSession('bw-5', 'Worker five', baseNow - 50_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'working',
     }),
     makeSession('bw-6', 'Worker six', baseNow - 60_000, {
-      parentSessionId: 'bot-root',
+      parentSessionId: 'baka-root',
       activity: 'working',
     }),
   ];
@@ -155,16 +155,16 @@ function Fixture() {
           }}
           create={async () => {}}
           newConversation={() => {}}
-          openBot={() => {
-            selected.set('bot-root');
+          openBaka={() => {
+            selected.set('baka-root');
           }}
-          botSession={() => 'bot-root'}
-          botActiveWorkers={() => botWorkers}
-          botOpenChoicesCount={() => 2}
+          bakaSession={() => 'baka-root'}
+          bakaActiveWorkers={() => bakaWorkers}
+          bakaOpenChoicesCount={() => 2}
           bubbledChildren={() => [waitingChild]}
           unread={() => ({
             sessions: [],
-            bot: { sessionId: 'bot-root', through: 5 },
+            baka: { sessionId: 'baka-root', through: 5 },
             count: 1,
           })}
           settings={() => {}}

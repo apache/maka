@@ -26,7 +26,6 @@ import {
   View,
   windowSize,
   type JSX,
-  type ScrollRef,
 } from 'nsh';
 import { Dialog, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
@@ -40,20 +39,13 @@ export function ChatSheet(props: {
   onClose: () => void;
   editing?: boolean;
   ownHeader?: boolean;
-  detent?: { fraction: number };
-  scrollRef?: (ref: ScrollRef) => void;
   children: JSX.Element;
 }) {
   // A Sheet is laid out in the modal window, not in the owning page's insets.
   const insets = safeArea;
   const keyboardHeight = () => keyboardFrame().height;
   const availableHeight = () =>
-    Math.max(
-      0,
-      windowSize().height -
-        insets().top -
-        (keyboardHeight() || (props.detent ? 0 : insets().bottom)),
-    );
+    Math.max(0, windowSize().height - insets().top - (keyboardHeight() || insets().bottom));
   return (
     <Sheet
       open
@@ -61,21 +53,14 @@ export function ChatSheet(props: {
       closeOnSwipe={!props.editing}
       closeOnBackdropPress={!props.editing}
       closeOnEscape={!props.editing}
-      detents={
-        props.detent ? [keyboardHeight() ? { height: availableHeight() } : props.detent] : []
-      }
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
-      backdropStyle={props.detent ? { backgroundColor: token('scrim') } : undefined}
       popupStyle={{
         backgroundColor: token('grouped-bg'),
-        paddingTop: 8,
-        paddingBottom: 8 + (props.detent && !keyboardHeight() ? insets().bottom : 0),
+        paddingVertical: 8,
         bottom: keyboardHeight() || undefined,
         borderCurve: 'continuous',
-        borderTopLeftRadius: props.detent ? spacing.panelRadius : undefined,
-        borderTopRightRadius: props.detent ? spacing.panelRadius : undefined,
         paddingLeft: Math.max(spacing.pageX, insets().left),
         paddingRight: Math.max(spacing.pageX, insets().right),
         maxHeight: availableHeight(),
@@ -93,11 +78,9 @@ export function ChatSheet(props: {
         </View>
       </If>
       <Scroll
-        ref={props.scrollRef}
         testID={props.scrollId}
         style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode={props.detent ? 'interactive' : undefined}
       >
         {props.children}
       </Scroll>
@@ -110,17 +93,24 @@ export function ConversationSheet(props: {
   onClose: () => void;
   children: JSX.Element;
   busy?: boolean;
+  open?: boolean;
+  formAction?: { title: string; testID?: string; onPress: () => void };
+  preventDismiss?: boolean;
+  onCancel?: () => void;
 }) {
+  const dismissible = () => !props.busy && !props.preventDismiss;
   return (
     <Dialog
+      open={props.open ?? true}
       presentation="pageSheet"
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={props.title}
-      detents={['medium', 'large']}
+      detents={props.formAction ? ['large'] : ['medium', 'large']}
       grabber
-      closeOnSwipe={!props.busy}
-      closeOnEscape={!props.busy}
-      closeOnBackdropPress={!props.busy}
+      closeOnSwipe={dismissible()}
+      closeOnEscape={dismissible()}
+      closeOnBackdropPress={dismissible()}
+      onCancel={props.onCancel}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
@@ -131,12 +121,15 @@ export function ConversationSheet(props: {
         backgroundColor: token('grouped-bg'),
         paddingLeft: 'env(safe-area-inset-left)',
         paddingRight: 'env(safe-area-inset-right)',
+        paddingBottom: props.formAction ? 'env(keyboard-inset-height)' : undefined,
       }}
     >
       <SheetHeader
         title={props.title}
-        action={tr('Done')}
-        onPress={props.onClose}
+        action={props.formAction?.title ?? tr('Done')}
+        leadingAction={!!props.formAction}
+        actionTestID={props.formAction?.testID}
+        onPress={props.formAction?.onPress ?? props.onClose}
         disabled={props.busy}
       />
       {props.children}

@@ -74,6 +74,8 @@ pub enum HostRequest {
     Emit {
         value: Value,
     },
+    /// Resolves once the active request or subscription scope is cancelled.
+    WaitCancelled,
     Call {
         import: String,
         #[serde(default)]

@@ -781,7 +781,7 @@ async fn scenario(
                 "expectedRevision": prefs["revision"],
                 "mutation": {
                     "kind": "decisions",
-                    "value": { "recommendTools": false, "recommendSkills": false, "computerRisk": true }
+                    "value": { "recommendTools": false, "recommendSkills": false, "computerRisk": true, "dynamicEffort": false }
                 }
             }),
             Attachments::new(),

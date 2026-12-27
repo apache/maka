@@ -119,6 +119,12 @@ pub(crate) fn last_user(request: &NormalizedRequest) -> &str {
         .map_or("", |message| message.text.as_str())
 }
 
+pub(crate) fn strip_user_message_id_header(text: &str) -> &str {
+    text.strip_prefix("[userMessageId: ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(text, |(_, body)| body)
+}
+
 pub(crate) fn last_tool(request: &NormalizedRequest) -> Option<&str> {
     request
         .messages
@@ -253,13 +259,13 @@ fn service_tool(name: &str, method: &str) -> Value {
 }
 
 pub(crate) struct Boundary {
-    services: NativeServices,
+    pub(crate) services: NativeServices,
     host: Arc<Host>,
     pub(crate) root: Arc<RootOwner>,
     pub(crate) owner: Arc<super::Owner>,
     revision: u64,
     access: String,
-    bot: bool,
+    baka: bool,
     recall: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
@@ -270,8 +276,8 @@ pub(crate) struct Boundary {
 }
 
 impl Boundary {
-    pub(crate) async fn open(mock: MockAiServer, bot: bool) -> Self {
-        Self::open_with(mock, bot, "danger_full_access", None).await
+    pub(crate) async fn open(mock: MockAiServer, baka: bool) -> Self {
+        Self::open_with(mock, baka, "danger_full_access", None).await
     }
 
     pub(super) async fn shutdown(self) {
@@ -289,13 +295,32 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
     }
 
+    pub(crate) async fn open_with_room_network(
+        mock: MockAiServer,
+        rooms: Arc<dyn crate::owner::joined_rooms::RoomNetwork>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(rooms),
+        )
+        .await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None, false, false).await
+        Self::open_full(mock, baka, access, sandbox, None, false, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
@@ -311,7 +336,7 @@ impl Boundary {
         .await
     }
 
-    pub(crate) async fn open_bot_with_external(
+    pub(crate) async fn open_baka_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
@@ -331,9 +356,17 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
 
-    pub(crate) async fn open_bot_with_decisions(
+    pub(crate) async fn open_baka_with_decisions(
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+    ) -> Self {
+        Self::open_baka_with_decisions_and_observation(mock, decisions, None).await
+    }
+
+    pub(crate) async fn open_baka_with_decisions_and_observation(
+        mock: MockAiServer,
+        decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
     ) -> Self {
         Self::open_full_with_decisions(
             mock,
@@ -344,11 +377,13 @@ impl Boundary {
             false,
             false,
             decisions,
+            model_observation,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn open_bot_with_decisions_and_scheduled_tasks(
+    pub(crate) async fn open_baka_with_decisions_and_scheduled_tasks(
         mock: MockAiServer,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
     ) -> Self {
@@ -361,13 +396,15 @@ impl Boundary {
             true,
             false,
             decisions,
+            None,
+            None,
         )
         .await
     }
 
     pub(super) async fn open_full(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
@@ -376,12 +413,14 @@ impl Boundary {
     ) -> Self {
         Self::open_full_with_decisions(
             mock,
-            bot,
+            baka,
             access,
             sandbox,
             external,
             scheduled_tasks,
             recall,
+            None,
+            None,
             None,
         )
         .await
@@ -390,13 +429,15 @@ impl Boundary {
     #[allow(clippy::too_many_arguments)]
     async fn open_full_with_decisions(
         mock: MockAiServer,
-        bot: bool,
+        baka: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -527,11 +568,13 @@ impl Boundary {
             deployment,
             0,
             access,
-            bot,
+            baka,
             external,
             scheduled_tasks,
             recall,
             decisions,
+            model_observation,
+            rooms,
         )
         .await;
         Self {
@@ -541,7 +584,7 @@ impl Boundary {
             owner,
             revision: 1,
             access: access.into(),
-            bot,
+            baka,
             recall,
             config,
             connection_id: connection.connection_id,
@@ -576,11 +619,13 @@ impl Boundary {
         deployment: Uuid,
         expected_revision: u64,
         access: &str,
-        bot: bool,
+        baka: bool,
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
+        model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -600,6 +645,7 @@ impl Boundary {
                     let state = agent_state.clone();
                     let helper = helper.clone();
                     let owner_tx = owner_tx.clone();
+                    let rooms = rooms.clone();
                     Box::pin(async move {
                         match super::Owner::open(
                             context,
@@ -607,7 +653,11 @@ impl Boundary {
                             catalog,
                             state,
                             helper,
-                            crate::Resources::default(),
+                            crate::Resources {
+                                model_observation,
+                                rooms,
+                                ..crate::Resources::default()
+                            },
                         )
                         .await
                         {
@@ -885,8 +935,12 @@ impl Boundary {
                 service_tool("SessionSend", "sessionSend")
             ]
         });
-        if bot {
-            values["bot"] = json!(true);
+        if baka {
+            values["baka"] = json!(true);
+            values["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(service_tool("ManageMemory", "manageMemory"));
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
@@ -955,7 +1009,7 @@ impl Boundary {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "create", "sessionCreate", "roomManage", "testScheduleScript", "openBot", "send", "work", "observe",
+                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "testExternalAcpAgent", "openBaka", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
                             "predictNextMessage", "changeMemory", "compact",
@@ -1002,8 +1056,8 @@ impl Boundary {
             .await;
     }
 
-    pub(crate) async fn reactivate_bot(&mut self, bot: bool) {
-        self.bot = bot;
+    pub(crate) async fn reactivate_baka(&mut self, baka: bool) {
+        self.baka = baka;
         self.reactivate_external(None).await;
     }
 
@@ -1021,10 +1075,12 @@ impl Boundary {
             self.deployment,
             self.revision,
             &self.access,
-            self.bot,
+            self.baka,
             external,
             false,
             self.recall,
+            None,
+            None,
             None,
         )
         .await;
@@ -1050,10 +1106,12 @@ impl Boundary {
             self.deployment,
             self.revision,
             &self.access,
-            self.bot,
+            self.baka,
             external,
             false,
             self.recall,
+            None,
+            None,
             None,
         )
         .await;

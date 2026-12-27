@@ -19,7 +19,7 @@
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
-import { BotWorking } from '../../../../products/maka/workbench/app/BotWorking';
+import { BakaWorking } from '../../../../products/maka/workbench/app/BakaWorking';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import type { Row } from '../../../../products/maka/workbench/app/history';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -239,7 +239,7 @@ export function QuickQuestionPanel(props: {
             )}
           </List>
           <View style={{ paddingHorizontal: 16 }}>
-            <BotWorking
+            <BakaWorking
               active={() => question.running() && !question.thread()?.turns.at(-1)?.answer}
               detail={() => ''}
             />

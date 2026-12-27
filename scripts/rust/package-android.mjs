@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -37,21 +37,19 @@ const ACTIVITY_CLASS = 'org.apache.maka.android.MakaActivity';
 const ABI = 'arm64-v8a';
 const TRIPLE = 'aarch64-linux-android';
 
-function newestDir(dir) {
+function newestDir(dir, { stableOnly = false } = {}) {
   if (!existsSync(dir)) return null;
-  const entries = readdirSync(dir)
+  const all = readdirSync(dir)
     .map((name) => join(dir, name))
     .filter((p) => statSync(p).isDirectory());
-  if (!entries.length) return null;
+  if (!all.length) return null;
+  const stable = stableOnly ? all.filter((p) => !basename(p).includes('-')) : all;
+  const entries = stable.length ? stable : all;
   entries.sort((a, b) => {
-    const ka = a
-      .split('/')
-      .pop()
+    const ka = basename(a)
       .split(/[.-]/)
       .map((n) => Number.parseInt(n, 10) || 0);
-    const kb = b
-      .split('/')
-      .pop()
+    const kb = basename(b)
       .split(/[.-]/)
       .map((n) => Number.parseInt(n, 10) || 0);
     for (let i = 0; i < Math.max(ka.length, kb.length); i++) {
@@ -63,16 +61,33 @@ function newestDir(dir) {
   return entries.at(-1);
 }
 
-function findAndroidSdk() {
+export function findAndroidSdkRoot(env = process.env) {
   const candidates = [
-    process.env.ANDROID_HOME,
-    process.env.ANDROID_SDK_ROOT,
+    env.ANDROID_HOME,
+    env.ANDROID_SDK_ROOT,
     process.platform === 'darwin'
       ? join(homedir(), 'Library/Android/sdk')
       : join(homedir(), 'Android/Sdk'),
   ].filter(Boolean);
   const sdkRoot = candidates.find((p) => existsSync(p));
   if (!sdkRoot) throw new Error('Android SDK not found; set ANDROID_HOME');
+  return sdkRoot;
+}
+
+export function findAndroidBuildTools(sdkRoot = findAndroidSdkRoot(), env = process.env) {
+  if (env.ANDROID_BUILD_TOOLS_DIR) {
+    if (!existsSync(env.ANDROID_BUILD_TOOLS_DIR)) {
+      throw new Error(`ANDROID_BUILD_TOOLS_DIR not found: ${env.ANDROID_BUILD_TOOLS_DIR}`);
+    }
+    return env.ANDROID_BUILD_TOOLS_DIR;
+  }
+  const buildTools = newestDir(join(sdkRoot, 'build-tools'), { stableOnly: true });
+  if (!buildTools) throw new Error('Android SDK build-tools not found');
+  return buildTools;
+}
+
+function findAndroidSdk() {
+  const sdkRoot = findAndroidSdkRoot();
 
   const exactJar = join(sdkRoot, 'platforms', `android-${COMPILE_SDK}`, 'android.jar');
   let androidJar = existsSync(exactJar) ? exactJar : null;
@@ -83,8 +98,7 @@ function findAndroidSdk() {
   }
   if (!androidJar) throw new Error(`android.jar not found under ${join(sdkRoot, 'platforms')}`);
 
-  const buildTools = newestDir(join(sdkRoot, 'build-tools'));
-  if (!buildTools) throw new Error('Android SDK build-tools not found');
+  const buildTools = findAndroidBuildTools(sdkRoot);
 
   const ndk = process.env.ANDROID_NDK_HOME || newestDir(join(sdkRoot, 'ndk'));
   if (!ndk || !existsSync(ndk)) throw new Error('Android NDK not found under $ANDROID_HOME/ndk');
@@ -119,7 +133,7 @@ function findNdkLibclangDir(toolchain) {
       : process.platform === 'win32'
         ? 'libclang.dll'
         : 'libclang.so';
-  for (const sub of ['bin', 'lib']) {
+  for (const sub of ['bin', 'lib', 'lib64']) {
     const dir = join(toolchain, sub);
     if (existsSync(join(dir, libName))) return dir;
   }
@@ -151,12 +165,20 @@ function ndkEnv(sdk) {
     [`BINDGEN_EXTRA_CLANG_ARGS_${envTriple}`]: bindgenArgs,
   };
   const libclangDir = findNdkLibclangDir(sdk.toolchain);
-  if (libclangDir) env.LIBCLANG_PATH = libclangDir;
+  if (!env.LIBCLANG_PATH && libclangDir) env.LIBCLANG_PATH = libclangDir;
   return env;
 }
 
 async function buildCdylib(sdk, profile) {
-  const args = ['build', '-p', 'maka-android-shell', '--target', TRIPLE, '--message-format=json'];
+  const args = [
+    'build',
+    '--locked',
+    '-p',
+    'maka-android-shell',
+    '--target',
+    TRIPLE,
+    '--message-format=json',
+  ];
   if (profile === 'release') args.push('--release');
 
   const child = spawn('cargo', args, {
@@ -216,14 +238,36 @@ function verifyAndStripSo(sdk, sourceSo, destSo, profile) {
   const objdumpOut = execFileSync(join(sdk.toolchain, 'bin/llvm-objdump'), ['-p', sourceSo], {
     encoding: 'utf8',
   });
-  if (!objdumpOut.includes('ANDROID_RELA') && !objdumpOut.includes('ANDROID_REL')) {
-    throw new Error('libnsh.so is missing packed Android dynamic relocations');
-  }
+  verifyElfProgramHeaders(objdumpOut);
   execFileSync(
     join(sdk.toolchain, 'bin/llvm-strip'),
     [profile === 'release' ? '--strip-unneeded' : '--strip-debug', '-o', destSo, sourceSo],
     { stdio: 'inherit' },
   );
+}
+
+export function verifyElfProgramHeaders(objdumpOut) {
+  if (!objdumpOut.includes('ANDROID_RELA') && !objdumpOut.includes('ANDROID_REL')) {
+    throw new Error('libnsh.so is missing packed Android dynamic relocations');
+  }
+  const loadLines = objdumpOut.split(/\r?\n/).filter((line) => /^\s*LOAD\b/.test(line));
+  if (loadLines.length === 0) {
+    throw new Error('libnsh.so has no ELF LOAD program headers');
+  }
+  for (const line of loadLines) {
+    const powMatch = line.match(/\balign\s+2\*\*(\d+)/);
+    const hexMatch = line.match(/\balign\s+0x([0-9a-fA-F]+)/);
+    const alignBytes = powMatch
+      ? 2 ** Number.parseInt(powMatch[1], 10)
+      : hexMatch
+        ? Number.parseInt(hexMatch[1], 16)
+        : 0;
+    if (alignBytes < 16384) {
+      throw new Error(
+        `libnsh.so ELF LOAD segment is not 16 KB page aligned (align=${alignBytes}): ${line.trim()}`,
+      );
+    }
+  }
 }
 
 function collectJavaFiles(dir, out = []) {
@@ -280,13 +324,35 @@ function compileDex(sdk, workDir) {
   return join(dexDir, 'classes.dex');
 }
 
-function androidManifestXml(debuggable) {
+export function validateVersionCode(raw) {
+  const text = String(raw ?? '1').trim();
+  if (!/^[1-9]\d*$/.test(text)) {
+    throw new Error(`--version-code must be a positive integer (got ${raw})`);
+  }
+  const num = Number.parseInt(text, 10);
+  if (!Number.isSafeInteger(num) || num > 2100000000) {
+    throw new Error(`--version-code must be <= 2100000000 (got ${raw})`);
+  }
+  return text;
+}
+
+export function validateVersionName(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text || /[<>&"'\r\n\t]/.test(text)) {
+    throw new Error(`Invalid --version-name: ${raw}`);
+  }
+  return text;
+}
+
+export function androidManifestXml(debuggable, { versionCode = '1', versionName = '0.4.0' } = {}) {
+  const safeCode = validateVersionCode(versionCode);
+  const safeName = validateVersionName(versionName);
   const cleartext = debuggable ? '\n        android:usesCleartextTraffic="true"' : '';
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${APPLICATION_ID}"
-    android:versionCode="1"
-    android:versionName="0.4.0">
+    android:versionCode="${safeCode}"
+    android:versionName="${safeName}">
     <uses-sdk android:minSdkVersion="${MIN_SDK}" android:targetSdkVersion="${TARGET_SDK}" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -385,31 +451,116 @@ function ensureDebugKeystore() {
   return ksPath;
 }
 
-function resolveSigning(profile, values) {
-  if (profile !== 'release') {
+export function resolveSigning(
+  profile,
+  values,
+  { env = process.env, ensureDebug = ensureDebugKeystore, fileExists = existsSync } = {},
+) {
+  const unsigned = Boolean(values.unsigned);
+  const signApk = Boolean(values['sign-apk']);
+  const keystore = values.keystore ?? env.ANDROID_KEYSTORE_PATH;
+  const alias = values['key-alias'] ?? env.ANDROID_KEY_ALIAS;
+  const ksPass = values['ks-pass'] ?? env.ANDROID_KEYSTORE_PASSWORD;
+  const keyPass = values['key-pass'] ?? env.ANDROID_KEY_PASSWORD ?? ksPass;
+  const hasExplicitCred = Boolean(
+    values.keystore ||
+      values['key-alias'] ||
+      values['ks-pass'] ||
+      values['key-pass'] ||
+      env.ANDROID_KEYSTORE_PATH ||
+      env.ANDROID_KEY_ALIAS ||
+      env.ANDROID_KEYSTORE_PASSWORD ||
+      env.ANDROID_KEY_PASSWORD,
+  );
+
+  if (unsigned) {
+    if (signApk) {
+      throw new Error('--unsigned cannot be combined with --sign-apk');
+    }
+    if (hasExplicitCred) {
+      throw new Error('--unsigned cannot be combined with explicit signing credentials');
+    }
+    return null;
+  }
+
+  if (!signApk && profile !== 'release' && !hasExplicitCred) {
     return {
-      keystore: ensureDebugKeystore(),
+      keystore: ensureDebug(),
       alias: 'androiddebugkey',
       ksPass: 'android',
       keyPass: 'android',
+      debug: true,
     };
   }
-  const keystore = values.keystore ?? process.env.ANDROID_KEYSTORE_PATH;
-  const alias = values['key-alias'] ?? process.env.ANDROID_KEY_ALIAS;
-  const ksPass = values['ks-pass'] ?? process.env.ANDROID_KEYSTORE_PASSWORD;
-  const keyPass = values['key-pass'] ?? process.env.ANDROID_KEY_PASSWORD ?? ksPass;
+
   if (!keystore || !alias || !ksPass || !keyPass) {
     throw new Error(
       'Release Android builds require explicit signing credentials (--keystore/--key-alias/--ks-pass/--key-pass or ANDROID_KEYSTORE_PATH/ANDROID_KEY_ALIAS/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_PASSWORD); refusing to sign with debug.keystore',
     );
   }
-  if (!existsSync(keystore)) {
+  if (!fileExists(keystore)) {
     throw new Error(`Android signing keystore not found: ${keystore}`);
   }
-  return { keystore, alias, ksPass, keyPass };
+  return { keystore, alias, ksPass, keyPass, debug: false };
 }
 
-async function assembleApk(sdk, workDir, dexPath, strippedSoPath, outApk, debuggable, signing) {
+function verifyAlignedAndSigned(buildTools, apkPath, { signed }) {
+  execFileSync(join(buildTools, 'zipalign'), ['-c', '-P', '16', '4', apkPath], {
+    stdio: 'inherit',
+  });
+  if (signed) {
+    execFileSync(join(buildTools, 'apksigner'), ['verify', '--verbose', apkPath], {
+      stdio: 'inherit',
+    });
+  }
+}
+
+function signAlignedApk(buildTools, alignedApk, outApk, signing) {
+  execFileSync(
+    join(buildTools, 'apksigner'),
+    [
+      'sign',
+      '--ks',
+      signing.keystore,
+      '--ks-key-alias',
+      signing.alias,
+      '--ks-pass',
+      'env:MAKA_ANDROID_KS_PASS',
+      '--key-pass',
+      'env:MAKA_ANDROID_KEY_PASS',
+      '--out',
+      outApk,
+      alignedApk,
+    ],
+    {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        MAKA_ANDROID_KS_PASS: signing.ksPass,
+        MAKA_ANDROID_KEY_PASS: signing.keyPass,
+      },
+    },
+  );
+}
+
+async function writeApkSha256(outApk) {
+  const digest = createHash('sha256')
+    .update(await readFile(outApk))
+    .digest('hex');
+  await writeFile(`${outApk}.sha256`, `${digest}  ${basename(outApk)}\n`);
+  return digest;
+}
+
+async function assembleApk(
+  sdk,
+  workDir,
+  dexPath,
+  strippedSoPath,
+  outApk,
+  debuggable,
+  signing,
+  versionInfo,
+) {
   const resDir = join(workDir, 'res');
   const compiledDir = join(workDir, 'compiled-res');
   await mkdir(join(resDir, 'mipmap-xxxhdpi'), { recursive: true });
@@ -422,7 +573,7 @@ async function assembleApk(sdk, workDir, dexPath, strippedSoPath, outApk, debugg
   await writeFile(join(resDir, 'values-night/styles.xml'), themeXml(canvas.dark, true));
 
   const manifestPath = join(workDir, 'AndroidManifest.xml');
-  await writeFile(manifestPath, androidManifestXml(debuggable));
+  await writeFile(manifestPath, androidManifestXml(debuggable, versionInfo));
 
   const aapt2 = join(sdk.buildTools, 'aapt2');
   const flatZip = join(compiledDir, 'res.zip');
@@ -478,36 +629,72 @@ with zipfile.ZipFile(apk, 'a') as zf:
     { stdio: 'inherit' },
   );
 
+  if (signing) {
+    signAlignedApk(sdk.buildTools, alignedApk, outApk, signing);
+    verifyAlignedAndSigned(sdk.buildTools, outApk, { signed: true });
+  } else {
+    await copyFile(alignedApk, outApk);
+    verifyAlignedAndSigned(sdk.buildTools, outApk, { signed: false });
+  }
+
+  await writeApkSha256(outApk);
+  return outApk;
+}
+
+async function signExistingApk(buildTools, workDir, inputApk, outApk, signing) {
+  if (!existsSync(inputApk)) {
+    throw new Error(`APK to sign not found: ${inputApk}`);
+  }
+  const strippedApk = join(workDir, 'stripped.apk');
+  // Validate required entries (and uncompressed libnsh.so for 16 KB mmap) and strip any old META-INF signatures.
   execFileSync(
-    join(sdk.buildTools, 'apksigner'),
+    'python3',
     [
-      'sign',
-      '--ks',
-      signing.keystore,
-      '--ks-key-alias',
-      signing.alias,
-      '--ks-pass',
-      'env:MAKA_ANDROID_KS_PASS',
-      '--key-pass',
-      'env:MAKA_ANDROID_KEY_PASS',
-      '--out',
-      outApk,
-      alignedApk,
+      '-c',
+      `import sys, zipfile
+src, dst, abi = sys.argv[1:]
+required = {
+    'AndroidManifest.xml',
+    'classes.dex',
+    f'lib/{abi}/libnsh.so',
+    'assets/LICENSE',
+    'assets/NOTICE',
+    'assets/katex.LICENSE.txt',
+}
+seen = set()
+with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(dst, 'w') as zout:
+    for info in zin.infolist():
+        name = info.filename
+        if name.startswith('META-INF/') and (
+            name == 'META-INF/MANIFEST.MF'
+            or name.endswith(('.SF', '.RSA', '.DSA', '.EC'))
+        ):
+            continue
+        seen.add(name)
+        if name == f'lib/{abi}/libnsh.so' and info.compress_type != zipfile.ZIP_STORED:
+            raise SystemExit(f'{name} must be stored uncompressed (ZIP_STORED)')
+        out_info = zipfile.ZipInfo(name, date_time=info.date_time)
+        out_info.compress_type = info.compress_type
+        out_info.external_attr = info.external_attr
+        zout.writestr(out_info, zin.read(name))
+missing = sorted(required - seen)
+if missing:
+    raise SystemExit(f'Input APK is missing required entries: {", ".join(missing)}')
+`,
+      inputApk,
+      strippedApk,
+      ABI,
     ],
-    {
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        MAKA_ANDROID_KS_PASS: signing.ksPass,
-        MAKA_ANDROID_KEY_PASS: signing.keyPass,
-      },
-    },
+    { stdio: 'inherit' },
   );
 
-  const digest = createHash('sha256')
-    .update(await readFile(outApk))
-    .digest('hex');
-  await writeFile(`${outApk}.sha256`, `${digest}  ${outApk.split('/').pop()}\n`);
+  const alignedApk = join(workDir, 'aligned.apk');
+  execFileSync(join(buildTools, 'zipalign'), ['-f', '-P', '16', '4', strippedApk, alignedApk], {
+    stdio: 'inherit',
+  });
+  signAlignedApk(buildTools, alignedApk, outApk, signing);
+  verifyAlignedAndSigned(buildTools, outApk, { signed: true });
+  await writeApkSha256(outApk);
   return outApk;
 }
 
@@ -529,6 +716,11 @@ export async function main(argv = process.argv.slice(2)) {
     options: {
       profile: { type: 'string', default: 'dev' },
       out: { type: 'string', default: join(root, 'dist/android') },
+      'out-name': { type: 'string' },
+      'version-name': { type: 'string' },
+      'version-code': { type: 'string', default: '1' },
+      unsigned: { type: 'boolean', default: false },
+      'sign-apk': { type: 'string' },
       run: { type: 'boolean', default: false },
       serial: { type: 'string' },
       reverse: { type: 'string', multiple: true, default: [] },
@@ -542,16 +734,40 @@ export async function main(argv = process.argv.slice(2)) {
   if (!['dev', 'release'].includes(values.profile)) {
     throw new Error(`--profile must be dev or release (got ${values.profile})`);
   }
+  if (values['sign-apk'] && values.run) {
+    throw new Error('--sign-apk cannot be combined with --run');
+  }
   const signing = resolveSigning(values.profile, values);
 
-  const sdk = findAndroidSdk();
   const outDir = resolve(values.out);
   await mkdir(outDir, { recursive: true });
   const workDir = await mkdtemp(join(tmpdir(), 'maka-android-pkg-'));
-  await mkdir(join(workDir, 'classes'), { recursive: true });
-  await mkdir(join(workDir, 'dex'), { recursive: true });
 
   try {
+    if (values['sign-apk']) {
+      const inputApk = resolve(values['sign-apk']);
+      const outName = values['out-name'] ?? basename(inputApk);
+      const outApk = join(outDir, outName);
+      if (resolve(outApk) === inputApk) {
+        throw new Error('--sign-apk output path must differ from input APK path');
+      }
+      const buildTools = findAndroidBuildTools();
+      console.log(`[android] Signing existing APK ${inputApk} -> ${outApk}...`);
+      await signExistingApk(buildTools, workDir, inputApk, outApk, signing);
+      console.log(`[android] Done: ${outApk}`);
+      return;
+    }
+
+    const pkgVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+    const versionInfo = {
+      versionCode: validateVersionCode(values['version-code']),
+      versionName: validateVersionName(values['version-name'] ?? pkgVersion),
+    };
+
+    const sdk = findAndroidSdk();
+    await mkdir(join(workDir, 'classes'), { recursive: true });
+    await mkdir(join(workDir, 'dex'), { recursive: true });
+
     console.log(`[android] Building libnsh.so (${TRIPLE}, ${values.profile})...`);
     const rawSo = await buildCdylib(sdk, values.profile);
     const strippedSo = join(workDir, 'libnsh.so');
@@ -560,8 +776,11 @@ export async function main(argv = process.argv.slice(2)) {
     console.log('[android] Compiling Java runtime + MakaActivity to classes.dex...');
     const dexPath = compileDex(sdk, workDir);
 
-    const outApk = join(outDir, `Maka-android-${ABI}.apk`);
-    console.log(`[android] Assembling & signing APK -> ${outApk}...`);
+    const outName = values['out-name'] ?? `Maka-android-${ABI}.apk`;
+    const outApk = join(outDir, outName);
+    console.log(
+      `[android] Assembling ${signing ? '& signing ' : '(unsigned) '}APK -> ${outApk}...`,
+    );
     await assembleApk(
       sdk,
       workDir,
@@ -570,10 +789,14 @@ export async function main(argv = process.argv.slice(2)) {
       outApk,
       values.profile !== 'release',
       signing,
+      versionInfo,
     );
     console.log(`[android] Done: ${outApk}`);
 
     if (values.run) {
+      if (!signing) {
+        throw new Error('Cannot install an --unsigned APK on a device with --run');
+      }
       runOnDevice(sdk, outApk, {
         serial: values.serial,
         reversePorts: values.reverse,

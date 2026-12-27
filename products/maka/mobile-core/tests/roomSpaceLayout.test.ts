@@ -26,6 +26,7 @@ import {
 } from '../../workbench/app/roomSpacesCore.ts';
 import {
   createRoomSpaceLayoutController,
+  roomSpaceBottomPadding,
   type RoomLayoutUpdateOutcome,
 } from '../app/screens/chats/roomSpaceLayout.ts';
 
@@ -324,4 +325,50 @@ test('guest skips catalog and updateLayout, and resets localSpaceId only when re
   await load3;
   assert.equal(h.state().localSpaceId, null);
   assert.equal(h.state().localEscapedToChat, false);
+});
+
+test('roomSpaceBottomPadding avoids double-counting safe area with keyboard and clears inset in fullscreen', () => {
+  // Non-fullscreen, keyboard closed: keep bottom safe area.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 34 }),
+    34,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 21 }),
+    21,
+  );
+  assert.equal(roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 0, bottomInset: 0 }), 0);
+
+  // Non-fullscreen, keyboard open: keyboardHeight already covers the home indicator.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 336, bottomInset: 34 }),
+    336,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 198, bottomInset: 21 }),
+    198,
+  );
+
+  // Non-fullscreen, accessory shorter than safe area: preserve bottomInset.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: 20, bottomInset: 34 }),
+    34,
+  );
+
+  // Fullscreen: no bottom safe area when closed, track keyboard when open.
+  assert.equal(roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: 0, bottomInset: 34 }), 0);
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: 336, bottomInset: 34 }),
+    336,
+  );
+
+  // Negative values clamp to 0.
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: false, keyboardHeight: -10, bottomInset: -5 }),
+    0,
+  );
+  assert.equal(
+    roomSpaceBottomPadding({ fullscreen: true, keyboardHeight: -10, bottomInset: 34 }),
+    0,
+  );
 });

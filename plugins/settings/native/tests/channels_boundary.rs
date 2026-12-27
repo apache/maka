@@ -89,9 +89,9 @@ fn gateway_contract() -> Contract {
     }
 }
 
-fn bot_stub_contract() -> Contract {
+fn baka_stub_contract() -> Contract {
     Contract {
-        name: "test.BotStub".into(),
+        name: "test.BakaStub".into(),
         version: 1,
         transport: Transport::Local,
         interface: Interface::Service {
@@ -461,7 +461,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
             vec![],
         );
 
-        let bot_pkg = make_package(
+        let baka_pkg = make_package(
             "maka.agent",
             Declaration {
                 host: Some(EntryDeclaration {
@@ -470,14 +470,14 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                     },
                     configuration: json!({
                         "type": "object",
-                        "properties": { "bot": { "type": "boolean" } }
+                        "properties": { "baka": { "type": "boolean" } }
                     })
                     .into(),
                     imports: BTreeMap::new(),
                     exports: BTreeMap::from([(
-                        "bot".into(),
+                        "baka".into(),
                         Export {
-                            contract: bot_stub_contract(),
+                            contract: baka_stub_contract(),
                             availability: Availability::Required,
                         },
                     )]),
@@ -591,9 +591,9 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                     Box::pin(async {
                         NativeActivation {
                             exports: Ok(BTreeMap::from([(
-                                "bot".into(),
+                                "baka".into(),
                                 Published {
-                                    contract: bot_stub_contract(),
+                                    contract: baka_stub_contract(),
                                     value: Arc::new(EmptyHandler) as Arc<dyn Handler>,
                                 },
                             )])),
@@ -650,7 +650,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
             .unwrap(),
         );
         let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
-        let bot_key = Uuid::new_v4();
+        let baka_key = Uuid::new_v4();
         let gateway_key = Uuid::new_v4();
         let deployment = Uuid::new_v4();
 
@@ -667,10 +667,10 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                             "usePackage": "host"
                         },
                         "bot": {
-                            "key": bot_key,
-                            "package": {"source": "pinned", "package": bot_pkg.application_ref()},
+                            "key": baka_key,
+                            "package": {"source": "pinned", "package": baka_pkg.application_ref()},
                             "usePackage": "host",
-                            "configuration": { "values": { "bot": true } }
+                            "configuration": { "values": { "baka": true } }
                         },
                         "alpha": {
                             "key": Uuid::new_v4(),
@@ -714,7 +714,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                 vec![],
                 vec![
                     settings_pkg.clone(),
-                    bot_pkg,
+                    baka_pkg,
                     alpha_pkg,
                     beta_pkg,
                     probe_pkg,
@@ -844,7 +844,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                 json!({
                     "id": alpha_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key],
+                    "installationId": [baka_key],
                     "providerPackage": "community.channel.alpha",
                     "channelKind": "loopback.alpha",
                     "enabled": true,
@@ -864,7 +864,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                 json!({
                     "id": beta_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key],
+                    "installationId": [baka_key],
                     "providerPackage": "community.channel.beta",
                     "channelKind": "loopback.beta",
                     "enabled": true,

@@ -73,7 +73,7 @@ import {
 import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { BotChoiceCard } from '../../ui/BotChoiceCard';
+import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
 import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
@@ -122,15 +122,16 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
+import { BakaTitle } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
-  markHostBotRead,
+  markHostBakaRead,
   markSessionRead,
-  botChoices,
-  restartHostBot,
-  scopedBots,
+  bakaChoices,
+  restartHostBaka,
+  scopedBakas,
   watchSideQuestions,
   type ScopedSession,
 } from '../../state/sessions';
@@ -140,7 +141,7 @@ import {
   type SideDraftSource,
   type SideDraftRequest,
 } from '../../state/sideQuestions';
-import { motion, spacing, type } from '../../theme/tokens';
+import { largePhoneText, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
@@ -247,14 +248,14 @@ import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import {
-  botBefore,
-  botRows,
-  prependBotPage,
-  visibleBotRead,
-  watchBotTail,
-  type BotOutbox,
-  type BotWindow,
-} from './botTranscript';
+  bakaBefore,
+  bakaRows,
+  prependBakaPage,
+  visibleBakaRead,
+  watchBakaTail,
+  type BakaOutbox,
+  type BakaWindow,
+} from './bakaTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
@@ -558,7 +559,7 @@ function CollapsibleActivity(props: {
           class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
-            minHeight: 32,
+            minHeight: canExpand() ? spacing.rowMinHeight : 32,
             paddingHorizontal: 10,
             paddingVertical: 5,
             borderRadius: 8,
@@ -742,6 +743,7 @@ export function ChatScreen(
   props: {
     item: ScopedSession;
     backToChat?: boolean;
+    bakaHome?: { switchComputer: (rootId: string) => void; pending: () => void };
     zoomSource?: string;
     active: Accessor<boolean>;
     covered?: boolean;
@@ -752,7 +754,7 @@ export function ChatScreen(
         onNewChat: () => void;
         onShowChats: () => void;
         onStepChat: (step: -1 | 1) => void;
-        onBotRestarted: (item: ScopedSession) => void;
+        onBakaRestarted: (item: ScopedSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
@@ -775,7 +777,7 @@ export function ChatScreen(
           ) => void;
         };
         mainChat?: never;
-        onBotRestarted?: never;
+        onBakaRestarted?: never;
         onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
@@ -800,7 +802,7 @@ export function ChatScreen(
     pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
   );
   const choiceFeedback = approvalFeedback<{ title: string; accepted: boolean }>();
-  const choices = computed(() => (pending ? [] : botChoices(rootId, sessionId)));
+  const choices = computed(() => (pending ? [] : bakaChoices(rootId, sessionId)));
   const hasInteractions = () =>
     choices().length > 0 ||
     choiceFeedback.outcome() !== null ||
@@ -865,7 +867,7 @@ export function ChatScreen(
   const familyOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
-    return isBot() && !title ? 'Baka' : title;
+    return isBaka() && !title ? 'Baka' : title;
   };
   const backTitle = () => {
     if (pending) return tr('Side Question');
@@ -881,13 +883,15 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
+    if (props.bakaHome)
+      return savedHosts().length > 1 ? tr('{name} Baka', { name: hostName() }) : 'Baka';
     return side() && showContext() ? resolvedTitle() : backTitle();
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
-  const isBot = computed(
+  const isBaka = computed(
     () =>
-      ctrl.isBot() ||
-      scopedBots().some(
+      ctrl.isBaka() ||
+      scopedBakas().some(
         (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
       ),
   );
@@ -897,10 +901,10 @@ export function ChatScreen(
       pendingMainTitle: pending?.request.main.session.title,
       mainChatTitle: props.mainChat?.session.title,
       side: side(),
-      isBot: isBot(),
+      isBaka: isBaka(),
       hostName: hostName(),
       workspacePath: session().workspace?.path,
-      multiHost: savedHosts().length > 1,
+      multiHost: !props.bakaHome && savedHosts().length > 1,
       labels: {
         creatingFork: tr('Creating fork…'),
         sideQuestion: tr('Side Question'),
@@ -910,83 +914,83 @@ export function ChatScreen(
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
-  const botPage = signal<{ generation: number; outbox: BotWindow }>();
-  const bot = computed(() => {
-    const page = botPage();
+  const bakaPage = signal<{ generation: number; outbox: BakaWindow }>();
+  const baka = computed(() => {
+    const page = bakaPage();
     if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
       return page;
   });
-  const botConnection = computed(() =>
-    props.active() && lifecycle() === 'active' && network().online && isBot()
+  const bakaConnection = computed(() =>
+    props.active() && lifecycle() === 'active' && network().online && isBaka()
       ? generation()
       : undefined,
   );
   effect(() => {
-    const connection = botConnection();
+    const connection = bakaConnection();
     if (connection == null) return;
     cleanup(
-      watchHost<BotOutbox>(
+      watchHost<BakaOutbox>(
         rootId,
         connection,
         crypto.randomUUID(),
-        'watchBotOutbox',
+        'watchBakaOutbox',
         { sessionId, tail: true },
         (tail) => {
-          const outbox = watchBotTail(bot()?.outbox, tail, ctrl.chunks());
-          botPage.set({ generation: connection, outbox });
+          const outbox = watchBakaTail(baka()?.outbox, tail, ctrl.chunks());
+          bakaPage.set({ generation: connection, outbox });
         },
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
   });
-  const botCursor = computed(() => {
-    const page = bot();
+  const bakaCursor = computed(() => {
+    const page = baka();
     if (
       page &&
-      page.generation === botConnection() &&
+      page.generation === bakaConnection() &&
       ctrl.historyFence()?.generation === page.generation
     )
-      return botBefore(page.outbox, ctrl.chunks());
+      return bakaBefore(page.outbox, ctrl.chunks());
   });
-  const botFailure = signal<{ generation: number; before: number }>();
-  const botEarlierFailed = () => {
-    const failed = botFailure();
-    return failed && failed.generation === botConnection() && failed.before === botCursor();
+  const bakaFailure = signal<{ generation: number; before: number }>();
+  const bakaEarlierFailed = () => {
+    const failed = bakaFailure();
+    return failed && failed.generation === bakaConnection() && failed.before === bakaCursor();
   };
   const loadingEarlier = () =>
-    ctrl.loadingEarlier() || (botCursor() != null && !botEarlierFailed());
+    ctrl.loadingEarlier() || (bakaCursor() != null && !bakaEarlierFailed());
   effect(() => {
-    const before = botCursor();
-    const connection = botConnection();
-    if (before == null || connection == null || botEarlierFailed()) return;
+    const before = bakaCursor();
+    const connection = bakaConnection();
+    if (before == null || connection == null || bakaEarlierFailed()) return;
     let current = true;
     cleanup(() => {
       current = false;
     });
     void untracked(() =>
-      hostQuery<BotOutbox>('agent', 'botOutbox', { sessionId, before }, rootId, connection),
+      hostQuery<BakaOutbox>('agent', 'bakaOutbox', { sessionId, before }, rootId, connection),
     )
       .then((older) => {
         if (!current) return;
-        const page = bot();
+        const page = baka();
         if (!page || page.generation !== connection) return;
         if (older.sessionId !== sessionId) {
-          botPage.set(undefined);
+          bakaPage.set(undefined);
           return;
         }
-        const outbox = prependBotPage(page.outbox, before, older);
-        botPage.set({ generation: connection, outbox });
+        const outbox = prependBakaPage(page.outbox, before, older);
+        bakaPage.set({ generation: connection, outbox });
       })
       .catch((cause) => {
         if (!current) return;
-        botFailure.set({ generation: connection, before });
+        bakaFailure.set({ generation: connection, before });
         console.warn('Could not load earlier Baka messages', cause);
       });
   });
   const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
   const replies = computed(() => {
-    const page = bot();
-    return page && botRows(page.generation, page.outbox.messages);
+    const page = baka();
+    return page && bakaRows(page.generation, page.outbox.messages);
   });
   const turns = computed(() => groupHistoryTurns(historyRows(), replies()));
   const hasMoreBefore = ctrl.hasMoreBefore;
@@ -1024,7 +1028,7 @@ export function ChatScreen(
     choiceFeedback.clear();
   });
   const moving = signal<number | null>(null);
-  const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
+  const canMove = () => !pending && canMoveToGroup(ctrl.nonBakaSession());
   effect(() => {
     const target = moving();
     if (target !== null && (!props.active() || target !== generation() || !canMove()))
@@ -1149,7 +1153,7 @@ export function ChatScreen(
     inputRef?.blur();
   };
   const composerCommands = () => [
-    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).composerCommand
+    ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).composerCommand
       ? [{ trigger: navigationTriggers.files, title: tr('Files'), run: openFiles }]
       : []),
     {
@@ -1408,7 +1412,7 @@ export function ChatScreen(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
   );
-  const canFork = () => canBranch() && !!ctrl.nonBotSession();
+  const canFork = () => canBranch() && !!ctrl.nonBakaSession();
   const forkDisabled = () => ctrl.forking() || !!ctrl.selectingModel();
   const fork = (anchor: SideAnchor | null) => {
     if (!canFork() || forkDisabled() || !props.onFamily) return;
@@ -2243,7 +2247,7 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
-    if (isBot() || !props.onOpenProjectFiles) return;
+    if (isBaka() || !props.onOpenProjectFiles) return;
     closeSearch();
     inputRef?.blur();
     props.onOpenProjectFiles(
@@ -2765,19 +2769,19 @@ export function ChatScreen(
   const restarting = signal(false);
   const restartTarget = computed(() => {
     const live = ctrl.observation()?.session;
-    if (!props.onBotRestarted || !live || live.archived || live.id !== sessionId) return;
-    const bot = scopedBots().find((entry) => entry.host.rootId === rootId);
-    if (bot?.outbox?.activeSessionId !== sessionId) return;
+    if (!props.onBakaRestarted || !live || live.archived || live.id !== sessionId) return;
+    const baka = scopedBakas().find((entry) => entry.host.rootId === rootId);
+    if (baka?.outbox?.activeSessionId !== sessionId) return;
     return {
       rootId,
-      hostName: bot.host.hostName,
-      generation: bot.generation,
+      hostName: baka.host.hostName,
+      generation: baka.generation,
       sessionId,
       expectedRevision: live.revision,
     };
   });
-  const restartId = () => 'restart-bot:' + JSON.stringify(restartTarget());
-  const restartBot = async (id: string) => {
+  const restartId = () => 'restart-baka:' + JSON.stringify(restartTarget());
+  const restartBaka = async (id: string) => {
     const target = restartTarget();
     if (!target || restarting() || id !== restartId()) return;
     const active = () => props.active() && !props.covered && generation() === target.generation;
@@ -2799,8 +2803,8 @@ export function ChatScreen(
       });
       if (action !== 'restart' || !active()) return;
       if (!current()) return showToast(tr('Refresh and try again.'));
-      const next = await restartHostBot(target, current);
-      if (active()) props.onBotRestarted?.(next);
+      const next = await restartHostBaka(target, current);
+      if (active()) props.onBakaRestarted?.(next);
     } catch (cause) {
       if (props.active()) showToast(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -2821,7 +2825,7 @@ export function ChatScreen(
           icon: 'magnifyingglass',
           disabled: dictation.active(),
         },
-        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem
+        ...(showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem
           ? [{ id: 'files', label: tr('Files & Changes'), icon: 'folder' }]
           : []),
         ...(previewAction ? [previewAction] : []),
@@ -2929,7 +2933,7 @@ export function ChatScreen(
       return;
     }
     if (id === 'select-messages') return startSelecting();
-    if (id.startsWith('restart-bot:')) return void restartBot(id);
+    if (id.startsWith('restart-baka:')) return void restartBaka(id);
     closeSearch();
     if (id.startsWith('child:')) {
       const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
@@ -2940,7 +2944,7 @@ export function ChatScreen(
     }
     switch (id) {
       case 'files':
-        if (isBot()) return;
+        if (isBaka()) return;
         return openFiles();
       case computerAction()?.id:
         computer.set(computer() ? null : previewRun());
@@ -3005,6 +3009,17 @@ export function ChatScreen(
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
     zoomTransition: reduceMotion() ? undefined : props.zoomSource,
+    headerLeftItems:
+      props.bakaHome && !selection.active()
+        ? [
+            {
+              key: 'pending',
+              symbol: 'tray',
+              label: tr('Pending'),
+              onPress: props.bakaHome.pending,
+            },
+          ]
+        : undefined,
     headerRightItems:
       sideDraft || selection.active()
         ? []
@@ -3018,7 +3033,7 @@ export function ChatScreen(
                     onPress: () => openDetails(),
                   },
                 ]
-              : showChatFilesEntry({ isRoom: false, isBot: isBot() }).headerButton
+              : showChatFilesEntry({ isRoom: false, isBaka: isBaka() }).headerButton
                 ? [
                     {
                       key: 'files',
@@ -3098,7 +3113,7 @@ export function ChatScreen(
 
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).menuItem}>
+      <If when={showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() }).menuItem}>
         <Button
           accessibilityLabel={tr('Files & Changes')}
           style={{
@@ -3151,7 +3166,13 @@ export function ChatScreen(
       title={headerTitle()}
       headerBackTitle={backTitle()}
       headerTitle={
-        !dropHint() && fitsTitleStatus() && titleStatus() ? (
+        props.bakaHome && savedHosts().length > 1 && !dropHint() && !selection.active() ? (
+          <BakaTitle
+            rootId={rootId}
+            choose={props.bakaHome.switchComputer}
+            status={fitsTitleStatus() ? titleStatus() : null}
+          />
+        ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -3186,7 +3207,9 @@ export function ChatScreen(
       headerBackVisible={!selection.active() && !sideDraft?.busy()}
       popOnBack={!selection.active() && !sideDraft?.busy()}
       onBackPress={selection.active() ? selection.cancel : undefined}
-      hidesBottomBarWhenPushed
+      headerVisible={!roomSpace.pluginSpaceActive()}
+      statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
+      hidesBottomBarWhenPushed={!props.bakaHome}
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -3417,13 +3440,13 @@ export function ChatScreen(
       });
     });
 
-    let lastBotRead: { generation: number; through: number } | undefined;
+    let lastBakaRead: { generation: number; through: number } | undefined;
     effect(() => {
-      if (!inlineAvailable() || props.covered || !isBot() || !ctrl.historyLoaded()) return;
-      const page = bot();
+      if (!inlineAvailable() || props.covered || !isBaka() || !ctrl.historyLoaded()) return;
+      const page = baka();
       if (!page || liveFence()?.generation !== page.generation) return;
       const rows = transcript();
-      const through = visibleBotRead(
+      const through = visibleBakaRead(
         page.generation,
         sessionId,
         page.outbox,
@@ -3431,13 +3454,13 @@ export function ChatScreen(
       );
       if (
         !through ||
-        (lastBotRead?.generation === page.generation && lastBotRead.through >= through)
+        (lastBakaRead?.generation === page.generation && lastBakaRead.through >= through)
       )
         return;
       const request = { generation: page.generation, through };
-      lastBotRead = request;
-      void untracked(() => markHostBotRead({ rootId, sessionId, ...request })).catch((cause) => {
-        if (lastBotRead === request) lastBotRead = undefined;
+      lastBakaRead = request;
+      void untracked(() => markHostBakaRead({ rootId, sessionId, ...request })).catch((cause) => {
+        if (lastBakaRead === request) lastBakaRead = undefined;
         console.warn('Could not mark Baka as read', cause);
       });
     });
@@ -3670,7 +3693,9 @@ export function ChatScreen(
       list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
     };
 
-    const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
+    const narrow = () =>
+      mainDraft() &&
+      (largePhoneText() || windowSize().width - insets().left - insets().right < 640);
     const accessoryPadding = (inset: number) => Math.max(4, inset);
     // Reserve the gap between Changes and Dismiss, plus one slot for More.
     const shortcutBudget = () =>
@@ -3689,7 +3714,8 @@ export function ChatScreen(
       const metrics = contextMetrics();
       return metrics && contextRatio(metrics) != null ? 44 : 0;
     };
-    const shortcutSlots = () => Math.floor((shortcutBudget() - usageWidth()) / 44);
+    const shortcutSlots = () =>
+      largePhoneText() ? 0 : Math.floor((shortcutBudget() - usageWidth()) / 44);
     const iconOnlyAccessory = () =>
       narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const suggestionHeight = () =>
@@ -3964,7 +3990,15 @@ export function ChatScreen(
           break;
       }
     };
-    const glyph = () => {
+    const primarySymbols = {
+      refresh: 'arrow.clockwise',
+      mic: 'mic',
+      check: 'checkmark',
+      stop: 'stop.fill',
+      play: 'play.fill',
+      send: 'arrow.up',
+    };
+    const glyph = (): keyof typeof primarySymbols => {
       switch (primaryAction().kind) {
         case 'reconnect':
           return 'refresh';
@@ -4032,6 +4066,9 @@ export function ChatScreen(
       <Button
         testID="chat-primary-action"
         hitSlop={4}
+        ios={{
+          largeContentSymbol: primarySymbols[glyph()],
+        }}
         accessibilityLabel={actionLabel()}
         disabled={disabled()}
         accessibilityState={{
@@ -4298,16 +4335,49 @@ export function ChatScreen(
           empty={
             <If
               when={
-                !pending &&
+                props.bakaHome &&
+                ctrl.historyLoaded() &&
                 hostOnline() &&
-                ctrl.loading() &&
-                !ctrl.historyLoaded() &&
+                !ctrl.error() &&
                 !hasLivePreview() &&
                 !hasInteractions() &&
-                !ctrl.error()
+                !keyboardFrame().height
+              }
+              else={
+                <If
+                  when={
+                    !pending &&
+                    hostOnline() &&
+                    ctrl.loading() &&
+                    !ctrl.historyLoaded() &&
+                    !hasLivePreview() &&
+                    !hasInteractions() &&
+                    !ctrl.error()
+                  }
+                >
+                  <TranscriptSkeleton />
+                </If>
               }
             >
-              <TranscriptSkeleton />
+              <View
+                style={{ alignItems: 'center', gap: 12, paddingTop: windowSize().height * 0.19 }}
+              >
+                <Icon name="baka" size={56} color={token('primary')} />
+                <Text style={{ ...type.headline, color: token('foreground') }}>
+                  {tr('What can I help you with?')}
+                </Text>
+                <Text
+                  style={{
+                    ...type.subheadline,
+                    color: token('muted-foreground'),
+                    numberOfLines: 1,
+                  }}
+                >
+                  {savedHosts().length === 1
+                    ? tr('Connected to {name}', { name: hostName() })
+                    : undefined}
+                </Text>
+              </View>
             </If>
           }
           header={
@@ -4366,7 +4436,7 @@ export function ChatScreen(
                 when={
                   !searching() &&
                   !ctrl.roomWindow() &&
-                  (botEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
+                  (bakaEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
                 }
               >
                 <View style={{ alignItems: 'center' }}>
@@ -4375,7 +4445,7 @@ export function ChatScreen(
                     variant="quiet"
                     compact
                     onPress={() =>
-                      botEarlierFailed() ? botFailure.set(undefined) : startEarlier(true)
+                      bakaEarlierFailed() ? bakaFailure.set(undefined) : startEarlier(true)
                     }
                   />
                 </View>
@@ -4449,7 +4519,7 @@ export function ChatScreen(
                 key={(card) => card.generation + ':' + card.sequence + ':' + card.choices.id}
               >
                 {(card) => (
-                  <BotChoiceCard
+                  <BakaChoiceCard
                     rootId={rootId}
                     sessionId={sessionId}
                     card={card()}
@@ -4529,7 +4599,7 @@ export function ChatScreen(
                         when={(row() as DisplayTurn).goalObjective !== undefined}
                         else={
                           <If
-                            when={(row() as DisplayTurn).botText}
+                            when={(row() as DisplayTurn).bakaText}
                             else={
                               <AgentTranscriptItem
                                 turn={row() as DisplayTurn}
@@ -4888,6 +4958,7 @@ export function ChatScreen(
           >
             <If when={dictation.active()}>
               <Button
+                ios={{ largeContentSymbol: 'xmark' }}
                 accessibilityLabel={tr('Cancel dictation')}
                 onPress={dictation.cancel}
                 activeStyle={
@@ -5028,7 +5099,9 @@ export function ChatScreen(
                       ? tr('Your question')
                       : isRunning() && !compact()
                         ? tr('Steer or message…')
-                        : tr('Message…')
+                        : props.bakaHome && savedHosts().length > 1
+                          ? tr('Message {name}…', { name: hostName() })
+                          : tr('Message…')
                   }
                   disabled={sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
@@ -5163,6 +5236,7 @@ export function ChatScreen(
                 <View
                   role="button"
                   testID="chat-thinking-accessory"
+                  ios={{ largeContentSymbol: 'slider.horizontal.3' }}
                   accessibilityLabel={tr('Thinking level')}
                   accessibilityState={{ expanded: thinkingOpen() }}
                   disabled={thinkingDisabled()}
@@ -5266,11 +5340,13 @@ export function ChatScreen(
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If
                   when={
-                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBot: isBot() }).keyboardAccessory
+                    showChatFilesEntry({ isRoom: ctrl.isRoom(), isBaka: isBaka() })
+                      .keyboardAccessory
                   }
                 >
                   <View
                     role="button"
+                    ios={{ largeContentSymbol: 'plus.forwardslash.minus' }}
                     accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
                     hitSlop={{ top: 4, bottom: 4 }}
                     onPress={openFiles}
@@ -5305,6 +5381,7 @@ export function ChatScreen(
 
                 <View
                   role="button"
+                  ios={{ largeContentSymbol: 'keyboard.chevron.compact.down' }}
                   accessibilityLabel={tr('Dismiss keyboard')}
                   hitSlop={4}
                   onPress={() => {
@@ -5444,21 +5521,17 @@ export function ChatScreen(
               right: 0,
               bottom: 0,
               left: 0,
-              paddingTop: insets().top,
-              paddingLeft: insets().left,
-              paddingRight: insets().right,
-              paddingBottom: keyboardFrame().height || insets().bottom,
               backgroundColor: token('canvas'),
             }}
           >
             <IosRoomSpaceStage
               rootId={rootId}
               roomId={sessionId}
-              spaceId={roomSpace.activeBinding()?.id ?? ''}
-              title={roomSpace.primaryTitle()}
+              space={roomSpace}
               active={props.active}
-              onEscape={roomSpace.escapeToChat}
-              onOpenSpaces={roomSpace.openSpaces}
+              roomTitle={sessionTitle()}
+              onBack={props.onBack}
+              onInfo={openDetails}
             />
           </View>
         </If>

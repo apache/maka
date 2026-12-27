@@ -192,6 +192,32 @@ fn tokens(text: &str, mut emit: impl FnMut(&str)) {
     }
 }
 
+/// Reuses Recall's CJK bigram + identifier tokenizer (with single-CJK-char fallback
+/// for lone CJK runs) so Baka memory indexing and search share the same rules.
+pub(crate) fn memory_tokens(body: &str) -> Vec<String> {
+    let text = if body.is_ascii() {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Owned(body.nfc().collect::<String>())
+    };
+    let mut out = Vec::new();
+    tokens(&text, |token| out.push(token.to_lowercase()));
+    // Emit lone CJK characters that have no adjacent CJK character to form a bigram.
+    let mut chars = text.char_indices().peekable();
+    let mut prev_cjk = false;
+    while let Some((start, c)) = chars.next() {
+        let is_cjk = cjk(c);
+        if is_cjk {
+            let next_cjk = chars.peek().is_some_and(|(_, ch)| cjk(*ch));
+            if !prev_cjk && !next_cjk {
+                out.push(text[start..start + c.len_utf8()].to_lowercase());
+            }
+        }
+        prev_cjk = is_cjk;
+    }
+    out
+}
+
 pub(super) fn words(body: &str) -> String {
     let text = if body.is_ascii() {
         Cow::Borrowed(body)

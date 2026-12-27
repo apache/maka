@@ -160,17 +160,17 @@ impl Owner {
                 .into());
             }
         };
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| RestorationError {
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| RestorationError {
                 stage: Some(AuthorityStage::ToolBindings),
                 cause: RunError::InvalidInput(error.to_string()),
             })?;
         }
-        let is_bot = self.settings.bot && self.bot.is(&view.spec.session_id);
+        let is_baka = self.settings.baka && self.baka.is(&view.spec.session_id);
         let read_only_discovery = self.scheduler.investigation_profile(&view.spec.session_id)
             == Some(DiscoveryWorkerTools::ReadOnly);
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
-        let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
+        let host_tools = !read_only_discovery && !is_baka && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
@@ -282,7 +282,7 @@ impl Owner {
             .for_run(access.clone(), &mcp.bindings, live_tools)
             .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
-        let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
+
         let live_tools =
             super::image_generation::bind_for_run(owner.clone(), access.clone(), live_tools)
                 .map_err(RunError::InvalidInput)?;
@@ -298,9 +298,15 @@ impl Owner {
             live_tools,
         )
         .map_err(RunError::InvalidInput)?;
+        let is_baka_memory = self.is_baka_memory_session(&access.execution().session_id);
         let live_tools =
             super::quick_tools_tools::bind_for_run(owner, access, &self.tools, live_tools)
                 .map_err(RunError::InvalidInput)?;
+        let live_tools = if is_baka_memory {
+            live_tools.with_direct_only(&["Recall"])
+        } else {
+            live_tools
+        };
         // Keep the admitted tool declarations across Host activations.
         let direct_only: std::collections::BTreeSet<_> =
             live_tools.direct_only().names().into_iter().collect();
@@ -325,16 +331,12 @@ impl Owner {
                         != mcp.bindings.get(&definition.name)
             })
             .map(|definition| definition.name.as_str())
-            .chain(
-                self.memory_extraction_tool_names()
-                    .filter(|_| !can_mark_memory),
-            )
             .collect();
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
-            bot::SLEEP,
+            baka::SEND_USER,
+            baka::DISMISS_CHOICE,
+            baka::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,
         ]
@@ -360,16 +362,20 @@ impl Owner {
             self.require_execution(session)
                 .await
                 .map_err(RunError::InvalidInput)?;
-            match engine
-                .current_authority_unavailable(
-                    claim.clone(),
-                    stage.clone(),
-                    diagnostic.clone(),
-                    &self.revision.activation,
-                    UnixMillis(now().try_into().expect("Unix milliseconds")),
-                )
-                .await
-            {
+            let result = engine.current_authority_unavailable(
+                claim.clone(),
+                stage.clone(),
+                diagnostic.clone(),
+                &self.revision.activation,
+                UnixMillis(now().try_into().expect("Unix milliseconds")),
+            );
+            #[cfg(test)]
+            let result = super::queue::e2e_tests::BusyRead::CurrentAuthority.read(
+                session,
+                result,
+                RunError::from,
+            );
+            match result.await {
                 Err(RunError::PublicationUncertain {
                     publication,
                     source,
@@ -395,7 +401,19 @@ impl Owner {
             self.require_execution_spec(&view.spec)
                 .await
                 .map_err(|error| RunError::InvalidInput(error.to_string()))?;
-            let current = match self.mutable_session(&view.spec.session_id).await {
+            if cancellation.is_cancelled()
+                || (!view.stopped && self.mcp_projects.client_closing(&view.spec.session_id))
+            {
+                return Ok(DriverExit::Retired { run: view.run });
+            }
+            let current = self.mutable_session(&view.spec.session_id);
+            #[cfg(test)]
+            let current = super::queue::e2e_tests::BusyRead::DriverSession.read(
+                &view.spec.session_id,
+                current,
+                |_| "agent_store_unavailable".to_owned(),
+            );
+            let current = match current.await {
                 Ok(current) => current,
                 Err(error) => {
                     let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
@@ -486,6 +504,13 @@ impl Owner {
                         } else { source };
                         let model = driver_model::DriverModel {
                         memory: basis.memory.clone(),
+                        compacted_memory: Default::default(),
+                        allow_memory_replay: self.is_baka_memory_session(&view.spec.session_id)
+                            && view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Enabled,
+                        exclude_memory_tools: !self.is_baka_memory_session(&view.spec.session_id)
+                            || view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Excluded,
                         state: state.clone(),
                         history: state.session_history(view.spec.owner.clone(), view.spec.session_id.clone()),
                         log: Arc::new(lease.store()),
@@ -502,6 +527,7 @@ impl Owner {
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
                         video_view_enabled: catalog.contains(super::video_view::NAME),
+                        include_user_message_ids: catalog.contains(super::baka::SEND_USER),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -575,8 +601,31 @@ impl Owner {
                         }
                         let inputs = driver_executor_inputs::NativeInputs::new(self.clone(), access.clone(), claim.clone()).map_err(|error| RunError::InvalidInput(error.to_string()))?;
                         let instructions: Option<SystemPrompt> = self.run_content(view.run, &view.spec.system_prompt).await?;
+                        let is_baka_memory_session = self.is_baka_memory_session(&view.spec.session_id);
+                        let isolate_excluded_conversation = self
+                            .has_baka_memory_history(&view.spec.session_id)
+                            .await
+                            .map_err(RunError::Internal)?;
+                        let memory_block = if is_baka_memory_session
+                            && view.spec.memory_admission
+                                == maka_agent_facts::memory::MemoryAdmission::Enabled
+                        {
+                            basis
+                                .memory
+                                .as_deref()
+                                .and_then(maka_agent_facts::memory::MemoryProjection::active_memories_block)
+                        } else {
+                            None
+                        };
+                        let instructions = match (instructions.map(|prompt| prompt.text), memory_block) {
+                            (Some(base), Some(mem)) if !base.trim().is_empty() => Some(format!("{base}\n\n{mem}")),
+                            (_, Some(mem)) => Some(mem),
+                            (Some(base), None) => Some(base),
+                            (None, None) => None,
+                        };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions: instructions.map(|prompt| prompt.text), cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        let include_user_message_ids = catalog.contains(super::baka::SEND_USER);
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };
@@ -594,7 +643,8 @@ impl Owner {
                 original_driver = Some(driver.clone());
                 preflight_cells = None;
                 if let Some(effects) = original_external_effects { driver.attach_external_effects(effects)?; }
-                self.runs.state().await.controls.insert(
+                let mut runs = self.runs.state().await;
+                runs.controls.insert(
                     view.spec.session_id.clone(),
                     Control {
                         compacting: false,
@@ -605,7 +655,8 @@ impl Owner {
                         cancellation: cancellation.clone(),
                     },
                 );
-                self.runs.state().await.preparing.remove(&view.spec.session_id);
+                runs.preparing.remove(&view.spec.session_id);
+                drop(runs);
                 if let Some(title) = view
                     .external
                     .as_ref()
