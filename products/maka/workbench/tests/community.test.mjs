@@ -324,6 +324,83 @@ test('search stops scheduling inspections after the first failure', async () => 
   }
 });
 
+test('search keeps healthy results when native manifest metadata times out', async () => {
+  const previousFetch = globalThis.fetch;
+  const urls = [];
+  const timeout = () => Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    urls.push(url);
+    if (url.startsWith('https://api.github.com/search/repositories?'))
+      return json({
+        total_count: 2,
+        items: [
+          { full_name: 'acme/timer', description: 'Timer', topics: ['maka-plugin'] },
+          { full_name: 'acme/board', description: 'Board', topics: ['maka-plugin'] },
+        ],
+      });
+    for (const name of ['acme/timer', 'acme/board']) {
+      if (url === `https://github.com/${name}/releases/latest/download/plugin.maka-plugin`)
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `https://github.com/${name}/releases/download/v1.0.0/plugin.maka-plugin`,
+          },
+        });
+      if (url === `https://github.com/${name}/releases/download/v1.0.0/plugin.maka-plugin`)
+        return new Response(null, { status: 200 });
+    }
+    if (url === 'https://raw.githubusercontent.com/acme/timer/v1.0.0/maka.extension.json')
+      return json({ id: 'acme.timer', version: '1.0.0', displayName: 'Timer' });
+    if (
+      url === 'https://raw.githubusercontent.com/acme/board/v1.0.0/maka.extension.json' ||
+      url === 'https://raw.githubusercontent.com/acme/board/HEAD/maka.extension.json'
+    )
+      throw timeout();
+    throw new Error('Unexpected URL ' + url);
+  };
+  try {
+    const page = await searchCommunity('', 1, 'en', 'default');
+    assert.equal(page.repositories.length, 2);
+    assert.equal(page.repositories.find((repo) => repo.name === 'acme/timer')?.title, 'Timer');
+    const board = page.repositories.find((repo) => repo.name === 'acme/board');
+    assert.equal(board?.installable, true);
+    assert.equal(board?.version, 'v1.0.0');
+    assert.equal(board?.title, '');
+    assert.ok(
+      urls.includes('https://raw.githubusercontent.com/acme/board/v1.0.0/maka.extension.json'),
+    );
+    assert.equal(
+      urls.includes('https://raw.githubusercontent.com/acme/board/HEAD/maka.extension.json'),
+      false,
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('direct GitHub HTTP statuses keep network failure classification', async () => {
+  const previousFetch = globalThis.fetch;
+  const translate = (key) => 'translated:' + key;
+  try {
+    for (const status of [408, 502, 503, 504]) {
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.startsWith('https://api.github.com/search/repositories?'))
+          return json({ message: 'unavailable' }, status);
+        throw new Error('Unexpected URL ' + url);
+      };
+      await assert.rejects(searchCommunity('', 1, 'en', 'default'), (error) => {
+        assert.equal(error.status, status);
+        assert.equal(communityProblem(error, translate), 'GitHub · translated:Could not connect.');
+        return true;
+      });
+    }
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test('community network failures become a translated connection problem', () => {
   const translate = (key) => 'translated:' + key;
   assert.equal(

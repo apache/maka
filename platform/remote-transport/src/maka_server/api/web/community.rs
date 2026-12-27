@@ -309,7 +309,7 @@ async fn inspect_release_bundle(repo: &str) -> Result<CommunityReleaseReply, Str
             .head(current.clone())
             .send()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.without_url().to_string())?;
         let status = response.status();
         if status.is_success() {
             return Ok(CommunityReleaseReply {
@@ -370,7 +370,7 @@ async fn community_release(
         return Err(Error::Invalid("invalid GitHub repository name"));
     }
     probe_release(&repo).await.map(Json).map_err(|reason| {
-        tracing::warn!(%reason, "Could not check community plugin release");
+        tracing::warn!(%repo, %reason, "Could not check community plugin release");
         Error::Unavailable("could not check community plugin release")
     })
 }

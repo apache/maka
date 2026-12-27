@@ -115,6 +115,16 @@ export type CommunityReleaseProbe = (
 
 class GitHubRateLimit extends Error {}
 
+class GitHubHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super('GitHub HTTP ' + status);
+    this.name = 'GitHubHttpError';
+    this.status = status;
+  }
+}
+
 function accessDenied(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ERR_ACCESS_DENIED';
 }
@@ -148,7 +158,7 @@ async function github(url: string, init?: RequestInit) {
   if (response.status === 404 || response.status === 410) return null;
   if (response.status === 403 || response.status === 429)
     throw new GitHubRateLimit('GitHub rate limit reached. Try again later.');
-  throw new Error('GitHub HTTP ' + response.status);
+  throw new GitHubHttpError(response.status);
 }
 
 export function communityProblem(reason: unknown, translate: typeof import('./locale').tr) {
@@ -247,16 +257,25 @@ export async function inspectCommunity(
       throw error;
     return null;
   }
+  let metadataNetworkFailure = false;
+  function optionalMetadata(error: unknown): null {
+    if (strict || accessDenied(error) || error instanceof GitHubRateLimit) throw error;
+    if (networkFailure(error)) metadataNetworkFailure = true;
+    return null;
+  }
   const probe = releaseProbe
     ? await latestRelease(name, releaseProbe)
     : await latestRelease(name).catch(unavailable);
   const release = probe
     ? {
         tag: probe.tag,
-        manifest: probe.tag ? await manifest(name, probe.tag).catch(unavailable) : null,
+        manifest: probe.tag ? await manifest(name, probe.tag).catch(optionalMetadata) : null,
       }
     : null;
-  const head = release?.manifest ? null : await manifest(name, 'HEAD').catch(unavailable);
+  const head =
+    release?.manifest || metadataNetworkFailure
+      ? null
+      : await manifest(name, 'HEAD').catch(optionalMetadata);
   return communityRepository(name, locale, description, release, head);
 }
 
