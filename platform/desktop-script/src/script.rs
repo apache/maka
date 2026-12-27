@@ -106,6 +106,12 @@ pub enum Command {
         #[serde(default)]
         line: Option<Line>,
     },
+    /// The value of a part of the window that shows more when it is scrolled down, over so many
+    /// screens. `target` is `None` for the largest part.
+    Gather {
+        target: Option<Selector>,
+        screens: u32,
+    },
     Wait {
         text: String,
         timeout_ms: Option<u64>,
@@ -378,6 +384,20 @@ fn line_pick(rest: &[Token]) -> Result<Option<Line>, ParseError> {
     }
 }
 
+/// Reads `down` or `down N` from the end of a `read` line.
+fn screens(rest: &[Token]) -> Result<Option<u32>, ParseError> {
+    match rest {
+        [Token::Word(word)] if word.eq_ignore_ascii_case("down") => Ok(Some(5)),
+        [Token::Word(word), Token::Word(n)] if word.eq_ignore_ascii_case("down") => {
+            match n.parse::<u32>() {
+                Ok(n) if n > 0 => Ok(Some(n.min(30))),
+                _ => Err(ParseError(format!("{n} is not a number of screens"))),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn nothing_left(rest: &[Token], verb: &str) -> Result<(), ParseError> {
     if rest.is_empty() {
         Ok(())
@@ -589,8 +609,19 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                     target: None,
                     line: None,
                 }
+            } else if let Some(screens) = screens(rest)? {
+                Command::Gather {
+                    target: None,
+                    screens,
+                }
             } else {
                 let (target, rest) = selector(rest)?;
+                if let Some(screens) = screens(rest)? {
+                    return Ok(Some(Command::Gather {
+                        target: Some(target),
+                        screens,
+                    }));
+                }
                 let line = line_pick(rest)?;
                 if line.is_none() {
                     nothing_left(rest, "read")?;
@@ -997,6 +1028,20 @@ mod tests {
                 Command::Read {
                     target: Some(name("Display")),
                     line: None,
+                },
+            ),
+            (
+                r#"read "part 3 from the left" down 4"#,
+                Command::Gather {
+                    target: Some(name("part 3 from the left")),
+                    screens: 4,
+                },
+            ),
+            (
+                "read down",
+                Command::Gather {
+                    target: None,
+                    screens: 5,
                 },
             ),
             (

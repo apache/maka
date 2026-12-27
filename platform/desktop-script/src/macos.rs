@@ -74,6 +74,8 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// name is a guess at what a new mode or pane holds; when it is wrong, the caller gets what the
 /// window has that much sooner, and when it is right but late, one more script finds it.
 const GUESS_PATIENCE: Duration = Duration::from_millis(1500);
+/// About four lines of text for each step of a scroll, as one notch of a mouse wheel gives.
+const STEP: i32 = 80;
 /// How long after a goal began a page may still be drawing its first view.
 const FIRST_DRAW: Duration = Duration::from_millis(1500);
 /// How long an app may take from launch to a readable window.
@@ -1460,6 +1462,13 @@ impl MacDesktop {
             if found == Found::Nothing && purpose == Purpose::Click && (settled || late) {
                 found = select::find_of_other_kind(&snapshot.nodes, selector);
             }
+            if found == Found::Nothing
+                && purpose != Purpose::Type
+                && (settled || late)
+                && snapshot.is_drawn()
+            {
+                found = select::find_misread(&snapshot.nodes, selector);
+            }
             if purpose == Purpose::Click
                 && let Some(other) = select::whole_of_other_kind(&snapshot.nodes, selector, &found)
             {
@@ -1930,6 +1939,14 @@ impl MacDesktop {
                 continue;
             }
             self.check_press(&snapshot, index)?;
+            if snapshot.nodes[index].drawn.is_some()
+                && let (Some(goal), Some(name)) = (self.said(), snapshot.nodes[index].value_text())
+                && let Some(other) = select::other_name(&goal, &name)
+            {
+                return Err(Stop::new(format!(
+                    "the goal says {other:?} and this says {name:?}, which is another name. It was not pressed. Look for {other:?}, by a search too; if it is not there, end with stop and say that there is no {other:?}"
+                )));
+            }
             // The one item inside a closed popup of a page is the option that the popup shows:
             // it is chosen already, and a press on it leaves the popup with no option at all.
             if page::shown_option(&snapshot.nodes, index) && snapshot.page_of(index).is_some() {
@@ -4825,6 +4842,18 @@ impl MacDesktop {
         else {
             return self.scroll(selector, direction, amount, gate);
         };
+        self.roll(snapshot, index, direction, amount, &permit)?;
+        Ok(Outcome::Done)
+    }
+
+    fn roll(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        index: usize,
+        direction: Direction,
+        amount: u32,
+        permit: &Permit,
+    ) -> Result<(), Stop> {
         let (window, frame) = (snapshot.nodes[0].frame, snapshot.nodes[index].frame);
         let point = if contains(&window, center(&frame)) {
             center(&frame)
@@ -4834,8 +4863,6 @@ impl MacDesktop {
         let number = input::window_number(&snapshot.elements[0])
             .ok_or_else(|| Stop::new("the window cannot be scrolled"))?;
         let pid = self.target()?.app.pid;
-        // About four lines of text for each step, as one notch of a mouse wheel gives.
-        const STEP: i32 = 80;
         let (down, right) = match direction {
             Direction::Down => (STEP, 0),
             Direction::Up => (-STEP, 0),
@@ -4845,14 +4872,126 @@ impl MacDesktop {
         let at = Instant::now();
         for _ in 0..amount.min(200) {
             self.input
-                .scroll(pid, point, number, window, down, right, &permit);
+                .scroll(pid, point, number, window, down, right, permit);
         }
         self.pending = Some(Pending {
             before: Some(snapshot),
             event: Some(self.input.posted),
             ..Pending::new(Kind::Change, at)
         });
-        Ok(Outcome::Done)
+        Ok(())
+    }
+
+    /// Reads a part of a self-drawn window screen by screen, down to its end or for `screens`
+    /// screens. Other windows tell all of a list at once, so there it is a plain read.
+    fn gather(
+        &mut self,
+        target: Option<&Selector>,
+        screens: u32,
+        gate: &mut Gate,
+    ) -> Result<Outcome, Stop> {
+        /// The share of a part that one step passes: what stays in view tells how far it went.
+        const SHARE: f64 = 0.6;
+        const LONGEST: Duration = Duration::from_secs(25);
+        let began = Instant::now();
+        let Outcome::Outline(_) = self.read_window()? else {
+            return Err(Stop::new("the window cannot be read"));
+        };
+        let (mut snapshot, mut index) = match target {
+            Some(target) => self.locate(target, Purpose::Read)?,
+            None => {
+                let snapshot = self
+                    .snapshot(false, COPY)?
+                    .ok_or_else(|| Stop::new("there is no window to read"))?;
+                let width = |index: usize| snapshot.nodes[index].frame.size.width;
+                let widest = (0..snapshot.nodes.len())
+                    .filter(|&index| snapshot.nodes[index].is(picture::PANE))
+                    .max_by(|&a, &b| width(a).total_cmp(&width(b)));
+                (snapshot, widest.unwrap_or(0))
+            }
+        };
+        if !snapshot.is_drawn() {
+            return match target {
+                Some(target) => self.read(target, None),
+                None => Ok(Outcome::Value(tree::inner_text(&snapshot.nodes, 0, "\n"))),
+            };
+        }
+        while index != 0 && !snapshot.nodes[index].is(picture::PANE) {
+            index = snapshot.nodes[index].parent.unwrap_or(0);
+        }
+        let middle = center(&snapshot.nodes[index].frame).x;
+        let step = ((snapshot.nodes[index].frame.size.height * SHARE) as i32 / STEP).max(1) as u32;
+        let mut shown = picture::rows(&snapshot.nodes, index);
+        let mut told: Vec<picture::Row> = shown.clone();
+        for _ in 1..screens {
+            if began.elapsed() > LONGEST {
+                break;
+            }
+            if self.gave_way()? {
+                continue;
+            }
+            let Answer::Go(permit) =
+                self.permit(gate, self.reach(Act::Scroll, &snapshot.nodes, index))?
+            else {
+                continue;
+            };
+            self.roll(snapshot.clone(), index, Direction::Down, step, &permit)?;
+            self.catch_up();
+            let Some(now) = self.rest_after(&snapshot)? else {
+                break;
+            };
+            self.pending = None;
+            snapshot = now;
+            index = (1..snapshot.nodes.len())
+                .find(|&at| {
+                    snapshot.nodes[at].is(picture::PANE)
+                        && (snapshot.nodes[at].frame.origin.x
+                            ..snapshot.nodes[at].frame.origin.x
+                                + snapshot.nodes[at].frame.size.width)
+                            .contains(&middle)
+                })
+                .unwrap_or(0);
+            let now = picture::rows(&snapshot.nodes, index);
+            let news = picture::news(&shown, &now);
+            if news.is_empty() {
+                break;
+            }
+            told.retain(|row| !row.is_cut());
+            told.extend(news);
+            shown = now;
+        }
+        self.pending = None;
+        Ok(Outcome::Value(
+            told.iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
+
+    /// The self-drawn window when it shows something else than `before` and has come to rest, or
+    /// nothing when it still shows the same: such an app reports no change.
+    fn rest_after(&mut self, before: &Snapshot) -> Result<Option<Arc<Snapshot>>, Stop> {
+        const STILL: Duration = Duration::from_millis(600);
+        const MOVING: Duration = Duration::from_millis(1500);
+        let at = Instant::now();
+        let mut last: Option<Arc<Snapshot>> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(40));
+            let Some(now) = self.snapshot(false, COPY)? else {
+                return Ok(None);
+            };
+            let moved = !now.shows_what(before);
+            if moved
+                && (last.as_ref().is_some_and(|last| now.shows_what(last)) || at.elapsed() > MOVING)
+            {
+                return Ok(Some(now));
+            }
+            if !moved && at.elapsed() > STILL {
+                return Ok(None);
+            }
+            last = moved.then_some(now);
+        }
     }
 
     /// The value of an element, or one line of it.
@@ -5151,6 +5290,9 @@ impl MacDesktop {
                 line,
             } => return self.read(target, *line),
             Command::Read { target: None, .. } => return self.read_window(),
+            Command::Gather { target, screens } => {
+                return self.gather(target.as_ref(), *screens, gate);
+            }
             Command::Find { text } => return self.find_in_window(text),
             Command::Wait { text, timeout_ms } => {
                 return self.wait(text, timeout_ms.map_or(PATIENCE, Duration::from_millis));

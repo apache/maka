@@ -193,7 +193,7 @@ fn said(command: &Command, language: Language) -> (&'static str, String) {
             words::scroll(language),
             target.as_ref().map(named).unwrap_or_default(),
         ),
-        Command::Read { target, .. } => (
+        Command::Read { target, .. } | Command::Gather { target, .. } => (
             words::look(language),
             target.as_ref().map(named).unwrap_or_default(),
         ),

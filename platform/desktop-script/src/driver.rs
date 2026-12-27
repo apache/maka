@@ -585,6 +585,7 @@ impl<'a> Driver<'a> {
                     None | Some(
                         Command::Open { .. }
                             | Command::Read { .. }
+                            | Command::Gather { .. }
                             | Command::Wait { .. }
                             | Command::Say { .. }
                             | Command::Stop { .. }

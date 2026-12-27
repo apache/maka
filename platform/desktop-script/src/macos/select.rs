@@ -666,6 +666,138 @@ pub fn find(nodes: &[Node], selector: &Selector, purpose: Purpose) -> Found {
     }
 }
 
+/// The text that a line means in a window that was read from its picture. Such a text is read a
+/// little differently each time, as "[47条]" and then "［48条］", or "…" and then "⋯", so the one
+/// that is nearly the same is taken, when only one is. A number in it must be the same.
+pub fn find_misread(nodes: &[Node], selector: &Selector) -> Found {
+    if selector.index.is_some()
+        || selector.within.is_some()
+        || !matches!(selector.role.as_deref(), None | Some("text"))
+    {
+        return Found::Nothing;
+    }
+    let mut near: Vec<usize> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.drawn.is_some()
+            && node.is("AXStaticText")
+            && node
+                .value_text()
+                .is_some_and(|text| reads_alike(&selector.name, &text))
+        {
+            near.push(index);
+        }
+    }
+    match near[..] {
+        [] => Found::Nothing,
+        [index] => Found::One {
+            index,
+            control: true,
+        },
+        _ => Found::Many(near),
+    }
+}
+
+const NUMBERS: &str = "一二三四五六七八九十两甲乙丙丁";
+
+/// The name in a goal that a text is nearly but not quite: a goal for the group 爬山二群 does not
+/// mean 爬山群. Only a character inside the name that the text lacks, or another number, makes
+/// it another name: a letter may have been misread, and a person may leave out a surname.
+pub fn other_name(goal: &str, text: &str) -> Option<String> {
+    let is_number = |c: char| c.is_ascii_digit() || NUMBERS.contains(c);
+    let is_name = |c: char| c.is_alphanumeric();
+    let goal: Vec<char> = goal.chars().filter(|c| !c.is_whitespace()).collect();
+    let name: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let n = name.len();
+    if !(3..=20).contains(&n)
+        || !name.iter().all(|&c| is_name(c))
+        || goal.windows(n).any(|part| part == name)
+    {
+        return None;
+    }
+    let han = name.iter().all(|c| !c.is_ascii());
+    let wider = goal.windows(n + 1).find(|part| {
+        (1..n).any(|at| {
+            let misread = part[..at]
+                .iter()
+                .chain(&part[at + 1..])
+                .zip(&name)
+                .filter(|(a, b)| a != b)
+                .count();
+            is_name(part[at])
+                && misread <= usize::from(n >= 5)
+                && (is_number(part[at]) || han && n >= 4)
+        })
+    });
+    let renumbered = goal.windows(n).find(|part| {
+        let mut others = part.iter().zip(&name).filter(|(a, b)| a != b);
+        others
+            .next()
+            .is_some_and(|(&a, &b)| is_number(a) && is_number(b))
+            && others.next().is_none()
+    });
+    wider.or(renumbered).map(|part| part.iter().collect())
+}
+
+/// Whether two texts are one text that was read twice from a picture.
+pub fn reads_alike(a: &str, b: &str) -> bool {
+    /// Fewer letters than this tell too little: one other letter makes another name, as of two
+    /// chats that differ in it, and a message would go to the wrong one.
+    const LEAST: usize = 12;
+    /// Of so many letters one may differ.
+    const ONE_IN: usize = 10;
+    const NOT: &[&str] = &[
+        "不", "未", "无", "無", "非", "别", "勿", "取消", "not", "don't", "cancel", "dis", "un",
+    ];
+    // The count of unread messages stands in brackets before the text, and changes by itself.
+    fn told(text: &str) -> &str {
+        let text = text.trim();
+        let counted = text
+            .strip_prefix(['[', '［', '【'])
+            .and_then(|rest| rest.split_once([']', '］', '】']));
+        counted
+            .filter(|(count, _)| {
+                count.starts_with(|c: char| c.is_ascii_digit()) && count.chars().count() <= 6
+            })
+            .map_or(text, |(_, rest)| rest)
+    }
+    let letters = |text: &str| squash(told(text)).chars().collect::<Vec<char>>();
+    let digits = |text: &[char]| {
+        text.iter()
+            .filter(|c| c.is_ascii_alphanumeric() && !c.is_alphabetic() || NUMBERS.contains(**c))
+            .copied()
+            .collect::<Vec<char>>()
+    };
+    let turns = |text: &str| {
+        NOT.iter()
+            .filter(|not| text.to_lowercase().contains(**not))
+            .count()
+    };
+    let same_sense = turns(a) == turns(b);
+    let (a, b) = (letters(a), letters(b));
+    if a == b {
+        return !a.is_empty();
+    }
+    let longest = a.len().max(b.len());
+    if a.len().min(b.len()) < LEAST
+        || !same_sense
+        || digits(&a) != digits(&b)
+        || a.len().abs_diff(b.len()) * ONE_IN > longest
+    {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let change = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = change.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()] * ONE_IN <= longest
+}
+
 /// Every element that a read by this selector may mean. A read takes the first of them without a
 /// word, so a name that is to mean one element tomorrow must have one here.
 pub fn read_targets(nodes: &[Node], selector: &Selector) -> Vec<usize> {
@@ -834,6 +966,64 @@ mod tests {
                 .unwrap_or(nodes.len());
         }
         nodes
+    }
+
+    #[test]
+    fn a_text_that_was_read_twice_from_a_picture_is_one_text_and_another_number_is_another() {
+        assert!(reads_alike(
+            "［47条］ 虎嗅APP：一个时代结束…",
+            "[48条]虎嗅APP：一个时代结束⋯"
+        ));
+        assert!(reads_alike(
+            "为什么你的数据库连接池总是不够用",
+            "为什么你的数据库连接地总是不够用"
+        ));
+        assert!(!reads_alike(
+            "十年期收益率收在 4.37%",
+            "十年期收益率收在 4.31%"
+        ));
+        assert!(!reads_alike("王师傅", "李师傅"));
+        assert!(!reads_alike("周末爬山群东", "周末爬山群西"));
+        assert!(!reads_alike(
+            "产品研发中心每日站会通知群一组",
+            "产品研发中心每日站会通知群二组"
+        ));
+        assert!(!reads_alike(
+            "我已阅读并同意以上全部条款内容",
+            "我已阅读并不同意以上全部条款内容"
+        ));
+        assert!(!reads_alike("Pay the water bill", "Pay the phone bill"));
+    }
+
+    #[test]
+    fn a_name_that_lacks_a_character_of_the_goals_name_is_another_name() {
+        assert_eq!(
+            other_name("给周末爬山二群发消息说我不去了", "周末爬山群").as_deref(),
+            Some("周末爬山二群")
+        );
+        // A letter of it may have been misread besides.
+        assert_eq!(
+            other_name("给周末爬山二群发消息说我不去了", "周未爬山群").as_deref(),
+            Some("周末爬山二群")
+        );
+        assert_eq!(
+            other_name("告诉产品三组开会", "产品二组").as_deref(),
+            Some("产品三组")
+        );
+        assert_eq!(
+            other_name("Write to Team 3", "Team2").as_deref(),
+            Some("Team3")
+        );
+        for (goal, name) in [
+            ("告诉周末爬山群我明天晚到", "周未爬山群"),
+            ("告诉周末爬山群我明天晚到", "周末爬山群"),
+            ("给小满发消息", "林小满"),
+            ("看一下朋友圈", "看一看"),
+            ("看看公众号的推文", "订阅号消息"),
+            ("Tell Ana and Bob", "Anna"),
+        ] {
+            assert_eq!(other_name(goal, name), None, "{goal} {name}");
+        }
     }
 
     #[test]

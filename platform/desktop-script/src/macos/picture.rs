@@ -48,7 +48,10 @@ unsafe extern "C" {
 pub const PANE: &str = "AXDrawnPane";
 
 /// What the model is told of a window that was read from its picture.
-pub const NOTE: &str = "(this window draws itself: its texts were read from a picture, so a letter may be wrong, and only what is in view is here: scroll and look for more. \
+pub const NOTE: &str = "(this window draws itself: its texts were read from a picture, so a letter may be wrong, and only what is in view is here. \
+                        To tell what a list, an article or a chat has, never copy it from here, for more of it is out of view: \
+                        read part \"part 3 from the left\" down 5 reads that part over five screens and gives all of it as {1}. Do not scroll and look for that. Then say \"{1}\" in the same reply, or, when the goal asks for something in it, look: you see {1} and answer from it. \
+                        When you read some of what the goal asks for, end with say and name what you could not find: stop is only for when you read nothing of it. \
                         click \"Text\" presses that place, also a picture as click image \"icon 2\". It names no fields: a chat that a click just opened has the keyboard, so type \"words\" comes right after it and \\n sends; \
                         for another field, click the text in it before you type. In a chat, what is marked (at the right) is what the person wrote)";
 /// The name of the place where most windows with a chat have the field for a message. An empty
@@ -331,7 +334,7 @@ fn drawn(window: &Node, first: usize, reading: &Reading) -> Vec<Node> {
         if panes.len() > 1 {
             parent = first + pane;
             nodes.push(Node {
-                title: format!("part {} of {} from the left", number + 1, panes.len()),
+                title: format!("part {} from the left", number + 1),
                 ..node(PANE, clip, 0)
             });
         }
@@ -393,6 +396,115 @@ fn in_lines(seen: &mut [Seen]) {
         seen[start..end].sort_by(|a, b| a.frame.origin.x.total_cmp(&b.frame.origin.x));
         start = end;
     }
+}
+
+/// A line of texts as a part of the window shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub text: String,
+    middle: f64,
+    /// The lower edge of the part cuts the line, or may.
+    cut: bool,
+}
+
+impl Row {
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
+/// The lines that the part of a window shows, from the top.
+pub fn rows(nodes: &[Node], pane: usize) -> Vec<Row> {
+    const EDGE: f64 = 6.0;
+    let clip = if nodes[pane].is(PANE) {
+        nodes[pane].frame
+    } else {
+        nodes[0].frame
+    };
+    let mut rows: Vec<Row> = Vec::new();
+    let mut reach = f64::MIN;
+    // The person's own message stands alone on its line at the right.
+    let mut own: Vec<bool> = Vec::new();
+    for index in (pane..nodes[pane].end)
+        .filter(|&index| nodes[index].drawn.is_some() && nodes[index].is("AXStaticText"))
+    {
+        let node = &nodes[index];
+        let Some(text) = node.value_text() else {
+            continue;
+        };
+        let middle = node.frame.origin.y + node.frame.size.height / 2.0;
+        let cut =
+            node.frame.origin.y + node.frame.size.height > clip.origin.y + clip.size.height - EDGE;
+        match rows
+            .last_mut()
+            .filter(|row| middle < reach && middle >= row.middle - node.frame.size.height)
+        {
+            Some(row) => {
+                row.text = format!("{} {text}", row.text);
+                row.cut |= cut;
+                own.pop();
+                own.push(false);
+            }
+            None => {
+                reach = middle + node.frame.size.height / 2.0;
+                rows.push(Row { text, middle, cut });
+                own.push(at_right(nodes, index));
+            }
+        }
+    }
+    for row in rows
+        .iter_mut()
+        .zip(own)
+        .filter_map(|(row, own)| own.then_some(row))
+    {
+        row.text.push_str(" (at the right)");
+    }
+    rows
+}
+
+/// What a part shows now that it did not show before it was scrolled down. The way that the
+/// lines went is told by those that both show, so a line that stands twice in a list is kept
+/// twice, and one that stands still, as a heading does, is no news.
+pub fn news(before: &[Row], now: &[Row]) -> Vec<Row> {
+    const SAME_PLACE: f64 = 3.0;
+    let still = |row: &Row| {
+        before.iter().any(|was| {
+            (was.middle - row.middle).abs() < SAME_PLACE
+                && super::select::reads_alike(&was.text, &row.text)
+        })
+    };
+    let went: Vec<f64> = now
+        .iter()
+        .filter(|row| !still(row))
+        .flat_map(|row| {
+            before
+                .iter()
+                .filter(|was| super::select::reads_alike(&was.text, &row.text))
+                .map(|was| was.middle - row.middle)
+        })
+        .filter(|way| *way > SAME_PLACE)
+        .collect();
+    let votes = |way: f64| {
+        went.iter()
+            .filter(|other| (**other - way).abs() < SAME_PLACE)
+            .count()
+    };
+    let way = went.iter().copied().max_by_key(|&way| votes(way));
+    let stands = |was: &&Row| {
+        now.iter().any(|row| {
+            (was.middle - row.middle).abs() < SAME_PLACE
+                && super::select::reads_alike(&was.text, &row.text)
+        })
+    };
+    let last = before
+        .iter()
+        .filter(|was| !was.cut && !stands(was))
+        .map(|was| was.middle)
+        .fold(f64::MIN, f64::max);
+    now.iter()
+        .filter(|row| !still(row) && way.is_none_or(|way| row.middle + way > last + SAME_PLACE))
+        .cloned()
+        .collect()
 }
 
 /// The least width of a part that can show a chat.
@@ -840,12 +952,12 @@ mod tests {
         assert_eq!(
             says,
             [
-                "part 1 of 3 from the left",
+                "part 1 from the left",
                 "icon 1",
-                "part 2 of 3 from the left",
+                "part 2 from the left",
                 "Family",
                 "10:24",
-                "part 3 of 3 from the left",
+                "part 3 from the left",
                 "first",
                 "mine",
                 "later",
@@ -858,6 +970,38 @@ mod tests {
             .filter(|&index| at_right(&nodes, index))
             .collect();
         assert_eq!(right, [8]);
+    }
+
+    #[test]
+    fn a_list_that_is_read_over_several_screens_gives_each_line_once() {
+        let row = |text: &str, middle: f64| Row {
+            text: text.into(),
+            middle,
+            cut: false,
+        };
+        let first = [
+            row("Official accounts", 20.0),
+            row("Tiger Sniff 10:24", 100.0),
+            row("An era ends", 120.0),
+            row("Local guide 9:10", 180.0),
+            Row {
+                cut: true,
+                ..row("Ha1f a li", 200.0)
+            },
+        ];
+        let second = [
+            row("Official accounts", 20.0),
+            row("An era ends.", 60.0),
+            row("Local guide 9:10", 120.0),
+            row("Half a line", 140.0),
+            row("Local guide 9:10", 200.0),
+        ];
+        let texts = |rows: Vec<Row>| rows.into_iter().map(|row| row.text).collect::<Vec<_>>();
+        assert_eq!(
+            texts(news(&first, &second)),
+            ["Half a line", "Local guide 9:10"]
+        );
+        assert!(news(&second, &second).is_empty());
     }
 
     #[test]
