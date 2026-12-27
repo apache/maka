@@ -55,7 +55,8 @@ function parsePayload(raw: unknown): ParsedBrowserOpenPayload {
   const url = validated?.ok ? validated.url : null;
   const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : null;
   const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : null;
-  const ok = obj.ok === false ? false : url !== null;
+  const queued = obj.queued === true && url !== null;
+  const ok = obj.ok === false ? queued : url !== null;
   return { ok, url, title, error };
 }
 

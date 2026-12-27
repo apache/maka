@@ -152,7 +152,7 @@ import { requestedReview, startNotifications, viewingSession } from './state/not
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
-  activeHostBotSessionId,
+  activeHostBakaSessionId,
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
@@ -229,7 +229,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
   effect(() => {
     const link = currentDeepLink();
     if (!props.isModal && consumeUnpairedRootLink(link, clearDeepLink)) {
-      showToast(tr('Open Maka Settings on your computer to show the pairing QR code.'));
+      showToast(tr('Open Settings → Remote Access on your computer and scan the QR code.'));
     } else if (link?.target === 'roomInvite' && !props.isModal) {
       clearDeepLink();
       showToast(tr('Connect a computer to join a Room.'));
@@ -307,13 +307,17 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
           return (
             <WelcomeScreen
               onStartScan={() => nav.push({ name: 'scan', purpose: 'pair' })}
-              onServer={() => nav.push({ name: 'server' })}
               onCloseModal={props.isModal ? closeAddComputerFlow : undefined}
             />
           );
         }}
       </NavStack>
-      <AdvancedConnectSheet onTicketReady={pushConfirm} ready={props.sheetReady} />
+      <AdvancedConnectSheet
+        onTicketReady={pushConfirm}
+        onServerInvite={(invitation) => nav.push({ name: 'server', invitation })}
+        onManualServer={() => nav.push({ name: 'server' })}
+        ready={props.sheetReady}
+      />
     </View>
   );
 }
@@ -356,7 +360,7 @@ function MainTabShell() {
     if (root?.name !== 'chat') return;
     const { rootId, session } = root.item;
     const host = hostById(rootId);
-    const active = activeHostBotSessionId(rootId);
+    const active = activeHostBakaSessionId(rootId);
     if (host && (!active || active === session.id)) return;
     // NavStack keeps the pages (and unsent drafts) of the same route objects.
     homeNav.setRoutes([{ name: 'baka', rootId: host?.rootId }, ...routes.slice(1)]);
@@ -554,7 +558,7 @@ function MainTabShell() {
       }
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
-      if (branch?.side) {
+      if (branch?.side && !link?.sourceRoot) {
         try {
           main = await observeSession(rootId, branch.sessionId, hostName);
         } catch (cause) {
@@ -937,7 +941,7 @@ function MainTabShell() {
           onBack={() => nav.pop()}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
-          onBotRestarted={(item) => nav.replace({ name: 'chat', item })}
+          onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -1006,7 +1010,7 @@ function MainTabShell() {
           nativeTabs
             ? (rootId) => {
                 const root = homeNav.routes()[0];
-                const active = activeHostBotSessionId(rootId);
+                const active = activeHostBakaSessionId(rootId);
                 if (
                   (root?.name === 'baka' && root.rootId === rootId) ||
                   (root?.name === 'chat' &&

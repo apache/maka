@@ -21,10 +21,10 @@ import { type AgentBackendPreference, type ServiceMethods, watchHost } from '../
 import { tr } from '../../locale';
 import { settingsRpc } from '../../state/settings/rpc';
 import { modelBackend, readDefaultModel } from '../../state/settings/models';
-import { hostSessions, scopedBots } from '../../state/sessions';
+import { hostSessions, scopedBakas } from '../../state/sessions';
 import {
   fileInvocation,
-  matchesBotMentionQuery,
+  matchesBakaMentionQuery,
   noteInvocation,
   sessionInvocation,
   type CompletionToken,
@@ -127,17 +127,17 @@ export function candidateSources(rootId: string, sessionId: string) {
     const { query } = token;
     const sources: Promise<Candidate[]>[] = [];
     if (token.kind === 'file') {
-      const bot = scopedBots().find((item) => item.host.rootId === rootId)?.outbox?.sessionId;
+      const baka = scopedBakas().find((item) => item.host.rootId === rootId)?.outbox?.sessionId;
       if (!query) {
         const rows: Candidate[] = [];
-        if (bot && bot !== sessionId)
+        if (baka && baka !== sessionId)
           rows.push({
             kind: 'insert',
             title: 'Baka',
-            text: sessionInvocation({ kind: 'agent', title: 'Baka', id: bot, isBot: true }),
+            text: sessionInvocation({ kind: 'agent', title: 'Baka', id: baka, isBaka: true }),
           });
         for (const { session } of hostSessions(rootId)) {
-          if (session.id !== sessionId && session.id !== bot && !session.archived)
+          if (session.id !== sessionId && session.id !== baka && !session.archived)
             rows.push({
               kind: 'insert',
               title: session.title || session.id,
@@ -157,7 +157,7 @@ export function candidateSources(rootId: string, sessionId: string) {
           titleQuery: query,
         });
         const rows: Candidate[] = page.sessions
-          .filter((s) => s.id !== sessionId && s.id !== bot)
+          .filter((s) => s.id !== sessionId && s.id !== baka)
           .slice(0, 6)
           .map((s) => ({
             kind: 'insert',
@@ -165,13 +165,13 @@ export function candidateSources(rootId: string, sessionId: string) {
             title: s.title || s.id,
             detail: kind === 'agent' ? tr('Chat') : tr('Room'),
           }));
-        if (kind === 'agent' && bot && bot !== sessionId && matchesBotMentionQuery(query)) {
+        if (kind === 'agent' && baka && baka !== sessionId && matchesBakaMentionQuery(query)) {
           const title = 'Baka';
           rows.unshift({
             kind: 'insert',
             title,
             detail: tr('Chat'),
-            text: sessionInvocation({ kind, id: bot, title, isBot: true }),
+            text: sessionInvocation({ kind, id: baka, title, isBaka: true }),
           });
         }
         return rows;

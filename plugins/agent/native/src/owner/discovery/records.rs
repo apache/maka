@@ -64,7 +64,7 @@ enum Content {
     },
     Feedback {
         record: String,
-        /// Bot interpretation, separate from the immutable original user message.
+        /// Baka interpretation, separate from the immutable original user message.
         note: String,
         message_id: String,
         turn_id: String,
@@ -179,19 +179,19 @@ enum Input {
         record: String,
         note: Note,
     },
-    /// Bot only: record why a finding did not warrant a user notification.
+    /// Baka only: record why a finding did not warrant a user notification.
     Withhold {
         record: String,
         reason: String,
     },
-    /// Bot only: link all messages in a recorded SendUser call to their original
+    /// Baka only: link all messages in a recorded SendUser call to their original
     /// investigation. A published call can only be linked to one investigation.
     Notified {
         record: String,
         reason: String,
         message_id: String,
     },
-    /// Bot only: attach user feedback to a finding. Omit message_id only when this
+    /// Baka only: attach user feedback to a finding. Omit message_id only when this
     /// Turn began with one user message. For steering use its exact message ID.
     Feedback {
         /// Omit when one published discovery is quoted. Its stored outbox identity resolves the record.
@@ -548,8 +548,8 @@ impl Owner {
         if !self.settings.scheduled_tasks {
             return Err(fail("scheduler_disabled".into()));
         }
-        let bot = self.bot.is(&context.execution.session_id);
-        let worker = if bot {
+        let baka = self.baka.is(&context.execution.session_id);
+        let worker = if baka {
             None
         } else {
             let (revision, job) = self.scheduler.investigation().await.map_err(fail)?;
@@ -560,7 +560,7 @@ impl Owner {
         };
         let source = worker
             .as_ref()
-            .map_or(context.execution.session_id.as_str(), |(_, job)| &job.bot);
+            .map_or(context.execution.session_id.as_str(), |(_, job)| &job.baka);
         let ordered = self.runs.ordered(source).await;
         if self.runs.state().await.closing {
             return Err(fail("agent_closed".into()));
@@ -571,7 +571,7 @@ impl Owner {
                 .map_err(fail)?;
             job_scope(job).map_err(fail)?
         } else {
-            self.check_bot_invocation(&context).await.map_err(fail)?;
+            self.check_baka_invocation(&context).await.map_err(fail)?;
             let session = self
                 .session(&context.execution.session_id)
                 .await
@@ -612,8 +612,8 @@ impl Owner {
             Input::Notified {
                 record, message_id, ..
             } => {
-                if !bot {
-                    return Err(fail("decision_requires_bot".into()));
+                if !baka {
+                    return Err(fail("decision_requires_baka".into()));
                 }
                 digest((&scope, "notified", record, message_id))
             }
@@ -659,9 +659,9 @@ impl Owner {
                     } => {
                         note(&checkpoint).map_err(fail)?;
                         // Workers stage their observations in checkpoints; corrections
-                        // that affect future investigations are published by the Bot.
-                        if !bot {
-                            return Err(fail("correction_requires_bot".into()));
+                        // that affect future investigations are published by the Baka.
+                        if !baka {
+                            return Err(fail("correction_requires_baka".into()));
                         }
                         Content::Correction {
                             record,
@@ -669,8 +669,8 @@ impl Owner {
                         }
                     }
                     Input::Withhold { record, reason } => {
-                        if !bot {
-                            return Err(fail("decision_requires_bot".into()));
+                        if !baka {
+                            return Err(fail("decision_requires_baka".into()));
                         }
                         text(&reason).map_err(fail)?;
                         Content::Withheld { record, reason }
@@ -692,8 +692,8 @@ impl Owner {
                         note,
                         message_id,
                     } => {
-                        if !bot {
-                            return Err(fail("feedback_requires_bot".into()));
+                        if !baka {
+                            return Err(fail("feedback_requires_baka".into()));
                         }
                         if context.execution.is_automation() {
                             return Err(fail("Discovery feedback requires a user message".into()));
@@ -743,17 +743,19 @@ impl Owner {
                             }) && let Some(sequence) = quote
                                 .source_message_id
                                 .as_deref()
-                                .and_then(|id| id.strip_prefix("bot/"))
+                                .and_then(|id| id.strip_prefix("baka/"))
                                 .and_then(|id| id.parse::<u64>().ok())
                             {
                                 let sent = self
-                                    .bot
+                                    .baka
                                     .outbox_message(&context.execution.session_id, sequence)
                                     .await
                                     .map_err(fail)?
-                                    .ok_or_else(|| fail("quoted_bot_message_unavailable".into()))?;
+                                    .ok_or_else(|| {
+                                        fail("quoted_baka_message_unavailable".into())
+                                    })?;
                                 if sent.turn_id != quote.source_turn_id {
-                                    return Err(fail("quoted_bot_message_changed".into()));
+                                    return Err(fail("quoted_baka_message_changed".into()));
                                 }
                                 if let Some(discovery) = sent.discovery {
                                     linked.insert(discovery.record_id);

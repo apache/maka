@@ -273,7 +273,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     ],
   );
 
-  const byBot = buildRoomMentionChoices({
+  const byBaka = buildRoomMentionChoices({
     roomId: 's_room',
     members,
     sessions: [],
@@ -283,7 +283,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     allKeywords: ['all'],
   });
   assert.deepEqual(
-    byBot.map((entry) => [entry.id, entry.title]),
+    byBaka.map((entry) => [entry.id, entry.title]),
     [
       ['guest_agent_m1', 'Baka · Alice'],
       ['guest_agent_m2', 'Baka · Bob'],

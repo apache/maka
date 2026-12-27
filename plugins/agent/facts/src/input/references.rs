@@ -71,6 +71,10 @@ pub struct QuoteRef {
     pub note: Option<QuoteNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<Box<super::ForwardedTranscript>>,
+    /// True when this quote represents a single-target direct reply to a specific message
+    /// (distinct from ordinary multi-passage quotes and comments).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reply: bool,
 }
 
 /// Display provenance of an immutable excerpt, never authority to read its source.
@@ -306,6 +310,42 @@ pub fn render_quotes(
             transcript.render(&mut text, quote.note.as_ref())?;
             continue;
         }
+        if quote.is_reply {
+            text.push_str("<reply_to_message");
+            if let Some(message_id) = &quote.source_message_id {
+                text.push_str(" message_id=\"");
+                append_escaped_quote(&mut text, message_id, true);
+                text.push('"');
+            }
+            if let Some(turn_id) = &quote.source_turn_id {
+                text.push_str(" turn_id=\"");
+                append_escaped_quote(&mut text, turn_id, true);
+                text.push('"');
+            }
+            if let Some(label) = &quote.label {
+                text.push_str(" label=\"");
+                append_escaped_quote(&mut text, label, true);
+                text.push('"');
+            }
+            text.push_str(">\n");
+            if let Some(source) = &quote.source {
+                let provenance = serde_json::to_string(source).map_err(|e| e.to_string())?;
+                text.push_str(crate::i18n::session::quote_provenance_prefix(language));
+                escape_xml_json(&provenance, &mut text);
+                text.push('\n');
+            }
+            if let Some(note) = &quote.note {
+                text.push_str("<excerpt>\n");
+                append_escaped_quote(&mut text, &quote.text, false);
+                text.push_str("\n</excerpt>\n<user_comment>\n");
+                append_escaped_quote(&mut text, note.as_str(), false);
+                text.push_str("\n</user_comment>\n</reply_to_message>");
+            } else {
+                append_escaped_quote(&mut text, &quote.text, false);
+                text.push_str("\n</reply_to_message>");
+            }
+            continue;
+        }
         let Some(note) = &quote.note else {
             text.push_str("<quoted_excerpt");
             if let Some(label) = &quote.label {
@@ -485,11 +525,17 @@ pub struct TurnRecommendations {
     pub skills: Vec<RecommendedSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_load_tool_declaration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<crate::execution::ThinkingLevel>,
 }
 
 impl TurnRecommendations {
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.skills.is_empty()
+        !self.has_prompt_recommendations() && self.thinking_level.is_none()
+    }
+
+    pub fn has_prompt_recommendations(&self) -> bool {
+        !self.tools.is_empty() || !self.skills.is_empty()
     }
 
     pub fn text_bytes(&self) -> usize {
@@ -525,7 +571,7 @@ fn push_escaped_declaration(declaration: &str, out: &mut String) {
 }
 
 pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Option<String> {
-    if recommendations.is_empty() {
+    if !recommendations.has_prompt_recommendations() {
         return None;
     }
     let mut sections = Vec::new();
@@ -769,5 +815,46 @@ mod note_ref_tests {
         assert!(rendered.contains("<note_references>"));
         assert!(rendered.contains(r#"NoteRead({"id":"specs/arch"})"#));
         assert!(rendered.contains(r#"NoteRead({"id":"Meeting Notes/v1 (draft)"})"#));
+    }
+
+    #[test]
+    fn render_quotes_emits_structured_reply_target_and_validate_enforces_single_reply() {
+        let reply = QuoteRef {
+            source_message_id: Some("bot/42".into()),
+            text: "## Summary\nSecond build failed on macOS.".into(),
+            label: Some("Baka · macOS CI".into()),
+            source_turn_id: Some("turn-9".into()),
+            source: None,
+            note: None,
+            transcript: None,
+            is_reply: true,
+        };
+        let ordinary = QuoteRef {
+            source_message_id: Some("bot/41".into()),
+            text: "Ordinary excerpt".into(),
+            label: Some("Baka".into()),
+            source_turn_id: Some("turn-9".into()),
+            source: None,
+            note: None,
+            transcript: None,
+            is_reply: false,
+        };
+        super::super::validate_quotes(&[reply.clone(), ordinary.clone()]).unwrap();
+
+        let rendered = render_quotes(&[reply.clone(), ordinary], crate::language::Language::EN)
+            .expect("render quotes");
+        assert!(
+            rendered.contains(
+                r#"<reply_to_message message_id="bot/42" turn_id="turn-9" label="Baka · macOS CI">"#
+            ),
+            "unexpected reply rendering: {rendered}"
+        );
+        assert!(rendered.contains("Second build failed on macOS."));
+        assert!(rendered.contains("</reply_to_message>"));
+        assert!(rendered.contains(r#"<quoted_excerpt label="Baka">"#));
+
+        // Multiple is_reply entries must be rejected.
+        let err = super::super::validate_quotes(&[reply.clone(), reply]).unwrap_err();
+        assert_eq!(err, "at most one reply target is allowed");
     }
 }

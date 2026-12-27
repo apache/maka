@@ -94,6 +94,13 @@ impl Context {
                     Ok(Value::Null)
                 }) as BoxFuture<'static, Result<Value>>)
             }
+            HostRequest::WaitCancelled => {
+                let cancel = self.scope.cancellation.clone();
+                Ok(Box::pin(async move {
+                    cancel.cancelled().await;
+                    Ok(Value::Null)
+                }) as BoxFuture<'static, Result<Value>>)
+            }
             HostRequest::Call {
                 import,
                 provider,

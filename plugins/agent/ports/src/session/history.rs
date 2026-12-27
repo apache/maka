@@ -556,6 +556,8 @@ pub struct HistoryQuote {
     pub note: Option<HistoryNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<HistoryTranscriptRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reply: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -33,7 +33,7 @@ import {
   retryDisconnectedHosts,
   savedHosts,
 } from '../../state/hostPool';
-import { openHostBot, type ScopedSession } from '../../state/sessions';
+import { openHostBaka, type ScopedSession } from '../../state/sessions';
 import { EmptyState, GroupRow, InsetGroup, StatusDot } from '../../ui';
 
 export function BakaHome(props: {
@@ -66,7 +66,7 @@ export function BakaHome(props: {
       current = false;
     });
     failed.set(false);
-    const request = untracked(() => openHostBot(id, hostById(id)!.hostName, epoch));
+    const request = untracked(() => openHostBaka(id, hostById(id)!.hostName, epoch));
     request.then(
       (item) => {
         if (current && props.active() && generation() === epoch && root() === id) props.open(item);

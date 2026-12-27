@@ -368,3 +368,68 @@ export function BakaSidebarAvatar(props: {
     </View>
   );
 }
+
+/**
+ * Static Baka avatar mark for message headers in the Baka main chat.
+ * Renders the crisp idle silhouette without ambient motion, glow, or state badges.
+ */
+export function BakaStaticAvatar(props: { size?: number; color?: () => string }) {
+  const size = () => props.size ?? 18;
+  const color = () => props.color?.() ?? C.text;
+  if (platform.idiom === 'terminal') {
+    return (
+      <Text
+        accessibilityElementsHidden
+        style={[
+          {
+            width: 16,
+            height: 16,
+            lineHeight: 16,
+            color: color(),
+            textAlign: 'center',
+            flexShrink: 0,
+          },
+          { userSelect: 'none', pointerEvents: 'none' },
+        ]}
+      >
+        {terminalGlyph('idle')}
+      </Text>
+    );
+  }
+  return (
+    <View
+      accessibilityElementsHidden
+      style={[
+        {
+          width: size(),
+          height: size(),
+          flexShrink: 0,
+          alignItems: 'center',
+          justifyContent: 'center',
+        },
+        { pointerEvents: 'none' },
+      ]}
+    >
+      <Canvas
+        accessibilityElementsHidden
+        style={{ width: size(), height: size() }}
+        draw={(cx) => {
+          const s = size();
+          const stroke = color();
+          cx.save();
+          const scale = s / 24;
+          cx.scale(scale, scale);
+          cx.fillStyle = stroke;
+          cx.strokeStyle = stroke;
+          cx.lineWidth = BAKA_LINE_WIDTH;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(outlinePath());
+          drawEye(cx, LEFT_EYE_X, EYE_Y, 1, 'normal', true, stroke);
+          drawEye(cx, RIGHT_EYE_X, EYE_Y, 1, 'normal', false, stroke);
+          cx.restore();
+        }}
+      />
+    </View>
+  );
+}
