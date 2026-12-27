@@ -23,11 +23,15 @@ import {
   botTurnActivity,
   botTurnEnding,
   createBotTranscriptCore,
+  describeBotReplyMessages,
   groupBotReplyMessages,
   shouldAcknowledgeBotReply,
 } from '../app/botTranscriptCore.ts';
 import {
   bakaUserMessagePreviewLines,
+  hasHardLineOverflow,
+  isTextLayoutOverflowing,
+  normalizeUserMessagePreviewText,
   userMessagePreview,
 } from '../../../../plugins/shared/userMessagePreview.ts';
 import {
@@ -612,4 +616,184 @@ test('Baka long user message preview uses 7-line width-aware threshold while ord
   });
   assert.notEqual(folded, null);
   assert.ok(folded.endsWith('…'));
+});
+
+test('describeBotReplyMessages keeps flat per-sequence layout stable when prepending older same-source messages', () => {
+  const isVisible = (m) => m.text.trim().length > 0 || Boolean(m.choices);
+  const tailOnly = [
+    {
+      sequence: 11,
+      messageId: 'm11',
+      index: 0,
+      text: 'Choose an option',
+      choices: { id: 'c1', prompt: 'Proceed?', mode: 'single', options: [], allowOther: false },
+      at: 2000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-a',
+    },
+    {
+      sequence: 12,
+      messageId: 'm12',
+      index: 0,
+      text: 'Worker B summary',
+      at: 3000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-b',
+    },
+  ];
+  const beforePrepend = describeBotReplyMessages(tailOnly, isVisible);
+  assert.equal(beforePrepend.get(11)?.isFirstVisibleInGroup, true);
+  assert.equal(beforePrepend.get(11)?.isLastInGroup, true);
+  assert.equal(beforePrepend.get(11)?.groupIndex, 0);
+  assert.equal(beforePrepend.get(12)?.isGroupStart, true);
+  assert.equal(beforePrepend.get(12)?.groupIndex, 1);
+
+  // Prepending sequence 10 from the same worker shifts header ownership to 10 without changing
+  // sequence 11's key identity, keeping BotChoiceCard mounted state intact.
+  const prepended = [
+    {
+      sequence: 10,
+      messageId: 'm10',
+      index: 0,
+      text: 'Earlier Worker A message',
+      at: 1000,
+      turnId: 't-flat',
+      workerSessionId: 'worker-a',
+    },
+    ...tailOnly,
+  ];
+  const afterPrepend = describeBotReplyMessages(prepended, isVisible);
+  assert.equal(afterPrepend.get(10)?.isFirstVisibleInGroup, true);
+  assert.equal(afterPrepend.get(10)?.isLastInGroup, false);
+  assert.equal(afterPrepend.get(11)?.isFirstVisibleInGroup, false);
+  assert.equal(afterPrepend.get(11)?.isLastInGroup, true);
+  assert.equal(afterPrepend.get(11)?.workerSessionId, 'worker-a');
+  assert.equal(afterPrepend.get(12)?.isGroupStart, true);
+  assert.equal(afterPrepend.get(12)?.groupIndex, 1);
+  assert.equal(afterPrepend.get(12)?.workerSessionId, 'worker-b');
+});
+
+test('createBotTranscriptCore tracks workerSessionIds incrementally with stable reference when unchanged', async () => {
+  const pages = [
+    [
+      {
+        sequence: 1,
+        messageId: 'm1',
+        index: 0,
+        text: 'Ordinary greeting',
+        at: 1000,
+        turnId: 't1',
+      },
+      {
+        sequence: 2,
+        messageId: 'm2',
+        index: 0,
+        text: 'Worker report',
+        at: 2000,
+        turnId: 't1',
+        workerSessionId: 'worker-alpha',
+      },
+    ],
+  ];
+  let resolveSubNext;
+  const host = {
+    query: async (_endpoint, _method, input) => {
+      if (input.limit === 0) {
+        return { sessionId: SESSION, isBot: true, through: 2, messages: [] };
+      }
+      return {
+        sessionId: SESSION,
+        isBot: true,
+        through: 2,
+        nextAfter: null,
+        nextBefore: null,
+        messages: pages[0],
+      };
+    },
+    subscribe: async () => ({
+      next: () =>
+        new Promise((resolve) => {
+          resolveSubNext = resolve;
+        }),
+      close: async () => {},
+    }),
+  };
+
+  let resolveReady;
+  const ready = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const transcript = createBotTranscriptCore(host, SESSION, () => {
+    if (transcript.outboxStatus() === 'ready') resolveReady();
+  });
+  transcript.isBot();
+  await ready;
+
+  const firstSet = transcript.workerSessionIds();
+  assert.deepEqual([...firstSet], ['worker-alpha']);
+
+  // A read_through tick with no new worker IDs must preserve the exact Set reference.
+  resolveSubNext?.({ sessionId: SESSION, through: 2 });
+  await settle();
+  assert.equal(transcript.workerSessionIds(), firstSet);
+  transcript.close();
+
+  // Opening a known Bot session triggers `changed()` synchronously during startup; reading
+  // `workerSessionIds()` inside `changed()` after binding must never fail or stall sync.
+  let syncReady;
+  const knownReady = new Promise((resolve) => {
+    syncReady = resolve;
+  });
+  let knownCore;
+  let syncCallbacks = 0;
+  knownCore = createBotTranscriptCore(
+    host,
+    SESSION,
+    () => {
+      syncCallbacks += 1;
+      if (knownCore && knownCore.outboxStatus() === 'ready') syncReady();
+    },
+    undefined,
+    () => SESSION,
+  );
+  await knownReady;
+  assert.ok(syncCallbacks >= 1);
+  assert.deepEqual([...knownCore.workerSessionIds()], ['worker-alpha']);
+  knownCore.close();
+});
+
+test('native onTextLayout overflow helper handles proportional CJK, wide Latin, and markdown links accurately', () => {
+  const cjkSevenLines = Array.from(
+    { length: 7 },
+    (_, i) => `第${i + 1}行约二十个中文字符的内容`,
+  ).join('\n');
+  assert.equal(hasHardLineOverflow(cjkSevenLines, bakaUserMessagePreviewLines), false);
+  // Real layout fits in 7 shaped lines => must NOT fold early.
+  assert.equal(
+    isTextLayoutOverflowing(
+      cjkSevenLines.split('\n').map((text) => ({ text })),
+      cjkSevenLines,
+      bakaUserMessagePreviewLines,
+    ),
+    false,
+  );
+
+  // Wide Latin glyphs wrapping onto 8 shaped lines => MUST fold.
+  const wideSevenParagraphs = Array.from({ length: 7 }, () => 'WWWWWWWWWWWWWWWW').join('\n');
+  assert.equal(hasHardLineOverflow(wideSevenParagraphs, bakaUserMessagePreviewLines), false);
+  const wrappedEightLines = [...Array.from({ length: 8 }, () => ({ text: 'WWWWWWWWWWWWWW' }))];
+  assert.equal(
+    isTextLayoutOverflowing(wrappedEightLines, wideSevenParagraphs, bakaUserMessagePreviewLines),
+    true,
+  );
+
+  // Explicit 8 lines trigger synchronous hard overflow before layout measurement.
+  const eightExplicitLines = Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join('\n');
+  assert.equal(hasHardLineOverflow(eightExplicitLines, bakaUserMessagePreviewLines), true);
+
+  // Markdown links normalize to their visible labels so long URLs do not skew measurement.
+  assert.equal(
+    normalizeUserMessagePreviewText('See [release notes](https://example.com/a/very/long/url)'),
+    'See release notes',
+  );
 });

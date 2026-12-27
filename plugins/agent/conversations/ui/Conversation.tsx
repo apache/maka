@@ -312,7 +312,6 @@ import {
   botTurnActivity,
   botTurnEnding,
   botTurnStartTimestamps,
-  reportedWorker,
   rowStartTimestamp,
   botChatHidesRow,
   resolveBotHiddenTailAnchorKey,
@@ -1450,10 +1449,8 @@ export function Conversation(props: ConversationProps) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
       }
-      for (const list of bot.turns().values()) {
-        for (const item of list) {
-          if (item.workerSessionId) ids.add(item.workerSessionId);
-        }
+      for (const id of bot.workerSessionIds()) {
+        ids.add(id);
       }
       return ids;
     },
@@ -2087,7 +2084,7 @@ export function Conversation(props: ConversationProps) {
         sources?: AnswerSource[];
         citationRowIds?: string[];
       }
-    | { kind: 'bot'; key: string; turnId: string; worker?: string }
+    | { kind: 'bot'; key: string; turnId: string }
     | { kind: 'botNote'; key: string; turnId: string }
     | { kind: 'botWorking'; key: string };
   const chatSections = new WeakMap<
@@ -2256,14 +2253,12 @@ export function Conversation(props: ConversationProps) {
         if (!current) return;
         const turnId = current.turnKey;
         const sent = bot.forTurn(turnId).length > 0;
-        const worker = sent ? reportedWorker(section.rowsById.values(), turnId) : undefined;
         if (sent) {
           current.hasBotReply = true;
           current.trailingVisible.push({
             kind: 'bot',
             key: `bot/${turnId}`,
             turnId,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(turnId, sent)) {
@@ -2455,15 +2450,11 @@ export function Conversation(props: ConversationProps) {
       if (openTurn !== undefined) {
         working(openTurn);
         const sent = bot.forTurn(openTurn).length > 0;
-        // A Turn the Bot started because a worker finished carries that worker as the
-        // origin of its opening message; the reply can then link to the worker's record.
-        const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
         if (sent) {
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
             turnId: openTurn,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(openTurn, sent))
@@ -10098,13 +10089,10 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botNote')
             return <BotNote text={() => tr('Baka did not reply this time')} />;
           if (initial.kind === 'bot') {
-            const worker = () => {
-              const latest = entry();
-              return latest.kind === 'bot' ? latest.worker : initial.worker;
-            };
             return (
               <BotReply
                 bakaChat={bakaMainChat}
+                paneWidth={() => readingSize().width}
                 retrySpec={botRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
@@ -10219,24 +10207,6 @@ export function Conversation(props: ConversationProps) {
                         exists: () => senders.session(workerId) !== null,
                         open: () => openWorker(workerId),
                       })
-                    : undefined
-                }
-                worker={
-                  worker() !== undefined && canOpenWorker()
-                    ? {
-                        title: () => {
-                          const id = worker();
-                          return id !== undefined ? (senders.session(id)?.title ?? '') : '';
-                        },
-                        exists: () => {
-                          const id = worker();
-                          return id !== undefined && senders.session(id) !== null;
-                        },
-                        open: () => {
-                          const id = worker();
-                          if (id !== undefined) openWorker(id);
-                        },
-                      }
                     : undefined
                 }
                 imageSession={(target) =>

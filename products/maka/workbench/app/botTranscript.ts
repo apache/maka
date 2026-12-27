@@ -40,33 +40,48 @@ export function createBotTranscript(
   known: () => string | null | undefined = () => undefined,
 ) {
   const version = signal(0);
-  const core = createBotTranscriptCore(
+  const workerIdsVersion = signal(0);
+  let lastWorkerIds: ReadonlySet<string> | null = null;
+  let core: ReturnType<typeof createBotTranscriptCore> | undefined;
+  core = createBotTranscriptCore(
     host as never,
     sessionId,
-    () => version.set(version() + 1),
+    () => {
+      if (core) {
+        const nextWorkerIds = core.workerSessionIds();
+        if (nextWorkerIds !== lastWorkerIds) {
+          lastWorkerIds = nextWorkerIds;
+          workerIdsVersion.set(workerIdsVersion() + 1);
+        }
+      }
+      version.set(version() + 1);
+    },
     undefined,
     // Read through a signal so a later answer from the application is noticed.
     () => known(),
   );
+  const bound = core;
+  lastWorkerIds = bound.workerSessionIds();
   return {
-    isBot: () => (version(), known(), core.isBot()),
+    isBot: () => (version(), known(), bound.isBot()),
     /** `unknown` until the Host answers; Chat must not treat unknown as ordinary. */
-    identity: () => (version(), known(), core.identity()),
-    whenIdentified: core.whenIdentified,
-    outboxStatus: () => (version(), core.outboxStatus()),
-    forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
-    turns: () => (version(), core.turns()),
-    latest: () => (version(), core.latest()),
-    hasMoreBefore: () => (version(), core.hasMoreBefore()),
-    coversBefore: (timestamp: number | null) => (version(), core.coversBefore(timestamp)),
-    loadOlder: () => core.loadOlder(),
+    identity: () => (version(), known(), bound.identity()),
+    whenIdentified: bound.whenIdentified,
+    outboxStatus: () => (version(), bound.outboxStatus()),
+    forTurn: (turnId: string) => (version(), bound.forTurn(turnId)),
+    turns: () => (version(), bound.turns()),
+    workerSessionIds: () => (workerIdsVersion(), bound.workerSessionIds()),
+    latest: () => (version(), bound.latest()),
+    hasMoreBefore: () => (version(), bound.hasMoreBefore()),
+    coversBefore: (timestamp: number | null) => (version(), bound.coversBefore(timestamp)),
+    loadOlder: () => bound.loadOlder(),
     ensureTurnLoaded: (
       turnId: string,
       options?: { isActive?: () => boolean; stopBefore?: number },
-    ) => core.ensureTurnLoaded(turnId, options),
+    ) => bound.ensureTurnLoaded(turnId, options),
     ensureCoveredBefore: (timestamp: number, options?: { isActive?: () => boolean }) =>
-      core.ensureCoveredBefore(timestamp, options),
-    applyChoiceResolution: core.applyChoiceResolution,
-    close: () => core.close(),
+      bound.ensureCoveredBefore(timestamp, options),
+    applyChoiceResolution: bound.applyChoiceResolution,
+    close: () => bound.close(),
   };
 }

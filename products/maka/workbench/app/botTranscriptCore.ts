@@ -139,6 +139,7 @@ export function createBotTranscriptCore(
   /** Whether this Session is the Bot now; a replaced Bot is read once and not watched. */
   let current = identity === 'bot';
   let byTurn: ReadonlyMap<string, BotTranscriptMessage[]> = new Map();
+  let workerIds: ReadonlySet<string> = new Set();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
@@ -214,6 +215,31 @@ export function createBotTranscriptCore(
     }
     if (updated) changed();
     return updated;
+  };
+
+  const recordWorkerIds = (messages: readonly BotTranscriptMessage[]) => {
+    let next: Set<string> | null = null;
+    for (const message of messages) {
+      if (!message.turnId) continue;
+      const id = message.workerSessionId?.trim();
+      if (!id || workerIds.has(id)) continue;
+      if (next === null) next = new Set(workerIds);
+      next.add(id);
+    }
+    if (next !== null) workerIds = next;
+  };
+
+  const rebuildWorkerIds = (turns: ReadonlyMap<string, BotTranscriptMessage[]>) => {
+    const next = new Set<string>();
+    for (const list of turns.values()) {
+      for (const message of list) {
+        const id = message.workerSessionId?.trim();
+        if (id) next.add(id);
+      }
+    }
+    if (next.size !== workerIds.size || [...next].some((id) => !workerIds.has(id))) {
+      workerIds = next;
+    }
   };
 
   const mergeMessages = (
@@ -305,6 +331,8 @@ export function createBotTranscriptCore(
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
+        if (rebuild) rebuildWorkerIds(turns);
+        else recordWorkerIds(page.messages);
         latest = last ? preserveKnownResolution(last) : null;
         if (rebuild) {
           if (rebuildMinAt !== null) {
@@ -343,6 +371,7 @@ export function createBotTranscriptCore(
         if (page.messages.length > 0) {
           const merged = mergeMessages(byTurn, latest, page.messages);
           byTurn = merged.turns;
+          recordWorkerIds(page.messages);
           latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
           cursor = merged.maxSequence;
           if (merged.minAt !== null) {
@@ -453,6 +482,7 @@ export function createBotTranscriptCore(
         }
         const merged = mergeMessages(byTurn, latest, page.messages);
         byTurn = merged.turns;
+        recordWorkerIds(page.messages);
         latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
         if (merged.minAt !== null) {
           earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
@@ -671,6 +701,7 @@ export function createBotTranscriptCore(
     outboxStatus: (): BotOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
+    workerSessionIds: (): ReadonlySet<string> => workerIds,
     latest: () => latest,
     hasMoreBefore: () => nextBefore !== null,
     coversBefore: (timestamp: number | null): boolean =>
@@ -942,6 +973,54 @@ export function groupBotReplyMessages(
     workerSessionId,
     messages: groupMessages,
   }));
+}
+
+export type BotReplyMessageLayout = {
+  /** Zero-based index of the attribution group containing this message. */
+  readonly groupIndex: number;
+  /** Explicit structured worker session id for this message's group, or undefined. */
+  readonly workerSessionId: string | undefined;
+  /** True for the first message of the group. */
+  readonly isGroupStart: boolean;
+  /** True for the first visible message of the group (where the group header renders). */
+  readonly isFirstVisibleInGroup: boolean;
+  /** True for the last message of the group. */
+  readonly isLastInGroup: boolean;
+  /** True when any message in this group is a proactive discovery report. */
+  readonly groupHasDiscovery: boolean;
+  /** Timestamp of the first visible message in this group, if any. */
+  readonly groupFirstVisibleAt: number | undefined;
+};
+
+/**
+ * Derives flat per-message attribution and spacing metadata keyed by `sequence` so UI lists
+ * can stay mounted with a stable per-message `sequence` key across upward pagination.
+ */
+export function describeBotReplyMessages(
+  messages: readonly BotTranscriptMessage[],
+  isVisible: (message: BotTranscriptMessage) => boolean,
+): Map<number, BotReplyMessageLayout> {
+  const groups = groupBotReplyMessages(messages);
+  const layout = new Map<number, BotReplyMessageLayout>();
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+    const group = groups[groupIndex]!;
+    const groupHasDiscovery = group.messages.some((message) => Boolean(message.discovery));
+    const firstVisible = group.messages.find(isVisible);
+    const lastIndex = group.messages.length - 1;
+    for (let index = 0; index < group.messages.length; index += 1) {
+      const message = group.messages[index]!;
+      layout.set(message.sequence, {
+        groupIndex,
+        workerSessionId: group.workerSessionId,
+        isGroupStart: index === 0,
+        isFirstVisibleInGroup: firstVisible?.sequence === message.sequence,
+        isLastInGroup: index === lastIndex,
+        groupHasDiscovery,
+        groupFirstVisibleAt: firstVisible?.at,
+      });
+    }
+  }
+  return layout;
 }
 
 /** Source attribution comes from the delivered report in the same turn. */

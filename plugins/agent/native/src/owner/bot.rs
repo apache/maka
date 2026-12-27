@@ -1664,7 +1664,20 @@ impl Owner {
                                 ));
                             }
                             match captured.session(raw).await {
-                                Ok(_) => Some(raw.to_owned()),
+                                Ok(_) => {
+                                    let is_room = captured
+                                        .rooms()
+                                        .map_err(ToolError::Failed)?
+                                        .exists(raw)
+                                        .await
+                                        .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                    if is_room {
+                                        return Err(ToolError::Failed(format!(
+                                            "workerSessionId '{raw}' must refer to a worker session, not a Room"
+                                        )));
+                                    }
+                                    Some(raw.to_owned())
+                                }
                                 Err(error) if error == "agent_session_unavailable" => {
                                     return Err(ToolError::Failed(format!(
                                         "workerSessionId '{raw}' does not refer to a known session"

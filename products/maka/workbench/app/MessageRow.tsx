@@ -403,6 +403,7 @@ export function MessageRow({
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
         const isBakaMainChat = () => Boolean(bakaChat?.()) && platform.idiom !== 'terminal';
         const userRowWidth = signal(0);
+        const userBodyOverflow = signal(false);
         // Measure only the full-width outer row container (78% max bubble width), never the
         // shrink-wrapped inner bubble, to avoid false folding or expand/collapse oscillation.
         const maxUserBubbleWidth = () =>
@@ -414,12 +415,7 @@ export function MessageRow({
             userPresentation().kind === 'markdown' &&
             !isInvitationOnly(row().text) &&
             expanded() &&
-            userMessagePreviewText(
-              row().text,
-              isBakaMainChat()
-                ? { maxLines: bakaUserMessagePreviewLines, availableWidth: maxUserBubbleWidth() }
-                : undefined,
-            ) !== null,
+            (isBakaMainChat() ? userBodyOverflow() : userMessagePreviewText(row().text) !== null),
         );
         const sender = () => {
           const value = row();
@@ -825,7 +821,7 @@ export function MessageRow({
             testID={testID}
             class={menu && 'group'}
             onLayout={
-              user() && !compactChat
+              user() && isBakaMainChat()
                 ? ({ bounds }) => {
                     const width = bounds.size.width;
                     if (width > 0 && Math.abs(width - userRowWidth()) >= 2) {
@@ -1317,6 +1313,15 @@ export function MessageRow({
                             expanded={expanded}
                             maxLines={isBakaMainChat() ? bakaUserMessagePreviewLines : undefined}
                             availableWidth={isBakaMainChat() ? maxUserBubbleWidth : undefined}
+                            onOverflowChange={
+                              isBakaMainChat()
+                                ? (overflow) => {
+                                    if (userBodyOverflow() !== overflow) {
+                                      userBodyOverflow.set(overflow);
+                                    }
+                                  }
+                                : undefined
+                            }
                             menu={menu ? withMenu : undefined}
                             onCollapse={selection.clear}
                           >

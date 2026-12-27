@@ -106,3 +106,52 @@ function excerpt(text: string, limit: number): string {
       .trimEnd() + '…'
   );
 }
+
+/**
+ * Replaces Markdown links with their visible labels and trims trailing whitespace so native
+ * `onTextLayout` line-count measurement matches the rendered user-message text.
+ */
+export function normalizeUserMessagePreviewText(text: string): string {
+  const body = text.trimEnd();
+  let result = '';
+  for (let at = 0; at < body.length; ) {
+    if (body[at] === '[') {
+      link.lastIndex = at;
+      const match = link.exec(body);
+      if (match) {
+        result += match[1]!.replace(/\\([[\]\\])/g, '$1');
+        at = link.lastIndex;
+        continue;
+      }
+    }
+    const char = String.fromCodePoint(body.codePointAt(at)!);
+    result += char;
+    at += char.length;
+  }
+  return result;
+}
+
+/** True when explicit newline breaks alone already exceed `maxLines`. */
+export function hasHardLineOverflow(text: string, maxLines: number): boolean {
+  const limit = Math.max(1, maxLines);
+  return text.trimEnd().split(/\r\n|\r|\n/, limit + 1).length > limit;
+}
+
+/**
+ * Evaluates native `Text.onTextLayout` lines against `maxLines` so proportional fonts, CJK,
+ * and wide Latin glyphs fold based on actual shaped layout rather than fixed column heuristics.
+ */
+export function isTextLayoutOverflowing(
+  lines: readonly { text: string }[],
+  text: string,
+  maxLines: number,
+): boolean {
+  const limit = Math.max(1, maxLines);
+  if (lines.length > limit) return true;
+  const shown = lines
+    .map((line) => line.text)
+    .join('')
+    .replace(/\s/g, '');
+  const expected = text.replace(/\s/g, '');
+  return shown.length < expected.length;
+}
