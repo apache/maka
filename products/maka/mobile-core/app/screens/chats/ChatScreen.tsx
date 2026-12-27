@@ -77,6 +77,10 @@ import { BotChoiceCard } from '../../ui/BotChoiceCard';
 import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
+import {
+  thinkingLevel as backendThinking,
+  withThinkingLevel,
+} from '../../../../workbench/app/modelSelectionCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import { formatFilePath } from '../../state/filePath';
@@ -87,7 +91,6 @@ import {
   assembleHistoryRows,
   isCompleteHistoryRow,
   backendKey,
-  displayModelKey,
   clearDraftQuotes,
   coalesceHistoryRows,
   compareHistoryRows,
@@ -109,6 +112,7 @@ import {
   type SendDelivery,
 } from '../../state/chat';
 import { choiceMenuItems, modelOption } from '../../state/modelMenu';
+import { resolveModelSelection } from '../../state/modelSelection';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -1606,20 +1610,8 @@ export function ChatScreen(
 
   const showContext = () => !searching() && !compact() && !keyboardFrame().height;
   const backend = ctrl.selectedBackend;
-  const selectedModelKey = () => {
-    const selected = backend();
-    return selected && displayModelKey(selected);
-  };
-  const selectedModel = computed(() => {
-    const key = selectedModelKey();
-    return ctrl
-      .models()
-      .find(
-        ({ selection, aliases }) =>
-          displayModelKey(selection) === key ||
-          aliases?.some((alias) => displayModelKey(alias) === key),
-      );
-  });
+  const modelSelection = computed(() => resolveModelSelection(backend(), ctrl.models()));
+  const selectedModel = () => modelSelection()?.choice;
   const modelLocked = () =>
     !hostOnline() || !!ctrl.selectingModel() || ctrl.sending() || ctrl.continueRequestBusy();
   const currentModelLabel = () => {
@@ -1684,20 +1676,7 @@ export function ChatScreen(
     const supported = selectedModel()?.thinkingLevels ?? [];
     return backend()?.kind === 'model' ? supported.filter(isThinkingLevel) : supported;
   });
-  const confirmedThinking = () => {
-    const selected = backend();
-    const choice = selectedModel();
-    if (!selected || !choice) return null;
-    const alias = choice.aliases?.find(
-      (candidate) => displayModelKey(candidate) === selectedModelKey(),
-    );
-    return (
-      (selected.kind === 'model'
-        ? selected.thinkingLevel
-        : (selected.selection.settings.thinkingLevel ??
-          (alias?.kind === 'executor' ? alias.selection.settings.thinkingLevel : null))) ?? null
-    );
-  };
+  const confirmedThinking = () => backendThinking(modelSelection()?.backend ?? null);
   const thinkingOpen = signal(false);
   const thinkingStops = computed(() => [null, ...levels()]);
   // A retained slider must not carry a drag across a different target or stop list.
@@ -1752,25 +1731,8 @@ export function ChatScreen(
     const pending: ThinkingPreview = { level, context, saving: phase === 'commit' };
     preview.set(pending);
     if (!pending.saving) return;
-    const selected = backend()!;
-    const canonical = selectedModel()!.selection;
     try {
-      if (selected.kind === 'model' && (level === null || isThinkingLevel(level))) {
-        const { thinkingLevel: _, ...model } = selected;
-        await ctrl.selectModel(level === null ? model : { ...model, thinkingLevel: level });
-      } else if (canonical.kind === 'executor') {
-        const {
-          executor,
-          settings: { thinkingLevel: _, ...settings },
-        } = canonical.selection;
-        await ctrl.selectModel({
-          kind: 'executor',
-          selection: {
-            executor,
-            settings: { ...settings, ...(level !== null && { thinkingLevel: level }) },
-          },
-        });
-      }
+      await ctrl.selectModel(withThinkingLevel(modelSelection()!.backend, level));
     } finally {
       if (preview() === pending) preview.set(null);
     }

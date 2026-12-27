@@ -173,17 +173,6 @@ export const backendKey = (backend: AgentBackendPreference) =>
         ],
   );
 
-export const displayModelKey = (backend: AgentBackendPreference) =>
-  backend.kind === 'model'
-    ? JSON.stringify(['model', backend.hostRootId ?? null, backend.connectionId, backend.modelId])
-    : JSON.stringify([
-        'executor',
-        backend.selection.hostRootId ?? null,
-        backend.selection.executor,
-        backend.selection.settings.runtime ?? null,
-        backend.selection.settings.model ?? null,
-      ]);
-
 export interface HistoryRow {
   key: string;
   first: AgentHistoryChunk;
