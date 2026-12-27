@@ -608,16 +608,18 @@ fn typed(item: &Value) -> Option<String> {
     (!text.trim().is_empty() && !crate::synthetic::instructions(&text)).then_some(text)
 }
 
-/// Codex writes these in the user's name in front of the first question.
+/// Codex writes these in the user's name in front of the first question. A question can begin
+/// with the same words, so the text must also end like them.
 fn added(text: &str) -> bool {
+    let text = text.trim();
     [
-        "# AGENTS.md instructions",
-        "<environment_context>",
-        "<recommended_plugins>",
-        "<user_instructions>",
+        ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+        ("<environment_context>", "</environment_context>"),
+        ("<recommended_plugins>", "</recommended_plugins>"),
+        ("<user_instructions>", "</user_instructions>"),
     ]
     .iter()
-    .any(|start| text.trim_start().starts_with(start))
+    .any(|(start, end)| text.starts_with(start) && text.ends_with(end))
 }
 
 fn blocks(value: &Value) -> Vec<&Value> {

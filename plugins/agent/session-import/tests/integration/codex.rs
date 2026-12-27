@@ -356,6 +356,10 @@ async fn codex_titles_a_chat_with_what_the_user_typed() {
         message("developer", "<permissions instructions>\nRead-only"),
         message(
             "user",
+            "# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nBe brief\n</INSTRUCTIONS>",
+        ),
+        message(
+            "user",
             "<environment_context>\n  <shell>bash</shell>\n</environment_context>",
         ),
     ];
@@ -371,23 +375,25 @@ async fn codex_titles_a_chat_with_what_the_user_typed() {
         let raw = lines(rows);
         let (exact, sink) = read_exact(&raw, "source").await.unwrap();
         assert_eq!(exact.title, question);
-        assert_eq!(sink.messages.len(), 3, "what Codex added stays in the chat");
+        assert_eq!(sink.messages.len(), 4, "what Codex added stays in the chat");
         assert_eq!(read(&raw, "source").await.unwrap().title, question);
     }
 
     // Without its event the question itself has to do, even if a later turn has an event.
-    let mut rows = vec![meta()];
-    rows.extend(added);
-    rows.push(message("user", question));
-    let raw = lines(rows.clone());
-    assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
-    rows.extend([
-        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found"}]}}),
-        message("user", "Explain the second line"),
-        json!({"type":"event_msg","payload":{"type":"user_message","message":"Explain the second line"}}),
-    ]);
-    let raw = lines(rows);
-    assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+    for question in [question, "# AGENTS.md instructions are missing here"] {
+        let mut rows = vec![meta()];
+        rows.extend(added.clone());
+        rows.push(message("user", question));
+        let raw = lines(rows.clone());
+        assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+        rows.extend([
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found"}]}}),
+            message("user", "Explain the second line"),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Explain the second line"}}),
+        ]);
+        let raw = lines(rows);
+        assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+    }
 }
 
 #[tokio::test]
