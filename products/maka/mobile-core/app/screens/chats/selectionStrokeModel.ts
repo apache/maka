@@ -23,6 +23,24 @@ export type Finger = Pick<TouchPoint, 'identifier' | 'pageX' | 'pageY' | 'pointe
 export type Frame = { key?: string; top: number; bottom: number; index?: number };
 export type Insets = { top: number; bottom: number };
 
+export function catalogKeyWindow(start: number, source: () => readonly string[]) {
+  let previous = source();
+  return {
+    center(index = start) {
+      const keys = source();
+      if (keys !== previous) {
+        const next = keys.indexOf(previous[index]);
+        index = next < 0 ? Math.min(index, keys.length - 1) : next;
+        previous = keys;
+      }
+      return index;
+    },
+    key(index: number) {
+      return previous[index];
+    },
+  };
+}
+
 export function frameStep(speed: number, elapsedMs: number) {
   return (speed * Math.min(elapsedMs, 1000 / 30)) / 1000;
 }

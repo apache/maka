@@ -24,6 +24,7 @@ import { selectFiles } from '../app/state/fileQuotes.ts';
 import { scrollingSelectionStroke, scrollViewport } from '../app/screens/chats/selectionStroke.ts';
 import {
   catalogInsets,
+  catalogKeyWindow,
   frameStep,
   scrollOffset,
   strokeModel,
@@ -306,4 +307,49 @@ test('the first drag stops at the remaining file slots before release', async ()
   assert.deepEqual(selected, ['a.ts', 'b.ts']);
   stroke.finish();
   assert.deepEqual(selected, ['a.ts', 'b.ts']);
+});
+
+test('a continuous edge sweep selects the next catalog page without retoggling', () => {
+  let keys = Array.from({ length: 10 }, (_, i) => String(i));
+  const window = catalogKeyWindow(1, () => keys);
+  const model = sweep(60, 0);
+  const selected: string[] = [];
+  model.move(pair(190));
+  for (let offset = 0; offset <= 560; offset += 10) {
+    if (offset === 60) keys = Array.from({ length: 20 }, (_, i) => String(i));
+    model.scroll(offset);
+    const center = window.center(Math.floor((190 + offset) / 40));
+    const frames: Frame[] = [];
+    for (let i = center - 6; i <= center + 6; i++) {
+      const key = window.key(i);
+      if (key !== undefined) frames.push({ key, top: i * 40, bottom: (i + 1) * 40 });
+    }
+    selected.push(...model.select(frames, 0, 200, { top: 0, bottom: 0 }).keys);
+  }
+  assert.deepEqual(
+    selected,
+    Array.from({ length: 18 }, (_, i) => String(i + 1)),
+  );
+  model.move(pair(60));
+  model.scroll(0);
+  const firstPage = keys.slice(0, 10).map((key, i) => ({
+    key,
+    top: i * 40,
+    bottom: (i + 1) * 40,
+  }));
+  assert.deepEqual(model.select(firstPage, 0, 200, { top: 0, bottom: 0 }).keys, []);
+});
+
+test('a catalog update keeps the focused key when rows are inserted ahead of it', () => {
+  let keys = ['a', 'b', 'c'];
+  const window = catalogKeyWindow(1, () => keys);
+  assert.equal(window.key(window.center()), 'b');
+  keys = ['x', 'a', 'b', 'c', 'd'];
+  const focus = window.center(1);
+  assert.equal(focus, 2);
+  assert.deepEqual(
+    [window.key(focus - 1), window.key(focus), window.key(focus + 1)],
+    ['a', 'b', 'c'],
+  );
+  assert.equal(window.key(window.center(focus)), 'b');
 });
