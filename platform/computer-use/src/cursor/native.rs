@@ -34,6 +34,8 @@ pub(crate) mod activity;
 mod hand;
 mod helper;
 #[cfg(target_os = "macos")]
+mod lift;
+#[cfg(target_os = "macos")]
 mod pace;
 #[cfg(target_os = "macos")]
 mod panel;

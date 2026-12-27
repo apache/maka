@@ -17,9 +17,12 @@
  * under the License.
  */
 
-//! The panel that shows a goal at work, and the light around the window it works in. Both let
-//! every click through, and nothing waits for them.
-use super::activity::{Activity, Ending};
+//! The panel that shows a goal at work, and the light around the window it works in. The person
+//! may drag the panel away, the light lets every click through, and nothing waits for them.
+use super::{
+    activity::{Activity, Ending},
+    lift::{self, Lift},
+};
 use dispatch2::DispatchQueue;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
@@ -48,18 +51,22 @@ use std::{
 };
 
 const WIDTH: f64 = 380.0;
+/// Between the picture of the window and the card.
+const GAP: f64 = 16.0;
 /// Room around the card for its shadow and for the way it rises.
 const MARGIN: f64 = 48.0;
-const EDGE: f64 = 28.0;
+const EDGE: f64 = 24.0;
+/// The height of a title bar, whose buttons stay free.
+const TOP: f64 = 36.0;
 const HEADER: f64 = 60.0;
 const ROW: f64 = 24.0;
 const ROWS: usize = 4;
 const FOOTER: f64 = 30.0;
-/// How long a pointer that has stopped still counts as moving.
-const REST: Duration = Duration::from_millis(900);
 const FRAME: Duration = Duration::from_millis(33);
-/// How long the last picture stays: a failure is read, a success is only seen.
-const LINGER: [Duration; 2] = [Duration::from_millis(2600), Duration::from_millis(4500)];
+/// How long the end of a goal stays. An agent that gives one goal after another starts the next
+/// one in this time, and the panel stays up for it.
+const LINGER: Duration = Duration::from_millis(4500);
+const LIGHT: [[f64; 3]; 5] = [VIOLET, BLUE, CYAN, BLUE, VIOLET];
 
 const VIOLET: [f64; 3] = [0.58, 0.45, 1.0];
 const BLUE: [f64; 3] = [0.33, 0.62, 1.0];
@@ -95,6 +102,7 @@ struct Stage {
     hint: Retained<CATextLayer>,
     rows: Vec<Row>,
     aura: Aura,
+    lift: Lift,
     footer: f64,
     scale: f64,
     still: bool,
@@ -103,9 +111,8 @@ struct Stage {
     /// When the panel goes away, once the goal is over.
     leaves: Option<Instant>,
     up: bool,
-    dimmed: bool,
-    /// Where the pointer was, and when it last moved.
-    pointer: (NSPoint, Option<Instant>),
+    /// Where this code put the panel. It is elsewhere once the person has dragged it.
+    put: Option<NSPoint>,
 }
 
 struct Row {
@@ -128,27 +135,32 @@ struct Orb {
 /// under every window that covers it.
 struct Aura {
     panel: Retained<NSPanel>,
+    halo: Halo,
+    window: Option<u32>,
+    frame: NSRect,
+}
+
+/// A line of light with colours that turn.
+pub(super) struct Halo {
     ring: Retained<CALayer>,
     /// The colours that turn behind the ring.
     colors: Retained<CAGradientLayer>,
     stroke: Retained<CAShapeLayer>,
     glow: Retained<CAShapeLayer>,
-    window: Option<u32>,
-    frame: NSRect,
 }
 
 impl Stage {
     fn new(mtm: MainThreadMarker) -> Self {
-        let height = HEADER + ROW * ROWS as f64 + FOOTER + MARGIN * 2.0;
-        let size = NSSize::new(WIDTH + MARGIN * 2.0, height);
+        let height = lift::HIGHEST + GAP + HEADER + ROW * ROWS as f64 + FOOTER + MARGIN * 2.0;
+        let size = NSSize::new(WIDTH.max(lift::WIDEST) + MARGIN * 2.0, height);
         let (panel, root) = overlay(mtm, size);
         panel.setLevel(NSStatusWindowLevel);
+        panel.setMovableByWindowBackground(true);
         let float = CALayer::layer();
         float.setFrame(NSRect::new(NSPoint::ZERO, size));
         root.addSublayer(&float);
         let card = CALayer::layer();
-        card.setAnchorPoint(NSPoint::new(0.5, 0.0));
-        card.setPosition(NSPoint::new(size.width / 2.0, MARGIN));
+        card.setAnchorPoint(NSPoint::new(0.5, 1.0));
         card.setBackgroundColor(Some(&rgb([0.10, 0.10, 0.13], 0.96)));
         card.setCornerRadius(20.0);
         card.setBorderWidth(1.0);
@@ -157,6 +169,10 @@ impl Stage {
         card.setShadowOpacity(0.42);
         card.setShadowRadius(22.0);
         card.setShadowOffset(NSSize::new(0.0, -8.0));
+        let lift = Lift::new();
+        lift.layer
+            .setPosition(NSPoint::new(size.width / 2.0, size.height - MARGIN));
+        float.addSublayer(&lift.layer);
         float.addSublayer(&card);
 
         let orb = Orb::new();
@@ -183,6 +199,7 @@ impl Stage {
             hint,
             rows: Vec::new(),
             aura: Aura::new(mtm),
+            lift,
             footer: FOOTER,
             scale: 2.0,
             still: false,
@@ -190,8 +207,7 @@ impl Stage {
             seconds: 0,
             leaves: None,
             up: false,
-            dimmed: false,
-            pointer: (NSPoint::ZERO, None),
+            put: None,
         }
     }
 
@@ -199,11 +215,16 @@ impl Stage {
         match activity {
             Activity::Begin { title, goal, hint } => self.begin(&title, &goal, &hint, mtm),
             _ if !self.up => {}
-            // The cursor of the goal shows it.
-            Activity::Point { .. } => {}
+            // On the window itself the cursor of the goal shows it.
+            Activity::Point { at, action } => {
+                if let Some(top) = top_of_first_screen() {
+                    self.lift.point(at, top, action, self.still);
+                }
+            }
             Activity::Focus { title, window } => {
                 self.say_title(&title);
                 self.aura.follow(window, self.still);
+                self.lift.follow(window);
             }
             Activity::Think { text } => self.start("", &text, true),
             Activity::Start { verb, object } => self.start(&verb, &object, false),
@@ -225,15 +246,15 @@ impl Stage {
         self.began = Instant::now();
         self.seconds = 0;
         self.leaves = None;
-        self.dimmed = false;
-        self.pointer = (NSEvent::mouseLocation(), None);
         self.footer = FOOTER;
         at_once(|| {
             for row in self.rows.drain(..) {
                 row.layer.removeFromSuperlayer();
             }
-            self.card.setOpacity(1.0);
-            self.card.removeAllAnimations();
+            if !self.up {
+                self.card.setOpacity(1.0);
+                self.card.removeAllAnimations();
+            }
             self.goal.set_text(
                 &fitted(
                     &[],
@@ -258,30 +279,50 @@ impl Stage {
                 ),
                 self.scale,
             );
-            self.lay_out();
         });
         self.orb.work(self.still);
-        self.aura.follow(None, self.still);
-        let area = screen.visibleFrame();
-        let size = self.panel.frame().size;
-        let origin = NSPoint::new(
-            (area.mid().x - size.width / 2.0).round(),
-            area.min().y + EDGE - MARGIN,
-        );
-        self.panel
-            .setFrame_display(NSRect::new(origin, size), false);
+        self.aura.halo.wear(&LIGHT);
+        self.lift.wear(&LIGHT);
+        if self.up {
+            // The panel of the goal before goes on, with its picture until this goal is elsewhere.
+            [&self.title, &self.goal]
+                .into_iter()
+                .for_each(|text| fade_in(text));
+            return moving(0.3, || self.lay_out());
+        }
+        at_once(|| self.lay_out());
+        self.place(&screen, mtm);
         self.panel.orderFrontRegardless();
         self.enter();
-        if !self.up {
-            self.up = true;
-            std::thread::Builder::new()
-                .name("maka-goal-panel".into())
-                .spawn(|| while tick() {})
-                .expect("spawn the clock of the goal panel");
-        }
+        self.up = true;
+        std::thread::Builder::new()
+            .name("maka-goal-panel".into())
+            .spawn(|| while tick() {})
+            .expect("spawn the clock of the goal panel");
     }
 
-    /// The card rises out of the edge of the screen and settles a little above it.
+    /// Puts the panel at the upper right of the screen: the person writes to the agent at the
+    /// bottom, and the newest text stands there. Where the person dragged it, it stays.
+    fn place(&mut self, screen: &NSScreen, mtm: MainThreadMarker) {
+        let frame = self.panel.frame();
+        let grip = NSPoint::new(frame.mid().x, frame.max().y - MARGIN - HEADER / 2.0);
+        if self.put.is_some_and(|put| put != frame.origin)
+            && NSScreen::screens(mtm)
+                .iter()
+                .any(|screen| holds(screen.visibleFrame(), grip))
+        {
+            return;
+        }
+        let area = screen.visibleFrame();
+        let origin = NSPoint::new(
+            (area.max().x - EDGE + MARGIN - frame.size.width).round(),
+            (area.max().y - EDGE - TOP + MARGIN - frame.size.height).round(),
+        );
+        self.panel.setFrameOrigin(origin);
+        self.put = Some(self.panel.frame().origin);
+    }
+
+    /// The card comes in from the edge of the screen and settles a little away from it.
     fn enter(&self) {
         let fade = basic("opacity", &number(0.0), &number(1.0), 0.16, Curve::Out);
         self.card
@@ -289,16 +330,9 @@ impl Stage {
         if self.still {
             return;
         }
-        let low = CATransform3D::new_translation(0.0, -34.0, 0.0).scale(0.90, 0.86, 1.0);
-        let rise = CASpringAnimation::animationWithKeyPath(Some(ns_string!("transform")));
-        rise.setMass(1.0);
-        rise.setStiffness(340.0);
-        rise.setDamping(24.0);
-        rise.setDuration(rise.settlingDuration());
-        // SAFETY: a layer's transform is animated between values that hold a CATransform3D.
-        unsafe { rise.setFromValue(Some(&transform_value(low))) };
+        let aside = CATransform3D::new_translation(56.0, 0.0, 0.0).scale(0.92, 0.92, 1.0);
         self.card
-            .addAnimation_forKey(&rise, Some(ns_string!("rise")));
+            .addAnimation_forKey(&spring(aside, 340.0, 24.0), Some(ns_string!("rise")));
         // The parts land after the card that carries them.
         for (at, layer) in [&*self.orb.layer, &**self.title, &**self.goal, &**self.hint]
             .into_iter()
@@ -324,31 +358,27 @@ impl Stage {
         self.up = false;
         self.leaves = None;
         self.float.removeAnimationForKey(ns_string!("bob"));
-        let down = CATransform3D::new_translation(0.0, -26.0, 0.0).scale(0.96, 0.96, 1.0);
+        let aside = CATransform3D::new_translation(40.0, 0.0, 0.0).scale(0.96, 0.96, 1.0);
         if !self.still {
             // SAFETY: as in `enter`.
             let sink = basic(
                 "transform",
                 &transform_value(unsafe { CATransform3DIdentity }),
-                &transform_value(down),
+                &transform_value(aside),
                 0.2,
                 Curve::In,
             );
             self.card
                 .addAnimation_forKey(&sink, Some(ns_string!("rise")));
         }
-        let shown = self.card.opacity();
-        let fade = basic(
-            "opacity",
-            &number(shown.into()),
-            &number(0.0),
-            0.2,
-            Curve::In,
-        );
+        let fade = basic("opacity", &number(1.0), &number(0.0), 0.2, Curve::In);
         at_once(|| self.card.setOpacity(0.0));
         self.card
             .addAnimation_forKey(&fade, Some(ns_string!("fade")));
         self.aura.follow(None, self.still);
+        self.lift.follow(None);
+        self.lift.set_down();
+        self.panel.setIgnoresMouseEvents(true);
         let panel = Out(self.panel.clone(), self.aura.panel.clone());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(260));
@@ -420,18 +450,28 @@ impl Stage {
         }
         self.footer = 12.0;
         moving(0.25, || self.lay_out());
-        self.aura.end(ending);
-        self.leaves = Some(Instant::now() + LINGER[usize::from(!done)]);
+        let colors = [color_of(ending); 5];
+        moving(0.3, || {
+            self.aura.halo.wear(&colors);
+            self.lift.wear(&colors);
+        });
+        self.leaves = Some(Instant::now() + LINGER);
     }
 
-    /// Puts every part in its place for the number of rows. The card stands on its lower edge
-    /// and grows upwards.
+    /// Puts every part in its place for the number of rows. The card hangs below the picture and
+    /// grows downwards.
     fn lay_out(&self) {
         let shown = self.rows.len().min(ROWS);
         let stream = shown as f64 * ROW;
         let height = HEADER + stream + self.footer;
         let rect =
             |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let whole = self.panel.frame().size;
+        let above = self.lift.room().map_or(0.0, |size| size.height + GAP);
+        self.card.setPosition(NSPoint::new(
+            whole.width / 2.0,
+            whole.height - MARGIN - above,
+        ));
         self.card.setBounds(rect(0.0, 0.0, WIDTH, height));
         let top = height - HEADER;
         self.orb.layer.setFrame(rect(16.0, top + 12.0, 34.0, 34.0));
@@ -456,8 +496,7 @@ impl Stage {
         }
     }
 
-    /// Follows the window, counts the seconds and gives way to the pointer. `false` once the
-    /// panel is away.
+    /// Follows the window and counts the seconds. `false` once the panel is away.
     fn tick(&mut self) -> bool {
         if !self.up {
             return false;
@@ -479,23 +518,20 @@ impl Stage {
                     .set_text(&styled(&[(&text, 0.42)], 11.0, Weight::Regular), self.scale)
             });
         }
-        let pointer = NSEvent::mouseLocation();
-        if pointer != self.pointer.0 {
-            self.pointer = (pointer, Some(Instant::now()));
+        if self.lift.keep_up(self.still) {
+            moving(0.3, || self.lay_out());
         }
+        // The panel takes the pointer where something is drawn, and nowhere else.
         let window = self.panel.frame();
-        let card = self.card.bounds().size;
-        let (left, low) = (window.min().x + MARGIN - 8.0, window.min().y + MARGIN - 8.0);
-        // A pointer that only rests here does not look for what is below.
-        let moves = self.pointer.1.is_some_and(|at| at.elapsed() < REST);
-        let over = moves
-            && pointer.x > left
-            && pointer.x < left + card.width + 16.0
-            && pointer.y > low
-            && pointer.y < low + card.height + 16.0;
-        if over != self.dimmed {
-            self.dimmed = over;
-            moving(0.15, || self.card.setOpacity(if over { 0.2 } else { 1.0 }));
+        let pointer = NSEvent::mouseLocation();
+        let over = [&self.card, &self.lift.layer].into_iter().any(|layer| {
+            let mut rect = layer.frame();
+            rect.origin.x += window.origin.x;
+            rect.origin.y += window.origin.y;
+            layer.opacity() > 0.0 && holds(rect, pointer)
+        });
+        if NSEvent::pressedMouseButtons() == 0 && self.panel.ignoresMouseEvents() == over {
+            self.panel.setIgnoresMouseEvents(!over);
         }
         self.aura.keep_up();
         true
@@ -717,38 +753,109 @@ impl Row {
     }
 }
 
-impl Aura {
-    const REACH: f64 = 22.0;
+impl Halo {
     const LINE: f64 = 2.5;
 
-    fn new(mtm: MainThreadMarker) -> Self {
-        let (panel, root) = overlay(mtm, NSSize::new(10.0, 10.0));
-        panel.setLevel(NSNormalWindowLevel);
-        let glow = shape(Self::LINE);
-        glow.setStrokeColor(Some(&rgb(VIOLET, 0.9)));
-        glow.setShadowColor(Some(&rgb(VIOLET, 1.0)));
+    pub fn new() -> Self {
+        let glow = shape(Self::LINE * 2.0);
         glow.setShadowOffset(NSSize::ZERO);
         glow.setShadowOpacity(1.0);
-        glow.setShadowRadius(8.0);
-        root.addSublayer(&glow);
+        glow.setShadowRadius(12.0);
         let colors = conic();
-        paint(&colors, &[VIOLET, BLUE, CYAN, BLUE, VIOLET]);
         let ring = CALayer::layer();
         ring.addSublayer(&colors);
         let stroke = shape(Self::LINE);
         stroke.setStrokeColor(Some(&rgb([0.0; 3], 1.0)));
         // SAFETY: the mask has no parent and is used by this layer alone.
         unsafe { ring.setMask(Some(&stroke)) };
-        root.addSublayer(&ring);
         for layer in [&**glow, &*ring] {
             layer.setOpacity(0.0);
         }
-        Self {
-            panel,
+        let halo = Self {
             ring,
             colors,
             stroke,
             glow,
+        };
+        halo.wear(&LIGHT);
+        halo
+    }
+
+    pub fn join(&self, parent: &CALayer) {
+        parent.addSublayer(&self.glow);
+        parent.addSublayer(&self.ring);
+    }
+
+    pub fn wear(&self, colors: &[[f64; 3]; 5]) {
+        paint(&self.colors, colors);
+        self.glow.setStrokeColor(Some(&rgb(colors[0], 0.9)));
+        self.glow.setShadowColor(Some(&rgb(colors[0], 1.0)));
+    }
+
+    pub fn light(&self, still: bool) {
+        moving(0.35, || self.shine(1.0));
+        if still {
+            return;
+        }
+        spin(&self.colors, 3.6);
+        let breathe = basic(
+            "shadowRadius",
+            &number(7.0),
+            &number(18.0),
+            1.1,
+            Curve::InOut,
+        );
+        breathe.setAutoreverses(true);
+        breathe.setRepeatCount(f32::INFINITY);
+        self.glow
+            .addAnimation_forKey(&breathe, Some(ns_string!("breathe")));
+    }
+
+    pub fn go_out(&self) {
+        moving(0.25, || self.shine(0.0));
+    }
+
+    fn shine(&self, strength: f32) {
+        for layer in [&**self.glow, &*self.ring] {
+            layer.setOpacity(strength);
+        }
+    }
+
+    /// Draws the line around `inner`, on a layer that covers `whole`.
+    pub fn lie_around(&self, whole: NSRect, inner: NSRect, corner: f64) {
+        let line = NSRect::new(
+            NSPoint::new(inner.origin.x - 1.0, inner.origin.y - 1.0),
+            NSSize::new(inner.size.width + 2.0, inner.size.height + 2.0),
+        );
+        let corner = corner
+            .min(line.size.width / 2.0)
+            .min(line.size.height / 2.0);
+        // SAFETY: the corners are half as wide as the shorter side at most.
+        let path =
+            unsafe { CGPath::with_rounded_rect(line, corner, corner, &CGAffineTransformIdentity) };
+        self.ring.setFrame(whole);
+        let across = whole.size.width.hypot(whole.size.height);
+        self.colors
+            .setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(across, across)));
+        self.colors.setPosition(whole.mid());
+        for layer in [&self.stroke, &self.glow] {
+            layer.setFrame(whole);
+            layer.setPath(Some(&path));
+        }
+    }
+}
+
+impl Aura {
+    const REACH: f64 = 22.0;
+
+    fn new(mtm: MainThreadMarker) -> Self {
+        let (panel, root) = overlay(mtm, NSSize::new(10.0, 10.0));
+        panel.setLevel(NSNormalWindowLevel);
+        let halo = Halo::new();
+        halo.join(&root);
+        Self {
+            panel,
+            halo,
             window: None,
             frame: NSRect::ZERO,
         }
@@ -760,67 +867,23 @@ impl Aura {
         }
         let had = self.window.is_some();
         self.window = window;
-        if window.is_some() && !had {
-            at_once(|| self.wear(&[VIOLET, BLUE, CYAN, BLUE, VIOLET]));
-        }
         self.frame = NSRect::ZERO;
         let Some(window) = window else {
-            moving(0.25, || {
-                [&**self.glow, &*self.ring]
-                    .iter()
-                    .for_each(|layer| layer.setOpacity(0.0))
-            });
-            return;
+            return self.halo.go_out();
         };
         self.keep_up();
         self.panel
             .orderWindow_relativeTo(NSWindowOrderingMode::Above, window as isize);
-        if had {
-            return;
+        if !had {
+            self.halo.light(still);
         }
-        moving(0.35, || {
-            [&**self.glow, &*self.ring]
-                .iter()
-                .for_each(|layer| layer.setOpacity(1.0))
-        });
-        if still {
-            return;
-        }
-        spin(&self.colors, 3.6);
-        let breathe = basic(
-            "shadowRadius",
-            &number(4.0),
-            &number(12.0),
-            1.1,
-            Curve::InOut,
-        );
-        breathe.setAutoreverses(true);
-        breathe.setRepeatCount(f32::INFINITY);
-        self.glow
-            .addAnimation_forKey(&breathe, Some(ns_string!("breathe")));
-    }
-
-    fn wear(&self, colors: &[[f64; 3]; 5]) {
-        paint(&self.colors, colors);
-        self.glow.setStrokeColor(Some(&rgb(colors[0], 0.9)));
-        self.glow.setShadowColor(Some(&rgb(colors[0], 1.0)));
-    }
-
-    /// Shows how the goal ended until the panel leaves.
-    fn end(&self, ending: Ending) {
-        moving(0.3, || self.wear(&[color_of(ending); 5]));
     }
 
     /// Lies around the window where it is now. A person may move it at any moment.
     fn keep_up(&mut self) {
         let Some(window) = self.window else { return };
         let Some(bounds) = bounds_of(window) else {
-            at_once(|| {
-                [&**self.glow, &*self.ring]
-                    .iter()
-                    .for_each(|layer| layer.setOpacity(0.0))
-            });
-            return;
+            return at_once(|| self.halo.shine(0.0));
         };
         if bounds == self.frame {
             return;
@@ -836,40 +899,49 @@ impl Aura {
         );
         self.panel.setFrame_display(outer, false);
         let whole = NSRect::new(NSPoint::ZERO, outer.size);
-        let line = NSRect::new(
-            NSPoint::new(reach - 1.0, reach - 1.0),
-            NSSize::new(bounds.size.width + 2.0, bounds.size.height + 2.0),
-        );
-        // SAFETY: the corners are half as wide as the shorter side at most.
-        let path = unsafe {
-            let corner = 17.0_f64
-                .min(line.size.width / 2.0)
-                .min(line.size.height / 2.0);
-            CGPath::with_rounded_rect(line, corner, corner, &CGAffineTransformIdentity)
-        };
-        at_once(|| {
-            self.ring.setFrame(whole);
-            let across = whole.size.width.hypot(whole.size.height);
-            self.colors
-                .setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(across, across)));
-            self.colors.setPosition(whole.mid());
-            for layer in [&self.stroke, &self.glow] {
-                layer.setFrame(whole);
-                layer.setPath(Some(&path));
-            }
-        });
+        let inner = NSRect::new(NSPoint::new(reach, reach), bounds.size);
+        at_once(|| self.halo.lie_around(whole, inner, 17.0));
         self.panel
             .orderWindow_relativeTo(NSWindowOrderingMode::Above, window as isize);
     }
 }
 
+type Info = NSDictionary<NSString, AnyObject>;
+
+pub(super) fn listed(option: CGWindowListOption, window: u32) -> Vec<Retained<Info>> {
+    CGWindowListCopyWindowInfo(option, window).map_or_else(Vec::new, |list| {
+        // SAFETY: CFArray is toll-free bridged to NSArray, and this list holds dictionaries.
+        let list: &NSArray<Info> = unsafe { &*(&raw const *list).cast() };
+        list.to_vec()
+    })
+}
+
+/// The height of the upper edge of the first screen, from which others count down.
+fn top_of_first_screen() -> Option<f64> {
+    let screens = NSScreen::screens(MainThreadMarker::new()?);
+    Some(screens.firstObject()?.frame().max().y)
+}
+
+fn holds(frame: NSRect, point: NSPoint) -> bool {
+    point.x >= frame.min().x
+        && point.x <= frame.max().x
+        && point.y >= frame.min().y
+        && point.y <= frame.max().y
+}
+
 /// The frame of a window of any app, in AppKit's coordinates. `None` when it is not on screen.
-fn bounds_of(window: u32) -> Option<NSRect> {
-    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
-    // SAFETY: CFArray is toll-free bridged to NSArray, and this list holds dictionaries.
-    let list: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe { &*(&raw const *list).cast() };
-    let info = list.firstObject()?;
-    info.objectForKey(ns_string!("kCGWindowIsOnscreen"))?;
+pub(super) fn bounds_of(window: u32) -> Option<NSRect> {
+    let list = listed(CGWindowListOption::OptionIncludingWindow, window);
+    let info = list.first()?;
+    on_screen(info).then(|| frame_of(info))?
+}
+
+pub(super) fn on_screen(info: &Info) -> bool {
+    info.objectForKey(ns_string!("kCGWindowIsOnscreen"))
+        .is_some()
+}
+
+pub(super) fn frame_of(info: &Info) -> Option<NSRect> {
     let bounds = info
         .objectForKey(ns_string!("kCGWindowBounds"))?
         .downcast::<NSDictionary>()
@@ -884,23 +956,17 @@ fn bounds_of(window: u32) -> Option<NSRect> {
         )
     };
     let size = NSSize::new(side(ns_string!("Width"))?, side(ns_string!("Height"))?);
-    let mtm = MainThreadMarker::new()?;
-    let primary = NSScreen::screens(mtm).firstObject()?.frame();
-    let y = primary.max().y - side(ns_string!("Y"))? - size.height;
+    let y = top_of_first_screen()? - side(ns_string!("Y"))? - size.height;
     Some(NSRect::new(NSPoint::new(side(ns_string!("X"))?, y), size))
 }
 
 fn screen_of_pointer(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     let pointer = NSEvent::mouseLocation();
     let screens = NSScreen::screens(mtm);
-    let holds = |screen: &Retained<NSScreen>| {
-        let frame = screen.frame();
-        pointer.x >= frame.min().x
-            && pointer.x <= frame.max().x
-            && pointer.y >= frame.min().y
-            && pointer.y <= frame.max().y
-    };
-    screens.iter().find(holds).or_else(|| screens.firstObject())
+    screens
+        .iter()
+        .find(|screen| holds(screen.frame(), pointer))
+        .or_else(|| screens.firstObject())
 }
 
 /// A window without a frame that takes no event, and the layer to draw in.
@@ -942,7 +1008,7 @@ fn color_of(ending: Ending) -> [f64; 3] {
     }
 }
 
-fn rgb([red, green, blue]: [f64; 3], alpha: f64) -> Retained<CGColor> {
+pub(super) fn rgb([red, green, blue]: [f64; 3], alpha: f64) -> Retained<CGColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, alpha).CGColor()
 }
 
@@ -1061,7 +1127,7 @@ fn set_colors(layer: &CAGradientLayer, colors: &[Retained<CGColor>]) {
     }
 }
 
-fn shape(width: f64) -> Retained<CAShapeLayer> {
+pub(super) fn shape(width: f64) -> Retained<CAShapeLayer> {
     let layer = CAShapeLayer::layer();
     layer.setFillColor(None);
     layer.setLineWidth(width);
@@ -1073,7 +1139,7 @@ fn shape(width: f64) -> Retained<CAShapeLayer> {
     layer
 }
 
-type Drawn = objc2_core_foundation::CFRetained<CGMutablePath>;
+pub(super) type Drawn = objc2_core_foundation::CFRetained<CGMutablePath>;
 
 fn add(path: &CGMutablePath, points: &[(f64, f64)]) {
     for (at, (x, y)) in points.iter().enumerate() {
@@ -1088,7 +1154,7 @@ fn add(path: &CGMutablePath, points: &[(f64, f64)]) {
     }
 }
 
-fn line(points: &[(f64, f64)], closed: bool) -> Drawn {
+pub(super) fn line(points: &[(f64, f64)], closed: bool) -> Drawn {
     let path = CGMutablePath::new();
     add(&path, points);
     if closed {
@@ -1116,14 +1182,14 @@ fn alert_path(x: f64, y: f64) -> Drawn {
     path
 }
 
-fn arc(x: f64, y: f64, radius: f64, from: f64, to: f64) -> Drawn {
+pub(super) fn arc(x: f64, y: f64, radius: f64, from: f64, to: f64) -> Drawn {
     let path = CGMutablePath::new();
     // SAFETY: the path is valid and no transform is given.
     unsafe { CGMutablePath::add_arc(Some(&path), std::ptr::null(), x, y, radius, from, to, false) };
     path
 }
 
-enum Curve {
+pub(super) enum Curve {
     /// What arrives.
     Out,
     /// What leaves, and only that.
@@ -1141,15 +1207,31 @@ fn curve(curve: Curve) -> Retained<CAMediaTimingFunction> {
     CAMediaTimingFunction::functionWithControlPoints(a, b, c, d)
 }
 
-fn number(value: f64) -> Retained<NSNumber> {
+pub(super) fn number(value: f64) -> Retained<NSNumber> {
     NSNumber::new_f64(value)
+}
+
+/// Lets a layer spring from this transform into its place.
+pub(super) fn spring(
+    from: CATransform3D,
+    stiffness: f64,
+    damping: f64,
+) -> Retained<CASpringAnimation> {
+    let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+    spring.setMass(1.0);
+    spring.setStiffness(stiffness);
+    spring.setDamping(damping);
+    spring.setDuration(spring.settlingDuration());
+    // SAFETY: a layer's transform is animated between values that hold a CATransform3D.
+    unsafe { spring.setFromValue(Some(&transform_value(from))) };
+    spring
 }
 
 fn transform_value(transform: CATransform3D) -> Retained<NSValue> {
     NSValue::new(transform)
 }
 
-fn basic(
+pub(super) fn basic(
     key: &str,
     from: &AnyObject,
     to: &AnyObject,
@@ -1221,14 +1303,14 @@ fn later(animation: &CABasicAnimation, seconds: f64) {
 }
 
 /// Changes layers without the animation that a layer adds by itself.
-fn at_once(change: impl FnOnce()) {
+pub(super) fn at_once(change: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     change();
     CATransaction::commit();
 }
 
-fn moving(seconds: f64, change: impl FnOnce()) {
+pub(super) fn moving(seconds: f64, change: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setAnimationDuration(seconds);
     CATransaction::setAnimationTimingFunction(Some(&curve(Curve::Out)));
