@@ -130,6 +130,7 @@ import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
 import { nearbyRows, scrollingSelectionStroke, type StrokeViewport } from './selectionStroke';
+import { catalogInsets, scrollOffset } from './selectionStrokeModel';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import {
   adjacentChatKey,
@@ -158,6 +159,7 @@ type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
   scroll: AnimatedValue;
+  onHeight: (height: number) => void;
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
@@ -188,7 +190,10 @@ function ChatTabs(props: {
   };
   return (
     <View
-      onLayout={({ bounds }) => origin.set(bounds.origin.y)}
+      onLayout={({ bounds }) => {
+        origin.set(bounds.origin.y);
+        props.onHeight(bounds.size.height);
+      }}
       style={{
         position: 'sticky',
         top: insets().top,
@@ -488,7 +493,8 @@ function rowGestures(
     editingLayout,
     multi: () => mode() !== null,
     resetGestures: reset,
-    scroll: () => stroke?.scroll(),
+    scroll: (y: number) => stroke?.scroll(y),
+    layout: () => stroke?.layout(),
     cancelStroke,
     suppressPress: ({ clickCount, pagePosition }: PressEvent) =>
       clickCount > 0 &&
@@ -1241,7 +1247,6 @@ export function ChatListScreen(props: {
   onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
-  const insets = safeAreaInsets();
   const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
@@ -1252,7 +1257,7 @@ export function ChatListScreen(props: {
   // NavPage can report its header inset before UIKit sends the first offset.
   // Start below every sticky threshold with a value that stays finite in f32.
   const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
-  let catalog: ScrollRef | undefined;
+  let viewport: StrokeViewport | undefined;
   let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
@@ -1285,21 +1290,6 @@ export function ChatListScreen(props: {
     listScope();
     positions.clear();
   });
-  // Restore only after the new content extent has been applied. Otherwise the
-  // native shrink clamp and scrollTo can both subtract the old offset.
-  const restorePosition = () => {
-    const top = -insets().top;
-    // UIKit clamps scrollTo against the actual adjustedContentInset, including
-    // the current tab bar and accessory. A JS content-height cap loses that range.
-    const saved = positions.get(category()) ?? top;
-    const y =
-      platform.os === 'ios'
-        ? saved
-        : Math.max(top, Math.min(saved, catalogEnd() + bottomPadding() - viewportHeight()));
-    positions.set(category(), y);
-    catalog?.scrollTo({ y, animated: false });
-    setCatalogBrowsing(y > 1);
-  };
   cleanup(() => {
     selectionEpoch++;
     setCatalogBrowsing(false);
@@ -1308,22 +1298,12 @@ export function ChatListScreen(props: {
     const epoch = selectionEpoch;
     props.onOpenSession(item, () => selectionEpoch === epoch);
   };
-  const viewportHeight = signal(0);
-  const catalogEnd = signal(0);
-  const barHeight = signal(spacing.rowMinHeight + 8);
-  const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const searchAvailable = () =>
     platform.os === 'ios' &&
     !selection.editingLayout() &&
     !props.covered &&
     !renamingItem() &&
     !confirmingDelete();
-  const bottomPadding = (): number =>
-    selection.editingLayout()
-      ? selectionBarBottom() + barHeight() + spacing.pageX
-      : props.active() && searchAvailable()
-        ? Math.max(props.bottomPadding, keyboardFrame().height)
-        : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -1399,17 +1379,7 @@ export function ChatListScreen(props: {
   };
   const selection = {
     ...batch,
-    ...rowGestures(
-      batch,
-      () =>
-        catalog && {
-          ref: catalog,
-          offset: () => positions.get(category()) ?? -insets().top,
-          insets: () => ({ top: insets().top, bottom: bottomPadding() }),
-        },
-      visibleRows,
-      begin,
-    ),
+    ...rowGestures(batch, () => viewport, visibleRows, begin),
   };
   cleanup(selection.resetGestures);
   effect(() => {
@@ -1814,19 +1784,82 @@ export function ChatListScreen(props: {
         />
       }
     >
+      <CatalogContent />
+    </NavPage>
+  );
+
+  function CatalogContent() {
+    // Only descendants of NavPage see UIKit's header, tab bar and accessory insets.
+    const insets = safeAreaInsets();
+    const tabsHeight = signal(0);
+    let marker: ViewRef;
+    let viewportHeight = 0;
+    const catalogEnd = signal(0);
+    const barHeight = signal(spacing.rowMinHeight + 8);
+    const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
+    const bottomPadding = (): number =>
+      selection.editingLayout()
+        ? selectionBarBottom() + barHeight() + spacing.pageX
+        : props.active() && searchAvailable()
+          ? Math.max(props.bottomPadding, keyboardFrame().height)
+          : props.bottomPadding;
+    // Restore only after the new content extent has been applied. Otherwise the
+    // native shrink clamp and scrollTo can both subtract the old offset.
+    const restorePosition = () => {
+      const top = -insets().top;
+      // UIKit clamps scrollTo against the actual adjustedContentInset, including
+      // the current tab bar and accessory. A JS content-height cap loses that range.
+      const saved = positions.get(category()) ?? top;
+      const y =
+        platform.os === 'ios'
+          ? saved
+          : Math.max(top, Math.min(saved, catalogEnd() + bottomPadding() - viewportHeight));
+      positions.set(category(), y);
+      viewport?.ref.scrollTo({ y, animated: false });
+      setCatalogBrowsing(y > 1);
+    };
+
+    const strokeInsets = computed(() => catalogInsets(insets(), tabsHeight(), bottomPadding()));
+    effect(() => {
+      strokeInsets();
+      catalogEnd();
+      untracked(selection.layout);
+    });
+    cleanup(() => {
+      viewport = undefined;
+      selection.resetGestures();
+    });
+
+    function attach(ref: ScrollRef) {
+      viewport = {
+        ref,
+        insets: strokeInsets,
+        async measure() {
+          const [box, end] = await Promise.all([ref.measure(), marker.measure()]);
+          if (!box || !end) return;
+          const top = box.pagePosition.y;
+          return { top, bottom: top + box.bounds.size.height, offset: scrollOffset(top, end) };
+        },
+      };
+    }
+
+    return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <If when={searchAvailable()}>
           <CatalogSearchControl onRef={(ref) => (catalogSearch = ref)} />
         </If>
         <Scroll
-          ref={(ref) => (catalog = ref)}
+          ref={attach}
           testID="chat-catalog"
           keyboardDismissMode="interactive"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
-          onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
+          onLayout={({ bounds }) => {
+            viewportHeight = bounds.size.height;
+            selection.layout();
+          }}
           onScrollDragStart={(event) => {
             selection.cancelStroke();
             selection.dismiss();
@@ -1834,7 +1867,7 @@ export function ChatListScreen(props: {
           }}
           onScroll={(event) => {
             positions.set(category(), event.offset.y);
-            selection.scroll();
+            selection.scroll(event.offset.y);
             setCatalogBrowsing(event.offset.y > 1);
             pager.scroll(event);
           }}
@@ -1855,6 +1888,7 @@ export function ChatListScreen(props: {
 
           <ChatTabs
             scroll={catalogOffset}
+            onHeight={tabsHeight.set}
             selected={category()}
             counts={sections().counts}
             onNextPage={nextPage}
@@ -2237,6 +2271,7 @@ export function ChatListScreen(props: {
               let first = true;
               return (
                 <View
+                  ref={(ref) => (marker = ref)}
                   onLayout={({ bounds }) => {
                     catalogEnd.set(bounds.origin.y);
                     if (first) restorePosition();
@@ -2332,6 +2367,6 @@ export function ChatListScreen(props: {
           </Scroll>
         </Sheet>
       </View>
-    </NavPage>
-  );
+    );
+  }
 }
