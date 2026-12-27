@@ -2998,6 +2998,80 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
     }
 }
 
+fn title_span<'a>(raw: &'a str, mut lines: impl Iterator<Item = &'a str>) -> (usize, String) {
+    let (head, suffix) = raw.split_at(strip_yaml_inline_comment(raw).len());
+    let value = head.trim_start();
+    if value.is_empty() {
+        let mut prefix = suffix.to_owned();
+        for line in lines.by_ref() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                prefix.push_str(line);
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) {
+                break;
+            }
+            let (extra, tail) = title_span(line, lines);
+            let end = prefix.len() - suffix.len() + line.len() + extra;
+            if !prefix.contains('#') {
+                return (end, tail);
+            }
+            if tail.contains('#') {
+                prefix.push_str(&tail);
+            }
+            return (end, prefix);
+        }
+        return (0, suffix.to_owned());
+    }
+    let quote = value.bytes().next().filter(|b| matches!(b, b'\'' | b'"'));
+    if quote.is_some_and(|q| find_closing_quote_byte(value, q, 1).is_some()) {
+        return (0, suffix.to_owned());
+    }
+    let block = is_yaml_block_header(value);
+    let mut indent = None;
+    let mut scanned = 0;
+    let mut end = 0;
+    for line in lines {
+        scanned += line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        if let Some(q) = quote {
+            if let Some(close) = find_closing_quote_byte(line, q, 0) {
+                return (scanned, line[close + 1..].to_owned());
+            }
+            continue;
+        }
+        if block {
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            let required = indent.get_or_insert_with(|| {
+                value
+                    .bytes()
+                    .find(u8::is_ascii_digit)
+                    .map_or(spaces, |d| usize::from(d - b'0'))
+            });
+            if spaces < *required {
+                break;
+            }
+        } else {
+            let plain = strip_yaml_inline_comment(line);
+            if plain.is_empty() {
+                break;
+            }
+            let tail = &line[plain.len()..];
+            if tail.contains('#') {
+                return (scanned, tail.to_owned());
+            }
+        }
+        end = scanned;
+    }
+    (end, suffix.to_owned())
+}
+
 fn retitle(raw: &str, title: &str) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() || title.contains(['\n', '\r', '\0']) {
@@ -3011,18 +3085,12 @@ fn retitle(raw: &str, title: &str) -> Result<String, String> {
         let mut start = raw.find('\n').unwrap() + 1;
         let mut lines = fm.split_inclusive('\n');
         while let Some(line) = lines.next() {
-            if line
-                .split_once(':')
-                .is_some_and(|(key, _)| key.trim_end().eq_ignore_ascii_case("title"))
+            if let Some((key, raw_value)) = line.split_once(':')
+                && key.trim_end().eq_ignore_ascii_case("title")
             {
-                let mut end = start + line.len();
-                for continuation in lines
-                    .take_while(|s| s.starts_with([' ', '\t']) && !s.trim_start().starts_with('#'))
-                {
-                    end += continuation.len();
-                }
+                let (extra, suffix) = title_span(raw_value, lines);
+                let end = start + line.len() + extra;
                 let value = title.replace('\'', "''");
-                let suffix = &line[strip_yaml_inline_comment(line).len()..];
                 next.replace_range(start..end, &format!("title: '{value}'{suffix}"));
                 replaced = true;
                 break;
@@ -3382,6 +3450,44 @@ mod tests {
             retitle("---\ntags: []\n---\nText", "New").unwrap(),
             "---\ntags: []\n---\n# New\n\nText"
         );
+    }
+
+    #[test]
+    fn retitle_replaces_the_complete_multiline_title() {
+        for old in [
+            "|- # keep\n  Original\n\n  Subtitle",
+            ">- # keep\n  Original\n  # Example\n  Subtitle",
+            "|2- # keep\n    Original\n  # Example\n  Subtitle",
+            "\"Original\n\n  # Example\n  Subtitle\" # keep",
+            "'It''s\n  # Example\n  Subtitle' # keep",
+            "Original\n\n  Subtitle # keep",
+        ] {
+            let tail = "\n\n # separate\nauthor: Alex\n---\n# Chapter\nKeep.\n";
+            assert_eq!(
+                retitle(&format!("---\ntitle: {old}{tail}"), "New").unwrap(),
+                format!("---\ntitle: 'New' # keep{tail}")
+            );
+        }
+    }
+
+    #[test]
+    fn retitle_classifies_the_first_indented_value() {
+        for (value, suffix) in [
+            ("\n  |- # keep\n    Original\n    Subtitle", " # keep"),
+            ("\n  \"Original\n  # Example\n  Subtitle\"", ""),
+            ("\n  \"Original\n  Part #2\" # keep", " # keep"),
+            ("\n  # note title\n  Original", "\n  # note title"),
+            (" # keep\n  'Original\n  Part #2'", " # keep"),
+            (" # label\n  |- # keep\n    Old", " # label\n # keep"),
+            (" # label", " # label"),
+            ("\n  # comment only", "\n  # comment only"),
+        ] {
+            let tail = "\n\n # separate\nauthor: Alex\n---\n# Chapter\n";
+            assert_eq!(
+                retitle(&format!("---\ntitle:{value}{tail}"), "New").unwrap(),
+                format!("---\ntitle: 'New'{suffix}{tail}")
+            );
+        }
     }
 
     #[test]
