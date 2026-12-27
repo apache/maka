@@ -28,11 +28,11 @@ import {
 function makeEntries(overrides = {}) {
   return [
     {
-      key: 'quick-chat-ui/tool/bot',
-      alias: overrides.botAlias,
-      keywords: ['bot', 'Maka Bot', '助手'],
+      key: 'quick-chat-ui/tool/baka',
+      alias: overrides.bakaAlias,
+      keywords: ['baka', 'Maka Baka', '助手'],
       scopeable: isEntryScopeable({ run: () => {}, scopeable: true }),
-      item: { id: 'bot' },
+      item: { id: 'baka' },
     },
     {
       key: 'calculator-ui/tool/calc',
@@ -110,23 +110,23 @@ test('inlineScopeKeywords and matchScopePrefix enforce that explicit alias repla
   assert.equal(matchScopePrefix('google rust', entries, inline), null);
 });
 
-test('bot and calc enter scope pills while pure action commands do not', () => {
+test('baka and calc enter scope pills while pure action commands do not', () => {
   const entries = makeEntries({ screenshotAlias: 'ss', dictationAlias: 'mic' });
 
-  const botEn = matchScopePrefix('bot summarize today', entries, []);
-  assert.equal(botEn?.kind, 'entry');
-  assert.equal(botEn?.candidate.item.id, 'bot');
-  assert.equal(botEn?.rest, 'summarize today');
+  const bakaEn = matchScopePrefix('baka summarize today', entries, []);
+  assert.equal(bakaEn?.kind, 'entry');
+  assert.equal(bakaEn?.candidate.item.id, 'baka');
+  assert.equal(bakaEn?.rest, 'summarize today');
 
-  const botZh = matchScopePrefix('助手 帮我看看', entries, []);
-  assert.equal(botZh?.kind, 'entry');
-  assert.equal(botZh?.candidate.item.id, 'bot');
-  assert.equal(botZh?.rest, '帮我看看');
+  const bakaZh = matchScopePrefix('助手 帮我看看', entries, []);
+  assert.equal(bakaZh?.kind, 'entry');
+  assert.equal(bakaZh?.candidate.item.id, 'baka');
+  assert.equal(bakaZh?.rest, '帮我看看');
 
-  const botEmpty = matchScopePrefix('bot ', entries, []);
-  assert.equal(botEmpty?.kind, 'entry');
-  assert.equal(botEmpty?.candidate.item.id, 'bot');
-  assert.equal(botEmpty?.rest, '');
+  const bakaEmpty = matchScopePrefix('baka ', entries, []);
+  assert.equal(bakaEmpty?.kind, 'entry');
+  assert.equal(bakaEmpty?.candidate.item.id, 'baka');
+  assert.equal(bakaEmpty?.rest, '');
 
   const calcEn = matchScopePrefix('calc 12 * 34', entries, []);
   assert.equal(calcEn?.kind, 'entry');
@@ -190,7 +190,7 @@ test('Quicklink {query} scopes match added presets, explicit aliases, and locali
   // Non-template links and ordinary free-text queries must not enter any scope.
   assert.equal(matchScopePrefix('docs intro', entries, inline), null);
   assert.equal(matchScopePrefix('hello world', entries, inline), null);
-  assert.equal(matchScopePrefix('bot', entries, inline), null);
+  assert.equal(matchScopePrefix('baka', entries, inline), null);
   assert.equal(matchScopePrefix('   ', entries, inline), null);
 });
 
@@ -218,10 +218,10 @@ test('priority order: custom plugin alias > explicit Quicklink alias > plugin ke
       alias: 'f',
     },
     {
-      id: 'unaliased-bot-link',
+      id: 'unaliased-baka-link',
       kind: 'link',
-      name: 'Bot',
-      value: 'https://bot.example.com/?q={query}',
+      name: 'Baka',
+      value: 'https://baka.example.com/?q={query}',
     },
     {
       id: 'unaliased-file-link',
@@ -259,9 +259,9 @@ test('priority order: custom plugin alias > explicit Quicklink alias > plugin ke
   assert.equal(m4?.candidate.item.title, 'FastSearch');
 
   // 3. Built-in plugin keywords beat un-aliased single-word Quicklink names (no accidental command hijack).
-  const mBot = matchScopePrefix('bot summarize', withoutPluginAlias, inline);
-  assert.equal(mBot?.kind, 'entry');
-  assert.equal(mBot?.candidate.item.id, 'bot');
+  const mBaka = matchScopePrefix('baka summarize', withoutPluginAlias, inline);
+  assert.equal(mBaka?.kind, 'entry');
+  assert.equal(mBaka?.candidate.item.id, 'baka');
 
   const mFileZh = matchScopePrefix('文件 notes.md', withoutPluginAlias, inline);
   assert.equal(mFileZh?.kind, 'entry');

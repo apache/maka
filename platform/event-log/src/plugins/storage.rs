@@ -48,6 +48,7 @@ impl EventLog {
             .map_err(|error| invalid(&error.to_string()))?;
         let namespace = namespace.clone();
         self.connection.read(move |connection| {
+            // SQLite may seek on either lower bound, so both must advance with the cursor.
             // Select key/size first: the page budget must bound decoding and
             // allocation as well as the serialized reply. Keep one overflow key.
             let rows: Vec<(String, i64, Option<String>, bool)> = connection.prepare_cached("WITH candidates AS (
@@ -62,7 +63,7 @@ impl EventLog {
                     bounded.position = 1 OR (bounded.position <= 64 AND bounded.total <= ?5)
                  FROM bounded JOIN plugin_data AS data
                    ON data.package_id = ?1 AND data.scope_id = ?2 AND data.key = bounded.key
-                 ORDER BY data.key")?.query_map(rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), &query.prefix, query.after.as_deref().unwrap_or(""), MAX_PAGE_BYTES as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+                 ORDER BY data.key")?.query_map(rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), query.after.as_deref().unwrap_or(&query.prefix), query.after.as_deref().unwrap_or(""), MAX_PAGE_BYTES as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
             let mut entries: Vec<maka_plugin_core::storage::Entry> = Vec::new();
             let mut next_after = None;
             for (key, revision, value, fits) in rows {
@@ -88,6 +89,7 @@ impl EventLog {
             .map_err(|error| invalid(&error.to_string()))?;
         let namespace = namespace.clone();
         self.connection.read(move |connection| {
+            // SQLite may seek on either lower bound, so both must advance with the cursor.
             // Select key/size first: the page budget must bound decoding and
             // allocation as well as the serialized reply. Keep one overflow key.
             let rows: Vec<(String, i64, Option<String>, bool)> = connection.prepare_cached("WITH candidates AS (
@@ -103,7 +105,7 @@ impl EventLog {
                     bounded.position = 1 OR (bounded.position <= 64 AND bounded.total <= ?5)
                  FROM bounded JOIN plugin_data AS data
                    ON data.package_id = ?1 AND data.scope_id = ?2 AND data.key = bounded.key
-                 ORDER BY data.key")?.query_map(rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), &query.prefix, query.after.as_deref().unwrap_or(""), MAX_PAGE_BYTES as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+                 ORDER BY data.key")?.query_map(rusqlite::params![namespace.package(), String::from(namespace.scope().clone()), query.after.as_deref().unwrap_or(&query.prefix), query.after.as_deref().unwrap_or(""), MAX_PAGE_BYTES as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<Vec<_>, _>>()?;
             let mut entries: Vec<maka_plugin_core::storage::Entry> = Vec::new();
             let mut next_after = None;
             for (key, revision, value, fits) in rows {

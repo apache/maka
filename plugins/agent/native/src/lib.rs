@@ -90,6 +90,8 @@ pub struct Resources {
     pub budget: Option<maka_agent_facts::durable::Budget>,
     pub initial_permissions: Option<maka_agent_api::contract::WorkspacePermissions>,
     pub pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
+    #[cfg(test)]
+    pub(crate) model_observation: Option<crate::model::Observation>,
 }
 
 pub fn provide_with_resources(

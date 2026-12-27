@@ -38,11 +38,11 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_FALLBACK_TURNS: usize = 6;
 const MAX_FALLBACK_SCAN_RUNS_ORDINARY: usize = 32;
-const MAX_FALLBACK_SCAN_RUNS_BOT: usize = 128;
+const MAX_FALLBACK_SCAN_RUNS_BAKA: usize = 128;
 const FALLBACK_RUN_PAGE_LIMIT: u32 = 16;
 const MAX_FALLBACK_DIALOGUE_BYTES: usize = 6 * 1024;
 const MAX_FALLBACK_MESSAGE_BYTES: usize = 2 * 1024;
-const FALLBACK_BOT_OUTBOX_TAIL: usize = 64;
+const FALLBACK_BAKA_OUTBOX_TAIL: usize = 64;
 const FALLBACK_OUTPUT_TOKENS: u64 = 512;
 
 enum OriginalPrefixOutcome {
@@ -321,11 +321,11 @@ impl Owner {
             policy_revision: policy.revision,
             suggestion: None,
         };
-        let is_bot = self.is_bot_session(&input.session_id).await?;
+        let is_baka = self.is_baka_session(&input.session_id).await?;
         if !settings.enabled
             || session.archived
             || session.configuration.parent_session_id.is_some()
-            || (settings.ordinary_sessions_only && is_bot)
+            || (settings.ordinary_sessions_only && is_baka)
         {
             return Ok(result);
         }
@@ -384,9 +384,9 @@ impl Owner {
             return Ok(result);
         }
 
-        // MakaBot and memory-projected runs bypass wire-prefix reuse so internal
+        // MakaBaka and memory-projected runs bypass wire-prefix reuse so internal
         // monologue, tool traces, and run-scoped memory projections never leak.
-        if !is_bot
+        if !is_baka
             && matches!(boundary.spec.backend, BackendSpec::Model { .. })
             && boundary.spec.memory_projection.is_none()
         {
@@ -420,7 +420,7 @@ impl Owner {
                 &input,
                 &scope,
                 &session,
-                is_bot,
+                is_baka,
                 policy.revision,
                 settings,
                 language,
@@ -697,7 +697,7 @@ impl Owner {
         input: &PredictNextMessage,
         scope: &Scope,
         session: &SessionRecord<ResolvedConfiguration>,
-        is_bot: bool,
+        is_baka: bool,
         policy_revision: u64,
         settings: &MessagePredictionSettings,
         language: Language,
@@ -731,7 +731,7 @@ impl Owner {
                     return Ok(None);
                 }
                 let Some(dialogue) = self
-                    .extract_visible_dialogue(history, cut, boundary, is_bot)
+                    .extract_visible_dialogue(history, cut, boundary, is_baka)
                     .await?
                 else {
                     return Ok(None);
@@ -762,7 +762,7 @@ impl Owner {
                     return Ok(None);
                 };
                 let Some(dialogue) = self
-                    .extract_visible_dialogue(history, cut, boundary, is_bot)
+                    .extract_visible_dialogue(history, cut, boundary, is_baka)
                     .await?
                 else {
                     return Ok(None);
@@ -901,7 +901,7 @@ impl Owner {
         history: &SessionHistory,
         cut: &HistoryCut,
         boundary: &RunSource,
-        is_bot: bool,
+        is_baka: bool,
     ) -> Result<Option<String>, String> {
         if matches!(boundary.spec.backend, BackendSpec::Historical {})
             || matches!(
@@ -912,10 +912,10 @@ impl Owner {
             return Ok(None);
         }
 
-        let mut bot_replies: HashMap<String, Vec<String>> = if is_bot {
+        let mut baka_replies: HashMap<String, Vec<String>> = if is_baka {
             let messages = self
-                .bot
-                .recent_messages(&boundary.spec.session_id, FALLBACK_BOT_OUTBOX_TAIL)
+                .baka
+                .recent_messages(&boundary.spec.session_id, FALLBACK_BAKA_OUTBOX_TAIL)
                 .await
                 .map_err(|error| error.to_string())?;
             let mut by_turn: HashMap<String, Vec<String>> = HashMap::new();
@@ -932,8 +932,8 @@ impl Owner {
             HashMap::new()
         };
 
-        let max_scan_runs = if is_bot {
-            MAX_FALLBACK_SCAN_RUNS_BOT
+        let max_scan_runs = if is_baka {
+            MAX_FALLBACK_SCAN_RUNS_BAKA
         } else {
             MAX_FALLBACK_SCAN_RUNS_ORDINARY
         };
@@ -992,9 +992,9 @@ impl Owner {
                 }
 
                 let user = self.extract_visible_user_text(history, cut, source).await?;
-                let assistant = if is_bot {
+                let assistant = if is_baka {
                     // Consume each turn's SendUser replies once so continuations sharing turn_id do not duplicate them.
-                    bot_replies
+                    baka_replies
                         .remove(&source.spec.turn_id)
                         .filter(|parts| !parts.is_empty())
                         .map(|parts| parts.join("\n\n"))

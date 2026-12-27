@@ -43,3 +43,20 @@ test('never restore a conversation into a replacement pairing or a temporary hos
   assert.equal(restoreConversation(saved, []), undefined);
   assert.equal(conversationBookmark({ ...host, ephemeral: true }, 'ma_chat'), null);
 });
+
+test('only a mirrored bookmark waits for its directory and still requires its original binding', () => {
+  const loading = { generation: 7, origin: 'https://example.test', sync: 'loading' } as const;
+  const ready = { ...loading, sync: 'ready' } as const;
+  const mirror = { ...host, mirrored: true, serverBinding: 'server-' + 'a'.repeat(64) };
+  const direct = conversationBookmark(host, 'ma_direct');
+  assert.equal(restoreConversation(direct, [host], loading)?.sessionId, 'ma_direct');
+  for (const sessionId of ['', 'ma_chat']) {
+    const saved = conversationBookmark(mirror, sessionId);
+    const pending = restoreConversation(saved, [host], loading);
+    assert.ok(pending?.target === 'restoreMirror');
+    assert.equal(pending.generation, loading.generation);
+    assert.equal(restoreConversation(pending.saved, [mirror], ready)?.sessionId, sessionId);
+    const replaced = { ...mirror, serverBinding: 'server-' + 'b'.repeat(64) };
+    assert.equal(restoreConversation(pending.saved, [replaced], ready), undefined);
+  }
+});

@@ -30,7 +30,7 @@ use maka_sandbox::workspace::BindingRef;
 enum ReplyFormat {
     Created,
     SessionCreate,
-    Bot,
+    Baka,
 }
 
 pub(super) enum Purpose {
@@ -44,7 +44,7 @@ pub(super) enum Purpose {
         kind: SessionKind,
         relay: Relay,
     },
-    Bot {
+    Baka {
         guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
         mutations: Vec<Mutation>,
     },
@@ -87,10 +87,10 @@ impl PreparedCreation {
             Self::Ready(change) => NativeMutation::Computed { change },
         }
     }
-    pub(super) fn into_bot(self) -> NativeMutation<BotOpened> {
+    pub(super) fn into_baka(self) -> NativeMutation<BakaOpened> {
         match self {
-            Self::Rejected(_) => NativeMutation::Returned(BotOpened::Rejected {
-                reason: BotRejection::CreationRejected,
+            Self::Rejected(_) => NativeMutation::Returned(BakaOpened::Rejected {
+                reason: BakaRejection::CreationRejected,
             }),
             Self::Ready(change) => NativeMutation::Computed { change },
         }
@@ -128,7 +128,7 @@ impl Owner {
                     ReplyFormat::Created
                 },
                 None,
-                self.prepare_bot_watch(scope, id).await?,
+                self.prepare_baka_watch(scope, id).await?,
                 None,
             ),
             Purpose::Room {
@@ -146,7 +146,7 @@ impl Owner {
             Purpose::CrossRoot { relay, .. } => {
                 (ReplyFormat::SessionCreate, None, Vec::new(), Some(relay))
             }
-            Purpose::Bot { guard, mutations } => (ReplyFormat::Bot, Some(guard), mutations, None),
+            Purpose::Baka { guard, mutations } => (ReplyFormat::Baka, Some(guard), mutations, None),
         };
         let writer = match scope.identity.agent() {
             Some(execution) => {
@@ -203,7 +203,7 @@ impl Owner {
                 let extra = if mutations.is_empty() {
                     None
                 } else {
-                    Some(self.bot.prepare_creation_storage(mutations, &accepted)?)
+                    Some(self.baka.prepare_creation_storage(mutations, &accepted)?)
                 };
                 Ok(Creation {
                     creation,
@@ -216,7 +216,7 @@ impl Owner {
                     guard,
                     _worktree_pin: worktree_pin,
                     caller,
-                    bot: self.bot.clone(),
+                    baka: self.baka.clone(),
                 })
             })
             .map_err(|error| error.to_string())?;
@@ -235,7 +235,7 @@ struct Creation<S, B> {
     guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     _worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
     caller: Option<maka_agent_state::CallerFence>,
-    bot: Arc<bot::Bot>,
+    baka: Arc<baka::Baka>,
 }
 
 #[derive(Serialize)]
@@ -248,13 +248,13 @@ struct CreationResult<T, E> {
 struct CreationCommit<T, E> {
     inner: T,
     extra: Option<E>,
-    bot: Arc<bot::Bot>,
-    registration: Option<bot::Registration>,
+    baka: Arc<baka::Baka>,
+    registration: Option<baka::Registration>,
 }
 fn creation_reply(format: ReplyFormat, reason: Rejection) -> Result<Value, StoreError> {
     Ok(match format {
-        ReplyFormat::Bot => serde_json::to_value(BotOpened::Rejected {
-            reason: BotRejection::CreationRejected,
+        ReplyFormat::Baka => serde_json::to_value(BakaOpened::Rejected {
+            reason: BakaRejection::CreationRejected,
         })?,
         ReplyFormat::Created => serde_json::to_value(Created::Rejected { reason })?,
         ReplyFormat::SessionCreate => {
@@ -359,18 +359,18 @@ where
                     notification = notification.combine(extra.notification);
                     if extra.changed {
                         notification =
-                            notification.with_topic(maka_event_log::CommitTopic::BotWatches);
+                            notification.with_topic(maka_event_log::CommitTopic::BakaWatches);
                     }
                     if let Some(index) = *index {
                         registration =
-                            Some(bot::Registration::from_record(extra.value[index].clone())?);
+                            Some(baka::Registration::from_record(extra.value[index].clone())?);
                     }
                     extra_value = Some(extra.value);
                 }
                 let mut record = self.planned.record(creation.value.clone())?;
                 record.is_room = is_room;
                 let reply = match reply_format {
-                    ReplyFormat::Bot => serde_json::to_value(BotOpened::Opened {
+                    ReplyFormat::Baka => serde_json::to_value(BakaOpened::Opened {
                         session_id: record.metadata.id,
                         created: true,
                     })?,
@@ -399,7 +399,7 @@ where
                         success: Some(CreationCommit {
                             inner: creation.value,
                             extra: extra_value,
-                            bot: self.bot.clone(),
+                            baka: self.baka.clone(),
                             registration,
                         }),
                     },
@@ -426,7 +426,7 @@ where
             let inner = S::committed(success.inner);
             let extra = success.extra.map(B::committed);
             if let Some(registration) = success.registration {
-                success.bot.observe(registration);
+                success.baka.observe(registration);
             }
             (inner, extra)
         });
