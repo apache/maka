@@ -269,13 +269,17 @@ function PreviewBody(
   const toolbarVisibility = () => (focused() ? 'hidden' : 'visible');
   let zoomView: ScrollRef | undefined;
   let pendingTap: ReturnType<typeof setTimeout> | undefined;
+  const cancelTap = () => clearTimeout(pendingTap);
+  // Raw touch capture on Android lets the dismiss gate intercept a pinch before Scroll sees it.
+  // Its press-down inside Scroll waits one tap timeout before firing.
+  const android = platform.os === 'android';
   const pageWidth = computed(() => size().width);
   effect(() => {
     if (gallery()) pageWidth();
     url();
     zoomed.set(false);
     focused.set(false);
-    cleanup(() => clearTimeout(pendingTap));
+    cleanup(cancelTap);
   });
   const content = () => (
     <If
@@ -424,10 +428,12 @@ function PreviewBody(
               >
                 <PreviewImage
                   testID="chat-image-preview"
+                  onPressDown={android ? cancelTap : undefined}
                   onPress={({ clickCount, position }) => {
-                    clearTimeout(pendingTap);
+                    cancelTap();
                     if (clickCount === 0) toggleControls();
-                    else if (clickCount === 1) pendingTap = setTimeout(toggleControls, 300);
+                    else if (clickCount === 1)
+                      pendingTap = setTimeout(toggleControls, android ? 400 : 300);
                     else if (clickCount === 2) {
                       const animated = !reduceMotion();
                       zoomView?.zoomTo(
@@ -453,10 +459,10 @@ function PreviewBody(
   return (
     <View
       testID="chat-image-preview-body"
-      onTouchStartCapture={() => clearTimeout(pendingTap)}
+      onTouchStartCapture={android ? undefined : cancelTap}
       onPress={focused() ? () => focused.set(false) : undefined}
       pan={dismissPanEnabled() ? { y: drag } : undefined}
-      panActivation={{ direction: 'down', activeOffsetY: 24 }}
+      panActivation={dismissPanEnabled() ? { direction: 'down', activeOffsetY: 24 } : undefined}
       onPanEnd={
         dismissPanEnabled()
           ? (event) => {
