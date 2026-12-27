@@ -225,6 +225,12 @@ import {
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
+import {
+  draftCompletion,
+  editMentionText,
+  insertMentionText,
+  sessionMentions,
+} from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   exceedsQuoteLimit,
@@ -1020,9 +1026,24 @@ export function ChatScreen(
   const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
-  const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const composerSource = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const display = computed(() => sessionMentions(composerSource()));
+  const composerText = () => display().text;
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+  let insertion: ReturnType<typeof insertMentionText>;
+  const insertComposer = (range: Selection, text: string) => {
+    if (!inputRef) return;
+    const current = display();
+    insertion = insertMentionText(current, range, text, editComposer);
+    if (!insertion) {
+      inputRef.setSelection(range.end, range.end);
+      return current.text;
+    }
+    inputRef.setSelection(range.start, range.end);
+    inputRef.insertText(insertion.insert);
+    return insertion.value;
+  };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
@@ -1183,8 +1204,7 @@ export function ChatScreen(
     const edit = templateInsertion(source, range, content);
     picker.set(null);
     inputRef.focus();
-    inputRef.setSelection(edit.start, edit.end);
-    inputRef.insertText(edit.text);
+    insertComposer(edit, edit.text);
   };
   const canSendTemplate = () => !pickerBlocked() && ctrl.canSendTemplate();
   const sendTemplate = (text: string) => {
@@ -2255,7 +2275,9 @@ export function ChatScreen(
       !familyOpen() &&
       !goalOpen(),
     input: () => inputRef,
-    text: composerText,
+    display,
+    source: composerSource,
+    insert: insertComposer,
     backend: ctrl.selectedBackend,
     commands: composerCommands,
     history,
@@ -2272,9 +2294,10 @@ export function ChatScreen(
       composerSheet()
     )
       return null;
-    const text = composerText();
     const range = suggestions.caret();
-    return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
+    return range && validSelection(composerText(), range)
+      ? draftCompletion(display(), range, roomMentionAt)
+      : null;
   });
   const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {
@@ -2294,8 +2317,8 @@ export function ChatScreen(
     const range = mention();
     if (!range) return;
     inputRef?.focus();
-    inputRef?.setSelection(range.start, range.end);
-    inputRef?.insertText(
+    insertComposer(
+      range,
       formatInlineMention(
         roomMemberId(member),
         memberName(member, members(), { includeGuestFallback: true }),
@@ -5082,7 +5105,13 @@ export function ChatScreen(
                   }}
                   onChange={({ value }) =>
                     batch(() => {
-                      editComposer(value);
+                      const pending = insertion;
+                      insertion = undefined;
+                      if (pending?.value === value) {
+                        editComposer(pending.source);
+                        return;
+                      }
+                      editComposer(editMentionText(display(), value, suggestions.selection()));
                       suggestions.changed(value);
                     })
                   }
