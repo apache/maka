@@ -274,6 +274,17 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
         testID: 'goal-close',
         onPress: rejectEdit,
       }}
+      confirm={
+        creating()
+          ? {
+              title: tr('Start'),
+              accessibilityLabel: submitTitle(),
+              testID: 'goal-save',
+              disabled: disabled() || !valid(),
+              onPress: () => void submit(),
+            }
+          : undefined
+      }
       busy={closeDisabled()}
       preventDismiss={dirty()}
       onCancel={() => {
@@ -333,7 +344,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
               />
             </If>
             <If when={editingObjective() && current()?.pending}>
-              <GoalHint>{tr('The updated objective applies from the next turn.')}</GoalHint>
+              <GoalHint inset>{tr('The updated objective applies from the next turn.')}</GoalHint>
             </If>
             <If when={!editingObjective()}>
               <GoalField
@@ -376,30 +387,36 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                 !(form()?.kind === 'resume' && usageMissing())
               }
             >
-              <GoalHint alert>
+              <GoalHint inset alert>
                 {tr('Enter a positive whole number, or leave it blank for no limit.')}
               </GoalHint>
             </If>
             <If when={form()?.kind === 'resume' && sameRecord()}>
-              <GoalHint alert={parsed() === undefined}>{resumeHint()}</GoalHint>
+              <GoalHint inset alert={parsed() === undefined}>
+                {resumeHint()}
+              </GoalHint>
             </If>
             <If when={creating()}>
-              <GoalHint>
+              <GoalHint inset>
                 {tr(
                   'The agent continues automatically in later turns. It checks the budget between turns, so the current turn may go over.',
                 )}
               </GoalHint>
             </If>
             <If when={!busy() && !sameRecord()}>
-              <GoalHint alert>{tr('The goal changed. Close the editor to review it.')}</GoalHint>
+              <GoalHint inset alert>
+                {tr('The goal changed. Close the editor to review it.')}
+              </GoalHint>
             </If>
-            <GoalAction
-              id="save"
-              title={submitTitle()}
-              primary
-              disabled={disabled() || !valid()}
-              onPress={() => void submit()}
-            />
+            <If when={!creating()}>
+              <GoalAction
+                id="save"
+                title={submitTitle()}
+                primary
+                disabled={disabled() || !valid()}
+                onPress={() => void submit()}
+              />
+            </If>
           </View>
         </If>
         <If when={!form() && current()}>
@@ -591,7 +608,7 @@ function GoalField(props: {
         value={props.value}
         multiline={props.multiline}
         ios={{ inputAccessoryViewID: goalAccessory }}
-        placeholder={props.multiline ? undefined : tr('Unlimited')}
+        placeholder={props.multiline ? tr('What should the agent accomplish?') : tr('Unlimited')}
         keyboardType={props.multiline ? 'default' : 'number-pad'}
         readonly={props.readonly}
         onChange={({ value }) => props.onChange(value)}
@@ -614,11 +631,12 @@ function GoalField(props: {
   );
 }
 
-function GoalHint(props: { children?: string | null; alert?: boolean }) {
+function GoalHint(props: { children?: string | null; alert?: boolean; inset?: boolean }) {
   return (
     <Text
       style={{
         ...type.footnote,
+        paddingHorizontal: props.inset ? 16 : undefined,
         color: token(props.alert ? 'glass-destructive' : 'muted-foreground'),
       }}
     >

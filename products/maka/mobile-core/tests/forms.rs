@@ -1,0 +1,129 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+#![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
+
+use maka_mobile_core::engine_config;
+use nsh_engine::HostChannel;
+use nsh_testing::Headless;
+use serde_json::json;
+use std::path::Path;
+
+#[test]
+fn creation_actions_follow_live_form_state() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let channel = HostChannel::new();
+    channel.handle("ios.bootstrap", |call| call.reply(Ok(json!({
+        "revision":1, "devicePeerId":"test-device",
+        "hosts":[{"rootId":"studio","hostName":"Studio","peerId":"peer","endpoints":[]}],
+        "connections":{"studio":{"status":"connected","connection":{
+          "rootId":"studio","generation":1,"hostName":"Studio","session":"test","epoch":"test","transport":"quic","endpoints":["agent"]
+        }}}
+    }))));
+    channel.handle("ios.hostQuery", |mut call| {
+        let value = match call.take_data()["method"].as_str().unwrap() {
+            "projects" => json!({"kind":"projects","projects":[],"next":null}),
+            "directories" => json!({"kind":"roots","roots":[]}),
+            method => panic!("unexpected query {method}"),
+        };
+        call.reply(Ok(json!({"value":value})));
+    });
+    let events = channel.clone();
+    channel.handle("ios.subscribe", move |mut call| {
+        let request = call.take_data();
+        assert_eq!(request["method"], "watchGoal");
+        let mut event =
+            json!({"rootId":"studio","subscriptionId":request["subscriptionId"],"generation":1});
+        call.reply(Ok(event.clone()));
+        event["item"] = json!({"enabled":true,"current":null});
+        events.send("ios.subscriptionItem", event).unwrap();
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    channel.handle("ios.hostMutate", move |mut call| {
+        tx.send(call.take_data()).unwrap();
+        call.reply(Ok(json!({"rejected":"Not allowed"})));
+    });
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new("tests/forms.tsx"),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut config = engine_config(channel, runtime.handle().clone());
+    let mut bundle = maka_mobile_core::mobile_bundle();
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    config.app = bundle.into();
+    config.environment.os = nsh_core::platform::Os::Ios;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Connect your computer to chat and track tasks.")
+        .unwrap();
+    app.wait_for("role:button[Paste pairing link or connect manually]")
+        .unwrap();
+    app.press("role:button[Join Maka Server]").unwrap();
+    app.wait_for("Add a project on this computer to get started.")
+        .unwrap();
+    assert!(!app.screen().texts().join(" ").contains("Default workspace"));
+    let chat = "role:button[Start Chat]";
+    assert!(app.screen().accessibility_state(chat).unwrap().disabled);
+    assert_header(&app, chat);
+    app.press("role:button[Cancel]").unwrap();
+    app.press("role:button[Scan QR code on computer]").unwrap();
+    app.wait_for("text:What should the agent accomplish?")
+        .unwrap();
+    app.wait_for_gone("Last synced · Read-only", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.set_environment("show keyboard", |env| {
+        env.keyboard_height = nsh_core::Points(300.0)
+    })
+    .unwrap();
+    let goal = "role:button[Start Goal]";
+    assert!(app.screen().accessibility_state(goal).unwrap().disabled);
+    app.type_text("text:What should the agent accomplish?", "Test the build")
+        .unwrap();
+    assert!(!app.screen().accessibility_state(goal).unwrap().disabled);
+    assert_header(&app, goal);
+    app.press(goal).unwrap();
+    app.wait_for("Not allowed").unwrap();
+    let request = rx.try_recv().unwrap();
+    assert_eq!(request["method"], "changeGoal");
+    assert_eq!(request["input"]["objective"], "Test the build");
+    assert_eq!(request["input"]["start"], true);
+}
+
+fn assert_header(app: &Headless, action: &str) {
+    let origin = |selector| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+    };
+    let cancel = origin("role:button[Cancel]");
+    let submit = origin(action);
+    assert_eq!(cancel.y, submit.y);
+    assert!(cancel.x < submit.x);
+}

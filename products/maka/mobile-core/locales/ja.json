@@ -1,6 +1,11 @@
 {
   "Me": "マイページ",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "パソコンに接続すると、スマートフォンで Baka とチャットしたり、タスクの進捗を確認したりできます。",
+  "Connect your computer to chat and track tasks.": "パソコンに接続してチャットや進捗確認。",
+  "Start": "開始",
+  "Create": "作成",
+  "Open": "開く",
+  "What should the agent accomplish?": "エージェントの目標を入力",
+  "Add a project on this computer to get started.": "このパソコンにプロジェクトを追加してください。",
   "Check status": "状態を確認",
   "Show details for this message": "このメッセージの詳細を表示",
   "Hide details for this message": "このメッセージの詳細を非表示",

@@ -1,6 +1,11 @@
 {
   "Me": "내 정보",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "컴퓨터를 연결하면 휴대폰에서 Baka와 대화하고 작업 진행 상황을 확인할 수 있어요.",
+  "Connect your computer to chat and track tasks.": "컴퓨터에 연결해 대화하고 작업을 확인하세요.",
+  "Start": "시작",
+  "Create": "만들기",
+  "Open": "열기",
+  "What should the agent accomplish?": "에이전트가 무엇을 달성해야 하나요?",
+  "Add a project on this computer to get started.": "먼저 이 컴퓨터에 프로젝트를 추가하세요.",
   "Check status": "상태 확인",
   "Show details for this message": "이 메시지의 세부 정보 보기",
   "Hide details for this message": "이 메시지의 세부 정보 가리기",
