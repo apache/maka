@@ -18,12 +18,17 @@
  */
 
 use crate::owner::settings_test_support::*;
+use maka_agent_engine::{DriverExit, RunError};
+use maka_agent_facts::durable::{Fact, RunId, Terminal};
+use maka_event_log::StoreError;
+use maka_host_runtime::application::{NativeRequest, Subscription};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 fn codex_backend() -> Value {
@@ -686,4 +691,434 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
     )
     .await;
     fx.wait_idle(&bot_caller).await;
+}
+
+#[derive(PartialEq)]
+pub(in crate::owner) enum BusyRead {
+    Frontier,
+    RetryFrontier,
+    DriverSession,
+    CurrentAuthority,
+}
+
+struct Fault {
+    session: String,
+    read: BusyRead,
+    reserve_after: Option<CancellationToken>,
+    injected: oneshot::Sender<PendingRead>,
+}
+
+#[derive(Debug)]
+struct PendingRead {
+    release: oneshot::Sender<()>,
+    returned: oneshot::Receiver<Instant>,
+}
+
+impl PendingRead {
+    async fn fail(self) -> Instant {
+        self.release.send(()).expect("read still pending");
+        self.returned.await.expect("read failed")
+    }
+
+    async fn retry(self, session: &str, read: BusyRead, delay: Duration) -> Self {
+        let next = read.inject(session, None);
+        self.fail().await;
+        tokio::time::pause();
+        tokio::time::advance(delay).await;
+        tokio::time::resume();
+        next.await.expect("driver retry")
+    }
+}
+
+thread_local! {
+    static BUSY: std::cell::RefCell<Option<Fault>> = const { std::cell::RefCell::new(None) };
+    static RETIRED: std::cell::Cell<Option<RunId>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_driver_exit(result: &Result<DriverExit, RunError>) {
+    if let Ok(DriverExit::Retired { run }) = result {
+        RETIRED.set(Some(*run));
+    }
+}
+
+pub(super) async fn wait_for_reservation(session: &str) {
+    let gate = BUSY.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|fault| fault.session == session)
+            .and_then(|fault| fault.reserve_after.clone())
+    });
+    if let Some(gate) = gate {
+        gate.cancelled().await;
+    }
+}
+
+impl BusyRead {
+    fn inject(
+        self,
+        session: &str,
+        reserve_after: Option<CancellationToken>,
+    ) -> oneshot::Receiver<PendingRead> {
+        let (injected, pending) = oneshot::channel();
+        BUSY.set(Some(Fault {
+            session: session.into(),
+            read: self,
+            reserve_after,
+            injected,
+        }));
+        pending
+    }
+
+    pub(in crate::owner) async fn read<T, E>(
+        self,
+        session: &str,
+        read: impl Future<Output = Result<T, E>>,
+        error: impl FnOnce(StoreError) -> E,
+    ) -> Result<T, E> {
+        let fault = BUSY.with_borrow_mut(|slot| {
+            slot.take_if(|fault| fault.session == session && fault.read == self)
+        });
+        let Some(mut fault) = fault else {
+            return read.await;
+        };
+        if self == Self::DriverSession {
+            fault.read = Self::CurrentAuthority;
+            BUSY.set(Some(fault));
+        } else {
+            let (release, wait) = oneshot::channel();
+            let (failed, returned) = oneshot::channel();
+            fault
+                .injected
+                .send(PendingRead { release, returned })
+                .expect("read observed");
+            wait.await.expect("release read");
+            failed.send(Instant::now()).expect("failure observed");
+        }
+        Err(error(StoreError::WriterBusy))
+    }
+}
+
+#[derive(Default)]
+struct McpServer {
+    opening: CancellationToken,
+    publish: CancellationToken,
+    closing: CancellationToken,
+    release: CancellationToken,
+}
+
+impl McpServer {
+    async fn subscribe(&self, request: &NativeRequest, session: &str) -> Subscription {
+        use axum::{Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
+        let (opening, publish) = (self.opening.clone(), self.publish.clone());
+        let (closing, release) = (self.closing.clone(), self.release.clone());
+        let endpoint = post(move |body: Bytes| async move {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "retry", "version": "1"}
+                }),
+                Some("tools/list") => {
+                    opening.cancel();
+                    publish.cancelled().await;
+                    json!({"tools": []})
+                }
+                _ if request.get("id").is_none() => return StatusCode::ACCEPTED.into_response(),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            (
+                [
+                    ("content-type", "application/json"),
+                    ("mcp-session-id", "retry"),
+                ],
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+            )
+                .into_response()
+        })
+        .delete(move || async move {
+            closing.cancel();
+            release.cancelled().await;
+            StatusCode::NO_CONTENT
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", endpoint))
+                .await
+                .unwrap();
+        });
+        let server = json!({"name": "retry", "transport": {"type": "streamable_http", "url": url}});
+        request
+            .subscribe(
+                "agent",
+                0,
+                "sessionMcp".into(),
+                json!({"sessionId": session, "servers": [server]}),
+                Default::default(),
+            )
+            .expect("subscribe")
+            .await
+            .expect("attach")
+    }
+}
+
+#[derive(PartialEq)]
+enum Withdrawal {
+    Resume,
+    RetryRead,
+    Stop,
+    ReconnectOpening,
+    ReconnectReady,
+}
+
+async fn withdraw_during_retry(read: BusyRead, scenario: Withdrawal) {
+    let stop = scenario == Withdrawal::Stop;
+    let reconnect = matches!(
+        scenario,
+        Withdrawal::ReconnectOpening | Withdrawal::ReconnectReady
+    );
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let request = fx.request();
+    let server = McpServer::default();
+    server.publish.cancel();
+    let mut client = server.subscribe(&request, &session).await;
+    if client.recv().await.is_none() {
+        panic!(
+            "MCP attachment failed: {:?}",
+            client.completion().await.result
+        );
+    }
+    let first = read.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let pending = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("read not reached")
+        .expect("read fault");
+    let work = json!({"sessionId": session, "target": {"kind": "message", "messageId": sent["messageId"]}});
+    let before = fx.query("work", work.clone()).await;
+    let run = &before["execution"]["runId"];
+    assert!(run.is_string(), "{before}");
+    if stop {
+        let stopped = fx
+            .mutate("stop", json!({"sessionId": session, "runId": run}))
+            .await;
+        assert_eq!(stopped["requested"], true);
+    }
+    if scenario == Withdrawal::RetryRead {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let retry = pending
+                .retry(
+                    &session,
+                    BusyRead::RetryFrontier,
+                    super::DRIVER_RETRY_DELAYS[0],
+                )
+                .await;
+            client.cancel();
+            server.closing.cancelled().await;
+            retry.fail().await;
+        })
+        .await
+        .expect("withdrawal during retry read");
+    } else {
+        let started = pending.fail().await;
+        client.cancel();
+        tokio::time::timeout_at(
+            started + super::DRIVER_RETRY_DELAYS[0],
+            server.closing.cancelled(),
+        )
+        .await
+        .expect("withdrawal must interrupt the retry");
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        if stop {
+            wait_for_condition("Stop during MCP withdrawal", || async {
+                fx.query("work", work.clone()).await["execution"]["state"]["kind"] == "cancelled"
+            })
+            .await;
+        } else if !reconnect {
+            let other = fx.create_session_with_tools("unrelated", &[]).await;
+            let turn = fx.send(&other, json!("wake")).await;
+            fx.wait_done(&other, &turn).await;
+            assert_eq!(fx.query("work", work.clone()).await, before);
+        }
+    })
+    .await
+    .expect("MCP teardown blocked progress");
+    let reserve = CancellationToken::new();
+    let retry = reconnect.then(|| BusyRead::DriverSession.inject(&session, Some(reserve.clone())));
+    server.release.cancel();
+    tokio::time::timeout(Duration::from_secs(5), client.completion())
+        .await
+        .expect("withdrawal did not settle")
+        .cleanup
+        .expect("client cleanup");
+    if let Some(retry) = retry {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let published = scenario == Withdrawal::ReconnectReady;
+            let next = McpServer::default();
+            let mut second = next.subscribe(&request, &session).await;
+            next.opening.cancelled().await;
+            if published {
+                next.publish.cancel();
+                second.recv().await.expect("second client ready");
+            }
+            reserve.cancel();
+            let started = retry.await.expect("second retry").fail().await;
+            next.release.cancel();
+            if published {
+                second.cancel();
+            } else {
+                next.publish.cancel();
+                assert!(second.recv().await.is_none());
+            }
+            let done = tokio::time::timeout_at(
+                started + super::DRIVER_RETRY_DELAYS[0],
+                second.completion(),
+            )
+            .await
+            .expect("second client cleanup during backoff");
+            assert!(next.closing.is_cancelled(), "expected HTTP DELETE");
+            done.cleanup.expect("second client cleanup");
+            if !published {
+                assert_eq!(done.result.unwrap_err(), "agent_session_busy");
+            }
+            let other = fx.create_session_with_tools("unrelated", &[]).await;
+            let third = McpServer::default();
+            third.publish.cancel();
+            third.release.cancel();
+            let mut client = third.subscribe(&request, &other).await;
+            client.recv().await.expect("unrelated session can attach");
+            client
+                .completion()
+                .await
+                .cleanup
+                .expect("unrelated cleanup");
+            assert!(third.closing.is_cancelled());
+        })
+        .await
+        .expect("MCP reconnect timed out");
+    }
+    if !stop {
+        tokio::time::timeout(Duration::from_secs(15), fx.wait_done(&session, &sent))
+            .await
+            .expect("Run did not resume after withdrawal");
+    }
+    let after = fx.query("work", work).await;
+    assert_eq!(&after["execution"]["runId"], run);
+    assert_eq!(
+        after["execution"]["state"]["kind"],
+        if stop { "cancelled" } else { "completed" }
+    );
+    let expected_calls = match scenario {
+        Withdrawal::Stop => 0,
+        Withdrawal::Resume | Withdrawal::RetryRead => 2,
+        Withdrawal::ReconnectOpening | Withdrawal::ReconnectReady => 1,
+    };
+    assert_eq!(script.calls.load(Ordering::SeqCst), expected_calls);
+}
+
+async fn exhaust_driver_retries(withdraw: bool) {
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), |_, _, _| async { reply("resumed") }).await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("retry", &[]).await;
+    let server = McpServer::default();
+    server.publish.cancel();
+    let request = fx.request();
+    let mut client = server.subscribe(&request, &session).await;
+    client.recv().await.expect("attached");
+    let first = BusyRead::DriverSession.inject(&session, None);
+    let sent = fx.send(&session, json!("retry")).await;
+    let mut pending = first.await.expect("initial attempt");
+    let (run, completion) = {
+        let runs = fx.owner.runs.state().await;
+        let preparing = &runs.preparing[&session];
+        (preparing.run, preparing.completion.clone())
+    };
+    let state = &fx.owner.durable;
+    let revision = state.frontier(run).await.unwrap().revision;
+    for delay in super::DRIVER_RETRY_DELAYS {
+        pending = pending
+            .retry(&session, BusyRead::DriverSession, delay)
+            .await;
+    }
+    if withdraw {
+        client.cancel();
+        server.closing.cancelled().await;
+    }
+    pending.fail().await;
+    assert_eq!(completion.await, super::OperationCleanup::Confirmed);
+    if withdraw {
+        assert_eq!(RETIRED.get(), Some(run));
+        let runs = fx.owner.runs.state().await;
+        assert!(!runs.failed_frontiers.contains_key(&session));
+        assert!(runs.can_probe(&session, run, revision));
+        drop(runs);
+        assert_eq!(state.frontier(run).await.unwrap().revision, revision);
+    } else {
+        let history = state.history(run, revision, 10).await.unwrap();
+        assert!(matches!(
+            &history.last().expect("terminal fact").fact,
+            Fact::RunTerminated { terminal: Terminal::Failed, diagnostic: Some(reason) }
+                if reason.contains(&StoreError::WriterBusy.to_string())
+        ));
+        client.cancel();
+    }
+    server.release.cancel();
+    client.completion().await.cleanup.expect("client cleanup");
+    if withdraw {
+        fx.wait_done(&session, &sent).await;
+        assert_eq!(
+            state.frontier(run).await.unwrap().terminal,
+            Some(Terminal::Completed)
+        );
+    }
+    assert_eq!(script.calls.load(Ordering::SeqCst), usize::from(withdraw));
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_on_last_driver_retry_retires_without_pinning() {
+    tokio::time::timeout(Duration::from_secs(40), exhaust_driver_retries(true))
+        .await
+        .expect("withdrawn run did not resume");
+}
+
+#[tokio::test]
+async fn mcp_last_driver_retry_without_withdrawal_preserves_error() {
+    tokio::time::timeout(Duration::from_secs(40), exhaust_driver_retries(false))
+        .await
+        .expect("driver did not exhaust retries");
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_probe_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::Resume).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_driver_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::Resume).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_failed_retry_read_resumes_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::RetryRead).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_retry_respects_stop() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::Stop).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_rejected_during_retry_does_not_block_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::ReconnectOpening).await;
+}
+
+#[tokio::test]
+async fn mcp_reconnect_withdrawn_during_retry_resumes_the_run() {
+    withdraw_during_retry(BusyRead::Frontier, Withdrawal::ReconnectReady).await;
 }

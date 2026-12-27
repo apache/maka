@@ -362,16 +362,20 @@ impl Owner {
             self.require_execution(session)
                 .await
                 .map_err(RunError::InvalidInput)?;
-            match engine
-                .current_authority_unavailable(
-                    claim.clone(),
-                    stage.clone(),
-                    diagnostic.clone(),
-                    &self.revision.activation,
-                    UnixMillis(now().try_into().expect("Unix milliseconds")),
-                )
-                .await
-            {
+            let result = engine.current_authority_unavailable(
+                claim.clone(),
+                stage.clone(),
+                diagnostic.clone(),
+                &self.revision.activation,
+                UnixMillis(now().try_into().expect("Unix milliseconds")),
+            );
+            #[cfg(test)]
+            let result = super::queue::e2e_tests::BusyRead::CurrentAuthority.read(
+                session,
+                result,
+                RunError::from,
+            );
+            match result.await {
                 Err(RunError::PublicationUncertain {
                     publication,
                     source,
@@ -397,7 +401,19 @@ impl Owner {
             self.require_execution_spec(&view.spec)
                 .await
                 .map_err(|error| RunError::InvalidInput(error.to_string()))?;
-            let current = match self.mutable_session(&view.spec.session_id).await {
+            if cancellation.is_cancelled()
+                || (!view.stopped && self.mcp_projects.client_closing(&view.spec.session_id))
+            {
+                return Ok(DriverExit::Retired { run: view.run });
+            }
+            let current = self.mutable_session(&view.spec.session_id);
+            #[cfg(test)]
+            let current = super::queue::e2e_tests::BusyRead::DriverSession.read(
+                &view.spec.session_id,
+                current,
+                |_| "agent_store_unavailable".to_owned(),
+            );
+            let current = match current.await {
                 Ok(current) => current,
                 Err(error) => {
                     let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
@@ -625,7 +641,8 @@ impl Owner {
                 original_driver = Some(driver.clone());
                 preflight_cells = None;
                 if let Some(effects) = original_external_effects { driver.attach_external_effects(effects)?; }
-                self.runs.state().await.controls.insert(
+                let mut runs = self.runs.state().await;
+                runs.controls.insert(
                     view.spec.session_id.clone(),
                     Control {
                         compacting: false,
@@ -636,7 +653,8 @@ impl Owner {
                         cancellation: cancellation.clone(),
                     },
                 );
-                self.runs.state().await.preparing.remove(&view.spec.session_id);
+                runs.preparing.remove(&view.spec.session_id);
+                drop(runs);
                 if let Some(title) = view
                     .external
                     .as_ref()

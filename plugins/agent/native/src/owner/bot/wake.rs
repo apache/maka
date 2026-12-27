@@ -1825,6 +1825,7 @@ mod tests {
             w_active.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: active_shield,
             },
@@ -2097,6 +2098,7 @@ mod tests {
             w_running.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: running_shield,
             },
@@ -2137,6 +2139,7 @@ mod tests {
             w_comp_wait.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: comp_shield,
             },
@@ -2323,6 +2326,7 @@ mod tests {
             w_event.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion: event_shield,
             },
@@ -2377,6 +2381,7 @@ mod tests {
             w_busy.clone(),
             crate::owner::PreparingRun {
                 run: RunId::new(),
+                client_mcp: None,
                 cancellation: CancellationToken::new(),
                 completion,
             },
