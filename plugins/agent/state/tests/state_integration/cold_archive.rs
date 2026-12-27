@@ -73,12 +73,35 @@ impl Query for SessionTableCounts {
     }
 }
 
+struct ArchiveState;
+impl Query for ArchiveState {
+    type Output = (i64, Vec<u8>);
+    fn execute(self, c: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+        Ok(c.query_row(
+            "SELECT archive_generation,payload FROM agent_session_archives WHERE format_version=2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+}
+
+struct CanonicalRows;
+impl Query for CanonicalRows {
+    type Output = Vec<(String, Vec<u8>)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+        let mut stmt=c.prepare("SELECT p.run || b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_run_content p JOIN contents b ON b.id=p.content_id UNION ALL SELECT 'prefix:' || sequence,prefix_digest FROM agent_session_history ORDER BY 1")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 #[tokio::test]
-async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
+async fn tier1_lossless_cold_reads_thaw_and_live_continuation() {
     let fx = Fixture::open().await;
     let session = "sess-cold-tier1";
     let t0 = 1_700_000_000_000u64;
-    let (_run, head, claim) = fx.admit_at(session, t0).await;
+    let (run, head, claim) = fx.admit_at(session, t0).await;
 
     let surface = ContentBlob::json(&CompositionSurface {
         system_prompt: None,
@@ -132,6 +155,16 @@ async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
     let page_before = history.page(&cut_before, 0, 100).await.unwrap();
     assert_eq!(page_before.items.len(), 4);
 
+    let raw = data.query(CanonicalRows).await.unwrap();
+    let view = fx.store.find_run(run).await.unwrap();
+    let latest = history.latest(&cut_before).await.unwrap();
+    let prev = history.previous_page(&cut_before, None, 2).await.unwrap();
+    let first = page_before.items[0].sequence;
+    let prefix = history.capture_at(first).await.unwrap();
+    let plan = history.sync_plan(Some(&prefix), &cut_before).await.unwrap();
+    assert_eq!(plan.earliest, Some(first));
+    assert_eq!(plan.latest_run, Some(first));
+
     let now_ms = t0 + 20 * MS_PER_DAY;
     let policy = StorageLifecyclePolicy {
         cold_archive_after_days: Some(14),
@@ -165,16 +198,68 @@ async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
     assert!(archived);
     assert_eq!(pruned, 0);
 
-    // Opening history transparently thaws and restores bit-for-bit identical cut & items.
-    let cut_after = history.capture().await.unwrap();
-    assert_eq!(cut_after, cut_before);
-    let page_after = history.page(&cut_after, 0, 100).await.unwrap();
-    assert_eq!(page_after.items.len(), page_before.items.len());
-    for (a, b) in page_after.items.iter().zip(page_before.items.iter()) {
-        assert_eq!(a.sequence, b.sequence);
-        assert_eq!(a.recorded, b.recorded);
+    let frozen = data.query(ArchiveState).await.unwrap();
+    let writes = fx.root.write_generation();
+    for budget in [0, 1, 96 << 20] {
+        maka_agent_state::cold_archive::set_frame_cache_budget(budget);
+        assert_eq!(history.capture().await.unwrap(), cut_before);
+        assert_eq!(history.capture_at(first).await.unwrap(), prefix);
+        assert_eq!(
+            history.page(&cut_before, 0, 100).await.unwrap(),
+            page_before
+        );
+        assert_eq!(
+            history.previous_page(&cut_before, None, 2).await.unwrap(),
+            prev
+        );
+        assert_eq!(history.latest(&cut_before).await.unwrap(), latest);
+        assert_eq!(fx.store.find_run(run).await.unwrap(), view);
+        let seq = page_before.items.iter().map(|item| item.sequence).collect();
+        let items = history.items(&cut_before, seq).await.unwrap();
+        for row in &page_before.items {
+            assert_eq!(items.get(&row.sequence), Some(row));
+            assert_eq!(
+                fx.store.fact(run, row.recorded.id).await.unwrap().as_ref(),
+                Some(&row.recorded)
+            );
+            assert_eq!(
+                history
+                    .fact_sequence(&cut_before, run, row.recorded.id)
+                    .await
+                    .unwrap(),
+                Some(row.sequence)
+            );
+        }
+        assert_eq!(
+            history.sync_plan(Some(&prefix), &cut_before).await.unwrap(),
+            plan
+        );
+        let mut stale = prefix.clone();
+        stale.digest = cut_before.digest.clone();
+        for prior in [None, Some(&stale), Some(&cut_before)] {
+            let full = history.sync_plan(prior, &cut_before).await.unwrap();
+            assert_eq!(full.earliest, None);
+            assert_eq!(full.latest_run, Some(first));
+        }
+        assert_eq!(fx.root.write_generation(), writes);
+        assert_eq!(data.query(ArchiveState).await.unwrap(), frozen);
+        assert_eq!(
+            data.query(SessionTableCounts(owner_json.clone(), session.into()))
+                .await
+                .unwrap(),
+            (0, 0, true, 0)
+        );
     }
-
+    assert!(
+        maka_agent_state::cold_archive::ensure_thawed(&data, &fx.owner, session)
+            .await
+            .unwrap()
+    );
+    assert_eq!(data.query(CanonicalRows).await.unwrap(), raw);
+    assert_eq!(
+        history.page(&cut_before, 0, 100).await.unwrap(),
+        page_before
+    );
     let (facts_post, hist_post, archived_post, _) = data
         .query(SessionTableCounts(owner_json, session.into()))
         .await
@@ -201,7 +286,7 @@ async fn tier1_lossless_freeze_auto_thaw_and_live_continuation() {
         .await
         .unwrap();
     let cut_continued = history.capture().await.unwrap();
-    assert!(cut_continued.through_sequence > cut_after.through_sequence);
+    assert!(cut_continued.through_sequence > cut_before.through_sequence);
 }
 
 async fn append_completed_attempt_with_first_token(
@@ -917,6 +1002,30 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
         .head;
     let cut_b = history.capture().await.unwrap();
 
+    let locator = history
+        .page(&cut_a, 0, 100)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|row| matches!(row.recorded.fact, Fact::ToolResultAccepted { .. }))
+        .unwrap()
+        .recorded
+        .id
+        .to_string();
+    let tool = history
+        .resolve_tool_result(&cut_a, &locator)
+        .await
+        .unwrap()
+        .unwrap();
+    let metadata = history
+        .tool_result_metadata(&cut_a, tool.item.sequence)
+        .await
+        .unwrap();
+    let run_view = fx.store.find_run(run).await.unwrap().unwrap();
+    let plan = history.sync_plan(Some(&cut_a), &cut_b).await.unwrap();
+    assert_eq!(plan.earliest, plan.latest_run);
+    assert!(plan.earliest.unwrap() > cut_a.through_sequence);
     // Freeze (Tier 1) + stale Recall check (Tier 2): canonical archive stays 100% lossless.
     let now_ms = t0 + 100 * MS_PER_DAY;
     let sweep = apply_storage_lifecycle(
@@ -930,6 +1039,38 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
     .unwrap();
     assert_eq!(sweep.frozen_sessions, 1);
 
+    let frozen = data.query(ArchiveState).await.unwrap();
+    let writes = fx.root.write_generation();
+    for budget in [0, 96 << 20] {
+        maka_agent_state::cold_archive::set_frame_cache_budget(budget);
+        assert_eq!(
+            history
+                .resolve_tool_result(&cut_a, &locator)
+                .await
+                .unwrap()
+                .unwrap(),
+            tool
+        );
+        assert_eq!(
+            history
+                .resolve_tool_result(&cut_a, &locator[..16])
+                .await
+                .unwrap()
+                .unwrap(),
+            tool
+        );
+        assert_eq!(
+            history
+                .tool_result_metadata(&cut_a, tool.item.sequence)
+                .await
+                .unwrap(),
+            metadata
+        );
+        assert_eq!(history.sync_plan(Some(&cut_a), &cut_b).await.unwrap(), plan);
+        assert_eq!(fx.store.find_run(run).await.unwrap().unwrap(), run_view);
+        assert_eq!(data.query(ArchiveState).await.unwrap(), frozen);
+        assert_eq!(fx.root.write_generation(), writes);
+    }
     // A mismatched-session scoped lookup MUST return None WITHOUT thawing the cold session.
     assert!(
         fx.store
@@ -948,15 +1089,20 @@ async fn tier2_preserves_tool_return_json_updates_accepted_envelope_and_keeps_ex
         "mismatched find_run_in_session must not thaw another session"
     );
 
-    // Matching scoped lookup directly from frozen state auto-thaws and loads retry projections.
     let loaded_from_cold = fx
         .store
         .find_run_in_session(&fx.owner, session, run)
         .await
         .unwrap()
-        .expect("find_run_in_session auto-thaws matching cold run");
+        .expect("matching archived run");
     assert_eq!(loaded_from_cold.terminal, Some(Terminal::Completed));
     assert_eq!(loaded_from_cold.retries, 1);
+    assert_eq!(data.query(ArchiveState).await.unwrap(), frozen);
+    assert!(
+        maka_agent_state::cold_archive::ensure_thawed(&data, &fx.owner, session)
+            .await
+            .unwrap()
+    );
 
     // Re-freeze and verify SessionHistory::successor auto-thaws directly from frozen state.
     struct InsertSuccessor(String, String, String);
@@ -1627,7 +1773,6 @@ async fn cold_archive_auto_thaws_artifacts_history_views_and_inspection() {
         .expect("with_content must auto-thaw and stream artifact bytes");
     assert_eq!(streamed, artifact_bytes);
 
-    // 4. SessionHistory::{view_at, first_message, latest, project_base_plan} auto-thaw
     refreeze().await;
     let view = history.view_at(&cut, run).await.unwrap();
     assert_eq!(view.terminal, Some(Terminal::Completed));
@@ -1637,11 +1782,15 @@ async fn cold_archive_auto_thaws_artifacts_history_views_and_inspection() {
     let first = history.first_message(&cut).await.unwrap();
     assert_eq!(first.map(|s| s.run), expected_first);
 
-    refreeze().await;
     let latest = history.latest(&cut).await.unwrap();
     assert_eq!(latest.map(|s| s.run), Some(run));
 
-    refreeze().await;
+    assert!(
+        data.query(SessionTableCounts(owner_json.clone(), session.into()))
+            .await
+            .unwrap()
+            .2
+    );
     let _plan = history.project_base_plan(&cut).await.unwrap();
 
     // 5. session_history::inspection::read auto-thaws across all owners
@@ -2584,4 +2733,142 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
     assert_eq!(restored[0].cut.session, slimmed);
     assert!(hits(&recall, "stateDomain", None).await.is_empty());
     root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_content_survives_gc_range_reads_and_portable_snapshot() {
+    use maka_agent_state::session_history::snapshot::CaptureRequest;
+    use maka_event_log::{
+        StoreError, content,
+        writeback::{Prepared, Statement},
+    };
+    use sha2::{Digest, Sha256};
+    use tokio_util::sync::CancellationToken;
+    struct Attach(RunId, Vec<u8>);
+    impl Statement for Attach {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+            let sha = maka_agent_facts::artifact::content_digest(&self.1);
+            let cid = content::put(c, &sha, &self.1)?;
+            c.execute(
+                "INSERT INTO agent_content_pins(run,content_id) VALUES(?,?)",
+                rusqlite::params![self.0.to_string(), cid],
+            )?;
+            c.execute("INSERT INTO agent_history_content_refs(run,content_id,first_sequence) SELECT run,?,admission_sequence FROM agent_runs WHERE run=?",rusqlite::params![cid,self.0.to_string()])?;
+            Ok(Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+    struct Pins;
+    impl Query for Pins {
+        type Output = Vec<String>;
+        fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+            Ok(c.prepare("SELECT content_sha256 FROM contents c JOIN agent_archive_content_pins a ON c.id=a.content_id")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        }
+    }
+    let fx = Fixture::open().await;
+    let session = "portable-archive";
+    let (run, head, claim) = fx.admit_at(session, 1000).await;
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(2000),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let data = fx.root.data_writer().unwrap();
+    let history = fx.store.session_history(fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    let media: Vec<u8> = (0u32..5000)
+        .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+        .collect();
+    let text = b"archive boundary\n".repeat(12_000);
+    let sources = [media, text];
+    for bytes in &sources {
+        data.write(Attach(run, bytes.clone())).await.unwrap();
+    }
+    let owner = fx.owner.clone();
+    let outcome = maka_agent_state::cold_archive::freeze_session(
+        &data,
+        serde_json::to_string(&owner).unwrap(),
+        session.into(),
+        3000,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        maka_agent_state::cold_archive::FreezeOutcome::Frozen { .. }
+    ));
+    fx.root.compact_storage().await.unwrap();
+    assert_eq!(
+        data.query(Pins).await.unwrap(),
+        vec![maka_agent_facts::artifact::content_digest(&sources[0])]
+    );
+    for bytes in &sources {
+        let blob = ContentBlob::new(bytes.clone());
+        assert_eq!(
+            &history.content(run, blob.reference()).await.unwrap(),
+            bytes
+        );
+        assert_eq!(
+            history
+                .chunk(&cut, run, blob.reference(), 65530, 80)
+                .await
+                .unwrap(),
+            bytes[65530..65610]
+        );
+    }
+    let (generation, payload) = data.query(ArchiveState).await.unwrap();
+    assert_eq!(generation, 1);
+    let summary = maka_agent_state::storage::inspect(&data).await.unwrap();
+    assert!(summary.total_session_unique_bytes >= (sources[0].len() + payload.len()) as u64);
+    let stop = CancellationToken::new();
+    let snapshot = history
+        .capture_snapshot(
+            CaptureRequest {
+                id: maka_agent_facts::history_snapshot::SnapshotId::new(),
+                cut,
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    let archive = snapshot
+        .export(tempfile::tempfile().unwrap())
+        .await
+        .unwrap();
+    drop((snapshot, history, data, claim));
+    fx.root.shutdown().await.unwrap();
+    drop(fx);
+    let dst = Fixture::open().await;
+    let imported = dst
+        .store
+        .session_history(owner, "destination".into())
+        .import_snapshot(Uuid::new_v4(), archive.history, archive.file, stop)
+        .await
+        .unwrap();
+    for bytes in sources {
+        let blob = ContentBlob::new(bytes.clone());
+        assert_eq!(
+            imported.chunk(blob.reference(), 0, u32::MAX).await.unwrap(),
+            bytes
+        );
+    }
 }

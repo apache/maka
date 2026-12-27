@@ -1050,36 +1050,21 @@ impl Store {
             .await
     }
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
-        crate::cold_archive::query_run_or_thaw(&self.data, run, false, FindRun(run)).await
+        self.data.query(FindRun(run)).await
     }
-    /// Load a run only if it belongs to `(owner, session)`; checks scope inside the same
-    /// snapshot before thawing so mismatched lookups never thaw another session's cold archive.
     pub async fn find_run_in_session(
         &self,
         owner: &RunOwner,
         session: &str,
         run: RunId,
     ) -> Result<Option<RunView>, StoreError> {
-        let owner_json = serde_json::to_string(owner)?;
-        for _ in 0..4 {
-            match self
-                .data
-                .query(FindRunInSession {
-                    owner_json: owner_json.clone(),
-                    session: session.to_owned(),
-                    run,
-                })
-                .await?
-            {
-                ScopedRunRead::Hot(view) => return Ok(view.map(|view| *view)),
-                ScopedRunRead::Cold => {
-                    let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
-                }
-            }
-        }
-        Err(invalid(
-            "cold session archive refroze concurrently while reading scoped run",
-        ))
+        self.data
+            .query(FindRunInSession {
+                owner_json: serde_json::to_string(owner)?,
+                session: session.to_owned(),
+                run,
+            })
+            .await
     }
     /// Read all recorded step request refs and external steering descriptor refs for a Run
     /// in chronological order, including completed historical steps omitted by sparse frontiers.
@@ -1112,14 +1097,14 @@ impl Store {
         .await
     }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
-        crate::cold_archive::query_run_or_thaw(&self.data, run, false, ReadFact { run, id }).await
+        self.data.query(ReadFact { run, id }).await
     }
     pub async fn fact_barrier(
         &self,
         run: RunId,
         id: FactId,
     ) -> Result<Option<RecordedFact>, StoreError> {
-        crate::cold_archive::query_run_or_thaw(&self.data, run, true, ReadFact { run, id }).await
+        self.data.query_barrier(ReadFact { run, id }).await
     }
     pub async fn ready_runs(
         &self,
@@ -2258,16 +2243,14 @@ struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        if sql::exists(c, self.0)? {
+        if let Some(reader) = crate::cold_archive::ArchiveReader::for_run(c, self.0)? {
+            Ok(Some(reader.run_view(self.0)?))
+        } else if sql::exists(c, self.0)? {
             Ok(Some(sql::load(c, self.0, &[], false)?))
         } else {
             Ok(None)
         }
     }
-}
-enum ScopedRunRead {
-    Hot(Option<Box<RunView>>),
-    Cold,
 }
 struct FindRunInSession {
     owner_json: String,
@@ -2275,7 +2258,7 @@ struct FindRunInSession {
     run: RunId,
 }
 impl Query for FindRunInSession {
-    type Output = ScopedRunRead;
+    type Output = Option<RunView>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let belongs: bool = c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_run_specs WHERE run=?1 AND owner=?2 AND session=?3)",
@@ -2284,17 +2267,9 @@ impl Query for FindRunInSession {
             |row| row.get(0),
         )?;
         if !belongs {
-            return Ok(ScopedRunRead::Hot(None));
+            return Ok(None);
         }
-        if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
-            return Ok(ScopedRunRead::Cold);
-        }
-        Ok(ScopedRunRead::Hot(Some(Box::new(sql::load(
-            c,
-            self.run,
-            &[],
-            false,
-        )?))))
+        FindRun(self.run).execute(c)
     }
 }
 #[derive(Clone)]

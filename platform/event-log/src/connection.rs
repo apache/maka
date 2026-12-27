@@ -63,6 +63,21 @@ fn prepare_thread_count() -> usize {
     std::thread::available_parallelism().map_or(2, |count| (count.get() / 2).clamp(2, 4))
 }
 
+pub(crate) fn new_instance_id() -> u64 {
+    NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn register_instance_id(c: &Connection, instance: u64) -> Result<(), StoreError> {
+    use rusqlite::functions::FunctionFlags;
+    c.create_scalar_function(
+        "maka_root_instance_id",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        move |_| Ok(instance as i64),
+    )?;
+    Ok(())
+}
+
 /// Physical SQLite opening policy. Anonymous databases stay on their own actor.
 #[derive(Clone)]
 pub struct OpenOptions {
@@ -119,7 +134,7 @@ impl OpenOptions {
     fn local(&self) -> bool {
         self.path.as_os_str().is_empty() || self.path == Path::new(":memory:")
     }
-    fn open(&self) -> Result<Connection, StoreError> {
+    fn open(&self, instance_id: u64) -> Result<Connection, StoreError> {
         verify_sqlite_runtime_version(
             rusqlite::version_number(),
             rusqlite::version(),
@@ -162,6 +177,7 @@ impl OpenOptions {
         )?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.set_prepared_statement_cache_capacity(512);
+        register_instance_id(&connection, instance_id)?;
         crate::content::register_sql_functions(&connection)?;
         if !self.local() {
             let cache_kib: i64 = if self.read_only { -4096 } else { -16384 };
@@ -400,6 +416,7 @@ pub enum StorageRefTable {
     AgentContentPins,
     AgentHistoryContentRefs,
     AgentQueueEvents,
+    AgentArchiveContentPins,
     AgentQueueContentPins,
     AgentStandaloneCellEvents,
     AgentStandaloneCellPins,
@@ -426,6 +443,7 @@ impl StorageRefTable {
             "agent_content_pins" => Some(Self::AgentContentPins),
             "agent_history_content_refs" => Some(Self::AgentHistoryContentRefs),
             "agent_queue_events" => Some(Self::AgentQueueEvents),
+            "agent_archive_content_pins" => Some(Self::AgentArchiveContentPins),
             "agent_queue_content_pins" => Some(Self::AgentQueueContentPins),
             "agent_standalone_cell_events" => Some(Self::AgentStandaloneCellEvents),
             "agent_standalone_cell_pins" => Some(Self::AgentStandaloneCellPins),
@@ -873,6 +891,7 @@ impl OwnedConnection {
         initialize: impl FnOnce(&mut Connection) -> Result<(), StoreError> + Send + 'static,
         existing: Option<Connection>,
     ) -> Result<Self, StoreError> {
+        let instance_id = new_instance_id();
         let read_on_owner = !options.worker_pool
             || options.local()
             || matches!(authority, ConnectionAuthority::Inspection { .. });
@@ -928,8 +947,11 @@ impl OwnedConnection {
             .spawn(move || {
                 let authority = Arc::new(authority);
                 let initialized_connection = authority.validate().and_then(|()| match existing {
-                    Some(connection) => Ok(connection),
-                    None => options.open(),
+                    Some(connection) => {
+                        register_instance_id(&connection, instance_id)?;
+                        Ok(connection)
+                    }
+                    None => options.open(instance_id),
                 });
                 let mut connection = match initialized_connection {
                     Ok(connection) => connection,
@@ -1003,7 +1025,7 @@ impl OwnedConnection {
                             .name("runtime-sqlite-reader".into())
                             .spawn(move || {
                                 let result = catch_unwind(AssertUnwindSafe(|| {
-                                    read_loop(index, &dispatcher, options, authority)
+                                    read_loop(index, &dispatcher, options, authority, instance_id)
                                 }))
                                 .unwrap_or_else(|_| Err("database reader panicked".into()));
                                 if result.is_err() {
@@ -1216,7 +1238,7 @@ impl OwnedConnection {
             })?;
         match initialized.await.unwrap_or(Err(StoreError::Initialization)) {
             Ok(writer_identity) => Ok(Self {
-                instance_id: NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                instance_id,
                 admission,
                 writer_identity,
                 physical_released,
@@ -1429,6 +1451,7 @@ fn read_loop(
     dispatcher: &ReadDispatcher,
     mut options: OpenOptions,
     authority: Arc<ConnectionAuthority>,
+    instance_id: u64,
 ) -> Result<(), String> {
     options.create = false;
     options.read_only = true;
@@ -1457,7 +1480,7 @@ fn read_loop(
         };
         if valid.is_ok() && open && connection.is_none() {
             valid = (|| {
-                let db = options.open()?;
+                let db = options.open(instance_id)?;
                 connection = Some(db);
                 Ok(())
             })();

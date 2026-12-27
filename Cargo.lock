@@ -7448,6 +7448,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

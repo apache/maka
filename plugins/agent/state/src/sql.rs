@@ -1999,7 +1999,19 @@ pub(crate) fn fact(
     run: RunId,
     id: FactId,
 ) -> Result<Option<RecordedFact>, StoreError> {
-    let raw:Option<(u32,Vec<u8>)>=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.id=? AND f.run=?")?.query_row(params![id.to_string(),run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let raw: Option<(u32, Vec<u8>)> = if let Some(reader) =
+        crate::cold_archive::ArchiveReader::for_run(c, run)?
+    {
+        match reader
+            .by_id(&id.to_string())?
+            .filter(|e| e.0.run == run.to_string())
+        {
+            None => None,
+            Some(e) => Some((e.version()?, reader.body(&e)?.0)),
+        }
+    } else {
+        c.prepare_cached("SELECT f.schema_version,maka_content_bytes(c.payload,c.encoding) FROM agent_facts f JOIN contents c ON c.id=f.body_content_id WHERE f.id=? AND f.run=?")?.query_row(params![id.to_string(),run.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+    };
     raw.map(|(v, bytes)| {
         version(v)?;
         let fact: RecordedFact = serde_json::from_slice(&bytes)?;

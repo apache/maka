@@ -277,7 +277,7 @@ impl SessionHistory {
     }
     pub async fn snapshot(&self, cut: &HistoryCut, run: RunId) -> Result<Snapshot, StoreError> {
         let (id, manifest) = self
-            .query_hot(read::Open(self.namespace.clone(), cut.clone(), run))
+            .query_explicit_thaw_required(read::Open(self.namespace.clone(), cut.clone(), run))
             .await?;
         Ok(self.bind_adopted_snapshot(id, manifest, run))
     }

@@ -50,5 +50,5 @@ unicode-normalization = "0.1.26"
 tokio-util.workspace = true
 regex = "1.13.2"
 
-[dev-dependencies]
 tempfile.workspace = true
+zstd.workspace = true

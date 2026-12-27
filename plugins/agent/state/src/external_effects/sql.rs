@@ -178,12 +178,23 @@ fn read(
     .transpose()
 }
 
+fn descriptor_content(
+    c: &Connection,
+    run: RunId,
+    reference: &ContentRef,
+) -> Result<Vec<u8>, StoreError> {
+    if let Some(reader) = crate::cold_archive::ArchiveReader::for_run(c, run)? {
+        return reader.content(run, reference, None, 0, reference.bytes);
+    }
+    crate::sql::owned_content(c, run, reference)
+}
+
 pub(crate) fn read_stored_descriptor(
     c: &Connection,
     run: RunId,
     reference: &ContentRef,
 ) -> Result<StoredExternalEffectDescriptor, StoreError> {
-    let bytes = crate::sql::owned_content(c, run, reference)?;
+    let bytes = descriptor_content(c, run, reference)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -194,7 +205,7 @@ fn validate_and_resolve_descriptor(
     stored: StoredExternalEffectDescriptor,
 ) -> Result<ExternalEffectDescriptor, StoreError> {
     let descriptor = stored.resolve(|definition_ref| {
-        let bytes = crate::sql::owned_content(c, run, definition_ref)?;
+        let bytes = descriptor_content(c, run, definition_ref)?;
         Ok::<_, StoreError>(serde_json::from_slice(&bytes)?)
     })?;
     let session: String = c.query_row(

@@ -517,6 +517,10 @@
       "plugins/agent/state/migrations/0130_starred_replies.sql": {
         "version": 130,
         "sha384": "6f490c3c4551f9dd4b14e326c7ac866a37c0359671ef5782aa0735f7db7d315a173ccd8ad4787c11062ff1f6df61ee79"
+      },
+      "plugins/agent/state/migrations/0131_cold_archive_v2_generation_and_pins.sql": {
+        "version": 131,
+        "sha384": "7d68bb8abbfd7f0acdc84749a0f7b2a0283d7e24cefaf361096b2243a93ec3b4035b36d16e799e30c3affa472b2ca4ed"
       }
     },
     "checkpoint-repository": {
