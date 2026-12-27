@@ -234,6 +234,12 @@ pub fn capture(item: &Value) -> Option<Replay> {
     })
 }
 impl Replay {
+    pub(super) fn last_breakpoint_part_index(&self) -> Option<usize> {
+        self.parts.as_deref()?.iter().rposition(|part| {
+            part.key == TextKey::Text
+                && part.fields.get("type").and_then(Value::as_str) == Some("output_text")
+        })
+    }
     pub fn from_value(value: Value) -> Result<Self> {
         serde_json::from_value(value).map_err(|error| {
             Error::Invalid(format!("invalid accepted Responses item metadata: {error}"))

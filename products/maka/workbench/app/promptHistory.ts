@@ -57,22 +57,23 @@ function resolveCursorIndex(entries: readonly string[], cursor: PromptHistoryCur
 export function promptHistoryDirections(
   entries: readonly string[],
   cursor: PromptHistoryCursor | null,
-  text: string,
+  source: string,
   selection: PromptHistorySelection,
+  display = source,
 ): { up: boolean; down: boolean } {
-  const active = activePromptHistoryCursor(cursor, text);
+  const active = activePromptHistoryCursor(cursor, source);
   if (active === null) {
-    return { up: text === '' && entries.length > 0, down: false };
+    return { up: source === '' && entries.length > 0, down: false };
   }
-  if (!/[\r\n]/.test(text) || active.untouched) {
+  if (!/[\r\n]/.test(display) || active.untouched) {
     return { up: true, down: true };
   }
   if (selection.start !== selection.end) {
     return { up: false, down: false };
   }
   return {
-    up: !/[\r\n]/.test(text.slice(0, selection.start)),
-    down: !/[\r\n]/.test(text.slice(selection.end)),
+    up: !/[\r\n]/.test(display.slice(0, selection.start)),
+    down: !/[\r\n]/.test(display.slice(selection.end)),
   };
 }
 
@@ -121,12 +122,13 @@ export function stepPromptHistory(
 
 export function touchPromptHistoryCursor(
   cursor: PromptHistoryCursor | null,
-  text: string,
+  source: string,
   selection: PromptHistorySelection,
+  display = source,
 ): PromptHistoryCursor | null {
-  const active = activePromptHistoryCursor(cursor, text);
+  const active = activePromptHistoryCursor(cursor, source);
   if (active === null) return null;
   if (!active.untouched) return active;
-  if (selection.start === text.length && selection.end === text.length) return active;
+  if (selection.start === display.length && selection.end === display.length) return active;
   return { ...active, untouched: false };
 }

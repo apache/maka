@@ -93,13 +93,13 @@ import {
   showingArchivedSessions,
   togglePinSession,
   filteredSessions,
-  scopedBots,
+  scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
   scopedCatalogComplete,
   scopedSessionLoad,
-  openHostBot,
-  markHostBotRead,
+  openHostBaka,
+  markHostBakaRead,
   readRoom,
   previewGeneration,
   readPreview,
@@ -136,7 +136,7 @@ import { selectionStroke } from './selectionStroke';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import {
   adjacentChatKey,
-  botReadTarget,
+  bakaReadTarget,
   selectableChats,
   type Selection,
 } from './chatListSelection';
@@ -1078,18 +1078,21 @@ function SessionRow(props: {
   );
 }
 
-function BotReadMenu(props: { bot: ReturnType<typeof scopedBots>[number]; children: JSX.Element }) {
-  const target = computed(() => botReadTarget(props.bot));
+function BakaReadMenu(props: {
+  baka: ReturnType<typeof scopedBakas>[number];
+  children: JSX.Element;
+}) {
+  const target = computed(() => bakaReadTarget(props.baka));
   const busy = signal(false);
   const markRead = async (id: string) => {
     if (busy()) return;
-    const current = scopedBots().find(({ host }) => host.rootId === props.bot.host.rootId);
-    const read = current && botReadTarget(current);
-    // A native menu can outlive a reconnect, Bot replacement or either unread tail.
+    const current = scopedBakas().find(({ host }) => host.rootId === props.baka.host.rootId);
+    const read = current && bakaReadTarget(current);
+    // A native menu can outlive a reconnect, Baka replacement or either unread tail.
     if (!read || id !== JSON.stringify(read)) return showToast(tr('Refresh and try again.'));
     busy.set(true);
     try {
-      await markHostBotRead(read);
+      await markHostBakaRead(read);
     } catch (cause) {
       console.warn('Could not mark Baka as read', cause);
       showToast(tr('Could not mark conversations as read.'));
@@ -1543,14 +1546,14 @@ export function ChatListScreen(props: {
       ? scopedHosts()[0]?.hostName
       : undefined;
   };
-  const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const bakaStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
-  const openBot = async (rootId: string, hostName: string) => {
+  const openBaka = async (rootId: string, hostName: string) => {
     selection.dismiss();
     if (props.onBaka) return props.onBaka(rootId);
     try {
-      props.onOpenSession(await openHostBot(rootId, hostName));
+      props.onOpenSession(await openHostBaka(rootId, hostName));
     } catch (cause) {
       showToast(cause instanceof Error ? cause.message : String(cause));
     }
@@ -2014,13 +2017,13 @@ export function ChatListScreen(props: {
               !projects.selected() &&
               !showingArchivedSessions() &&
               (props.onBaka
-                ? scopedBots().some((bot) => !!botReadTarget(bot))
-                : scopedBots().length > 0) &&
+                ? scopedBakas().some((baka) => !!bakaReadTarget(baka))
+                : scopedBakas().length > 0) &&
               (category() === 'all' || category() === 'agent')
             }
           >
             <If
-              when={botStrip()}
+              when={bakaStrip()}
               else={
                 <View
                   style={{
@@ -2032,21 +2035,21 @@ export function ChatListScreen(props: {
                     overflow: 'hidden',
                   }}
                 >
-                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
-                    {(bot) => (
-                      <BotReadMenu bot={bot()}>
+                  <Each of={scopedBakas()} key={(baka) => baka.host.rootId}>
+                    {(baka) => (
+                      <BakaReadMenu baka={baka()}>
                         <GroupRow
                           title="Baka"
-                          subtitle={bot().outbox?.preview || undefined}
+                          subtitle={baka().outbox?.preview || undefined}
                           chevron
                           leading={
-                            bot().session?.session.activity === 'working' ||
-                            bot().session?.session.activity === 'waiting' ? (
+                            baka().session?.session.activity === 'working' ||
+                            baka().session?.session.activity === 'waiting' ? (
                               <ThinkingMark
                                 size={18}
                                 surface="surface"
                                 state={() =>
-                                  bot().session?.session.activity === 'waiting'
+                                  baka().session?.session.activity === 'waiting'
                                     ? 'waiting'
                                     : 'working'
                                 }
@@ -2056,20 +2059,20 @@ export function ChatListScreen(props: {
                             )
                           }
                           trailing={
-                            bot().session?.session.activity === 'working' ? (
+                            baka().session?.session.activity === 'working' ? (
                               <ShimmerText
                                 text={tr('Running')}
                                 style={type.caption}
                                 surface="surface"
                               />
-                            ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                              bot().session?.session.hasUnread ? (
+                            ) : (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
+                              baka().session?.session.hasUnread ? (
                               <StatusDot kind="unread" size={7} />
                             ) : undefined
                           }
-                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                          onPress={() => void openBaka(baka().host.rootId, baka().host.hostName)}
                         />
-                      </BotReadMenu>
+                      </BakaReadMenu>
                     )}
                   </Each>
                 </View>
@@ -2082,13 +2085,13 @@ export function ChatListScreen(props: {
                 contentStyle={{ paddingHorizontal: spacing.pageX }}
               >
                 <View style={{ flexDirection: 'row', gap: 8 }}>
-                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
-                    {(bot) => (
-                      <BotReadMenu bot={bot()}>
+                  <Each of={scopedBakas()} key={(baka) => baka.host.rootId}>
+                    {(baka) => (
+                      <BakaReadMenu baka={baka()}>
                         <View
                           role="button"
-                          accessibilityLabel={tr('{name} Baka', { name: bot().host.hostName })}
-                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                          accessibilityLabel={tr('{name} Baka', { name: baka().host.hostName })}
+                          onPress={() => void openBaka(baka().host.rootId, baka().host.hostName)}
                           class="active:bg-row-pressed"
                           style={{
                             flexDirection: 'row',
@@ -2104,12 +2107,12 @@ export function ChatListScreen(props: {
                         >
                           <If
                             when={
-                              bot().session?.session.activity === 'working' ||
-                              bot().session?.session.activity === 'waiting'
+                              baka().session?.session.activity === 'working' ||
+                              baka().session?.session.activity === 'waiting'
                             }
                             else={
-                              (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                              bot().session?.session.hasUnread ? (
+                              (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
+                              baka().session?.session.hasUnread ? (
                                 <StatusDot kind="unread" size={7} />
                               ) : (
                                 <Icon name="baka" color={token('muted-foreground')} size={14} />
@@ -2120,7 +2123,7 @@ export function ChatListScreen(props: {
                               size={14}
                               surface="surface"
                               state={() =>
-                                bot().session?.session.activity === 'waiting'
+                                baka().session?.session.activity === 'waiting'
                                   ? 'waiting'
                                   : 'working'
                               }
@@ -2135,10 +2138,10 @@ export function ChatListScreen(props: {
                               flexShrink: 1,
                             }}
                           >
-                            {tr('{name} Baka', { name: bot().host.hostName })}
+                            {tr('{name} Baka', { name: baka().host.hostName })}
                           </Text>
                         </View>
-                      </BotReadMenu>
+                      </BakaReadMenu>
                     )}
                   </Each>
                 </View>

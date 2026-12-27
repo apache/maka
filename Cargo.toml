@@ -118,7 +118,7 @@ maka-app-client = { path = "products/maka/client" }
 maka-mobile-core = { path = "products/maka/mobile-core" }
 nsh-terminal = { path = "third-party/nsh/crates/nsh-terminal" }
 nsh-updater = { path = "third-party/nsh/crates/nsh-updater" }
-nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "shader", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "shader", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webview"] }
 nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-system-controls = "0.2.0"
 nsh-engine = { path = "third-party/nsh/crates/nsh-engine" }
@@ -296,8 +296,7 @@ opt-level = 3
 
 [profile.dist]
 inherits = "release"
-# Forge maps thin and fat to whole-program LTO; standard LLVM macOS release
-# cross-builds override this to fat LTO with codegen-units = 1 on Linux ARM64.
+# Forge maps thin and fat to whole-program LTO across all distribution targets.
 # Never set panic = "abort": catch_unwind is required across the workspace.
 opt-level = "z"
 lto = "thin"

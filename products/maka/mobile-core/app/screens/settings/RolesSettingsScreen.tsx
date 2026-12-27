@@ -32,6 +32,11 @@ import { watchHost } from '../../bridge';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
 import { modelOption, type ModelChoice } from '../../state/modelMenu';
+import {
+  resolveModelSelection,
+  roleBackendThinking,
+  withRoleBackendThinking,
+} from '../../state/modelSelection';
 import { listHostModels } from '../../state/sessions';
 import {
   loadModelCatalog,
@@ -43,10 +48,8 @@ import {
   deleteRole,
   roleBackendFromChoice,
   roleBackendKey,
-  roleBackendThinking,
   saveRole,
   slugifyRoleName,
-  withRoleBackendThinking,
   workspaceSelectionFromAgent,
   type RoleDetail,
   type RoleDraft,
@@ -584,24 +587,25 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     return selected.join(', ');
   };
 
+  const executor = computed(() => {
+    const backend = draft()?.backend;
+    if (backend?.kind === 'executor')
+      return resolveModelSelection(backend, choices(), props.rootId);
+  });
+  const currentBackend = () => {
+    const resolved = executor()?.backend;
+    return resolved?.kind === 'executor' ? resolved : draft()!.backend;
+  };
   const currentChoice = computed(() => {
     const backend = draft()?.backend;
     if (!backend) return undefined;
+    if (backend.kind === 'executor') return executor()?.choice;
     const key = roleBackendKey(backend, props.rootId);
     const direct = choices().find((choice) => choiceBackendKey(choice, props.rootId) === key);
     if (direct) return direct;
-    const aliased = choices().find((choice) =>
-      choice.aliases?.some(
-        (selection) => choiceBackendKey({ ...choice, selection }, props.rootId) === key,
-      ),
-    );
-    if (aliased) return aliased;
     const originalBackend = original()?.summary.backend;
     const resolved = original()?.summary.backendDisplay?.backend;
-    const backendHost =
-      backend.kind === 'model' && backend.hostRootId !== props.rootId
-        ? (backend.hostRootId ?? '')
-        : '';
+    const backendHost = backend.hostRootId !== props.rootId ? (backend.hostRootId ?? '') : '';
     const originalHost =
       originalBackend?.kind === 'model' && originalBackend.hostRootId !== props.rootId
         ? (originalBackend.hostRootId ?? '')
@@ -611,7 +615,6 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         ? (resolved.hostRootId ?? '')
         : '';
     if (
-      backend.kind === 'model' &&
       originalBackend?.kind === 'model' &&
       originalHost === backendHost &&
       originalBackend.connection === backend.connection &&
@@ -662,7 +665,12 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     void work.run(async () => {
       const value = draft()!;
       if (!value.name.trim()) throw new Error(tr('Enter a role name.'));
-      await saveRole(rpc, value, original(), props.target.workspace);
+      await saveRole(
+        rpc,
+        { ...value, backend: currentBackend() },
+        original(),
+        props.target.workspace,
+      );
       if (work.canWrite()) props.onBack();
     });
 
@@ -801,7 +809,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
         <If when={Boolean(currentChoice()?.thinkingLevels.length)}>
           <SettingChoice
             title={tr('Reasoning effort')}
-            value={roleBackendThinking(draft()!.backend) ?? ''}
+            value={roleBackendThinking(currentBackend()) ?? ''}
             options={[
               { id: '', label: tr('Default') },
               ...currentChoice()!.thinkingLevels.map((id) => ({
@@ -811,11 +819,11 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
             ]}
             disabled={work.busy()}
             change={(level) => {
-              const currentBackend = draft()!.backend;
-              if (!currentBackend) return;
+              const backend = currentBackend();
+              if (!backend) return;
               edit({
                 backend: withRoleBackendThinking(
-                  currentBackend,
+                  backend,
                   level ? (level as NonNullable<ReturnType<typeof roleBackendThinking>>) : null,
                 ),
               });

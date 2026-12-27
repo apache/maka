@@ -17,10 +17,12 @@
  * under the License.
  */
 
-import remarkGfm from 'remark-gfm';
-import remarkParse from 'remark-parse';
-import { unified } from 'unified';
-import { dailyNoteIdForDate, type DailyNoteClient, type DailyNoteDocument } from './dailyNote.ts';
+import {
+  dailyNoteIdForDate,
+  type DailyNoteClient,
+  type DailyNoteDocument,
+  parseTaskMarkdown,
+} from './dailyNote.ts';
 import {
   extractFrontmatterStatus,
   splitFrontmatter,
@@ -37,7 +39,6 @@ export const DEFAULT_TASK_SCAN_CONCURRENCY = 6;
 
 const MAX_CACHED_TEXT_CHARS = 512;
 const MAX_CACHED_LINE_CHARS = 512;
-const markdownParser = unified().use(remarkParse).use(remarkGfm);
 const CHECKBOX_TOKEN_RE = /\[([ \txX])\]/;
 
 interface MdastNodeLike {
@@ -227,7 +228,7 @@ function scanMarkdownTasks(markdown: string, boundStrings: boolean): ParsedMarkd
   const bodyOffset = bomLen + frontmatter.length;
   if (!body || !CHECKBOX_TOKEN_RE.test(body)) return [];
 
-  const tree = markdownParser.parse(body) as unknown as MdastNodeLike;
+  const tree = parseTaskMarkdown(body) as unknown as MdastNodeLike;
   const tasks: ParsedMarkdownTask[] = [];
   let lineCursorOffset = 0;
   let lineCursorIndex = 0;

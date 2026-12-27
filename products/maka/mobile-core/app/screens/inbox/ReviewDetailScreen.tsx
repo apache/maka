@@ -63,6 +63,7 @@ import {
 import {
   dismissInboxRequest,
   isInboxItemBusy,
+  pendingInboxResponse,
   respondInboxItem,
   type InboxItem,
 } from '../../state/inbox';
@@ -139,13 +140,18 @@ export function ReviewDetailScreen(props: {
       const request = ++read;
       sync.set({ kind: 'loading' });
       try {
-        const latest = await hostQuery<AgentInteractionRecord | null>(
-          'agent',
-          'interaction',
-          { sessionId, requestId },
-          rootId,
-          generation,
-        );
+        const pending = pendingInboxResponse(props.item.key);
+        const receipt = pending && (await pending);
+        if (read !== request) return;
+        const latest =
+          receipt ??
+          (await hostQuery<AgentInteractionRecord | null>(
+            'agent',
+            'interaction',
+            { sessionId, requestId },
+            rootId,
+            generation,
+          ));
         if (read !== request || connection()?.generation !== generation) return;
         const original = props.item.record?.execution;
         if (
@@ -157,7 +163,8 @@ export function ReviewDetailScreen(props: {
           sync.set({ kind: 'missing' });
           return;
         }
-        if (!latest || latest.outcome) dismissInboxRequest(rootId, sessionId, requestId);
+        if (receipt) local.set(true);
+        else if (!latest || latest.outcome) dismissInboxRequest(rootId, sessionId, requestId);
         liveRecord.set(latest);
         sync.set(latest ? { kind: 'ready', generation } : { kind: 'missing' });
       } catch (cause) {
@@ -250,7 +257,7 @@ export function ReviewDetailScreen(props: {
     const actionsHeight = signal(0);
     effect(() => {
       if (resolved() || sync().kind === 'missing' || sync().kind === 'failed')
-        untracked(() => detailsRef()?.scrollTo({ y: -insets().top, animated: !reduceMotion() }));
+        untracked(() => detailsRef()?.scrollTo({ y: 0, animated: !reduceMotion() }));
     });
     const keyboardHeight = () => keyboardFrame().height;
     const bottom = () => (keyboardHeight() || insets().bottom) + 8;
