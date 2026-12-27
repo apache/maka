@@ -268,7 +268,7 @@ import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
-import { scrollingSelectionStroke, scrollViewport } from './selectionStroke';
+import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
@@ -2480,6 +2480,12 @@ export function ChatScreen(
     stroke = undefined;
     strokeMode.set(null);
   };
+  let historyStart: AgentHistoryChunk | undefined;
+  effect(() => {
+    const first = ctrl.chunks()[0];
+    finishOnPrepend(historyStart, first, stroke);
+    historyStart = first;
+  });
   const strokeGeneration = computed(selectionGeneration);
   effect(() => {
     strokeGeneration();
