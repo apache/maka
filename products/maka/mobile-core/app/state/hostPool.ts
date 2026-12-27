@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { parseRoomInviteUri } from './roomInvite';
 import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
 import {
@@ -442,7 +443,9 @@ export function handleIncomingUrl(url: string) {
   clearPendingDeepLink();
   const trimmed = url.trim();
   if (trimmed.startsWith('maka://room-invite/')) {
-    deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });
+    const uri = parseRoomInviteUri(trimmed);
+    if (!uri) return showToast(tr('Enter a valid Room invitation link.'));
+    deepLinkRequest.set({ target: 'roomInvite', uri });
     return;
   }
   if (trimmed.startsWith('maka://pair/')) {

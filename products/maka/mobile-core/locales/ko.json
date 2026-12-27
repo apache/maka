@@ -1015,6 +1015,7 @@
   "You may not receive notifications when Maka is in the background or disconnected.": "Maka가 백그라운드에서 실행 중이거나 연결이 끊기면 알림을 받지 못할 수 있습니다.",
   "Join Room": "채팅방 참여",
   "Join from": "참여할 컴퓨터",
+  "The computer’s identity changed. Choose again to preview the invitation.": "컴퓨터의 식별 정보가 변경되었습니다. 초대를 미리 보려면 컴퓨터를 다시 선택하세요.",
   "Only this Room is shared.": "이 채팅방만 공유됩니다.",
   "Chat only": "채팅만",
   "Collaboration": "협업",

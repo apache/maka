@@ -1015,6 +1015,7 @@
   "You may not receive notifications when Maka is in the background or disconnected.": "Если Maka работает в фоновом режиме или соединение прервано, уведомления могут не приходить.",
   "Join Room": "Войти в комнату",
   "Join from": "Войти с компьютера",
+  "The computer’s identity changed. Choose again to preview the invitation.": "Идентификатор компьютера изменился. Выберите компьютер заново, чтобы просмотреть приглашение.",
   "Only this Room is shared.": "Общий доступ только к этой комнате.",
   "Chat only": "Только чат",
   "Collaboration": "Совместная работа",

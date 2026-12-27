@@ -19,7 +19,50 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseRoomInviteUri, roomInviteAction } from '../app/state/roomInvite.ts';
+import {
+  defaultInviteComputer,
+  parseRoomInviteUri,
+  roomComputer,
+  roomInviteAction,
+} from '../app/state/roomInvite.ts';
+
+const studio = {
+  rootId: 'studio',
+  hostName: 'Studio',
+  peerId: 'peer',
+  pairingId: 'pair',
+  endpoints: [],
+};
+
+test('an invitation can only preselect a single directly paired computer', () => {
+  const mirror = { ...studio, rootId: 'office', mirrored: true, serverBinding: 'server-1' };
+  assert.equal(defaultInviteComputer([studio])?.rootId, 'studio');
+  assert.equal(defaultInviteComputer([studio, mirror]), undefined);
+  assert.equal(defaultInviteComputer([mirror]), undefined);
+  assert.equal(defaultInviteComputer([{ ...studio, ephemeral: true }]), undefined);
+});
+
+test('Room recovery keeps the chosen identity across a dial, not a replacement at the same root', () => {
+  const chosen = roomComputer(studio, 1)!;
+  assert.ok(chosen.matches(studio));
+  assert.ok(chosen.matches({ ...studio, hostName: 'Office' }, 2));
+  assert.ok(!chosen.matches(undefined));
+  assert.ok(!chosen.matches({ ...studio, peerId: 'other' }, 2));
+  assert.ok(!chosen.matches({ ...studio, pairingId: 'new' }, 2));
+  const mirror = { ...studio, mirrored: true, serverBinding: 'server-1' };
+  const selected = roomComputer(mirror)!;
+  assert.ok(selected.matches(mirror, 3));
+  assert.ok(!selected.matches({ ...mirror, serverBinding: 'server-2' }, 4));
+  assert.ok(!selected.matches(studio, 4));
+});
+
+test('a temporary computer can preview only on the explicitly chosen live connection', () => {
+  const temp = { ...studio, ephemeral: true };
+  assert.equal(roomComputer(temp), undefined);
+  const selected = roomComputer(temp, 1)!;
+  assert.ok(selected.matches(temp, 1));
+  assert.ok(!selected.matches(temp, 2));
+});
 
 const preview = {
   title: 'Test Room',
@@ -47,6 +90,7 @@ test('pasted invitations use the same Room URI boundary without retaining unrela
   assert.equal(parseRoomInviteUri(''), undefined);
   assert.equal(parseRoomInviteUri('maka://room-invite/v1?payload='), undefined);
   assert.equal(parseRoomInviteUri(uri + ' trailing text'), undefined);
+  assert.equal(parseRoomInviteUri(uri + '&rootId=other'), undefined);
   assert.equal(parseRoomInviteUri('https://example.com/invite'), undefined);
   assert.equal(parseRoomInviteUri('maka://session/example'), undefined);
 });

@@ -43,16 +43,23 @@ import {
   roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
-import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
+import {
+  hasAgentEndpoint,
+  watchHost,
+  type AgentHistoryPage,
+  type HistoryPosition,
+} from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
-import { activeHostInfo, openChatLink, showToast } from '../../state/hostPool';
+import { activeHostInfo, hostById, openChatLink, showToast } from '../../state/hostPool';
 import { refreshRoomWindow, roomReply, type RoomReply } from '../../state/roomDraft';
+import { roomComputer } from '../../state/roomInvite';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, ScreenHeader } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
+import { OfflineComputer } from '../settings/ComputerContext';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
 import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 import {
@@ -68,9 +75,15 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
   const insets = safeAreaInsets();
   const info = signal(false);
-  const work = settingsWork(rootId, props.active);
+  const host = computed(() => hostById(rootId));
+  const connection = () => activeHostInfo(rootId);
+  const computer = roomComputer(host(), connection()?.generation);
+  const sameComputer = computed(() => computer?.matches(host(), connection()?.generation));
+  const available = () => sameComputer() && (!connection() || hasAgentEndpoint(connection()));
+  const generation = computed(() => (available() ? connection()?.generation : undefined));
+  const active = () => props.active() && generation() !== undefined;
+  const work = settingsWork(rootId, active);
   const rpc = settingsRpc(rootId, work.writeGeneration);
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
   const roomSpace = useRoomSpaceLayout({
     rootId,
     sessionId,
@@ -250,7 +263,13 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         label: tr('Room spaces'),
         onPress: roomSpace.openSpaces,
       },
-      { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openInfo },
+      {
+        key: 'info',
+        symbol: 'info.circle',
+        label: tr('Room info'),
+        disabled: !available(),
+        onPress: openInfo,
+      },
     ],
   }));
   return (
@@ -304,7 +323,13 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
                 compact
                 onPress={roomSpace.openSpaces}
               />
-              <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
+              <ActionButton
+                title={tr('Room info')}
+                variant="quiet"
+                compact
+                disabled={!available()}
+                onPress={openInfo}
+              />
             </View>
           }
         />
@@ -318,9 +343,24 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         }}
       >
         <If when={generation() === undefined}>
-          <BannerNotice tone="warning" title={tr('Computer is offline')} />
+          <If
+            when={available()}
+            else={
+              <BannerNotice
+                title={
+                  sameComputer()
+                    ? tr(
+                        'This computer is connected, and Agent conversations are not enabled on it.',
+                      )
+                    : tr('Unavailable')
+                }
+              />
+            }
+          >
+            <OfflineComputer rootId={rootId} source={host()?.hostName} />
+          </If>
         </If>
-        <If when={issue()}>
+        <If when={generation() !== undefined && issue()}>
           <BannerNotice
             tone="destructive"
             title={issue()}
@@ -364,7 +404,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
                     <ActionButton
                       variant="quiet"
                       title={tr('Earlier messages')}
-                      disabled={earlier()}
+                      disabled={earlier() || generation() === undefined}
                       onPress={() => void loadEarlier()}
                     />
                   </If>
@@ -446,7 +486,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
               roomId={sessionId}
               spaceId={roomSpace.activeBinding()?.id ?? ''}
               title={roomSpace.primaryTitle()}
-              active={props.active}
+              active={active}
               onEscape={roomSpace.escapeToChat}
               onOpenSpaces={roomSpace.openSpaces}
             />
@@ -469,7 +509,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             onClose={() => roomSpace.spacesOpen.set(false)}
           />
         </If>
-        <If when={info()}>
+        <If when={info() && available()}>
           <JoinedRoomInfoSheet
             room={props.room}
             link={link}

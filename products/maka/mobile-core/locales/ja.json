@@ -1015,6 +1015,7 @@
   "You may not receive notifications when Maka is in the background or disconnected.": "Maka がバックグラウンドで動作しているときや接続が切れているときは、通知が届かないことがあります。",
   "Join Room": "ルームに参加",
   "Join from": "参加するコンピュータ",
+  "The computer’s identity changed. Choose again to preview the invitation.": "コンピュータの識別情報が変わりました。招待をプレビューするには、コンピュータを選び直してください。",
   "Only this Room is shared.": "このルームだけが共有されます。",
   "Chat only": "チャットのみ",
   "Collaboration": "共同作業",

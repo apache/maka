@@ -21,12 +21,13 @@ import { computed, effect, resource, safeAreaInsets, Scroll, signal, token, View
 import { Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
 import { tr } from '../../locale';
-import { activeHostInfo, hostStatusText, savedHosts } from '../../state/hostPool';
+import { activeHostInfo, hostById, hostStatusText, savedHosts } from '../../state/hostPool';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { refreshJoinedRooms, type JoinedRoom } from '../../state/sessions';
-import { roomInviteAction } from '../../state/roomInvite';
+import { defaultInviteComputer, roomComputer, roomInviteAction } from '../../state/roomInvite';
+import { OfflineComputer } from '../settings/ComputerContext';
 
 type Invitation = {
   uri: string;
@@ -36,12 +37,23 @@ type Invitation = {
 
 export function RoomInviteScreen(props: Invitation & { back(): void }) {
   const insets = safeAreaInsets();
-  const selected = signal(savedHosts().length === 1 ? savedHosts()[0].rootId : undefined);
+  const implicit = defaultInviteComputer(savedHosts());
+  const selected = signal(implicit);
   const busy = signal(false);
+  const verified = computed(() => {
+    const choice = selected();
+    if (!choice) return;
+    const host = hostById(choice.rootId);
+    const connection = activeHostInfo(choice.rootId);
+    if (host && choice.matches(host, connection?.generation)) return { host, connection };
+  });
   const target = computed(() => {
-    const rootId = selected();
-    const host = rootId && activeHostInfo(rootId);
-    return host && hasAgentEndpoint(host) && props.active() ? [host] : [];
+    const current = verified();
+    if (!current || !props.active() || (selected() === implicit && savedHosts().length !== 1))
+      return [];
+    const { host, connection } = current;
+    if (connection && !hasAgentEndpoint(connection)) return [];
+    return [{ rootId: host.rootId, hostName: host.hostName, generation: connection?.generation }];
   });
   return (
     <NavPage
@@ -58,37 +70,62 @@ export function RoomInviteScreen(props: Invitation & { back(): void }) {
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
-        <InsetGroup header={tr('Join from')}>
+        <InsetGroup
+          header={tr('Join from')}
+          footer={
+            selected() && !verified() && savedHosts().length
+              ? tr('The computer’s identity changed. Choose again to preview the invitation.')
+              : undefined
+          }
+        >
           <If when={!savedHosts().length}>
             <GroupRow title={tr('Connect a computer to join a Room.')} />
           </If>
           <Each of={savedHosts()} key={(host) => host.rootId}>
-            {(host, index) => (
-              <GroupRow
-                title={host().hostName}
-                subtitle={host().rootId.slice(0, 8) + ' · ' + hostStatusText(host().rootId)}
-                selected={selected() === host().rootId}
-                trailing={
-                  <If when={selected() === host().rootId}>
-                    <Icon name="check" size={18} color={token('primary')} />
-                  </If>
-                }
-                disabled={busy() || !hasAgentEndpoint(activeHostInfo(host().rootId))}
-                divider={index() + 1 < savedHosts().length}
-                onPress={() => selected.set(host().rootId)}
-              />
-            )}
+            {(host, index) => {
+              const rootId = host().rootId;
+              const choice = computed(() => {
+                const connection = activeHostInfo(rootId);
+                if (connection && !hasAgentEndpoint(connection)) return;
+                return roomComputer(host(), connection?.generation);
+              });
+              const checked = () => target()[0]?.rootId === rootId;
+              return (
+                <GroupRow
+                  title={host().hostName}
+                  subtitle={
+                    rootId.slice(0, 8) +
+                    ' · ' +
+                    (choice() ? hostStatusText(rootId) : tr('Unavailable'))
+                  }
+                  selected={checked()}
+                  trailing={
+                    <If when={checked()}>
+                      <Icon name="check" size={18} color={token('primary')} />
+                    </If>
+                  }
+                  disabled={busy() || !choice()}
+                  divider={index() + 1 < savedHosts().length}
+                  onPress={() => selected.set(choice())}
+                />
+              );
+            }}
           </Each>
         </InsetGroup>
         <Each of={target()} key={(host) => host.rootId + ':' + host.generation}>
           {(host) => (
-            <InvitationPreview
-              rootId={host().rootId}
-              uri={props.uri}
-              active={props.active}
-              open={props.open}
-              busy={busy.set}
-            />
+            <If
+              when={host().generation !== undefined}
+              else={<OfflineComputer rootId={host().rootId} source={host().hostName} />}
+            >
+              <InvitationPreview
+                rootId={host().rootId}
+                uri={props.uri}
+                active={props.active}
+                open={props.open}
+                busy={busy.set}
+              />
+            </If>
           )}
         </Each>
       </Scroll>
