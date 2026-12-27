@@ -402,8 +402,8 @@ impl Owner {
                             tool_discovery: entry.request.spec.tool_discovery,
                             deferred_tools,
                             available_skills: available_skills.as_ref(),
-                            surface: if self.bot.is(&input.session_id) {
-                                decisions::effort::EffortSurface::Bot
+                            surface: if self.baka.is(&input.session_id) {
+                                decisions::effort::EffortSurface::Baka
                             } else {
                                 decisions::effort::EffortSurface::Chat
                             },

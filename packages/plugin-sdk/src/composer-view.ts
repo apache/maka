@@ -241,7 +241,7 @@ export interface ComposerNoteCandidate {
 export type ComposerSessionCandidate = AgentSession & {
   readonly rootId?: string;
   readonly rootName?: string;
-  readonly isBot?: boolean;
+  readonly isBaka?: boolean;
   readonly resolveSessionId?: () => Promise<string | null>;
 };
 
@@ -405,7 +405,7 @@ export interface ComposerViewInput<Element = unknown> {
   shelfStatus?(): ComposerShelfStatus | null;
   stopAction(): () => void;
   chooseWorkspace(): void;
-  /** Hides workspace controls in empty/hero composer states (e.g. for Bot sessions). */
+  /** Hides workspace controls in empty/hero composer states (e.g. for Baka sessions). */
   hideWorkspace?(): boolean;
   /** Optional product-owned directory switcher, in the existing composer location. */
   readonly workspacePicker?: Element;

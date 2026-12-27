@@ -19,7 +19,7 @@
 
 import { computed, signal, Text, View } from 'nsh';
 import type { QuoteRef, HistoryQuote } from '../../../../packages/plugin-sdk/src/index.js';
-import { summarizeTextExcerpt } from './botTranscriptCore';
+import { summarizeTextExcerpt } from './bakaTranscriptCore';
 import { ForwardedMessagesButton, type TranscriptLocation } from './ForwardedMessages';
 import { Icon } from './Icon';
 import {

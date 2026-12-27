@@ -23,7 +23,11 @@ import type {
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { botTurnReply, type BotIdentity, type BotTranscriptMessage } from './botTranscriptCore.ts';
+import {
+  bakaTurnReply,
+  type BakaIdentity,
+  type BakaTranscriptMessage,
+} from './bakaTranscriptCore.ts';
 import { compareHistoryOrder, historyTurnKey, sameHistoryRow, type Row } from './history.ts';
 
 export type TurnNavigationItem = {
@@ -31,10 +35,10 @@ export type TurnNavigationItem = {
   label: string;
   order: HistoryOrder;
   /**
-   * True when this rail item represents a non-human-triggered MakaBot reply turn
+   * True when this rail item represents a non-human-triggered MakaBaka reply turn
    * (e.g. async worker completion or scheduled automation report) with no human prompt.
    */
-  botReply?: boolean;
+  bakaReply?: boolean;
   anchor:
     | { kind: 'loaded'; position: HistoryRowAddress; field?: HistoryField }
     | {
@@ -72,14 +76,14 @@ export type BuildTurnNavigationItemsInput = {
     items: readonly NavigationLandmarkInput[];
   };
   userRows: Iterable<NavigationRowInput>;
-  /** Loaded rows grouped by `historyTurnKey`, used in Bot view to place non-human SendUser turns. */
+  /** Loaded rows grouped by `historyTurnKey`, used in Baka view to place non-human SendUser turns. */
   rowsByTurn?: ReadonlyMap<string, readonly NavigationRowInput[]>;
-  /** Active reading surface (`'chat'` omits Room-only reply landmarks skipped by Bot Chat). */
+  /** Active reading surface (`'chat'` omits Room-only reply landmarks skipped by Baka Chat). */
   reading?: 'chat' | 'trajectory';
-  /** Active Bot view mode (`'bot'` enables standalone non-human SendUser reply items). */
-  botView: BotIdentity;
-  /** Visible `SendUser` messages for a given turn key (only consulted when `botView === 'bot'`). */
-  botMessagesForTurn?: (turnKey: string) => readonly BotTranscriptMessage[];
+  /** Active Baka view mode (`'baka'` enables standalone non-human SendUser reply items). */
+  bakaView: BakaIdentity;
+  /** Visible `SendUser` messages for a given turn key (only consulted when `bakaView === 'baka'`). */
+  bakaMessagesForTurn?: (turnKey: string) => readonly BakaTranscriptMessage[];
   /** Invoked when a landmark lacks source turn identity so callers can throw domain-specific errors. */
   onInvalidLandmark?: (landmark: NavigationLandmarkInput) => never;
 };
@@ -90,14 +94,14 @@ export function normalizeNavigationLabel(text: string): string {
 }
 
 /**
- * Extract a clean Rail title/preview from a Bot turn's visible `SendUser` replies,
- * aligning with `botTurnReply` (latest message first, falling back to earlier
+ * Extract a clean Rail title/preview from a Baka turn's visible `SendUser` replies,
+ * aligning with `bakaTurnReply` (latest message first, falling back to earlier
  * non-empty messages if the trailing message is blank) and never exposing internal
  * host wake-up prompt text.
  */
-export function botReplyNavigationLabel(messages: readonly BotTranscriptMessage[]): string {
+export function bakaReplyNavigationLabel(messages: readonly BakaTranscriptMessage[]): string {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const candidate = botTurnReply([messages[index]!]);
+    const candidate = bakaTurnReply([messages[index]!]);
     if (candidate !== undefined) {
       const normalized = normalizeNavigationLabel(candidate);
       if (normalized) return normalized;
@@ -106,15 +110,15 @@ export function botReplyNavigationLabel(messages: readonly BotTranscriptMessage[
   return '';
 }
 
-type BotTurnAnchor = {
+type BakaTurnAnchor = {
   order: HistoryOrder;
   position: HistoryRowAddress;
   field: HistoryField;
 };
 
-function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): BotTurnAnchor | null {
-  let earliestBody: BotTurnAnchor | null = null;
-  let earliestThinking: BotTurnAnchor | null = null;
+function selectBakaTurnAnchorRow(rows: readonly NavigationRowInput[]): BakaTurnAnchor | null {
+  let earliestBody: BakaTurnAnchor | null = null;
+  let earliestThinking: BakaTurnAnchor | null = null;
   for (const row of rows) {
     if (!row.order || !row.position) continue;
     if (row.field === 'body') {
@@ -132,13 +136,13 @@ function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): BotTurnAnc
 
 /**
  * Build the ordered list of Navigation Rail items from landmarks, loaded human user rows,
- * and (in MakaBot view only) non-human-triggered turns that produced visible `SendUser` replies.
+ * and (in MakaBaka view only) non-human-triggered turns that produced visible `SendUser` replies.
  */
 export function buildTurnNavigationItems(
   input: BuildTurnNavigationItemsInput,
 ): TurnNavigationItem[] {
   const items = new Map<string, TurnNavigationItem>();
-  const isBotView = input.botView === 'bot';
+  const isBakaView = input.bakaView === 'baka';
 
   for (const item of input.landmarks.items) {
     const turnKey = historyTurnKey(item);
@@ -147,19 +151,19 @@ export function buildTurnNavigationItems(
       throw new Error('A history landmark has no source turn identity.');
     }
     if (item.origin != null) {
-      if (!isBotView) continue;
-      const messages = input.botMessagesForTurn?.(turnKey) ?? [];
+      if (!isBakaView) continue;
+      const messages = input.bakaMessagesForTurn?.(turnKey) ?? [];
       if (input.reading !== 'trajectory' && item.roomReply != null && messages.length === 0)
         continue;
       const label =
         messages.length > 0
-          ? botReplyNavigationLabel(messages) || normalizeNavigationLabel(item.label)
+          ? bakaReplyNavigationLabel(messages) || normalizeNavigationLabel(item.label)
           : normalizeNavigationLabel(item.label);
       items.set(turnKey, {
         turnKey,
         order: item.order,
         label,
-        botReply: true,
+        bakaReply: true,
         anchor: {
           kind: 'landmark',
           through: input.landmarks.through,
@@ -198,7 +202,7 @@ export function buildTurnNavigationItems(
     const label = normalizeNavigationLabel(row.text);
     if (
       !previous ||
-      previous.botReply ||
+      previous.bakaReply ||
       (previous.anchor.kind === 'loaded' && compareHistoryOrder(row.order, previous.order) < 0)
     )
       items.set(turnKey, {
@@ -211,18 +215,18 @@ export function buildTurnNavigationItems(
       items.set(turnKey, { ...previous, label });
   }
 
-  if (isBotView && input.botMessagesForTurn && input.rowsByTurn) {
+  if (isBakaView && input.bakaMessagesForTurn && input.rowsByTurn) {
     for (const [turnKey, turnRows] of input.rowsByTurn) {
       if (!turnKey || items.has(turnKey)) continue;
-      const messages = input.botMessagesForTurn(turnKey);
+      const messages = input.bakaMessagesForTurn(turnKey);
       if (messages.length === 0) continue;
-      const anchorRow = selectBotTurnAnchorRow(turnRows);
+      const anchorRow = selectBakaTurnAnchorRow(turnRows);
       if (!anchorRow) continue;
       items.set(turnKey, {
         turnKey,
         order: anchorRow.order,
-        label: botReplyNavigationLabel(messages),
-        botReply: true,
+        label: bakaReplyNavigationLabel(messages),
+        bakaReply: true,
         anchor: { kind: 'loaded', position: anchorRow.position, field: anchorRow.field },
       });
     }
@@ -233,20 +237,20 @@ export function buildTurnNavigationItems(
 
 /**
  * Resolve the currently loaded display list entry key for a Navigation Rail item.
- * Standalone MakaBot reply items anchor directly to their rendered `bot/<turnKey>` bubble.
+ * Standalone MakaBaka reply items anchor directly to their rendered `baka/<turnKey>` bubble.
  */
 export function resolveLoadedNavigationAnchorKey(input: {
   item: TurnNavigationItem;
   reading: 'chat' | 'trajectory';
-  botView: BotIdentity;
+  bakaView: BakaIdentity;
   resolveTrajectoryKey: (turnKey: string) => string | null;
   lookupDisplayEntry: (key: string) => { kind: string; key: string } | undefined;
   lookupUserRowKey: (position: HistoryRowAddress) => string | null;
 }): string | null {
   if (input.reading === 'trajectory') return input.resolveTrajectoryKey(input.item.turnKey);
-  if (input.botView === 'bot' && input.item.botReply) {
-    const entry = input.lookupDisplayEntry(`bot/${input.item.turnKey}`);
-    return entry?.kind === 'bot' ? entry.key : null;
+  if (input.bakaView === 'baka' && input.item.bakaReply) {
+    const entry = input.lookupDisplayEntry(`baka/${input.item.turnKey}`);
+    return entry?.kind === 'baka' ? entry.key : null;
   }
   const rowKey = input.lookupUserRowKey(input.item.anchor.position);
   if (rowKey === null) return null;
@@ -255,16 +259,16 @@ export function resolveLoadedNavigationAnchorKey(input: {
 }
 
 /**
- * Secondary reply line for a Rail hover card in MakaBot view.
- * Standalone Bot report items already surface their reply summary in the card title,
+ * Secondary reply line for a Rail hover card in MakaBaka view.
+ * Standalone Baka report items already surface their reply summary in the card title,
  * so they omit the secondary line to avoid repeating the same text twice.
  */
-export function botNavigationCardReply(
-  item: Pick<TurnNavigationItem, 'botReply'>,
-  messages: readonly BotTranscriptMessage[],
+export function bakaNavigationCardReply(
+  item: Pick<TurnNavigationItem, 'bakaReply'>,
+  messages: readonly BakaTranscriptMessage[],
 ): string | undefined {
-  if (item.botReply) return undefined;
-  return botTurnReply(messages);
+  if (item.bakaReply) return undefined;
+  return bakaTurnReply(messages);
 }
 
 /** Build the canonical `Position::Row` payload for `resetHistory`, preserving anchor field. */
@@ -283,20 +287,20 @@ export function navigationHistoryPosition(item: TurnNavigationItem): {
 /**
  * Resolve the synchronous preview text for a Rail hover card when available.
  * Returns `null` only when an unloaded human landmark needs an async `historyPrompt` fetch.
- * Standalone Bot report items always return their clean `SendUser` label and never expose
+ * Standalone Baka report items always return their clean `SendUser` label and never expose
  * internal host wake-up prompts.
  */
 export function resolveNavigationPreviewSync(
   item: TurnNavigationItem,
   loadedUserRow: Pick<NavigationRowInput, 'text' | 'origin'> | undefined,
 ): string | null {
-  if (item.botReply) return item.label;
+  if (item.bakaReply) return item.label;
   if (loadedUserRow && !loadedUserRow.origin) return loadedUserRow.text;
   if (item.anchor.kind !== 'landmark') return item.label;
   return null;
 }
 
-export type LandmarkEligibility = 'bot' | 'ordinary';
+export type LandmarkEligibility = 'baka' | 'ordinary';
 
 export type LandmarkRefreshState = {
   generation: number;
@@ -322,7 +326,7 @@ export function createLandmarkRefreshState(eligibility: LandmarkEligibility): La
 
 /**
  * Decide whether a `historyLandmarks` fetch should be issued for `(through, eligibility)`.
- * Changing `eligibility` (e.g. restoring an archived former Bot on the same page without
+ * Changing `eligibility` (e.g. restoring an archived former Baka on the same page without
  * advancing `through`) bumps the generation and resets freshness so same-`through` refetches
  * run immediately and stale in-flight responses from the previous eligibility are rejected.
  */

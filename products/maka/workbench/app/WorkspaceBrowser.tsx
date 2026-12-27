@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi';
+import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conversations/ui/bakaWorkspaceUi';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
@@ -89,7 +89,7 @@ import {
   type BakaSessionSnapshot,
 } from './bakaAvatarState';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
-import type { ObservedState } from './botTranscriptCore';
+import type { ObservedState } from './bakaTranscriptCore';
 import { Icon } from './Icon';
 import type {
   Browsing,
@@ -106,14 +106,15 @@ import {
   buildLogicalSessionGroups,
   buildSessionSubtitle,
   collectLogicalGroupUnreadTargets,
-  countBotOpenChoices,
+  countBakaOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
-  hasAnyBotUnread,
-  isAnyBotSelected,
+  hasAnyBakaUnread,
+  isAnyBakaSelected,
   isRemoteRowKey,
   mergeMultiComputerSidebar,
   remoteRowKey,
+  resolveNewConversationRoute,
   type FleetMarkReadTarget,
   type UnifiedSessionEntry,
   type UnifiedSidebarGroup,
@@ -242,22 +243,22 @@ export type WorkspaceBrowserProps = {
   removeProject?(target: SidebarProjectRemoveTarget): void;
   /** Whether a sidebar project action (rename/remove/restore) is currently in flight. */
   projectActionBusy?(): boolean;
-  /** Open the persistent Bot; absent when the Bot mode is not offered. */
-  openBot?(expectedSessionId: string | null): void;
+  /** Open the persistent Baka; absent when the Baka mode is not offered. */
+  openBaka?(expectedSessionId: string | null): void;
   /** Whether the Automations workspace is currently shown in the main pane. */
   automationsActive?(): boolean;
   /** Open the Automations workspace in the main pane. */
   openAutomations?(): void;
-  /** The Bot Session, listed only through its own entry. */
-  botSession?(): string | null | undefined;
-  /** Current session snapshot for the local Bot itself (activity / unread / terminal state). */
-  botSelfSession?(): BakaSessionSnapshot | null;
-  /** Live active direct child sessions of the local Bot (without sticky retained rows). */
-  botActiveWorkers?(): readonly AgentSession[];
-  /** Recent observed worker ending/progress receipts for the local Bot. */
-  botWorkerReceipts?(): ReadonlyMap<string, ObservedState>;
-  /** Count of open Bot action items (choices + waiting workers) for the local root. */
-  botOpenChoicesCount?(): number;
+  /** The Baka Session, listed only through its own entry. */
+  bakaSession?(): string | null | undefined;
+  /** Current session snapshot for the local Baka itself (activity / unread / terminal state). */
+  bakaSelfSession?(): BakaSessionSnapshot | null;
+  /** Live active direct child sessions of the local Baka (without sticky retained rows). */
+  bakaActiveWorkers?(): readonly AgentSession[];
+  /** Recent observed worker ending/progress receipts for the local Baka. */
+  bakaWorkerReceipts?(): ReadonlyMap<string, ObservedState>;
+  /** Count of open Baka action items (choices + waiting workers) for the local root. */
+  bakaOpenChoicesCount?(): number;
   /** Waiting (and currently viewed sticky) children eligible to bubble under their parent. */
   bubbledChildren?(): readonly AgentSession[];
   /** Pin a selected bubble row in place until the user navigates away. */
@@ -278,11 +279,11 @@ export type WorkspaceBrowserProps = {
    */
   /** Shared unread summary driving the app badge and sidebar mark-read controls. */
   unread?(): UnreadSummary;
-  /** Whether the full app-wide unread snapshot (catalog + Bot head) is ready for bulk clear. */
+  /** Whether the full app-wide unread snapshot (catalog + Baka head) is ready for bulk clear. */
   unreadReady?(): boolean;
   /** Marks specific conversations as read without switching to them. */
   markSessionsRead?(sessions: readonly AgentSession[]): void;
-  /** Marks every unread conversation (including Bot outbox) as read. */
+  /** Marks every unread conversation (including Baka outbox) as read. */
   markAllRead?(): void;
   /** Whether a bulk mark-read action is currently in flight. */
   markingRead?(): boolean;
@@ -427,15 +428,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   });
   const automationsSelected = () =>
     Boolean(props.fleet?.automationsActive?.() || props.automationsActive?.());
-  const botSelected = () => {
+  const bakaSelected = () => {
     const fleet = props.fleet;
-    return isAnyBotSelected({
+    return isAnyBakaSelected({
       automationsActive: automationsSelected(),
       localRootId: fleet?.localRootId ?? null,
-      localBotSessionId: props.botSession?.() ?? null,
+      localBakaSessionId: props.bakaSession?.() ?? null,
       localSelectedId: props.selected(),
       selectedRef: fleet?.selectedRef() ?? null,
-      botStates: fleet?.catalog.botStates() ?? new Map(),
+      bakaStates: fleet?.catalog.bakaStates() ?? new Map(),
     });
   };
   // Desktop rows hold one line; the terminal's also name the workspace.
@@ -450,8 +451,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     return collectUnread(browser.sessions(), {
-      isBot: false,
-      sessionId: props.botSession?.() ?? null,
+      isBaka: false,
+      sessionId: props.bakaSession?.() ?? null,
       through: 0,
       readThrough: 0,
     });
@@ -464,7 +465,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       localUnread: unreadSummary(),
       roots: fleet.roots(),
       remoteUnreadRows: fleet.catalog.unreadSessions?.() ?? [],
-      botStates: fleet.catalog.botStates(),
+      bakaStates: fleet.catalog.bakaStates(),
       computerFilter: fleet.computerFilter(),
     });
   });
@@ -487,13 +488,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (props.unreadReady && !props.unreadReady()) return false;
     const summary = unreadSummary();
     return (
-      summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
+      summary.baka !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
     );
   };
   const handleMarkAllRead = () => {
     const plan = multiComputerUnread();
     if (plan && props.fleet?.markReadTargets) {
-      if (plan.includeLocal && (plan.localSessions.length > 0 || plan.localBot !== null)) {
+      if (plan.includeLocal && (plan.localSessions.length > 0 || plan.localBaka !== null)) {
         props.markAllRead?.();
       }
       if (plan.remoteTargets.length > 0 || plan.remoteRootIds.length > 0) {
@@ -520,7 +521,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       ? []
       : (props.bubbledChildren?.() ?? []);
   const visibleSessions = computed(() => {
-    const bot = props.botSession?.() ?? null;
+    const baka = props.bakaSession?.() ?? null;
     const loaded = browser.sessions();
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
@@ -530,7 +531,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             bubbledChildren(),
           )
         : loaded;
-    return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
+    return workspaceSessions(merged, baka, browser.filter(), platform.idiom !== 'terminal');
   });
   const unreadIds = computed(() => {
     const ids = new Set<string>();
@@ -551,78 +552,78 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return ids;
   });
-  const botUnread = computed(() => {
+  const bakaUnread = computed(() => {
     const fleet = props.fleet;
-    const localBotUnread = unreadSummary().bot !== null;
-    if (!fleet) return !botSelected() && localBotUnread;
-    return hasAnyBotUnread({
+    const localBakaUnread = unreadSummary().baka !== null;
+    if (!fleet) return !bakaSelected() && localBakaUnread;
+    return hasAnyBakaUnread({
       localRootId: fleet.localRootId,
-      localBotUnread,
+      localBakaUnread,
       roots: fleet.roots(),
-      botStates: fleet.catalog.botStates(),
+      bakaStates: fleet.catalog.bakaStates(),
       computerFilter: fleet.computerFilter(),
-      excludeRootId: botSelected() ? fleet.activeRootId() : null,
+      excludeRootId: bakaSelected() ? fleet.activeRootId() : null,
     });
   });
-  const botOpenChoiceCount = computed(() => {
+  const bakaOpenChoiceCount = computed(() => {
     const fleet = props.fleet;
-    const localFromProp = props.botOpenChoicesCount?.();
+    const localFromProp = props.bakaOpenChoicesCount?.();
     if (!fleet) return localFromProp ?? 0;
     const localCount =
       localFromProp ??
       (fleet.localRootId !== null
-        ? (fleet.catalog.botStates().get(fleet.localRootId)?.openChoiceCount ?? 0)
+        ? (fleet.catalog.bakaStates().get(fleet.localRootId)?.openChoiceCount ?? 0)
         : 0);
-    return countBotOpenChoices({
+    return countBakaOpenChoices({
       localRootId: fleet.localRootId,
       localOpenChoiceCount: localCount,
       roots: fleet.roots(),
-      botStates: fleet.catalog.botStates(),
+      bakaStates: fleet.catalog.bakaStates(),
       computerFilter: fleet.computerFilter(),
     });
   });
   const bakaAvatarState = computed(() => {
     const fleet = props.fleet;
-    const localBotSession =
-      props.botSelfSession?.() ??
+    const localBakaSession =
+      props.bakaSelfSession?.() ??
       (browser.filter() === 'all'
         ? (() => {
-            const botId = props.botSession?.() ?? null;
-            return botId ? (browser.sessions().find((s) => s.id === botId) ?? null) : null;
+            const bakaId = props.bakaSession?.() ?? null;
+            return bakaId ? (browser.sessions().find((s) => s.id === bakaId) ?? null) : null;
           })()
         : null);
-    const localWorkers = props.botActiveWorkers?.() ?? [];
-    const localReceipts = props.botWorkerReceipts?.()?.values() ?? null;
-    const localBotUnread = unreadSummary().bot !== null;
+    const localWorkers = props.bakaActiveWorkers?.() ?? [];
+    const localReceipts = props.bakaWorkerReceipts?.()?.values() ?? null;
+    const localBakaUnread = unreadSummary().baka !== null;
     if (!fleet) {
       return deriveBakaAvatarState({
-        localBotSession,
+        localBakaSession,
         localWorkers,
         localReceipts,
-        localOpenChoiceCount: props.botOpenChoicesCount?.() ?? 0,
-        localBotUnread,
-        localBotSelected: botSelected(),
+        localOpenChoiceCount: props.bakaOpenChoicesCount?.() ?? 0,
+        localBakaUnread,
+        localBakaSelected: bakaSelected(),
       });
     }
     return deriveBakaAvatarState({
-      localBotSession,
+      localBakaSession,
       localWorkers,
       localReceipts,
-      localOpenChoiceCount: props.botOpenChoicesCount?.(),
-      localBotUnread,
+      localOpenChoiceCount: props.bakaOpenChoicesCount?.(),
+      localBakaUnread,
       fleet: {
         localRootId: fleet.localRootId,
         activeRootId: fleet.activeRootId(),
         roots: fleet.roots(),
-        botStates: fleet.catalog.botStates(),
+        bakaStates: fleet.catalog.bakaStates(),
         computerFilter: fleet.computerFilter(),
-        excludeUnreadRootId: botSelected() ? fleet.activeRootId() : null,
+        excludeUnreadRootId: bakaSelected() ? fleet.activeRootId() : null,
       },
     });
   });
-  const openBotNav = (origin: string | null) => {
-    if (props.fleet?.openBotOn) props.fleet.openBotOn();
-    else props.openBot?.(origin);
+  const openBakaNav = (origin: string | null) => {
+    if (props.fleet?.openBakaOn) props.fleet.openBakaOn();
+    else props.openBaka?.(origin);
   };
   const openAutomationsNav = () => {
     if (props.fleet?.openAutomationsOn) props.fleet.openAutomationsOn();
@@ -761,7 +762,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   const scopes = computed(() => [
     { id: 'all', title: tr('All workspaces'), detail: '', scope: { kind: 'all' } as BrowserScope },
-    ...(shouldShowCurrentWorkspaceScope(props.selected(), botSelected())
+    ...(shouldShowCurrentWorkspaceScope(props.selected(), bakaSelected())
       ? [
           {
             id: 'workspace',
@@ -1599,13 +1600,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const refresh = () => {
     void browser.refresh();
   };
-  const showBotNav = () =>
-    (props.openBot !== undefined || props.fleet?.openBotOn !== undefined) &&
+  const showBakaNav = () =>
+    (props.openBaka !== undefined || props.fleet?.openBakaOn !== undefined) &&
     (platform.idiom === 'terminal' ||
-      sidebarPreferences.isPinned('bot') ||
-      botSelected() ||
-      botUnread() ||
-      botOpenChoiceCount() > 0 ||
+      sidebarPreferences.isPinned('baka') ||
+      bakaSelected() ||
+      bakaUnread() ||
+      bakaOpenChoiceCount() > 0 ||
       bakaAvatarState() !== 'idle');
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
@@ -1627,16 +1628,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       open(): void;
     }>
   >(() => [
-    ...(props.openBot !== undefined || props.fleet?.openBotOn !== undefined
+    ...(props.openBaka !== undefined || props.fleet?.openBakaOn !== undefined
       ? [
           {
-            id: 'bot' as const,
+            id: 'baka' as const,
             icon: 'baka' as const,
             label: tr('Baka'),
             disabled: props.switching(),
             open: () => {
               setMoreFeaturesOpen(false);
-              openBotNav(props.selected());
+              openBakaNav(props.selected());
             },
           },
         ]
@@ -1731,18 +1732,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           onPress={() => {
             const fleet = props.fleet;
             if (fleet) {
-              const filter = fleet.computerFilter();
-              if (
-                filter &&
-                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
-              ) {
-                fleet.newConversationOn(filter);
+              const route = resolveNewConversationRoute({
+                computerFilter: fleet.computerFilter(),
+                activeRootId: fleet.activeRootId(),
+                localRootId: fleet.localRootId,
+                roots: fleet.roots(),
+                isWeb: platform.os === 'web',
+              });
+              if (route.kind === 'on-root') {
+                fleet.newConversationOn(route.rootId);
                 return;
               }
-              const connectedRoots = fleet
-                .roots()
-                .filter((r) => r.connected && r.endpoints.includes('agent'));
-              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+              if (route.kind === 'multi') {
                 fleet.newConversationMulti();
                 return;
               }
@@ -1856,19 +1857,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </If>
         </Button>
-        <If when={showBotNav()}>
+        <If when={showBakaNav()}>
           <Button
             accessibilityLabel={tr(bakaAvatarStatusKey(bakaAvatarState()))}
-            accessibilityState={{ current: botSelected() ? 'page' : undefined }}
+            accessibilityState={{ current: bakaSelected() ? 'page' : undefined }}
             tooltip={
               platform.idiom === 'terminal'
                 ? undefined
                 : textTooltip(() => tr(bakaAvatarStatusKey(bakaAvatarState())))
             }
             disabled={props.switching()}
-            onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
+            onPress={inputAction((origin: string | null) => openBakaNav(origin), props.selected())}
             style={{
-              ...(!botSelected()
+              ...(!bakaSelected()
                 ? { backgroundColor: 'transparent' }
                 : platform.idiom === 'terminal'
                   ? { backgroundColor: C.line }
@@ -1881,7 +1882,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               borderRadius: radius(CONTROL_RADIUS),
             }}
-            surface={botSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
+            surface={bakaSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
             fill={C.sheet}
             focusStyle={
               platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
@@ -1890,13 +1891,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <BakaSidebarAvatar
               state={bakaAvatarState}
-              selected={botSelected}
+              selected={bakaSelected}
               size={sidebarIconSize}
-              cutoutColor={() => (botSelected() && sidebarSelectedUsesSheet() ? C.sheet : C.chrome)}
+              cutoutColor={() =>
+                bakaSelected() && sidebarSelectedUsesSheet() ? C.sheet : C.chrome
+              }
               visible={() => props.visible?.() ?? true}
             />
-            <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
-            <If when={botOpenChoiceCount() > 0}>
+            <Text style={[selectedNavText(bakaSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
+            <If when={bakaOpenChoiceCount() > 0}>
               <View
                 style={{
                   minWidth: 18,
@@ -1917,7 +1920,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     lineHeight: 14,
                   }}
                 >
-                  {String(botOpenChoiceCount())}
+                  {String(bakaOpenChoiceCount())}
                 </Text>
               </View>
             </If>
@@ -3133,7 +3136,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         ...fleet.catalog.unreadSessions(),
                         ...fleet.catalog.merged().rows,
                       ],
-                      botStates: fleet.catalog.botStates(),
+                      bakaStates: fleet.catalog.bakaStates(),
                     });
                   };
                   const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
@@ -3730,11 +3733,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   }
                   return '';
                 };
-                // The Bot is not in this list, so its workers cannot nest under it; mark them
-                // with the Bot's own icon (a text caption would shorten the title).
-                const botWorker = () => {
+                // The Baka is not in this list, so its workers cannot nest under it; mark them
+                // with the Baka's own icon (a text caption would shorten the title).
+                const bakaWorker = () => {
                   const parent = localSession()?.parentSessionId;
-                  return parent != null && parent === props.botSession?.();
+                  return parent != null && parent === props.bakaSession?.();
                 };
                 const activityKnown = () =>
                   isRemote() ? !isMirrored() : !props.connectionLost() && !browser.error();
@@ -3894,7 +3897,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   const parentLabel = creatorTitle();
                                   return parentLabel
                                     ? tr('From {title}', { title: parentLabel })
-                                    : botWorker()
+                                    : bakaWorker()
                                       ? tr('From {title}', { title: tr('Baka') })
                                       : undefined;
                                 })
@@ -3996,7 +3999,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 {sessionStatusCaption.waiting}
                               </Text>
                             </If>
-                            <If when={platform.idiom !== 'terminal' && botWorker()}>
+                            <If when={platform.idiom !== 'terminal' && bakaWorker()}>
                               <Icon name="baka" color={C.muted} />
                             </If>
                             <If when={platform.idiom === 'terminal' && session()?.hasUnread}>

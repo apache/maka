@@ -343,14 +343,14 @@ impl Owner {
             .authority
             .set(Arc::downgrade(self))
             .expect("Recall bound once");
-        self.bot.bind(self);
+        self.baka.bind(self);
         self.goals.bind(self);
         // Managed execution owns one ordinary Session, not Root-wide producers.
         if self.store.checkpoint_execution().is_none() {
             self.start_goals();
             self.start_schedules();
-            self.start_bot_wake();
-            self.start_bot_choice_expiry();
+            self.start_baka_wake();
+            self.start_baka_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
             self.start_root_delivery();

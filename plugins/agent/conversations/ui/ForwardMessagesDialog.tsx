@@ -170,7 +170,7 @@ function ForwardMessagesDialog(props: {
     session.kind === 'agent' &&
     !session.archived &&
     session.id !== props.sourceId &&
-    session.id !== props.destinations.botSession();
+    session.id !== props.destinations.bakaSession();
 
   const save = async (id: string, quote: ForwardQuote) => {
     const owner = props.destinations.target(id);

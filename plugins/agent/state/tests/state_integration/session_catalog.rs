@@ -2258,7 +2258,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
                 // Bind an AgentHint on a chat_only invite to independently verify mode != "collaborate" enforcement.
                 agent: Some(AgentHint {
                     session_id: "s_carol_chat_only".into(),
-                    title: "ChatOnlyBot".into(),
+                    title: "ChatOnlyBaka".into(),
                 }),
             },
         )
@@ -2409,12 +2409,12 @@ async fn room_guest_member_disambiguation_and_renaming() {
             "s_room".into(),
             alice_id.clone(),
             Some("  Alice Lin  ".into()),
-            Some("  Design Bot  ".into()),
+            Some("  Design Baka  ".into()),
         ))
         .await
         .unwrap();
     assert_eq!(renamed.human_display_name, "Alice Lin");
-    assert_eq!(renamed.agent_title.as_deref(), Some("Design Bot"));
+    assert_eq!(renamed.agent_title.as_deref(), Some("Design Baka"));
     let rev_after_home = alice_member.watermark(&data).await.unwrap().revision;
     assert!(rev_after_home > rev_before);
 
@@ -2428,7 +2428,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
 
     // ContextSnapshotQuery must resolve updated Guest author names in both recent and pinned slices.
@@ -2439,7 +2439,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
     assert!(matches!(
         &snapshot.pinned[0].author,
@@ -2447,7 +2447,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             display_name,
             owner_name: Some(owner),
             ..
-        } if display_name == "Design Bot" && owner == "Alice Lin"
+        } if display_name == "Design Baka" && owner == "Alice Lin"
     ));
 
     // Chat-only member cannot set agent_title.
@@ -2456,7 +2456,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             "s_room".into(),
             carol_id.clone(),
             None,
-            Some("Ghost Bot".into()),
+            Some("Ghost Baka".into()),
         ))
         .await
         .is_err()
@@ -2470,7 +2470,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
             RoomRequest::UpdateMemberName {
                 membership_id: Some(bob_id.clone()),
                 human_display_name: Some("Bob Chen".into()),
-                agent_title: Some("Infra Bot".into()),
+                agent_title: Some("Infra Baka".into()),
             },
         )
         .await
@@ -2482,7 +2482,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
         .iter()
         .find(|m| m.id == format!("guest_agent_{bob_id}"))
         .unwrap();
-    assert_eq!(updated_bob_agent.name, "Infra Bot");
+    assert_eq!(updated_bob_agent.name, "Infra Baka");
     assert_eq!(updated_bob_agent.owner_name.as_deref(), Some("Bob Chen"));
 
     // Cross-guest privilege escalation must be rejected by Home.
@@ -2687,7 +2687,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
         .find(|m| m.id == "m_legacy")
         .unwrap();
     assert_eq!(bob_msg.author, format!("guest_agent_{bob_id}"));
-    assert_eq!(bob_msg.author_name.as_deref(), Some("Infra Bot"));
+    assert_eq!(bob_msg.author_name.as_deref(), Some("Infra Baka"));
     assert_eq!(bob_msg.author_owner_name.as_deref(), Some("Bob Chen"));
 
     // 8. Same agent title and owner name must not duplicate as "Alice · Alice".
@@ -3314,7 +3314,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
             "peer_alice",
             &collab_id,
             RoomRequest::UpdateAgentBinding {
-                agent_title: Some("  Alpha Bot  ".into()),
+                agent_title: Some("  Alpha Baka  ".into()),
                 agent_session_hint: Some("s_local_a".into()),
             },
         )
@@ -3325,7 +3325,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         .iter()
         .find(|m| m.id == format!("guest_agent_{collab_id}"))
         .expect("bound guest agent must appear in projection");
-    assert_eq!(bound_proj.name, "Alpha Bot");
+    assert_eq!(bound_proj.name, "Alpha Baka");
     assert_eq!(bound_proj.owner_name.as_deref(), Some("Alice"));
 
     // Guest agent posts a historical message, then Home enqueues an unacknowledged wake.
@@ -3335,7 +3335,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         at: UnixMillis(100),
         author: RoomAuthor::GuestAgent {
             membership_id: collab_id.clone(),
-            display_name: "Alpha Bot".into(),
+            display_name: "Alpha Baka".into(),
             owner_name: Some("Alice".into()),
         },
         content: "hello from alpha".into(),
@@ -3426,7 +3426,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
         .iter()
         .find(|m| m.id == "m_guest_history")
         .unwrap();
-    assert_eq!(history_msg.author_name.as_deref(), Some("Alpha Bot"));
+    assert_eq!(history_msg.author_name.as_deref(), Some("Alpha Baka"));
     assert_eq!(history_msg.author_owner_name.as_deref(), Some("Alice"));
 
     // 4. chat_only membership must reject UpdateAgentBinding.
@@ -3461,7 +3461,7 @@ async fn guest_agent_binding_lifecycle_and_invite_max_uses_bounds() {
                 "peer_bob",
                 &chat_only_id,
                 RoomRequest::UpdateAgentBinding {
-                    agent_title: Some("Sneaky Bot".into()),
+                    agent_title: Some("Sneaky Baka".into()),
                     agent_session_hint: Some("s_sneaky".into()),
                 },
             )

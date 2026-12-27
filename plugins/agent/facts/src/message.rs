@@ -77,13 +77,13 @@ pub enum MessageOrigin {
         goal_id: String,
         objective: String,
     },
-    /// A worker conversation created by the Bot finished a run or needs attention.
-    BotWorker {
+    /// A worker conversation created by Baka finished a run or needs attention.
+    BakaWorker {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<crate::durable::RunId>,
     },
-    /// A scheduled investigation submitted findings for the Bot to review.
+    /// A scheduled investigation submitted findings for Baka to review.
     DiscoveryReport {
         session_id: String,
     },
@@ -178,7 +178,7 @@ impl MessageOrigin {
             Self::SessionCompletion { .. }
             | Self::RoomSpace { .. }
             | Self::CrossRoot { .. }
-            | Self::BotWorker { .. }
+            | Self::BakaWorker { .. }
             | Self::DiscoveryReport { .. }
             | Self::Discovery { .. } => {}
         }
@@ -293,7 +293,7 @@ impl MessageOrigin {
                 }
                 Ok(())
             }
-            Self::BotWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
+            Self::BakaWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
                 crate::interaction::entity_id(session_id)
             }
         }

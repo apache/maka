@@ -728,7 +728,7 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
 
 test('canAccessWorkspaceNotes separates session ownership from workspace availability', () => {
   // Baka session owns a Stage sessionId, but its hidden home workspace must never be scanned.
-  assert.equal(canAccessWorkspaceNotes('bot-session-1', false), false);
+  assert.equal(canAccessWorkspaceNotes('baka-session-1', false), false);
   // Root Stage (no session) cannot access workspace files even if workspaceAvailable is true.
   assert.equal(canAccessWorkspaceNotes(null, true), false);
   assert.equal(canAccessWorkspaceNotes(null, undefined), false);
@@ -741,7 +741,7 @@ test('resolveNotesStageRoute never falls back to opening or creating personal no
   const fileParams = {
     kind: 'file',
     fileTarget: {
-      sessionId: 'bot-session-1',
+      sessionId: 'baka-session-1',
       path: { relative: 'report.md' },
       parent: null,
       title: 'report.md',

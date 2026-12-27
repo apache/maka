@@ -165,7 +165,7 @@ export function selectBubbledChildren<
 >(
   waiting: readonly T[],
   visible: readonly { id: string; parentSessionId: string | null }[],
-  botSession: string | null,
+  bakaSession: string | null,
   sticky: T | null,
 ): T[] {
   const merged = new Map<string, T>();
@@ -176,15 +176,15 @@ export function selectBubbledChildren<
     merged.set(sticky.id, sticky.activity === 'waiting' ? { ...sticky, activity: 'idle' } : sticky);
   }
   const list = [...merged.values()];
-  if (botSession === null) return list;
+  if (bakaSession === null) return list;
   const parents = new Map<string, string | null>([
     ...visible.map((session) => [session.id, session.parentSessionId] as const),
     ...list.map((session) => [session.id, session.parentSessionId] as const),
   ]);
   return list.filter(
     (session) =>
-      session.id !== botSession &&
-      !descendsFrom(session.id, botSession, parents, session.ancestorIds),
+      session.id !== bakaSession &&
+      !descendsFrom(session.id, bakaSession, parents, session.ancestorIds),
   );
 }
 

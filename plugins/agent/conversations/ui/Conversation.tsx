@@ -43,7 +43,7 @@ import {
   unsettledSends,
   workingRowActive,
 } from './sendReceipt';
-import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
+import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -126,19 +126,19 @@ import {
   extractHistoryAttachmentMentions,
   extractWorkerReportSummary,
   isActiveStreamingRow,
-  isBotTurnReportsReady,
+  isBakaTurnReportsReady,
   isMoreCompleteCoverage,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
-  preferBotTurnFallback,
+  preferBakaTurnFallback,
   preferMoreCompleteRow,
   preferNewerStreamingRow,
   reportedImageSessionFromSummaries,
-  resolveBotTurnJumpTarget,
+  resolveBakaTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
   toRowCoverageSummary,
-  type BotTurnFallbackPosition,
+  type BakaTurnFallbackPosition,
   type RowCoverageSummary,
   type RowTextCoverage,
   type SessionAssetAnchor,
@@ -310,54 +310,59 @@ import {
   type UnreadVisitPhase,
 } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
-  botTurnActivity,
-  botTurnEnding,
-  botTurnStartTimestamps,
+  bakaTurnActivity,
+  bakaTurnEnding,
+  bakaTurnStartTimestamps,
   rowStartTimestamp,
-  botChatHidesRow,
-  resolveBotHiddenTailAnchorKey,
-  createBotTranscript,
-} from '../../../../products/maka/workbench/app/botTranscript';
+  bakaChatHidesRow,
+  resolveBakaHiddenTailAnchorKey,
+  createBakaTranscript,
+} from '../../../../products/maka/workbench/app/bakaTranscript';
 import {
   createScopedCatalog,
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
 import {
-  botChoiceEntryKey,
-  botChoiceItemKey,
+  bakaChoiceEntryKey,
+  bakaChoiceItemKey,
   classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
-  createBotChoiceDispatcher,
-  dismissAllBotChoices as dismissAllBotChoicesCore,
+  createBakaChoiceDispatcher,
+  dismissAllBakaChoices as dismissAllBakaChoicesCore,
   isChoiceCardRectVisible,
-  type BotChoiceDismissAllResult,
-  type BotChoiceDispatcher,
-  type BotChoiceDismissInput,
-  type BotChoiceDismissResultLike,
-  type BotChoiceResolutionLike,
-  type BotChoiceRespondInput,
-  type BotChoiceRespondResultLike,
-  type BotChoiceViewportPlacement,
-  type BotChoiceVisibilitySnapshot,
-  type BotOpenChoiceLike,
-} from '../../../../products/maka/workbench/app/botChoicesCore';
-import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
+  type BakaChoiceDismissAllResult,
+  type BakaChoiceDispatcher,
+  type BakaChoiceDismissInput,
+  type BakaChoiceDismissResultLike,
+  type BakaChoiceResolutionLike,
+  type BakaChoiceRespondInput,
+  type BakaChoiceRespondResultLike,
+  type BakaChoiceViewportPlacement,
+  type BakaChoiceVisibilitySnapshot,
+  type BakaOpenChoiceLike,
+} from '../../../../products/maka/workbench/app/bakaChoicesCore';
+import {
+  BakaNote,
+  BakaReply,
+  BakaWorking,
+} from '../../../../products/maka/workbench/app/BakaReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
-import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
+import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart';
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
 import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
-  botOutlineSources,
-  parseBotMessageSequence,
-  quoteBotMessage,
-  replyToBotMessage,
+  bakaRowOutputSources,
+  bakaTurnRowKey,
+  parseBakaMessageSequence,
+  quoteBakaMessage,
+  replyToBakaMessage,
   reportedImageSession,
-  shouldAcknowledgeBotReply,
+  shouldAcknowledgeBakaReply,
   summarizeTextExcerpt,
-} from '../../../../products/maka/workbench/app/botTranscriptCore';
+} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import type {
   HistoryQuote,
   QuoteRef,
@@ -374,7 +379,7 @@ import {
 import {
   isRunningQuote as isRunningQuoteAt,
   mergeLoadedSideQuotes,
-  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForBakaMessage,
   pendingSideQuotesForRow,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
@@ -396,24 +401,24 @@ import {
   resolveHistoryRowExportMessage,
 } from '../../../../products/maka/workbench/app/MessageExportMenu';
 import {
-  exportMessageFromBotMessage,
+  exportMessageFromBakaMessage,
   type ExportMessage,
 } from '../../../../products/maka/workbench/app/messageExport';
 import {
-  botSelectionId,
+  bakaSelectionId,
   historySelectionId,
-  isBotMessageExportable,
-  recentBotReply,
+  isBakaMessageExportable,
+  recentBakaReply,
   isHistoryRowExportable,
-  parseBotSelectionId,
+  parseBakaSelectionId,
   parseHistorySelectionId,
 } from '../../../../products/maka/workbench/app/messageExportSelectionCore';
 import {
   createMessageBatchExportController,
   MessageSelectionBar,
 } from '../../../../products/maka/workbench/app/MessageSelectionBar';
-import { formatBotMessagePlainText } from '../../../../products/maka/workbench/app/botChoicesCore';
-import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
+import { formatBakaMessagePlainText } from '../../../../products/maka/workbench/app/bakaChoicesCore';
+import type { BakaTranscriptMessage } from '../../../../products/maka/workbench/app/bakaTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
@@ -467,11 +472,11 @@ import {
   TurnSummary,
 } from '../../../../products/maka/workbench/app/TurnPanel';
 import {
-  groupBotChatTurns,
+  groupBakaChatTurns,
   quietGroupKey,
-  type BotQuietTurnSlice,
-  type BotTurnBodyItem,
-} from '../../../../products/maka/workbench/app/botQuietRuns';
+  type BakaQuietTurnSlice,
+  type BakaTurnBodyItem,
+} from '../../../../products/maka/workbench/app/bakaQuietRuns';
 import { turnImages } from '../../../../products/maka/workbench/app/ToolImage';
 import type {
   ActivityPage,
@@ -508,7 +513,7 @@ import {
 import {
   applyLandmarkResponse,
   beginLandmarkRequest,
-  botNavigationCardReply,
+  bakaNavigationCardReply,
   buildTurnNavigationItems,
   createLandmarkRefreshState,
   failLandmarkRequest,
@@ -625,14 +630,14 @@ export type ConversationHandle = Omit<
   submitFollowUp?(text: string): Promise<boolean>;
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
-  /** Current viewport visibility snapshot for Bot choice cards. */
-  botChoiceVisibility?(): BotChoiceVisibilitySnapshot;
+  /** Current viewport visibility snapshot for Baka choice cards. */
+  bakaChoiceVisibility?(): BakaChoiceVisibilitySnapshot;
   /** Key of the last choice card navigated to via card/strip controls. */
-  lastFocusedBotChoiceKey?(): string | null;
-  /** Smoothly scrolls (and loads older history if needed) to an open Bot choice card. */
-  jumpToBotChoice?(choice: BotOpenChoiceLike): Promise<void>;
-  /** Dismisses every currently open Bot choice in this session without waking the Bot. */
-  dismissAllBotChoices?(): Promise<BotChoiceDismissAllResult>;
+  lastFocusedBakaChoiceKey?(): string | null;
+  /** Smoothly scrolls (and loads older history if needed) to an open Baka choice card. */
+  jumpToBakaChoice?(choice: BakaOpenChoiceLike): Promise<void>;
+  /** Dismisses every currently open Baka choice in this session without waking the Baka. */
+  dismissAllBakaChoices?(): Promise<BakaChoiceDismissAllResult>;
 };
 // What the user can do about each reason the Host declined to continue.
 const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
@@ -654,11 +659,11 @@ type ConversationProps = {
   forwardDestinations: ForwardDestinations;
   control: Control;
   continuationPending(): boolean;
-  /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
-  botSession?(): string | null | undefined;
-  botChoiceActions?: BotChoiceDispatcher;
-  botOpenChoices?(): readonly BotOpenChoiceLike[];
-  onBotChoiceSettled?(sequence: number, choiceId: string): void;
+  /** The Baka Session when the application knows it; `null` for none; `undefined` if unknown. */
+  bakaSession?(): string | null | undefined;
+  bakaChoiceActions?: BakaChoiceDispatcher;
+  bakaOpenChoices?(): readonly BakaOpenChoiceLike[];
+  onBakaChoiceSettled?(sequence: number, choiceId: string): void;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
   sessionActionBusy?(): boolean;
@@ -721,10 +726,10 @@ type ConversationProps = {
   detach(handle: ConversationHandle): void;
   focusComposer(): void;
   stopAction(): () => void;
-  /** Starts the Bot over; offered only on the Bot's own conversation. */
-  restartBot?(): Promise<void>;
-  /** Replaces the plain title on Bot conversations when multiple computers are available. */
-  botHeaderSlot?(): JSX.Element | undefined;
+  /** Starts the Baka over; offered only on the Baka's own conversation. */
+  restartBaka?(): Promise<void>;
+  /** Replaces the plain title on Baka conversations when multiple computers are available. */
+  bakaHeaderSlot?(): JSX.Element | undefined;
   chooseModel?(): void;
   /** Opens the Automations workspace scoped to this conversation. */
   openAutomations?(sessionId: string): void;
@@ -823,7 +828,7 @@ export function Conversation(props: ConversationProps) {
   const runnableQueued = () => queued()?.entries.some((entry) => entry.kind !== 'held') ?? false;
   const title = signal<string | null>(null);
   const displayTitle = () =>
-    props.botSession?.() === sessionId && !title() ? tr('Baka') : title();
+    props.bakaSession?.() === sessionId && !title() ? tr('Baka') : title();
   const parentSessionId = signal<string | null>(
     props.knownSession?.(sessionId)?.parentSessionId ?? null,
   );
@@ -856,7 +861,7 @@ export function Conversation(props: ConversationProps) {
   let workspaceCheck = 0;
   const refreshWorkspace = async () => {
     const check = ++workspaceCheck;
-    if (props.botSession?.() === sessionId) {
+    if (props.bakaSession?.() === sessionId) {
       workspaceUnavailable.set(false);
       return;
     }
@@ -1045,19 +1050,19 @@ export function Conversation(props: ConversationProps) {
   const trajectorySurfaceMode = signal<RequestContextSurfaceMode>('docked');
   const trajectoryDockedWidth = signal(DOCKED_DEFAULT_WIDTH);
   const trajectoryResizing = signal(false);
-  // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
+  // In the Baka Session, Chat shows what the Baka told the user (SendUser); its own
   // replies and steps stay in Trajectory.
-  const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
-  const botChoiceActions =
-    props.botChoiceActions ??
-    createBotChoiceDispatcher((method, payload) => host.control(method, payload));
-  const patchBotChoiceSettlement = (
+  const baka = createBakaTranscript(host, sessionId, () => props.bakaSession?.());
+  const bakaChoiceActions =
+    props.bakaChoiceActions ??
+    createBakaChoiceDispatcher((method, payload) => host.control(method, payload));
+  const patchBakaChoiceSettlement = (
     sequence: number,
     choiceId: string,
-    resolution: BotChoiceResolutionLike,
+    resolution: BakaChoiceResolutionLike,
     turnId: string | null,
   ) => {
-    bot.applyChoiceResolution(
+    baka.applyChoiceResolution(
       sequence,
       choiceId,
       {
@@ -1071,22 +1076,22 @@ export function Conversation(props: ConversationProps) {
       },
       turnId,
     );
-    props.onBotChoiceSettled?.(sequence, choiceId);
+    props.onBakaChoiceSettled?.(sequence, choiceId);
   };
-  // A Bot that was replaced is a Bot only as an archived record of what it told the user.
+  // A Baka that was replaced is a Baka only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
   // replies must show in Chat.
-  const formerBot = () =>
-    bot.identity() === 'bot' && (props.botSession?.() ?? sessionId) !== sessionId;
-  const botView = (): 'unknown' | 'bot' | 'ordinary' => {
-    const identity = bot.identity();
-    return formerBot() && ready() && !archived() ? 'ordinary' : identity;
+  const formerBaka = () =>
+    baka.identity() === 'baka' && (props.bakaSession?.() ?? sessionId) !== sessionId;
+  const bakaView = (): 'unknown' | 'baka' | 'ordinary' => {
+    const identity = baka.identity();
+    return formerBaka() && ready() && !archived() ? 'ordinary' : identity;
   };
-  // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
-  const stableBotView = computed(() => botView());
-  const stableBotTurns = computed(() => bot.turns());
+  // Memoize by value so watchBakaOutbox readThrough ticks do not restart inspector effects.
+  const stableBakaView = computed(() => bakaView());
+  const stableBakaTurns = computed(() => baka.turns());
   const bakaMainChat = () =>
-    botView() === 'bot' &&
+    bakaView() === 'baka' &&
     reading() === 'chat' &&
     !props.compact &&
     !props.side &&
@@ -1108,12 +1113,12 @@ export function Conversation(props: ConversationProps) {
   let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
-  const highlightedBotSequence = signal<number | null>(null);
-  let botSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
-  const botMessageNodes = new Map<number, ViewRef>();
-  let botReplyJumpSeq = 0;
-  let pendingBotReplyRefine: { sequence: number; jumpSeq: number } | null = null;
-  let botReplyRefineTimer: ReturnType<typeof setTimeout> | undefined;
+  const highlightedBakaSequence = signal<number | null>(null);
+  let bakaSequenceHighlight: ReturnType<typeof setTimeout> | undefined;
+  const bakaMessageNodes = new Map<number, ViewRef>();
+  let bakaReplyJumpSeq = 0;
+  let pendingBakaReplyRefine: { sequence: number; jumpSeq: number } | null = null;
+  let bakaReplyRefineTimer: ReturnType<typeof setTimeout> | undefined;
   type ReturnJumpTarget = {
     wasAtTail: boolean;
     entryKey: string | null;
@@ -1122,8 +1127,8 @@ export function Conversation(props: ConversationProps) {
   };
   const returnJumpTarget = signal<ReturnJumpTarget | null>(null);
   cleanup(() => {
-    clearTimeout(botSequenceHighlight);
-    clearTimeout(botReplyRefineTimer);
+    clearTimeout(bakaSequenceHighlight);
+    clearTimeout(bakaReplyRefineTimer);
   });
   let anchorHighlight: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(anchorHighlight));
@@ -1257,7 +1262,7 @@ export function Conversation(props: ConversationProps) {
     },
   );
   const answerTurn = computed(() => {
-    if (!atHistoryTail() || reading() !== 'chat' || botView() !== 'ordinary') return null;
+    if (!atHistoryTail() || reading() !== 'chat' || bakaView() !== 'ordinary') return null;
     // A successful end can arrive before history marks the final answer.
     if (runId() === null) return lastCompletedTurn();
     return run() === 'running' ? runTurn() : null;
@@ -1484,7 +1489,7 @@ export function Conversation(props: ConversationProps) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
       }
-      for (const id of bot.workerSessionIds()) {
+      for (const id of baka.workerSessionIds()) {
         ids.add(id);
       }
       return ids;
@@ -1492,7 +1497,7 @@ export function Conversation(props: ConversationProps) {
     { equals: (left, right) => left.size === right.size && [...left].every((id) => right.has(id)) },
   );
   // A worker or sender opens beside this conversation when a side pane fits, otherwise in
-  // this pane (the Bot stays pinned in the sidebar to switch back).
+  // this pane (the Baka stays pinned in the sidebar to switch back).
   // Side questions asked beside this conversation's replies. Its lists leave
   // them out, so they are read here for the replies that show them.
   const sideQuestions = signal<AgentSession[]>([]);
@@ -1604,8 +1609,12 @@ export function Conversation(props: ConversationProps) {
   const hasRunningDraftQuote = () => quotes().some(isRunningQuote);
   const positionOfQuote = (quote: QuoteRef): HistoryRowAddress | null =>
     positionOfQuoteAt(quote, sessionId, rows(), runTurn());
-  const buildBotQuote = (turnId: string, message: BotTranscriptMessage, text: string): QuoteRef => {
-    const ref = quoteBotMessage(
+  const buildBakaQuote = (
+    turnId: string,
+    message: BakaTranscriptMessage,
+    text: string,
+  ): QuoteRef => {
+    const ref = quoteBakaMessage(
       message,
       sessionId,
       message.discovery ? tr('Proactive discovery') : (displayTitle() ?? tr('New conversation')),
@@ -1668,7 +1677,7 @@ export function Conversation(props: ConversationProps) {
       ? {
           canAsk: (row: Row) =>
             !!row.position && row.turnId !== runTurn() && !hasRunningDraftQuote(),
-          canAskBot: (turnId: string) =>
+          canAskBaka: (turnId: string) =>
             turnId !== runTurn() && !hasRunningDraftQuote() && positionOfTurn(turnId) !== null,
           ask: (row: Row, passage: string | null, anchorTop?: number) => {
             if (!row.position || row.turnId === runTurn()) return false;
@@ -1697,9 +1706,9 @@ export function Conversation(props: ConversationProps) {
             askAbout(latestOf(positions), combined, anchorTop);
             return true;
           },
-          askBot: (
+          askBaka: (
             turnId: string,
-            message: BotTranscriptMessage,
+            message: BakaTranscriptMessage,
             passage: string | null,
             anchorTop?: number,
           ) => {
@@ -1710,7 +1719,7 @@ export function Conversation(props: ConversationProps) {
             if (currentQuotes.some(isRunningQuote)) return false;
             let combined = currentQuotes;
             if (passage && passage.trim()) {
-              const here = buildBotQuote(turnId, message, passage);
+              const here = buildBakaQuote(turnId, message, passage);
               const merged = upsertDraftQuote(currentQuotes, here, []);
               if (!merged) {
                 notice.set(tr('Too many quotes'));
@@ -1754,7 +1763,7 @@ export function Conversation(props: ConversationProps) {
                 const quotes = sideQuotesForRow(itemQuotes, row, inAnchoredTurn);
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
-          marksForBotMessage: (turnId: string, messageId: string) =>
+          marksForBakaMessage: (turnId: string, messageId: string) =>
             sideQuestions()
               .toReversed()
               .flatMap((item) => {
@@ -1823,20 +1832,22 @@ export function Conversation(props: ConversationProps) {
   };
   const familyChildrenOpen = signal(false);
   const familySiblingsOpen = signal(false);
-  const isBotHeader = computed(
+  const isBakaHeader = computed(
     () =>
-      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
+      baka.identity() === 'baka' &&
+      Boolean(props.restartBaka) &&
+      props.bakaSession?.() === sessionId,
   );
   const familyActiveChildren = createScopedCatalog(
     host,
     () =>
-      props.compact || isBotHeader() || platform.idiom === 'terminal'
+      props.compact || isBakaHeader() || platform.idiom === 'terminal'
         ? null
         : { kind: 'children', sessionId },
     { filter: 'active' },
   );
   const familyChildren = createScopedCatalog(host, () =>
-    !props.compact && !isBotHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
+    !props.compact && !isBakaHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
       ? { kind: 'children', sessionId }
       : null,
   );
@@ -2095,7 +2106,7 @@ export function Conversation(props: ConversationProps) {
         kind: 'quietSummary';
         key: string;
         turnKeys: readonly string[];
-        followedByBotTurnId?: string;
+        followedByBakaTurnId?: string;
         activePlaceholder?: boolean;
       }
     | {
@@ -2119,9 +2130,9 @@ export function Conversation(props: ConversationProps) {
         sources?: AnswerSource[];
         citationRowIds?: string[];
       }
-    | { kind: 'bot'; key: string; turnId: string }
-    | { kind: 'botNote'; key: string; turnId: string }
-    | { kind: 'botWorking'; key: string };
+    | { kind: 'baka'; key: string; turnId: string }
+    | { kind: 'bakaNote'; key: string; turnId: string }
+    | { kind: 'bakaWorking'; key: string };
   const chatSections = new WeakMap<
     ProcessProjection,
     {
@@ -2157,7 +2168,7 @@ export function Conversation(props: ConversationProps) {
     }),
   );
   const latestAnswerSources = computed<readonly AnswerSource[]>(() => {
-    if (!atHistoryTail() || botView() !== 'ordinary') return [];
+    if (!atHistoryTail() || bakaView() !== 'ordinary') return [];
     const sections = chatDisplaySections();
     for (let index = sections.length - 1; index >= 0; index--) {
       const entries = sections[index]!;
@@ -2173,10 +2184,10 @@ export function Conversation(props: ConversationProps) {
     }
     return [];
   });
-  // Dedicated memo so switching to Trajectory does not overwrite Bot Chat's previous
+  // Dedicated memo so switching to Trajectory does not overwrite Baka Chat's previous
   // quietSummary keys and collapse expanded quiet groups on return.
-  const botChatDisplay = computed<DisplayEntry[]>((previous) =>
-    botView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
+  const bakaChatDisplay = computed<DisplayEntry[]>((previous) =>
+    bakaView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
   );
   const otherDisplay = computed<DisplayEntry[]>(() => {
     if (reading() === 'trajectory') {
@@ -2188,14 +2199,14 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return botChatDisplay();
+    return bakaChatDisplay();
   });
-  const ordinaryChat = () => reading() === 'chat' && botView() === 'ordinary';
+  const ordinaryChat = () => reading() === 'chat' && bakaView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
-  // running Turn has its own header, ordinary Chat says it is at work, as Bot
+  // running Turn has its own header, ordinary Chat says it is at work, as Baka
   // Chat does. The row stays outside the cached sections, which do not follow
   // the run.
-  const workingEntries: DisplayEntry[] = [{ kind: 'botWorking', key: 'bot/working' }];
+  const workingEntries: DisplayEntry[] = [{ kind: 'bakaWorking', key: 'baka/working' }];
   const ordinaryChatSections = computed(() => {
     const sections = chatDisplaySections();
     // A message on its way out is answered by the same row a run at work shows.
@@ -2218,7 +2229,7 @@ export function Conversation(props: ConversationProps) {
     const entries = display();
     const tool = latestToolActivity(toolActivity(), runId(), running);
     return entries.some((item) => {
-      if (item.kind === 'botWorking') {
+      if (item.kind === 'bakaWorking') {
         return (
           (run() === 'waiting' && retrying(quietWaits(execution()))) ||
           (props.compact && !ordinaryChat()) ||
@@ -2239,18 +2250,20 @@ export function Conversation(props: ConversationProps) {
   });
   function chatEntries(
     section: ProcessProjection,
-    botChat: boolean,
+    bakaChat: boolean,
     previousEntries?: readonly DisplayEntry[],
   ): DisplayEntry[] {
-    const showWork = !(botChat && props.compact);
+    const showWork = !(bakaChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
     const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
-    const botActivity = botChat ? botTurnActivity(section.rowsById.values()) : undefined;
-    const botTurnStarts = botChat ? botTurnStartTimestamps(section.rowsById.values()) : undefined;
+    const bakaActivity = bakaChat ? bakaTurnActivity(section.rowsById.values()) : undefined;
+    const bakaTurnStarts = bakaChat
+      ? bakaTurnStartTimestamps(section.rowsById.values())
+      : undefined;
     const turnStartTimestamp = (turnId: string, turn: TurnPresentation): number | null => {
       const started = typeof turn.timing?.startedAt === 'number' ? turn.timing.startedAt : null;
-      const rowStart = botTurnStarts?.get(turnId) ?? null;
+      const rowStart = bakaTurnStarts?.get(turnId) ?? null;
       if (started !== null && rowStart !== null) return Math.min(started, rowStart);
       return started ?? rowStart;
     };
@@ -2259,25 +2272,25 @@ export function Conversation(props: ConversationProps) {
       return (
         turn &&
         !hiddenRoomTurns.has(turnId) &&
-        bot.coversBefore(turnStartTimestamp(turnId, turn)) &&
-        botTurnEnding({
+        baka.coversBefore(turnStartTimestamp(turnId, turn)) &&
+        bakaTurnEnding({
           finished: !turn.active && turnId !== runTurn(),
           outcome: turnOutcome(turn),
           sent,
-          activity: botActivity?.get(turnId),
+          activity: bakaActivity?.get(turnId),
         }) === 'unanswered'
       );
     };
-    if (botChat && showWork) {
+    if (bakaChat && showWork) {
       type MutableSlice = {
         turnKey: string;
         leadingVisible: DisplayEntry[];
         hasSummary: boolean;
         foldable: boolean;
         running: boolean;
-        bodyEntries: BotTurnBodyItem<DisplayEntry, DisplayEntry>[];
+        bodyEntries: BakaTurnBodyItem<DisplayEntry, DisplayEntry>[];
         trailingVisible: DisplayEntry[];
-        hasBotReply: boolean;
+        hasBakaReply: boolean;
       };
       const slices: MutableSlice[] = [];
       const runningTurn = runTurn();
@@ -2287,19 +2300,19 @@ export function Conversation(props: ConversationProps) {
       const finishCurrent = () => {
         if (!current) return;
         const turnId = current.turnKey;
-        const sent = bot.forTurn(turnId).length > 0;
+        const sent = baka.forTurn(turnId).length > 0;
         if (sent) {
-          current.hasBotReply = true;
+          current.hasBakaReply = true;
           current.trailingVisible.push({
-            kind: 'bot',
-            key: `bot/${turnId}`,
+            kind: 'baka',
+            key: `baka/${turnId}`,
             turnId,
           });
         }
         if (unanswered(turnId, sent)) {
           current.trailingVisible.push({
-            kind: 'botNote',
-            key: `bot/${turnId}/note`,
+            kind: 'bakaNote',
+            key: `baka/${turnId}/note`,
             turnId,
           });
         }
@@ -2320,12 +2333,12 @@ export function Conversation(props: ConversationProps) {
           turnId !== undefined &&
           hiddenRoomTurns.has(turnId) &&
           row?.role !== 'compaction' &&
-          bot.forTurn(turnId).length === 0
+          baka.forTurn(turnId).length === 0
         )
           continue;
 
         if (turnId === undefined) {
-          if (entry.kind === 'message' && row && !botChatHidesRow(row)) {
+          if (entry.kind === 'message' && row && !bakaChatHidesRow(row)) {
             finishCurrent();
             slices.push({
               turnKey: `anon/${anonIndex++}`,
@@ -2337,7 +2350,7 @@ export function Conversation(props: ConversationProps) {
               running: false,
               bodyEntries: [],
               trailingVisible: [],
-              hasBotReply: false,
+              hasBakaReply: false,
             });
           }
           continue;
@@ -2354,7 +2367,7 @@ export function Conversation(props: ConversationProps) {
             running: turn ? turn.active && turnOutcome(turn) === null : turnId === runningTurn,
             bodyEntries: [],
             trailingVisible: [],
-            hasBotReply: false,
+            hasBakaReply: false,
           };
         }
 
@@ -2377,7 +2390,7 @@ export function Conversation(props: ConversationProps) {
             item: { kind: 'process', key: entry.key, group: entry },
           });
         } else if (row) {
-          if (botChatHidesRow(row)) continue;
+          if (bakaChatHidesRow(row)) continue;
           const rowEntry: DisplayEntry = {
             kind: 'row',
             key: entry.key,
@@ -2424,8 +2437,8 @@ export function Conversation(props: ConversationProps) {
           }
         }
       }
-      const grouped = groupBotChatTurns<DisplayEntry, DisplayEntry>({
-        turns: slices as BotQuietTurnSlice<DisplayEntry, DisplayEntry>[],
+      const grouped = groupBakaChatTurns<DisplayEntry, DisplayEntry>({
+        turns: slices as BakaQuietTurnSlice<DisplayEntry, DisplayEntry>[],
         trailingWorkingPlaceholder: atWork() && !headed,
         isGroupExpanded: (groupKey) => quietGroupState(groupKey)(),
         isSingleTurnExpanded: (turnKey) => {
@@ -2451,22 +2464,22 @@ export function Conversation(props: ConversationProps) {
           case 'summary':
           case 'quietSummary':
           case 'quietTurn':
-          case 'botWorking':
+          case 'bakaWorking':
             result.push(item);
             break;
         }
       }
       return result;
     }
-    // Until the Host has said whether this is the Bot, assume it is: showing the model's
-    // own text on the Bot's Chat would publish internal output, while a short blank on an
-    // ordinary conversation only delays it. Reading a Bot never becomes visible by failing.
-    // The Bot's reply to a Turn is what it sent with SendUser during that Turn,
+    // Until the Host has said whether this is the Baka, assume it is: showing the model's
+    // own text on the Baka's Chat would publish internal output, while a short blank on an
+    // ordinary conversation only delays it. Reading a Baka never becomes visible by failing.
+    // The Baka's reply to a Turn is what it sent with SendUser during that Turn,
     // shown after the Turn's own entries.
     let openTurn: string | undefined;
     let workingShown = false;
     // Chat hides the model's own output. Until the running Turn has its own header,
-    // show that the Bot is at work, where that header will appear so it replaces
+    // show that the Baka is at work, where that header will appear so it replaces
     // this row in place instead of arriving above an already shown reply.
     const working = (turnId: string | undefined) => {
       const running = runTurn();
@@ -2479,23 +2492,23 @@ export function Conversation(props: ConversationProps) {
       );
       if (headed) return;
       workingShown = true;
-      result.push({ kind: 'botWorking', key: 'bot/working' });
+      result.push({ kind: 'bakaWorking', key: 'baka/working' });
     };
     const speak = () => {
       if (openTurn !== undefined) {
         working(openTurn);
-        const sent = bot.forTurn(openTurn).length > 0;
+        const sent = baka.forTurn(openTurn).length > 0;
         if (sent) {
           result.push({
-            kind: 'bot',
-            key: `bot/${openTurn}`,
+            kind: 'baka',
+            key: `baka/${openTurn}`,
             turnId: openTurn,
           });
         }
         if (unanswered(openTurn, sent))
           result.push({
-            kind: 'botNote',
-            key: `bot/${openTurn}/note`,
+            kind: 'bakaNote',
+            key: `baka/${openTurn}/note`,
             turnId: openTurn,
           });
       }
@@ -2547,7 +2560,7 @@ export function Conversation(props: ConversationProps) {
             ? undefined
             : historyTurnKey(row);
       const turn = turnId ? section.turns.get(turnId) : undefined;
-      if (!botChat && turnId !== citationTurn) {
+      if (!bakaChat && turnId !== citationTurn) {
         flushSources();
         citationTurn = turnId;
       }
@@ -2555,10 +2568,10 @@ export function Conversation(props: ConversationProps) {
         turnId !== undefined &&
         hiddenRoomTurns.has(turnId) &&
         row?.role !== 'compaction' &&
-        (!botChat || bot.forTurn(turnId).length === 0)
+        (!bakaChat || baka.forTurn(turnId).length === 0)
       )
         continue;
-      if (botChat && turnId !== openTurn) {
+      if (bakaChat && turnId !== openTurn) {
         speak();
         openTurn = turnId;
       }
@@ -2586,9 +2599,9 @@ export function Conversation(props: ConversationProps) {
         if (!showWork || !turn || !turnExpanded(turn)) continue;
         result.push({ kind: 'process', key: entry.key, group: entry });
       } else if (row) {
-        // Only SendUser publishes for the Bot. Model output and host-authored
+        // Only SendUser publishes for the Baka. Model output and host-authored
         // user messages stay internal in Trajectory; failures remain visible.
-        if (botChat && botChatHidesRow(row)) continue;
+        if (bakaChat && bakaChatHidesRow(row)) continue;
         if (
           entry.processTurnKey &&
           turn &&
@@ -2626,7 +2639,7 @@ export function Conversation(props: ConversationProps) {
       }
     }
     flushSources();
-    if (botChat) {
+    if (bakaChat) {
       speak();
       // The running Turn may not be projected yet (its message is still pending).
       working(undefined);
@@ -2771,16 +2784,16 @@ export function Conversation(props: ConversationProps) {
   };
   const displayKeys = () => keySections().flat();
   const navigationItems = computed<TurnNavigationItem[]>(() => {
-    const view = botView();
+    const view = bakaView();
     const history = historyRows();
-    const botTurns = view === 'bot' ? bot.turns() : undefined;
+    const bakaTurns = view === 'baka' ? baka.turns() : undefined;
     return buildTurnNavigationItems({
       landmarks: landmarks(),
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
       reading: reading(),
-      botView: view,
-      botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
+      bakaView: view,
+      bakaMessagesForTurn: bakaTurns ? (turnKey) => bakaTurns.get(turnKey) ?? [] : undefined,
       onInvalidLandmark: () => {
         throw new UiError('A history landmark has no source turn identity.');
       },
@@ -2789,9 +2802,9 @@ export function Conversation(props: ConversationProps) {
   const turnOf = (entry: DisplayEntry) => {
     if (entry.kind === 'process') return entry.group.turnKey;
     if (entry.kind === 'quietSummary')
-      return entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? null;
+      return entry.followedByBakaTurnId ?? entry.turnKeys.at(-1) ?? null;
     if (entry.kind === 'quietTurn') return entry.turnKey;
-    if (entry.kind === 'bot') return entry.turnId;
+    if (entry.kind === 'baka') return entry.turnId;
     if ('turnKey' in entry) return entry.turnKey ?? null;
     return null;
   };
@@ -2816,7 +2829,7 @@ export function Conversation(props: ConversationProps) {
     key: (entry: DisplayEntry) => entry.key,
     turn: turnOf,
     time: (entry: DisplayEntry) => {
-      if (entry.kind === 'bot') return bot.forTurn(entry.turnId)[0]?.at;
+      if (entry.kind === 'baka') return baka.forTurn(entry.turnId)[0]?.at;
       if (entry.kind === 'quietSummary') {
         for (const key of entry.turnKeys) {
           const at =
@@ -2838,7 +2851,7 @@ export function Conversation(props: ConversationProps) {
       return undefined;
     },
     rows: entryRowIds,
-    skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
+    skip: (entry: DisplayEntry) => entry.kind === 'bakaWorking' || ownEntry(entry),
   };
   // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
   const sectionHeads = new WeakMap<
@@ -2852,8 +2865,8 @@ export function Conversation(props: ConversationProps) {
     for (const head of heads) {
       if (head.at !== undefined) head.day = dayKey(head.at, timeZone);
     }
-    // Bot reply times load after the section is built.
-    if (complete && !entries.some((entry) => entry.kind === 'bot'))
+    // Baka reply times load after the section is built.
+    if (complete && !entries.some((entry) => entry.kind === 'baka'))
       sectionHeads.set(entries, { zone: timeZone, heads });
     return heads;
   };
@@ -2880,9 +2893,9 @@ export function Conversation(props: ConversationProps) {
     const sections = displaySections();
     if (boundary.kind === 'reply')
       return unreadReplyTurn(sections, entryAccess, (entry) =>
-        entry.kind !== 'bot'
+        entry.kind !== 'baka'
           ? null
-          : bot.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
+          : baka.forTurn(entry.turnId).some((message) => message.sequence > boundary.through)
             ? 'unread'
             : 'read',
       );
@@ -2905,11 +2918,11 @@ export function Conversation(props: ConversationProps) {
     } catch {
       // Without the previous position the visit shows no line.
     }
-    await bot.whenIdentified;
-    if (alive && ticket === chatVisits && bot.identity() === 'bot') {
+    await baka.whenIdentified;
+    if (alive && ticket === chatVisits && baka.identity() === 'baka') {
       raw = null;
       try {
-        const outbox = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
+        const outbox = await host.query('agent', 'bakaOutbox', { limit: 0, sessionId });
         if (outbox.through > outbox.readThrough)
           raw = { kind: 'reply', through: outbox.readThrough, latest: outbox.through };
       } catch {
@@ -2919,7 +2932,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive || ticket !== chatVisits) return;
     chatVisit.set(raw ? { phase: 'settling', raw } : { phase: 'reading', boundary: null });
   };
-  // Bot Chat acknowledges replies through markBotRead, which waits for the replies to load; the
+  // Baka Chat acknowledges replies through markBakaRead, which waits for the replies to load; the
   // session's own read position only needs the snapshot taken.
   const sessionReadHeld = () => {
     const visit = chatVisit();
@@ -3403,13 +3416,13 @@ export function Conversation(props: ConversationProps) {
     if (resumeFollowing) resumeHistoryFollowing();
     if (chatVisit() === visit) chatVisit.set({ phase: 'reading', boundary: visit.boundary });
   };
-  // Once history and, in Bot Chat, the unread replies are on screen, open at the New line when it
+  // Once history and, in Baka Chat, the unread replies are on screen, open at the New line when it
   // sits above what the list shows at its end. A saved reading position wins.
   effect(() => {
     const visit = chatVisit();
     if (visit.phase !== 'settling' || !ready() || visibleRows().size === 0) return;
     const raw = visit.raw;
-    if (raw.kind === 'reply' && (bot.latest()?.sequence ?? 0) < raw.latest) return;
+    if (raw.kind === 'reply' && (baka.latest()?.sequence ?? 0) < raw.latest) return;
     if (!initialScrolled()) return;
     untracked(() => {
       const boundary = readBoundary(raw);
@@ -3499,7 +3512,8 @@ export function Conversation(props: ConversationProps) {
     messageId: string;
     exposure: object;
   } | null = null;
-  const landmarkEligibility = (): LandmarkEligibility => (botView() === 'bot' ? 'bot' : 'ordinary');
+  const landmarkEligibility = (): LandmarkEligibility =>
+    bakaView() === 'baka' ? 'baka' : 'ordinary';
   const landmarkRefresh = createLandmarkRefreshState(landmarkEligibility());
   let draftRevision = 0;
   let draftReload = 0;
@@ -3621,8 +3635,8 @@ export function Conversation(props: ConversationProps) {
   };
   const chatHistoryView = (): HistoryListView =>
     platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
-  const syncBotOutboxCoverage = () => {
-    if (botView() !== 'bot') return;
+  const syncBakaOutboxCoverage = () => {
+    if (bakaView() !== 'baka') return;
     let oldest: number | null = null;
     for (const row of historyRows().ordered) {
       const start = rowStartTimestamp(row);
@@ -3630,11 +3644,11 @@ export function Conversation(props: ConversationProps) {
         oldest = start;
       }
     }
-    if (oldest !== null) void bot.ensureCoveredBefore(oldest);
+    if (oldest !== null) void baka.ensureCoveredBefore(oldest);
   };
   effect(() => {
-    if (stableBotView() === 'bot') {
-      untracked(() => syncBotOutboxCoverage());
+    if (stableBakaView() === 'baka') {
+      untracked(() => syncBakaOutboxCoverage());
     }
   });
   const historyPageChars = (page: CachedHistoryPage): number => {
@@ -3802,7 +3816,7 @@ export function Conversation(props: ConversationProps) {
         )
           loadTurnWork(key);
       }
-      syncBotOutboxCoverage();
+      syncBakaOutboxCoverage();
       if (position.kind === 'tail' && page.after === null && cacheGeneration !== undefined) {
         props.historyCache?.setIfGeneration(
           sessionId,
@@ -4201,7 +4215,7 @@ export function Conversation(props: ConversationProps) {
         refreshFrom = null;
         const currentWindow = historyWindow();
         if (currentWindow?.after === null) {
-          const tail = historyFollowTail(rows(), owner.view, botView() !== 'ordinary');
+          const tail = historyFollowTail(rows(), owner.view, bakaView() !== 'ordinary');
           const changedRows = [...executorTextChanges].flatMap((id) => {
             const row = historyRows().byMessage.get(id);
             return row && row !== tail && row.position?.kind === 'live' ? [row] : [];
@@ -4522,15 +4536,17 @@ export function Conversation(props: ConversationProps) {
       case 'trajectory-request':
         return turnAnchor(entry.turnKey);
       case 'quietSummary':
-        return turnAnchor(entry.followedByBotTurnId ?? entry.turnKeys.at(-1) ?? entry.turnKeys[0]!);
+        return turnAnchor(
+          entry.followedByBakaTurnId ?? entry.turnKeys.at(-1) ?? entry.turnKeys[0]!,
+        );
       case 'trajectory-record':
         return (
           rowAnchor(currentRow(entry.rowId)) ?? (entry.turnKey ? turnAnchor(entry.turnKey) : null)
         );
-      case 'bot':
-      case 'botNote':
+      case 'baka':
+      case 'bakaNote':
         return turnAnchor(entry.turnId);
-      case 'botWorking':
+      case 'bakaWorking':
         return null;
     }
   };
@@ -4566,15 +4582,15 @@ export function Conversation(props: ConversationProps) {
         );
       case 'trajectory-record':
         return matchesRowId(entry.rowId);
-      case 'bot':
-      case 'botNote':
+      case 'baka':
+      case 'bakaNote':
         return (
           historyRows()
             .byTurn.get(entry.turnId)
             ?.some((row) => row.position !== undefined && sameHistoryRow(row.position, anchor)) ??
           false
         );
-      case 'botWorking':
+      case 'bakaWorking':
         return false;
     }
   };
@@ -4712,7 +4728,7 @@ export function Conversation(props: ConversationProps) {
       markInitialScrollDone();
       return;
     }
-    await bot.whenIdentified;
+    await baka.whenIdentified;
     if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
       return;
     if (hasMissingAssistantPrefix() && historyWindow()?.before != null) {
@@ -4859,7 +4875,7 @@ export function Conversation(props: ConversationProps) {
         historyFollowPaused.set(false);
         innerReader.set(null);
       });
-      syncBotOutboxCoverage();
+      syncBakaOutboxCoverage();
       if (finalizeTailScroll) markInitialScrollDone();
       if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
         fillMissingAssistantPrefixes();
@@ -5116,7 +5132,7 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
-          if (direction === 'before') syncBotOutboxCoverage();
+          if (direction === 'before') syncBakaOutboxCoverage();
           if (historyWindow()?.after === null && latestKnown > page.through) {
             if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
@@ -5174,9 +5190,9 @@ export function Conversation(props: ConversationProps) {
   let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
-    pendingBotReplyRefine = null;
-    clearTimeout(botReplyRefineTimer);
-    botReplyJumpSeq += 1;
+    pendingBakaReplyRefine = null;
+    clearTimeout(bakaReplyRefineTimer);
+    bakaReplyJumpSeq += 1;
     cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
@@ -5217,7 +5233,7 @@ export function Conversation(props: ConversationProps) {
   };
   const revealRow = (row: Row) => {
     const id = stableRowId(row);
-    const isBotChat = botView() !== 'ordinary';
+    const isBakaChat = bakaView() !== 'ordinary';
     const revealInTrajectory = () => {
       const previous = reading();
       innerReader.set(null);
@@ -5229,7 +5245,7 @@ export function Conversation(props: ConversationProps) {
       }
       jumpTrajectoryEntry(key);
     };
-    if (isBotChat && botChatHidesRow(row)) {
+    if (isBakaChat && bakaChatHidesRow(row)) {
       revealInTrajectory();
       return;
     }
@@ -5238,7 +5254,7 @@ export function Conversation(props: ConversationProps) {
       rowTurn !== undefined &&
       row.role !== 'compaction' &&
       chatTurnVisibility(historyRows().byTurn.get(rowTurn) ?? [row]) === 'room' &&
-      (!isBotChat || bot.forTurn(rowTurn).length === 0)
+      (!isBakaChat || baka.forTurn(rowTurn).length === 0)
     ) {
       revealInTrajectory();
       return;
@@ -5331,7 +5347,7 @@ export function Conversation(props: ConversationProps) {
           () => navigation() === target && current(),
           'conversation',
         ),
-        bot.whenIdentified,
+        baka.whenIdentified,
       ]);
       if (!opened || !alive || navigation() !== target || !current())
         throw new UiError('History navigation was cancelled.');
@@ -5360,7 +5376,7 @@ export function Conversation(props: ConversationProps) {
     resolveLoadedNavigationAnchorKey({
       item,
       reading: reading(),
-      botView: botView(),
+      bakaView: bakaView(),
       resolveTrajectoryKey: (turnKey) => {
         const key = trajectoryTurnKey(turnKey);
         return trajectoryByKey().has(key) ? key : null;
@@ -5399,9 +5415,9 @@ export function Conversation(props: ConversationProps) {
     navigation.set(target);
     try {
       const isNavActive = () => alive && navigation() === target;
-      const botLoad =
-        botView() === 'bot' && item.botReply && bot.forTurn(item.turnKey).length === 0
-          ? bot.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
+      const bakaLoad =
+        bakaView() === 'baka' && item.bakaReply && baka.forTurn(item.turnKey).length === 0
+          ? baka.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
           : null;
       if (
         !(await resetHistory(
@@ -5415,9 +5431,9 @@ export function Conversation(props: ConversationProps) {
         ))
       )
         return;
-      if (botLoad) {
-        await botLoad;
-      } else if (botView() === 'bot' && bot.forTurn(item.turnKey).length === 0) {
+      if (bakaLoad) {
+        await bakaLoad;
+      } else if (bakaView() === 'baka' && baka.forTurn(item.turnKey).length === 0) {
         let targetStart: number | null = null;
         for (const row of historyRows().byTurn.get(item.turnKey) ?? []) {
           const start = rowStartTimestamp(row);
@@ -5426,7 +5442,7 @@ export function Conversation(props: ConversationProps) {
           }
         }
         if (targetStart !== null) {
-          await bot.ensureCoveredBefore(targetStart, { isActive: isNavActive });
+          await baka.ensureCoveredBefore(targetStart, { isActive: isNavActive });
         }
       }
       if (!isNavActive()) return;
@@ -5526,13 +5542,13 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
-  const replyBotMessage = (
+  const replyBakaMessage = (
     turnId: string,
-    message: BotTranscriptMessage,
+    message: BakaTranscriptMessage,
     workerTitle?: string,
   ): boolean => {
     if (!canEditDraft()) return false;
-    const built = replyToBotMessage(message, sessionId, tr('Baka'), Date.now(), workerTitle);
+    const built = replyToBakaMessage(message, sessionId, tr('Baka'), Date.now(), workerTitle);
     if (!built) return false;
     const replyQuote = built.sourceTurnId ? built : { ...built, sourceTurnId: turnId };
     const result = setDraftReplyQuote(quotes(), replyQuote, restoringQuotes);
@@ -5571,8 +5587,8 @@ export function Conversation(props: ConversationProps) {
       available: true,
     };
   };
-  const findLoadedBotSequence = (sequence: number): string | null => {
-    for (const [turnId, list] of bot.turns()) {
+  const findLoadedBakaSequence = (sequence: number): string | null => {
+    for (const [turnId, list] of baka.turns()) {
       if (list.some((item) => item.sequence === sequence)) return turnId;
     }
     return null;
@@ -5629,15 +5645,15 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     if (saved.anchor) {
-      const jumpSeq = ++botReplyJumpSeq;
+      const jumpSeq = ++bakaReplyJumpSeq;
       const opened = await resetHistory(
         { kind: 'row', position: saved.anchor.position, field: saved.anchor.field },
         null,
         undefined,
-        () => alive && jumpSeq === botReplyJumpSeq,
+        () => alive && jumpSeq === bakaReplyJumpSeq,
         'conversation',
       ).catch(() => false);
-      if (!opened || !alive || jumpSeq !== botReplyJumpSeq) return;
+      if (!opened || !alive || jumpSeq !== bakaReplyJumpSeq) return;
       const nextKeys = displayKeys();
       let restoredIdx = saved.entryKey ? nextKeys.indexOf(saved.entryKey) : -1;
       if (restoredIdx < 0) {
@@ -5693,8 +5709,8 @@ export function Conversation(props: ConversationProps) {
   const jumpToUserMessageById = async (messageId: string) => {
     if (!alive || !messageId) return;
     cancelNavigation();
-    const jumpSeq = ++botReplyJumpSeq;
-    const isActive = () => alive && jumpSeq === botReplyJumpSeq;
+    const jumpSeq = ++bakaReplyJumpSeq;
+    const isActive = () => alive && jumpSeq === bakaReplyJumpSeq;
     const savedTarget = await captureReturnJumpTarget();
     if (!isActive()) return;
     let targetKey = findUserDisplayKey(messageId);
@@ -5710,17 +5726,17 @@ export function Conversation(props: ConversationProps) {
     }
     returnJumpTarget.set(savedTarget);
   };
-  const measureAndScrollBotMessage = async (
+  const measureAndScrollBakaMessage = async (
     node: ViewRef,
     jumpSeq: number,
     fallbackAnchor: string | null,
   ): Promise<boolean> => {
-    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
+    if (!alive || jumpSeq !== bakaReplyJumpSeq || !list) return false;
     const [viewportBounds, messageBounds] = await Promise.all([
       list.measure().catch(() => null),
       node.measure().catch(() => null),
     ]);
-    if (!alive || jumpSeq !== botReplyJumpSeq || !list) return false;
+    if (!alive || jumpSeq !== bakaReplyJumpSeq || !list) return false;
     // Guard against recycled or unmeasured cells (zero height) pulling the viewport to the top.
     const validBounds =
       viewportBounds !== null &&
@@ -5751,27 +5767,27 @@ export function Conversation(props: ConversationProps) {
     }
     return fallbackAnchor !== null ? showAnchor(fallbackAnchor, false) : false;
   };
-  const registerBotMessageRef = (
+  const registerBakaMessageRef = (
     sequence: number,
     node: ViewRef | null,
     previous?: ViewRef | null,
   ) => {
     if (node) {
-      botMessageNodes.set(sequence, node);
+      bakaMessageNodes.set(sequence, node);
       if (
-        pendingBotReplyRefine !== null &&
-        pendingBotReplyRefine.sequence === sequence &&
-        pendingBotReplyRefine.jumpSeq === botReplyJumpSeq
+        pendingBakaReplyRefine !== null &&
+        pendingBakaReplyRefine.sequence === sequence &&
+        pendingBakaReplyRefine.jumpSeq === bakaReplyJumpSeq
       ) {
-        const refine = pendingBotReplyRefine;
-        pendingBotReplyRefine = null;
-        clearTimeout(botReplyRefineTimer);
-        botReplyRefineTimer = setTimeout(() => {
-          void measureAndScrollBotMessage(node, refine.jumpSeq, null);
+        const refine = pendingBakaReplyRefine;
+        pendingBakaReplyRefine = null;
+        clearTimeout(bakaReplyRefineTimer);
+        bakaReplyRefineTimer = setTimeout(() => {
+          void measureAndScrollBakaMessage(node, refine.jumpSeq, null);
         }, 40);
       }
-    } else if (!previous || botMessageNodes.get(sequence) === previous) {
-      botMessageNodes.delete(sequence);
+    } else if (!previous || bakaMessageNodes.get(sequence) === previous) {
+      bakaMessageNodes.delete(sequence);
     }
   };
   const jumpToQuoteTarget = async (quote: QuoteRef | HistoryQuote) => {
@@ -5783,22 +5799,22 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const sourceMessageId = quote.sourceMessageId;
-    const seq = parseBotMessageSequence(sourceMessageId);
+    const seq = parseBakaMessageSequence(sourceMessageId);
     if (seq !== null) {
       cancelNavigation();
-      const jumpSeq = ++botReplyJumpSeq;
-      const isActive = () => alive && jumpSeq === botReplyJumpSeq;
+      const jumpSeq = ++bakaReplyJumpSeq;
+      const isActive = () => alive && jumpSeq === bakaReplyJumpSeq;
       const savedTarget = await captureReturnJumpTarget();
       if (!isActive()) return;
-      let targetTurnId = findLoadedBotSequence(seq);
+      let targetTurnId = findLoadedBakaSequence(seq);
       if (!targetTurnId && quote.sourceTurnId) {
-        await bot.ensureTurnLoaded(quote.sourceTurnId, { isActive });
-        targetTurnId = findLoadedBotSequence(seq);
+        await baka.ensureTurnLoaded(quote.sourceTurnId, { isActive });
+        targetTurnId = findLoadedBakaSequence(seq);
       }
-      while (!targetTurnId && isActive() && bot.hasMoreBefore()) {
-        const loaded = await bot.loadOlder();
+      while (!targetTurnId && isActive() && baka.hasMoreBefore()) {
+        const loaded = await baka.loadOlder();
         if (!loaded) break;
-        targetTurnId = findLoadedBotSequence(seq);
+        targetTurnId = findLoadedBakaSequence(seq);
       }
       if (!isActive()) return;
       if (!targetTurnId) {
@@ -5806,12 +5822,12 @@ export function Conversation(props: ConversationProps) {
         return;
       }
       // Verify the exact sequence exists in that turn (never jump to a sibling message).
-      const exactExists = bot.forTurn(targetTurnId).some((item) => item.sequence === seq);
+      const exactExists = baka.forTurn(targetTurnId).some((item) => item.sequence === seq);
       if (!exactExists) {
         notice.set(tr('Original message is unavailable'));
         return;
       }
-      const turnAnchor = `bot/${targetTurnId}`;
+      const turnAnchor = `baka/${targetTurnId}`;
       while (!displayKeys().includes(turnAnchor) && isActive() && historyWindow()?.before) {
         const loaded = await loadOlder();
         if (!loaded) break;
@@ -5821,22 +5837,22 @@ export function Conversation(props: ConversationProps) {
         notice.set(tr('Original message is unavailable'));
         return;
       }
-      pendingBotReplyRefine = null;
-      clearTimeout(botReplyRefineTimer);
-      const mountedNode = botMessageNodes.get(seq);
+      pendingBakaReplyRefine = null;
+      clearTimeout(bakaReplyRefineTimer);
+      const mountedNode = bakaMessageNodes.get(seq);
       let jumped = false;
       if (mountedNode) {
-        jumped = await measureAndScrollBotMessage(mountedNode, jumpSeq, turnAnchor);
+        jumped = await measureAndScrollBakaMessage(mountedNode, jumpSeq, turnAnchor);
       } else {
-        pendingBotReplyRefine = { sequence: seq, jumpSeq };
+        pendingBakaReplyRefine = { sequence: seq, jumpSeq };
         jumped = showAnchor(turnAnchor, false);
         if (jumped) {
-          const newlyMounted = botMessageNodes.get(seq);
+          const newlyMounted = bakaMessageNodes.get(seq);
           if (newlyMounted) {
-            pendingBotReplyRefine = null;
-            clearTimeout(botReplyRefineTimer);
-            botReplyRefineTimer = setTimeout(() => {
-              void measureAndScrollBotMessage(newlyMounted, jumpSeq, null);
+            pendingBakaReplyRefine = null;
+            clearTimeout(bakaReplyRefineTimer);
+            bakaReplyRefineTimer = setTimeout(() => {
+              void measureAndScrollBakaMessage(newlyMounted, jumpSeq, null);
             }, 40);
           }
         }
@@ -5846,10 +5862,10 @@ export function Conversation(props: ConversationProps) {
         notice.set(tr('Original message is unavailable'));
         return;
       }
-      clearTimeout(botSequenceHighlight);
-      highlightedBotSequence.set(seq);
-      botSequenceHighlight = setTimeout(() => {
-        if (alive) highlightedBotSequence.set(null);
+      clearTimeout(bakaSequenceHighlight);
+      highlightedBakaSequence.set(seq);
+      bakaSequenceHighlight = setTimeout(() => {
+        if (alive) highlightedBakaSequence.set(null);
       }, 1800);
       returnJumpTarget.set(savedTarget);
       return;
@@ -6338,7 +6354,7 @@ export function Conversation(props: ConversationProps) {
     // A live 'opened' event names the Run before observe() reports its backend.
     if (runId() !== null && runBackend() === null)
       return { kind: 'draft', message: tr('Connecting…'), transient: true };
-    if (archived() && formerBot())
+    if (archived() && formerBaka())
       return {
         kind: 'draft',
         message: tr(
@@ -6425,7 +6441,7 @@ export function Conversation(props: ConversationProps) {
         sendError(
           id,
           new UiError(
-            props.botSession?.() === sessionId
+            props.bakaSession?.() === sessionId
               ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
               : 'Not sent. Choose a workspace, then retry.',
           ),
@@ -6895,9 +6911,9 @@ export function Conversation(props: ConversationProps) {
         ?.entries.filter((entry) => entry.kind === 'followup')
         .map((entry) => entry.messageId),
     );
-    const isBot = props.botSession?.() === sessionId;
+    const isBaka = props.bakaSession?.() === sessionId;
     for (const original of unresolved()) {
-      const receiptFailure = sendReceiptFailure(original.receipt, { isBot });
+      const receiptFailure = sendReceiptFailure(original.receipt, { isBaka });
       const cancelled = sendDeliveries().get(original.id) === 'cancelled';
       const canRetry = cancelled || original.abandoned || receiptFailure?.retryable === true;
       const failed = canRetry || receiptFailure !== null;
@@ -7190,13 +7206,13 @@ export function Conversation(props: ConversationProps) {
       return sendSpecRetry(prompt, quote);
     },
   });
-  const botRetrySpec = (turnId: string) => ({
+  const bakaRetrySpec = (turnId: string) => ({
     canSend: canRetrySpec,
     busy: retrySpecBusy,
-    send: (prompt: string, message: BotTranscriptMessage) =>
+    send: (prompt: string, message: BakaTranscriptMessage) =>
       sendSpecRetry(
         prompt,
-        buildBotQuote(
+        buildBakaQuote(
           turnId,
           message,
           specReplyExcerpt(message.text, tr('Could not display this interface.')),
@@ -7255,8 +7271,8 @@ export function Conversation(props: ConversationProps) {
     !confirmingContinuation();
   const capabilityHintContext = (): ComposerHintContext | null => {
     if (parentSessionId() !== null || !isSessionEmpty()) return null;
-    const identity = botView();
-    if (identity === 'bot') return 'makabot';
+    const identity = bakaView();
+    if (identity === 'baka') return 'makabaka';
     if (identity === 'ordinary') return 'workspace';
     return null;
   };
@@ -7377,18 +7393,18 @@ export function Conversation(props: ConversationProps) {
   const inspectorLinks = signal<readonly SessionLink[]>([]);
   const assetIndex = new SessionAssetIndex();
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
-  const botMessageRefTokens = new WeakMap<object, object>();
+  const bakaMessageRefTokens = new WeakMap<object, object>();
   const assetSourceOrder = new Map<string, number>();
   const deferredStreamingRows = new Map<string, Row>();
   const indexedRowCoverage = new Map<string, RowCoverageSummary>();
   const workerReportsByTurn = new Map<string, Map<string, WorkerReportSummary>>();
-  const turnFallbackPositions = new Map<string, BotTurnFallbackPosition>();
-  const botTurnReportState = new Map<string, string>();
+  const turnFallbackPositions = new Map<string, BakaTurnFallbackPosition>();
+  const bakaTurnReportState = new Map<string, string>();
   let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
   let nextAssetSourceOrder = 0;
   let assetJumpSeq = 0;
   let indexedHistoryRef: HistoryRows | null = null;
-  let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
+  let indexedBakaView: 'unknown' | 'baka' | 'ordinary' | null = null;
   let indexedWorkspace: string | undefined;
 
   const commitAssetIndexBatch = (fn: () => void, forcePublish = false) => {
@@ -7421,7 +7437,7 @@ export function Conversation(props: ConversationProps) {
     indexedRowCoverage.clear();
     workerReportsByTurn.clear();
     turnFallbackPositions.clear();
-    botTurnReportState.clear();
+    bakaTurnReportState.clear();
     assetIndex.clear();
   });
 
@@ -7447,11 +7463,11 @@ export function Conversation(props: ConversationProps) {
 
   const extractRowAssets = (
     row: Row,
-    botChat: boolean,
+    bakaChat: boolean,
     workspacePath: string | undefined,
     coverage: RowTextCoverage,
   ) => {
-    if (!isScanEligibleHistoryRow(row, { botChat })) return [];
+    if (!isScanEligibleHistoryRow(row, { bakaChat })) return [];
     const rowId = stableRowId(row);
     const sourceKey = `row:${row.key}`;
     const anchor: SessionAssetAnchor = {
@@ -7498,7 +7514,7 @@ export function Conversation(props: ConversationProps) {
     const normalizedField: HistoryField = field === 'thinking' ? 'thinking' : 'body';
     turnFallbackPositions.set(
       turnKey,
-      preferBotTurnFallback(turnFallbackPositions.get(turnKey), {
+      preferBakaTurnFallback(turnFallbackPositions.get(turnKey), {
         position,
         through,
         field: normalizedField,
@@ -7542,14 +7558,14 @@ export function Conversation(props: ConversationProps) {
     return recordWorkerReportSummaries(turnKey, summaries);
   };
 
-  type BotWindowCoverage = {
+  type BakaWindowCoverage = {
     scanDone: boolean;
     windowBefore: unknown | null | undefined;
     windowAfter: unknown | null | undefined;
     turnBounds: TurnWindowBounds | null;
   };
 
-  const buildBotWindowCoverage = (known: HistoryRows): BotWindowCoverage => {
+  const buildBakaWindowCoverage = (known: HistoryRows): BakaWindowCoverage => {
     const scanDone = olderScanComplete();
     const win = historyWindow();
     const wholeWindow = win?.before === null && win?.after === null;
@@ -7564,7 +7580,7 @@ export function Conversation(props: ConversationProps) {
     };
   };
 
-  const botTurnReportSignature = (
+  const bakaTurnReportSignature = (
     reports: readonly WorkerReportSummary[],
     ready: boolean,
   ): string => {
@@ -7575,16 +7591,16 @@ export function Conversation(props: ConversationProps) {
     return sig;
   };
 
-  const syncBotTurn = (
+  const syncBakaTurn = (
     turn: string,
-    messages: readonly BotTranscriptMessage[],
+    messages: readonly BakaTranscriptMessage[],
     known: HistoryRows,
     workspacePath: string | undefined,
-    coverage: BotWindowCoverage,
+    coverage: BakaWindowCoverage,
     forceAll = false,
   ): boolean => {
     const reports = [...(workerReportsByTurn.get(turn)?.values() ?? [])];
-    const reportsReady = isBotTurnReportsReady({
+    const reportsReady = isBakaTurnReportsReady({
       turn,
       olderScanComplete: coverage.scanDone,
       windowBefore: coverage.windowBefore,
@@ -7592,17 +7608,17 @@ export function Conversation(props: ConversationProps) {
       knownHasTurn: known.byTurn.has(turn),
       turnBounds: coverage.turnBounds,
     });
-    const sig = botTurnReportSignature(reports, reportsReady);
-    const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
-    botTurnReportState.set(turn, sig);
+    const sig = bakaTurnReportSignature(reports, reportsReady);
+    const forceTurn = forceAll || bakaTurnReportState.get(turn) !== sig;
+    bakaTurnReportState.set(turn, sig);
     const fallbackPos = turnFallbackPositions.get(turn);
     let changed = false;
     for (const message of messages) {
-      const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
-      let messageToken = botMessageRefTokens.get(message);
+      const sourceKey = `baka:${turn}:${message.sequence}:${message.index}`;
+      let messageToken = bakaMessageRefTokens.get(message);
       if (!messageToken) {
         messageToken = {};
-        botMessageRefTokens.set(message, messageToken);
+        bakaMessageRefTokens.set(message, messageToken);
       }
       const updated = assetIndex.upsertSource(
         sourceKey,
@@ -7610,14 +7626,14 @@ export function Conversation(props: ConversationProps) {
         () => {
           const anchor: SessionAssetAnchor = {
             anchorSessionId: sessionId,
-            entryKey: `bot/${turn}`,
+            entryKey: `baka/${turn}`,
             sourceKey,
             turnId: turn,
-            sourceKind: 'bot',
+            sourceKind: 'baka',
             at: message.at,
             order: orderForAssetSource(sourceKey),
-            botSequence: message.sequence,
-            botIndex: message.index,
+            bakaSequence: message.sequence,
+            bakaIndex: message.index,
             ...(fallbackPos
               ? {
                   position: fallbackPos.position,
@@ -7647,30 +7663,30 @@ export function Conversation(props: ConversationProps) {
     return changed;
   };
 
-  const syncBotAssets = (
+  const syncBakaAssets = (
     known: HistoryRows,
     workspacePath: string | undefined,
     forceAll = false,
   ): boolean => {
-    if (stableBotView() !== 'bot') {
-      botTurnReportState.clear();
-      return assetIndex.pruneSources(new Set(), 'bot:');
+    if (stableBakaView() !== 'baka') {
+      bakaTurnReportState.clear();
+      return assetIndex.pruneSources(new Set(), 'baka:');
     }
-    const coverage = buildBotWindowCoverage(known);
-    const activeBotKeys = new Set<string>();
+    const coverage = buildBakaWindowCoverage(known);
+    const activeBakaKeys = new Set<string>();
     const activeTurns = new Set<string>();
     return assetIndex.batch(() => {
-      for (const [turn, messages] of bot.turns()) {
+      for (const [turn, messages] of baka.turns()) {
         activeTurns.add(turn);
         for (const message of messages) {
-          activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
+          activeBakaKeys.add(`baka:${turn}:${message.sequence}:${message.index}`);
         }
-        syncBotTurn(turn, messages, known, workspacePath, coverage, forceAll);
+        syncBakaTurn(turn, messages, known, workspacePath, coverage, forceAll);
       }
-      for (const turn of [...botTurnReportState.keys()]) {
-        if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
+      for (const turn of [...bakaTurnReportState.keys()]) {
+        if (!activeTurns.has(turn)) bakaTurnReportState.delete(turn);
       }
-      assetIndex.pruneSources(activeBotKeys, 'bot:');
+      assetIndex.pruneSources(activeBakaKeys, 'baka:');
     });
   };
 
@@ -7691,9 +7707,9 @@ export function Conversation(props: ConversationProps) {
 
   const upsertRowsIntoAssetIndex = (
     rowsToMerge: readonly Row[],
-    botChat: boolean,
+    bakaChat: boolean,
     workspacePath: string | undefined,
-    options?: { flushStreaming?: boolean; affectedBotTurns?: Set<string> },
+    options?: { flushStreaming?: boolean; affectedBakaTurns?: Set<string> },
   ): boolean => {
     const activeTurn = runTurn();
     let deferredAny = false;
@@ -7701,7 +7717,7 @@ export function Conversation(props: ConversationProps) {
       for (const row of rowsToMerge) {
         const sourceKey = `row:${row.key}`;
         if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
-          if (isScanEligibleHistoryRow(row, { botChat })) {
+          if (isScanEligibleHistoryRow(row, { bakaChat })) {
             stageDeferredStreamingRow(row);
             deferredAny = true;
           }
@@ -7710,8 +7726,8 @@ export function Conversation(props: ConversationProps) {
         if (!options?.flushStreaming) deferredStreamingRows.delete(row.key);
         const cov = rowTextCoverage(row);
         const updatedTurn = recordWorkerReportRow(row, cov);
-        if (updatedTurn !== undefined) options?.affectedBotTurns?.add(updatedTurn);
-        if (!isScanEligibleHistoryRow(row, { botChat })) {
+        if (updatedTurn !== undefined) options?.affectedBakaTurns?.add(updatedTurn);
+        if (!isScanEligibleHistoryRow(row, { bakaChat })) {
           indexedRowCoverage.delete(row.key);
           assetIndex.removeSource(sourceKey);
           continue;
@@ -7724,7 +7740,7 @@ export function Conversation(props: ConversationProps) {
         assetIndex.upsertSource(
           sourceKey,
           summary,
-          () => extractRowAssets(row, botChat, workspacePath, cov),
+          () => extractRowAssets(row, bakaChat, workspacePath, cov),
           { force: existingCov !== undefined },
         );
         indexedRowCoverage.set(row.key, summary);
@@ -7737,7 +7753,7 @@ export function Conversation(props: ConversationProps) {
   const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
     if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
     const known = historyRows();
-    const botChat = stableBotView() !== 'ordinary';
+    const bakaChat = stableBakaView() !== 'ordinary';
     const ws = workspace() || undefined;
     const ready: Row[] = [];
     for (const [key, pending] of [...deferredStreamingRows.entries()]) {
@@ -7750,15 +7766,15 @@ export function Conversation(props: ConversationProps) {
     if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
     if (ready.length > 0) {
       commitAssetIndexBatch(() => {
-        upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true });
+        upsertRowsIntoAssetIndex(ready, bakaChat, ws, { flushStreaming: true });
       });
     }
   };
 
   mergeInspectorRows = (changedRows: readonly Row[]) => {
     if (!inspectorOpen() || changedRows.length === 0) return;
-    const view = stableBotView();
-    const botChat = view !== 'ordinary';
+    const view = stableBakaView();
+    const bakaChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
     const known = historyRows();
@@ -7766,7 +7782,7 @@ export function Conversation(props: ConversationProps) {
     let deferredAny = false;
     for (const row of changedRows) {
       if (isActiveStreamingRow(row, activeTurn)) {
-        if (isScanEligibleHistoryRow(row, { botChat })) {
+        if (isScanEligibleHistoryRow(row, { bakaChat })) {
           stageDeferredStreamingRow(row);
           deferredAny = true;
         }
@@ -7776,17 +7792,17 @@ export function Conversation(props: ConversationProps) {
       readyRows.push(fromKnown && fromKnown !== row ? preferMoreCompleteRow(fromKnown, row) : row);
     }
     if (deferredAny) scheduleStreamingFlush();
-    const affectedBotTurns = new Set<string>();
+    const affectedBakaTurns = new Set<string>();
     commitAssetIndexBatch(() => {
       if (readyRows.length > 0) {
-        upsertRowsIntoAssetIndex(readyRows, botChat, ws, { affectedBotTurns });
+        upsertRowsIntoAssetIndex(readyRows, bakaChat, ws, { affectedBakaTurns });
       }
-      if (view === 'bot' && affectedBotTurns.size > 0) {
-        const coverage = buildBotWindowCoverage(known);
-        for (const turn of affectedBotTurns) {
-          const messages = bot.forTurn(turn);
+      if (view === 'baka' && affectedBakaTurns.size > 0) {
+        const coverage = buildBakaWindowCoverage(known);
+        for (const turn of affectedBakaTurns) {
+          const messages = baka.forTurn(turn);
           if (messages.length > 0) {
-            syncBotTurn(turn, messages, known, ws, coverage);
+            syncBakaTurn(turn, messages, known, ws, coverage);
           }
         }
       }
@@ -7795,15 +7811,15 @@ export function Conversation(props: ConversationProps) {
 
   const syncWindowIntoAssetIndex = (fullReset: boolean) => {
     const known = historyRows();
-    const view = stableBotView();
-    const botChat = view !== 'ordinary';
+    const view = stableBakaView();
+    const bakaChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
     indexedHistoryRef = known;
-    indexedBotView = view;
+    indexedBakaView = view;
     indexedWorkspace = ws;
     if (fullReset) {
-      botTurnReportState.clear();
+      bakaTurnReportState.clear();
       indexedRowCoverage.clear();
       workerReportsByTurn.clear();
       assetIndex.clear();
@@ -7831,12 +7847,12 @@ export function Conversation(props: ConversationProps) {
       scheduleStreamingFlush();
     }
     commitAssetIndexBatch(() => {
-      upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+      upsertRowsIntoAssetIndex(known.ordered, bakaChat, ws);
       if (readyFromDeferred.length > 0) {
-        upsertRowsIntoAssetIndex(readyFromDeferred, botChat, ws, { flushStreaming: true });
+        upsertRowsIntoAssetIndex(readyFromDeferred, bakaChat, ws, { flushStreaming: true });
       }
-      if (fullReset || view === 'bot') {
-        syncBotAssets(known, ws, fullReset);
+      if (fullReset || view === 'baka') {
+        syncBakaAssets(known, ws, fullReset);
       }
     }, fullReset);
   };
@@ -7849,12 +7865,12 @@ export function Conversation(props: ConversationProps) {
     indexedRowCoverage.clear();
     workerReportsByTurn.clear();
     turnFallbackPositions.clear();
-    botTurnReportState.clear();
+    bakaTurnReportState.clear();
     assetIndex.clear();
     assetSourceOrder.clear();
     nextAssetSourceOrder = 0;
     indexedHistoryRef = null;
-    indexedBotView = null;
+    indexedBakaView = null;
     indexedWorkspace = undefined;
     assetsScanError.set('');
     inspectorLinks.set([]);
@@ -7872,9 +7888,9 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const known = historyRows();
-    const view = stableBotView();
+    const view = stableBakaView();
     const ws = workspace() || undefined;
-    const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
+    const modeChanged = indexedBakaView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
       untracked(() => syncWindowIntoAssetIndex(modeChanged));
     } else if (deferredStreamingRows.size > 0 && streamingFlushTimer === undefined) {
@@ -7889,12 +7905,12 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen() || !props.visible() || stableBotView() !== 'bot') return;
-    void stableBotTurns();
+    if (!inspectorOpen() || !props.visible() || stableBakaView() !== 'baka') return;
+    void stableBakaTurns();
     void olderScanComplete();
     untracked(() => {
       commitAssetIndexBatch(() => {
-        syncBotAssets(historyRows(), workspace() || undefined);
+        syncBakaAssets(historyRows(), workspace() || undefined);
       });
     });
   });
@@ -7906,7 +7922,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     if (!props.visible()) return;
-    const view = stableBotView();
+    const view = stableBakaView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
     const scanKey = `${view}\0${ws ?? ''}`;
@@ -7919,7 +7935,7 @@ export function Conversation(props: ConversationProps) {
       if (completedOlderScanKey !== scanKey) olderScanComplete.set(false);
     });
     void (async () => {
-      const botChat = view !== 'ordinary';
+      const bakaChat = view !== 'ordinary';
       const pendingScanRows = new Map<string, Row>();
       const scanPublisher = createScanPublishScheduler(assetIndex, {
         throttleMs: SCAN_PUBLISH_THROTTLE_MS,
@@ -7933,11 +7949,11 @@ export function Conversation(props: ConversationProps) {
           const page = await history(fence, position, 'chat');
           if (!current) return;
           fence = page.through;
-          const foldedAffectedBotTurns = new Set<string>();
+          const foldedAffectedBakaTurns = new Set<string>();
           for (const chunk of page.chunks) {
             const chunkTurn = historyTurnKey(chunk);
             recordTurnFallback(chunkTurn, chunk.position, fence, chunk.field);
-            if (view === 'bot' && (chunk.work || chunk.foldedWork)) {
+            if (view === 'baka' && (chunk.work || chunk.foldedWork)) {
               const foldedSummaries = extractFoldedWorkerReportSummaries({
                 key: historyRowKey(chunk.position, chunk.work ? 'work' : chunk.field),
                 metadataThrough: fence,
@@ -7945,7 +7961,7 @@ export function Conversation(props: ConversationProps) {
                 foldedWork: chunk.foldedWork,
               });
               const updatedTurn = recordWorkerReportSummaries(chunkTurn, foldedSummaries);
-              if (updatedTurn !== undefined) foldedAffectedBotTurns.add(updatedTurn);
+              if (updatedTurn !== undefined) foldedAffectedBakaTurns.add(updatedTurn);
             }
           }
           const pageChanged = mergeHistoryPage(
@@ -7970,20 +7986,20 @@ export function Conversation(props: ConversationProps) {
               pendingScanRows.set(row.key, row);
             }
           }
-          if (pageReady.length > 0 || foldedAffectedBotTurns.size > 0) {
-            const affectedBotTurns = new Set<string>(foldedAffectedBotTurns);
+          if (pageReady.length > 0 || foldedAffectedBakaTurns.size > 0) {
+            const affectedBakaTurns = new Set<string>(foldedAffectedBakaTurns);
             assetIndex.batch(
               () => {
                 if (pageReady.length > 0) {
-                  upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
+                  upsertRowsIntoAssetIndex(pageReady, bakaChat, ws, { affectedBakaTurns });
                 }
-                if (view === 'bot' && affectedBotTurns.size > 0) {
+                if (view === 'baka' && affectedBakaTurns.size > 0) {
                   const known = historyRows();
-                  const coverage = buildBotWindowCoverage(known);
-                  for (const turn of affectedBotTurns) {
-                    const messages = bot.forTurn(turn);
+                  const coverage = buildBakaWindowCoverage(known);
+                  for (const turn of affectedBakaTurns) {
+                    const messages = baka.forTurn(turn);
                     if (messages.length > 0) {
-                      syncBotTurn(turn, messages, known, ws, coverage);
+                      syncBakaTurn(turn, messages, known, ws, coverage);
                     }
                   }
                 }
@@ -8002,17 +8018,17 @@ export function Conversation(props: ConversationProps) {
         if (leftovers.length > 0) {
           assetIndex.batch(
             () => {
-              upsertRowsIntoAssetIndex(leftovers, botChat, ws);
+              upsertRowsIntoAssetIndex(leftovers, bakaChat, ws);
             },
             { deferPublish: true },
           );
         }
         completedOlderScanKey = scanKey;
         olderScanComplete.set(true);
-        if (view === 'bot') {
+        if (view === 'baka') {
           assetIndex.batch(
             () => {
-              syncBotAssets(known, ws);
+              syncBakaAssets(known, ws);
             },
             { deferPublish: true },
           );
@@ -8070,14 +8086,14 @@ export function Conversation(props: ConversationProps) {
       });
     };
 
-    if (anchor.sourceKind === 'bot') {
+    if (anchor.sourceKind === 'baka') {
       const turnId = anchor.turnId;
       const navItem = turnId
         ? navigationItems().find((item) => item.turnKey === turnId)
         : undefined;
       // Read fallback positions before closing a floating inspector, whose cleanup clears them synchronously.
       const turnFallback = turnId ? turnFallbackPositions.get(turnId) : undefined;
-      const resolved = resolveBotTurnJumpTarget({
+      const resolved = resolveBakaTurnJumpTarget({
         anchor,
         loadedEntryKeys: displayKeys(),
         hasLandmark: navItem !== undefined,
@@ -8242,8 +8258,8 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
-  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(
-    () => props.botOpenChoices?.() ?? [],
+  const bakaOpenChoices = computed<readonly BakaOpenChoiceLike[]>(
+    () => props.bakaOpenChoices?.() ?? [],
   );
   const highlightedChoiceKey = signal<string | null>(null);
   const lastFocusedChoiceKey = signal<string | null>(null);
@@ -8260,7 +8276,7 @@ export function Conversation(props: ConversationProps) {
   const choiceCardNodes = new Map<string, ViewRef>();
   const choiceCardNodesVersion = signal(0);
   const choiceScrollTick = signal(0);
-  const measuredChoicePlacement = signal<ReadonlyMap<string, BotChoiceViewportPlacement>>(
+  const measuredChoicePlacement = signal<ReadonlyMap<string, BakaChoiceViewportPlacement>>(
     new Map(),
   );
   let choiceMeasureSeq = 0;
@@ -8369,7 +8385,7 @@ export function Conversation(props: ConversationProps) {
       }
       return;
     }
-    const open = untracked(botOpenChoices).filter((item) => !item.choices.resolution);
+    const open = untracked(bakaOpenChoices).filter((item) => !item.choices.resolution);
     if (open.length === 0) {
       if (untracked(measuredChoicePlacement).size > 0) {
         measuredChoicePlacement.set(new Map());
@@ -8380,8 +8396,8 @@ export function Conversation(props: ConversationProps) {
     const targets: Array<{ key: string; node: ViewRef }> = [];
     for (const item of open) {
       const turnId = item.turnId?.trim();
-      if (!turnId || !visible.has(botChoiceEntryKey(turnId))) continue;
-      const key = botChoiceItemKey(item.sequence, item.choices.id);
+      if (!turnId || !visible.has(bakaChoiceEntryKey(turnId))) continue;
+      const key = bakaChoiceItemKey(item.sequence, item.choices.id);
       const node = choiceCardNodes.get(key);
       if (node) targets.push({ key, node });
     }
@@ -8402,7 +8418,7 @@ export function Conversation(props: ConversationProps) {
         top: viewportBounds.pagePosition.y,
         height: viewportBounds.bounds.size.height,
       };
-      const next = new Map<string, BotChoiceViewportPlacement>();
+      const next = new Map<string, BakaChoiceViewportPlacement>();
       for (let i = 0; i < targets.length; i += 1) {
         const bounds = cardBounds[i];
         if (!bounds) continue;
@@ -8442,7 +8458,7 @@ export function Conversation(props: ConversationProps) {
   };
 
   effect(() => {
-    botOpenChoices();
+    bakaOpenChoices();
     visibleRows();
     readingSize();
     reading();
@@ -8476,8 +8492,8 @@ export function Conversation(props: ConversationProps) {
       if (!entry) continue;
       const turn = turnOf(entry);
       if (turn) loadedTurnKeys.add(turn);
-      if (entry.kind === 'bot') {
-        for (const msg of bot.forTurn(entry.turnId)) {
+      if (entry.kind === 'baka') {
+        for (const msg of baka.forTurn(entry.turnId)) {
           if (msg.sequence < minSeq) minSeq = msg.sequence;
           if (msg.sequence > maxSeq) maxSeq = msg.sequence;
           if (msg.at < minAt) minAt = msg.at;
@@ -8497,7 +8513,7 @@ export function Conversation(props: ConversationProps) {
       timeRange: Number.isFinite(minAt) ? [minAt, maxAt] : null,
     };
   });
-  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => {
+  const bakaChoiceVisibility = computed<BakaChoiceVisibilitySnapshot>(() => {
     const win = historyWindow();
     const hasNewerHistory = win !== null && win.after !== null;
     const bounds = hasNewerHistory ? loadedChoiceWindowBounds() : null;
@@ -8516,8 +8532,8 @@ export function Conversation(props: ConversationProps) {
     };
   });
 
-  const dismissAllBotChoices = async (): Promise<BotChoiceDismissAllResult> => {
-    if (!alive || formerBot()) {
+  const dismissAllBakaChoices = async (): Promise<BakaChoiceDismissAllResult> => {
+    if (!alive || formerBaka()) {
       return {
         total: 0,
         dismissed: 0,
@@ -8526,13 +8542,13 @@ export function Conversation(props: ConversationProps) {
         firstError: null,
       };
     }
-    const result = await dismissAllBotChoicesCore({
+    const result = await dismissAllBakaChoicesCore({
       sessionId,
-      openChoices: untracked(botOpenChoices),
-      dispatcher: botChoiceActions,
+      openChoices: untracked(bakaOpenChoices),
+      dispatcher: bakaChoiceActions,
       onSettled: (item, resolution) => {
         if (!alive) return;
-        patchBotChoiceSettlement(item.sequence, item.choices.id, resolution, item.turnId ?? null);
+        patchBakaChoiceSettlement(item.sequence, item.choices.id, resolution, item.turnId ?? null);
       },
     });
     if (alive && result.failed > 0) {
@@ -8579,9 +8595,9 @@ export function Conversation(props: ConversationProps) {
     scrollToLoadedChoice(pending.entryKey, pending.cardKey, pending.seq);
   };
 
-  const jumpToBotChoice = async (choice: BotOpenChoiceLike): Promise<void> => {
+  const jumpToBakaChoice = async (choice: BakaOpenChoiceLike): Promise<void> => {
     if (!alive) return;
-    const cardKey = botChoiceItemKey(choice.sequence, choice.choices.id);
+    const cardKey = bakaChoiceItemKey(choice.sequence, choice.choices.id);
     lastFocusedChoiceKey.set(cardKey);
     const seq = ++choiceJumpSeq;
     const isCurrent = () => alive && seq === choiceJumpSeq;
@@ -8595,7 +8611,7 @@ export function Conversation(props: ConversationProps) {
 
     const turnId = choice.turnId?.trim();
     if (!turnId) return;
-    const entryKey = botChoiceEntryKey(turnId);
+    const entryKey = bakaChoiceEntryKey(turnId);
 
     if (displayKeys().includes(entryKey)) {
       if (switchingFromTrajectory) {
@@ -8679,7 +8695,7 @@ export function Conversation(props: ConversationProps) {
     }
     if (!isCurrent()) return;
     toast.show({
-      id: 'bot-choice.jump-unavailable',
+      id: 'baka-choice.jump-unavailable',
       tone: 'info',
       message: tr('Original message is not yet loaded.'),
     });
@@ -8704,7 +8720,7 @@ export function Conversation(props: ConversationProps) {
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
   type OrderedExportableItem =
     | { kind: 'row'; rowId: string; row: Row }
-    | { kind: 'bot'; message: BotTranscriptMessage };
+    | { kind: 'baka'; message: BakaTranscriptMessage };
   const isExportableConversationRow = (row: Row) =>
     isHistoryRowExportable(row, {
       allowAssistant: isReplyWithActions(row) && Boolean(row.position),
@@ -8715,7 +8731,7 @@ export function Conversation(props: ConversationProps) {
     if (selectedIds.size === 0 || reading() !== 'chat') return 0;
     const durable = historyRows().byId;
     let count = 0;
-    let hasBotSelection = false;
+    let hasBakaSelection = false;
     for (const id of selectedIds) {
       const rowId = parseHistorySelectionId(id);
       if (rowId !== null) {
@@ -8725,17 +8741,17 @@ export function Conversation(props: ConversationProps) {
           shownPending().find((candidate) => stableRowId(candidate) === rowId) ??
           liveRows().byId.get(rowId);
         if (row && isExportableConversationRow(row)) count += 1;
-      } else if (parseBotSelectionId(id) !== null) {
-        hasBotSelection = true;
+      } else if (parseBakaSelectionId(id) !== null) {
+        hasBakaSelection = true;
       }
     }
-    if (hasBotSelection) {
-      for (const [turnId, messages] of bot.turns()) {
-        if (displayEntry(`bot/${turnId}`)?.kind !== 'bot') continue;
+    if (hasBakaSelection) {
+      for (const [turnId, messages] of baka.turns()) {
+        if (displayEntry(`baka/${turnId}`)?.kind !== 'baka') continue;
         for (const message of messages) {
           if (
-            selectedIds.has(botSelectionId(message.sequence)) &&
-            isBotMessageExportable(message)
+            selectedIds.has(bakaSelectionId(message.sequence)) &&
+            isBakaMessageExportable(message)
           ) {
             count += 1;
           }
@@ -8759,12 +8775,12 @@ export function Conversation(props: ConversationProps) {
           if (!row || !isExportableConversationRow(row)) continue;
           seen.add(id);
           chosen.push({ kind: 'row', rowId: entry.rowId, row });
-        } else if (entry.kind === 'bot') {
-          for (const message of bot.forTurn(entry.turnId)) {
-            const id = botSelectionId(message.sequence);
-            if (!selectedIds.has(id) || seen.has(id) || !isBotMessageExportable(message)) continue;
+        } else if (entry.kind === 'baka') {
+          for (const message of baka.forTurn(entry.turnId)) {
+            const id = bakaSelectionId(message.sequence);
+            if (!selectedIds.has(id) || seen.has(id) || !isBakaMessageExportable(message)) continue;
             seen.add(id);
-            chosen.push({ kind: 'bot', message });
+            chosen.push({ kind: 'baka', message });
           }
         }
         if (seen.size === selectedIds.size) return chosen;
@@ -8784,10 +8800,10 @@ export function Conversation(props: ConversationProps) {
       const resolved: ExportMessage[] = [];
       for (const item of chosen) {
         if (!stillAlive()) return null;
-        if (item.kind === 'bot') {
+        if (item.kind === 'baka') {
           resolved.push(
-            exportMessageFromBotMessage(item.message, {
-              botLabel: tr('Baka'),
+            exportMessageFromBakaMessage(item.message, {
+              bakaLabel: tr('Baka'),
               conversationTitle,
             }),
           );
@@ -8810,7 +8826,7 @@ export function Conversation(props: ConversationProps) {
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
   const supportsForwarding = () =>
-    platform.desktop && !props.compact && stableBotView() === 'ordinary';
+    platform.desktop && !props.compact && stableBakaView() === 'ordinary';
   const canReceiveForward = () =>
     alive &&
     supportsForwarding() &&
@@ -8953,17 +8969,17 @@ export function Conversation(props: ConversationProps) {
     return dedupePromptHistory(texts);
   });
   const replyPageLimit = 24;
-  const botReplyText = async (ordinal: number, current: () => boolean) => {
-    const find = recentBotReply(ordinal);
+  const bakaReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentBakaReply(ordinal);
     let before: number | undefined;
     for (let i = 0; i < replyPageLimit; i++) {
-      const page = await host.query('agent', 'botOutbox', {
+      const page = await host.query('agent', 'bakaOutbox', {
         sessionId,
         ...(before === undefined ? { tail: true } : { before }),
       });
-      if (!current() || !page.isBot) return null;
+      if (!current() || !page.isBaka) return null;
       const message = find(page.messages);
-      if (message) return formatBotMessagePlainText(message);
+      if (message) return formatBakaMessagePlainText(message);
       if (page.nextBefore == null || (before !== undefined && page.nextBefore >= before)) break;
       before = page.nextBefore;
     }
@@ -9001,10 +9017,10 @@ export function Conversation(props: ConversationProps) {
   });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
-    botChoiceVisibility,
-    lastFocusedBotChoiceKey: lastFocusedChoiceKey,
-    jumpToBotChoice,
-    dismissAllBotChoices,
+    bakaChoiceVisibility,
+    lastFocusedBakaChoiceKey: lastFocusedChoiceKey,
+    jumpToBakaChoice,
+    dismissAllBakaChoices,
     inspectorInset: () => {
       if (ownHandle.empty()) return 0;
       if (reading() === 'trajectory' && selectedTrajectory() !== null) {
@@ -9220,23 +9236,23 @@ export function Conversation(props: ConversationProps) {
     },
     async copyReply(argument) {
       const request = ++copyRequest;
-      let view: ReturnType<typeof botView> | undefined;
+      let view: ReturnType<typeof bakaView> | undefined;
       const current = () =>
         alive &&
         props.visible() &&
         request === copyRequest &&
-        (view === undefined || view === botView());
+        (view === undefined || view === bakaView());
       try {
         const ordinal = argument ? Number(argument) : 1;
         if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
           throw new UiError('Use /copy or /copy followed by a positive integer.');
-        await bot.whenIdentified;
+        await baka.whenIdentified;
         if (!current()) return false;
-        view = botView();
+        view = bakaView();
         if (view === 'unknown') throw new UiError('Conversation history is unavailable');
         const text =
-          view === 'bot'
-            ? await botReplyText(ordinal, current)
+          view === 'baka'
+            ? await bakaReplyText(ordinal, current)
             : await assistantReplyText(ordinal, current);
         if (!current()) return false;
         if (text === null) throw new UiError('No matching reply found in recent messages.');
@@ -9354,13 +9370,13 @@ export function Conversation(props: ConversationProps) {
       (reading() === 'chat' &&
         tailTurn !== undefined &&
         chatTurnVisibility(historyRows().byTurn.get(tailTurn)) === 'room' &&
-        (botView() === 'ordinary' || bot.forTurn(tailTurn).length === 0))
+        (bakaView() === 'ordinary' || baka.forTurn(tailTurn).length === 0))
     ) {
       if (
         reading() !== 'chat' ||
         innerReader() !== null ||
         historyBelow() ||
-        (botView() !== 'ordinary' && bot.outboxStatus() !== 'ready')
+        (bakaView() !== 'ordinary' && baka.outboxStatus() !== 'ready')
       )
         return null;
       const entries = display();
@@ -9382,15 +9398,15 @@ export function Conversation(props: ConversationProps) {
     );
     if (!entry) {
       if (
-        botView() !== 'bot' ||
+        bakaView() !== 'baka' ||
         reading() !== 'chat' ||
-        !botChatHidesRow(tail) ||
+        !bakaChatHidesRow(tail) ||
         innerReader() !== null ||
         historyBelow() ||
-        bot.outboxStatus() !== 'ready'
+        baka.outboxStatus() !== 'ready'
       )
         return null;
-      const anchorKey = resolveBotHiddenTailAnchorKey(tail, entries);
+      const anchorKey = resolveBakaHiddenTailAnchorKey(tail, entries);
       if (anchorKey !== null && !visibleRows().has(anchorKey)) return null;
       return {
         kind: 'row' as const,
@@ -9563,7 +9579,7 @@ export function Conversation(props: ConversationProps) {
     unsubscribeHintStore();
     messagePrediction.dispose();
     alive = false;
-    bot.close();
+    baka.close();
     historyIdentity = {};
     navigation.set(null);
     wakeReconnect?.();
@@ -9706,23 +9722,23 @@ export function Conversation(props: ConversationProps) {
     untracked(reloadDraft);
   });
 
-  let botReadThrough = 0;
-  let botReadInFlight = 0;
-  let botReadFailedThrough = 0;
-  let botReadVisit = 0;
+  let bakaReadThrough = 0;
+  let bakaReadInFlight = 0;
+  let bakaReadFailedThrough = 0;
+  let bakaReadVisit = 0;
   effect(() => {
-    if (botView() !== 'bot') return;
+    if (bakaView() !== 'baka') return;
     if (!props.visible() || !props.foreground()) {
-      botReadVisit += 1;
-      botReadFailedThrough = 0;
+      bakaReadVisit += 1;
+      bakaReadFailedThrough = 0;
       return;
     }
-    const latest = bot.latest();
+    const latest = baka.latest();
     if (
       latest === null ||
-      latest.sequence <= botReadThrough ||
-      latest.sequence <= botReadInFlight ||
-      latest.sequence === botReadFailedThrough ||
+      latest.sequence <= bakaReadThrough ||
+      latest.sequence <= bakaReadInFlight ||
+      latest.sequence === bakaReadFailedThrough ||
       chatVisit().phase !== 'reading'
     )
       return;
@@ -9732,7 +9748,7 @@ export function Conversation(props: ConversationProps) {
       latest.turnId !== undefined &&
       (historyRows().byTurn.has(latest.turnId) || projection().turns.has(latest.turnId));
     if (
-      !shouldAcknowledgeBotReply({
+      !shouldAcknowledgeBakaReply({
         latest,
         displayKeys: displayKeys(),
         visibleRows: visibleRows(),
@@ -9744,7 +9760,7 @@ export function Conversation(props: ConversationProps) {
         historyBelow: historyBelow(),
         navigating: navigation() !== null,
         running: runId() !== null,
-        outboxReady: bot.outboxStatus() === 'ready',
+        outboxReady: baka.outboxStatus() === 'ready',
         hasTurnInHistory,
         hasOlderHistory: historyWindow()?.before != null,
         earliestRowTimestamp,
@@ -9752,24 +9768,24 @@ export function Conversation(props: ConversationProps) {
     )
       return;
     const through = latest.sequence;
-    const visit = botReadVisit;
-    botReadInFlight = through;
+    const visit = bakaReadVisit;
+    bakaReadInFlight = through;
     void (async () => {
-      const attempt = await host.control('markBotRead', { sessionId, through });
+      const attempt = await host.control('markBakaRead', { sessionId, through });
       const reply = attempt.reply as OperationReply;
       if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-      if (through > botReadThrough) botReadThrough = through;
-      if (botReadFailedThrough <= through) botReadFailedThrough = 0;
+      if (through > bakaReadThrough) bakaReadThrough = through;
+      if (bakaReadFailedThrough <= through) bakaReadFailedThrough = 0;
     })()
       .catch((reason) => {
-        if (visit === botReadVisit && through > botReadThrough) botReadFailedThrough = through;
+        if (visit === bakaReadVisit && through > bakaReadThrough) bakaReadFailedThrough = through;
         report(reason, 'Could not mark conversations as read.');
       })
       .finally(() => {
-        if (botReadInFlight === through) botReadInFlight = 0;
+        if (bakaReadInFlight === through) bakaReadInFlight = 0;
       });
   });
 
@@ -9805,8 +9821,8 @@ export function Conversation(props: ConversationProps) {
       visible={visibleTurns}
       busy={navigatingTurn}
       reply={(item) => {
-        if (botView() === 'bot') return botNavigationCardReply(item, bot.forTurn(item.turnKey));
-        if (botView() !== 'ordinary') return undefined;
+        if (bakaView() === 'baka') return bakaNavigationCardReply(item, baka.forTurn(item.turnKey));
+        if (bakaView() !== 'ordinary') return undefined;
         const turn = projectedTurn(item.turnKey);
         const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
         return id ? currentRow(id)?.text : undefined;
@@ -9848,8 +9864,8 @@ export function Conversation(props: ConversationProps) {
     isTerminal: () => platform.idiom === 'terminal',
     rowTurnKey: entryTurn,
     turnOutputRowKeys: (turnKey) => {
-      if (botView() === 'bot') {
-        return bot.forTurn(turnKey).length > 0 ? [`bot/${turnKey}`] : [];
+      if (bakaView() === 'baka') {
+        return baka.forTurn(turnKey).length > 0 ? [bakaTurnRowKey(turnKey)] : [];
       }
       const turn = projectedTurn(turnKey);
       if (!turn) return [];
@@ -9857,9 +9873,9 @@ export function Conversation(props: ConversationProps) {
       return ids.filter((id) => !currentRow(id)?.sourceCitation);
     },
     rowOutputSources: (rowKey) => {
-      if (rowKey.startsWith('bot/')) {
-        const turnKey = rowKey.slice(4);
-        return botOutlineSources(bot.forTurn(turnKey));
+      const bakaSources = bakaRowOutputSources(rowKey, (turnKey) => baka.forTurn(turnKey));
+      if (bakaSources !== null) {
+        return bakaSources;
       }
       if (rowStates.get(rowKey)?.sourceMode()) return [];
       const row = currentRow(rowKey);
@@ -9902,9 +9918,9 @@ export function Conversation(props: ConversationProps) {
     items: turnToc.itemsForTurn,
     active: (key: string) => (turnToc.turnKey() === key ? turnToc.activeId() : null),
     select: (key: string, id: string) => {
-      // The Bot outbox spans history pages; its synthetic row exists only on the
+      // The Baka outbox spans history pages; its synthetic row exists only on the
       // page containing this turn. Hold the full part/block ID across the load.
-      if (botView() === 'bot' && !displayKeys().includes('bot/' + key)) {
+      if (bakaView() === 'baka' && !displayKeys().includes('baka/' + key)) {
         const anchor = navigationItems().find((item) => item.turnKey === key);
         if (anchor) void navigateTurn(anchor, 'select', id).catch(report);
       } else turnToc.jumpTo(id, key);
@@ -10152,9 +10168,9 @@ export function Conversation(props: ConversationProps) {
               const nextIndex = index() + 1;
               if (nextIndex >= list.length) return false;
               const next = displayEntry(list.at(nextIndex));
-              if (next?.kind === 'bot') {
+              if (next?.kind === 'baka') {
                 return (
-                  next.turnId === currentGroup().followedByBotTurnId ||
+                  next.turnId === currentGroup().followedByBakaTurnId ||
                   currentGroup().turnKeys.includes(next.turnId)
                 );
               }
@@ -10212,7 +10228,7 @@ export function Conversation(props: ConversationProps) {
                 onOpenTrajectory={() => {
                   const target =
                     currentGroup().turnKeys[0] ??
-                    currentGroup().followedByBotTurnId ??
+                    currentGroup().followedByBakaTurnId ??
                     currentGroup().turnKeys.at(-1);
                   if (target) openTurnInTrajectory(target);
                 }}
@@ -10271,7 +10287,7 @@ export function Conversation(props: ConversationProps) {
               const nextIndex = index() + 1;
               if (nextIndex >= list.length) return false;
               const next = displayEntry(list.at(nextIndex));
-              if (next?.kind === 'bot') return next.turnId === initial.turnKey;
+              if (next?.kind === 'baka') return next.turnId === initial.turnKey;
               if (next?.kind === 'quietSummary') return !quietGroupState(next.key)();
               if (next?.kind !== 'summary') return false;
               const nextTurn = projectedTurn(next.turnKey);
@@ -10304,7 +10320,7 @@ export function Conversation(props: ConversationProps) {
                     initial.turnKey,
                   );
             });
-            const isBotChat = () => reading() === 'chat' && botView() !== 'ordinary';
+            const isBakaChat = () => reading() === 'chat' && bakaView() !== 'ordinary';
             return (
               <TurnSummary
                 turn={turn}
@@ -10314,9 +10330,9 @@ export function Conversation(props: ConversationProps) {
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
                 canFold={() => workFold(turn()) !== 'unavailable'}
-                hideCollapsedUsage={isBotChat()}
+                hideCollapsedUsage={isBakaChat()}
                 onOpenTrajectory={
-                  isBotChat() ? () => openTurnInTrajectory(initial.turnKey) : undefined
+                  isBakaChat() ? () => openTurnInTrajectory(initial.turnKey) : undefined
                 }
                 doing={() => liveDoingFor(initial.turnKey, groups)}
                 waiting={() =>
@@ -10445,9 +10461,9 @@ export function Conversation(props: ConversationProps) {
               />
             );
           }
-          if (initial.kind === 'botWorking')
+          if (initial.kind === 'bakaWorking')
             return (
-              <BotWorking
+              <BakaWorking
                 state={() => {
                   if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
@@ -10463,14 +10479,14 @@ export function Conversation(props: ConversationProps) {
                 }}
               />
             );
-          if (initial.kind === 'botNote')
-            return <BotNote text={() => tr('Baka did not reply this time')} />;
-          if (initial.kind === 'bot') {
+          if (initial.kind === 'bakaNote')
+            return <BakaNote text={() => tr('Baka did not reply this time')} />;
+          if (initial.kind === 'baka') {
             return (
-              <BotReply
+              <BakaReply
                 bakaChat={bakaMainChat}
                 paneWidth={() => readingSize().width}
-                retrySpec={botRetrySpec(initial.turnId)}
+                retrySpec={bakaRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
                 multiSelect={batchExport.selection}
@@ -10491,27 +10507,27 @@ export function Conversation(props: ConversationProps) {
                       }
                     : undefined
                 }
-                quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
+                quote={(message, text) => quoteDraft(buildBakaQuote(initial.turnId, message, text))}
                 reply={(message, workerTitle) =>
-                  replyBotMessage(initial.turnId, message, workerTitle)
+                  replyBakaMessage(initial.turnId, message, workerTitle)
                 }
-                highlightedSequence={highlightedBotSequence}
+                highlightedSequence={highlightedBakaSequence}
                 resolveReplyTarget={resolveUserReplyTarget}
                 onJumpToUserMessage={(messageId) => void jumpToUserMessageById(messageId)}
                 comment={(message, text) =>
-                  commentDraft(buildBotQuote(initial.turnId, message, text))
+                  commentDraft(buildBakaQuote(initial.turnId, message, text))
                 }
                 askBeside={
-                  sideActions && sideActions.canAskBot(initial.turnId)
+                  sideActions && sideActions.canAskBaka(initial.turnId)
                     ? (message, passage, anchorTop) =>
-                        sideActions.askBot(initial.turnId, message, passage, anchorTop)
+                        sideActions.askBaka(initial.turnId, message, passage, anchorTop)
                     : undefined
                 }
                 sideMarks={(message) => {
-                  const messageId = `bot/${message.sequence}`;
+                  const messageId = `baka/${message.sequence}`;
                   const sideList = sideActions
                     ? sideActions
-                        .marksForBotMessage(initial.turnId, messageId)
+                        .marksForBakaMessage(initial.turnId, messageId)
                         .map(({ item, quotes }) => ({
                           id: item.id as string,
                           title: item.title as string,
@@ -10519,7 +10535,7 @@ export function Conversation(props: ConversationProps) {
                           open: sideActions.shown() === item.id,
                         }))
                     : [];
-                  const pendingTexts = pendingSideQuotesForBotMessage(
+                  const pendingTexts = pendingSideQuotesForBakaMessage(
                     props.pendingSideQuotes?.() ?? [],
                     sessionId,
                     initial.turnId,
@@ -10597,15 +10613,17 @@ export function Conversation(props: ConversationProps) {
                   reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
                   sessionId
                 }
-                messages={() => bot.forTurn(initial.turnId)}
+                messages={() => baka.forTurn(initial.turnId)}
                 sessionId={sessionId}
                 onSubmitChoice={
-                  formerBot()
+                  formerBaka()
                     ? undefined
-                    : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
-                        const result = await botChoiceActions.submit(input);
+                    : async (
+                        input: BakaChoiceRespondInput,
+                      ): Promise<BakaChoiceRespondResultLike> => {
+                        const result = await bakaChoiceActions.submit(input);
                         if (result.kind === 'resolved' || result.kind === 'already_resolved') {
-                          patchBotChoiceSettlement(
+                          patchBakaChoiceSettlement(
                             result.sequence,
                             result.choiceId,
                             result.resolution,
@@ -10616,12 +10634,14 @@ export function Conversation(props: ConversationProps) {
                       }
                 }
                 onDismissChoice={
-                  formerBot()
+                  formerBaka()
                     ? undefined
-                    : async (input: BotChoiceDismissInput): Promise<BotChoiceDismissResultLike> => {
-                        const result = await botChoiceActions.dismiss(input);
+                    : async (
+                        input: BakaChoiceDismissInput,
+                      ): Promise<BakaChoiceDismissResultLike> => {
+                        const result = await bakaChoiceActions.dismiss(input);
                         if (result.kind === 'dismissed' || result.kind === 'already_resolved') {
-                          patchBotChoiceSettlement(
+                          patchBakaChoiceSettlement(
                             result.sequence,
                             result.choiceId,
                             result.resolution,
@@ -10631,13 +10651,13 @@ export function Conversation(props: ConversationProps) {
                         return result;
                       }
                 }
-                openChoices={formerBot() ? undefined : botOpenChoices}
-                highlightedChoiceKey={formerBot() ? undefined : highlightedChoiceKey}
+                openChoices={formerBaka() ? undefined : bakaOpenChoices}
+                highlightedChoiceKey={formerBaka() ? undefined : highlightedChoiceKey}
                 onNavigateChoice={
-                  formerBot() ? undefined : (target) => void jumpToBotChoice(target)
+                  formerBaka() ? undefined : (target) => void jumpToBakaChoice(target)
                 }
-                registerChoiceCardRef={formerBot() ? undefined : registerChoiceCardRef}
-                registerMessageRef={registerBotMessageRef}
+                registerChoiceCardRef={formerBaka() ? undefined : registerChoiceCardRef}
+                registerMessageRef={registerBakaMessageRef}
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}
@@ -11016,7 +11036,7 @@ export function Conversation(props: ConversationProps) {
     );
   const headerWorkspace = computed(() =>
     resolveConversationHeaderWorkspace({
-      isBotHeader: isBotHeader(),
+      isBakaHeader: isBakaHeader(),
       isTerminal: platform.idiom === 'terminal',
       empty: ownHandle.empty(),
       workspace: workspace(),
@@ -11096,7 +11116,7 @@ export function Conversation(props: ConversationProps) {
               visible={props.visible}
             />
           ) : (
-            props.botHeaderSlot?.()
+            props.bakaHeaderSlot?.()
           )
         }
         workspace={headerWorkspace().workspace}
@@ -11129,7 +11149,7 @@ export function Conversation(props: ConversationProps) {
         }
         stage={headerWorkspace().stage}
         actions={
-          isBotHeader() && props.restartBot ? (
+          isBakaHeader() && props.restartBaka ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
               <If when={props.openAutomations}>
                 <SessionAutomationsBadge
@@ -11144,7 +11164,7 @@ export function Conversation(props: ConversationProps) {
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}
               />
-              <BotRestart restart={props.restartBot} />
+              <BakaRestart restart={props.restartBaka} />
             </View>
           ) : platform.idiom !== 'terminal' ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
@@ -11447,7 +11467,7 @@ export function Conversation(props: ConversationProps) {
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
                 historyAwayFromEnd.set(distance > historyFollowThreshold);
-                if (untracked(botOpenChoices).length > 0) {
+                if (untracked(bakaOpenChoices).length > 0) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }
                 if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
@@ -11827,13 +11847,13 @@ export function Conversation(props: ConversationProps) {
             >
               <SessionInspector
                 sessionId={sessionId}
-                workspacePath={isBotHeader() ? undefined : workspace() || undefined}
+                workspacePath={isBakaHeader() ? undefined : workspace() || undefined}
                 visible={props.visible}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
-                activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
-                selectWorktree={isBotHeader() ? undefined : props.selectWorktree}
-                sources={isBotHeader() ? undefined : props.sources}
+                activeWorktree={isBakaHeader() ? undefined : props.activeWorktree}
+                selectWorktree={isBakaHeader() ? undefined : props.selectWorktree}
+                sources={isBakaHeader() ? undefined : props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
                 scanError={assetsScanError}
@@ -11842,14 +11862,14 @@ export function Conversation(props: ConversationProps) {
                 jumpToAsset={jumpToAsset}
                 openLink={openLink}
                 openChanges={
-                  isBotHeader()
+                  isBakaHeader()
                     ? undefined
                     : (props.openChangesWithWorktree ??
                       (props.changes ? () => props.changes!() : undefined))
                 }
-                openFiles={isBotHeader() ? undefined : props.files}
-                openLaunchpad={isBotHeader() ? undefined : props.openLaunchpad}
-                openPullRequest={isBotHeader() ? undefined : props.openPullRequest}
+                openFiles={isBakaHeader() ? undefined : props.files}
+                openLaunchpad={isBakaHeader() ? undefined : props.openLaunchpad}
+                openPullRequest={isBakaHeader() ? undefined : props.openPullRequest}
               />
             </Presence>
           </View>

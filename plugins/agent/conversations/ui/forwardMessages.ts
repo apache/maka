@@ -47,13 +47,13 @@ export type ForwardSession = Pick<AgentSession, 'id' | 'kind' | 'archived'>;
 
 export interface ForwardDestinations {
   projects(): readonly AgentProject[];
-  botSession(): string | null | undefined;
+  bakaSession(): string | null | undefined;
   target(sessionId: string): ForwardTarget | 'busy' | null;
   create(workspace: ForwardWorkspace, current: () => boolean): Promise<ForwardSession>;
   open(sessionId: string): void;
 }
 
-export type SelectedItem = { kind: 'row'; rowId: string; row: Row } | { kind: 'bot' };
+export type SelectedItem = { kind: 'row'; rowId: string; row: Row } | { kind: 'baka' };
 export type ForwardQuote = QuoteRef & { transcript: ForwardedTranscript };
 type ForwardPreview =
   | { kind: 'ready'; quote: ForwardQuote }

@@ -163,6 +163,7 @@ import { requestedReview, startNotifications, viewingSession } from './state/not
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
+  activeHostBakaSessionId,
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
@@ -368,8 +369,15 @@ function MainTabShell() {
   };
   effect(() => {
     if (!nativeTabs) return;
-    const root = homeNav.routes()[0];
-    if (root?.name === 'chat' && !hostById(root.item.rootId)) homeNav.setRoutes([{ name: 'baka' }]);
+    const routes = homeNav.routes();
+    const root = routes[0];
+    if (root?.name !== 'chat') return;
+    const { rootId, session } = root.item;
+    const host = hostById(rootId);
+    const active = activeHostBakaSessionId(rootId);
+    if (host && (!active || active === session.id)) return;
+    // NavStack keeps the pages (and unsent drafts) of the same route objects.
+    homeNav.setRoutes([{ name: 'baka', rootId: host?.rootId }, ...routes.slice(1)]);
   });
   effect(() => {
     const review = requestedReview();
@@ -577,7 +585,7 @@ function MainTabShell() {
       }
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
-      if (branch?.side) {
+      if (branch?.side && !link?.sourceRoot) {
         try {
           main = await observeSession(rootId, branch.sessionId, hostName);
         } catch (cause) {
@@ -977,7 +985,7 @@ function MainTabShell() {
           onBack={() => nav.pop()}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
-          onBotRestarted={(item) => nav.replace({ name: 'chat', item })}
+          onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -1045,7 +1053,13 @@ function MainTabShell() {
           nativeTabs
             ? (rootId) => {
                 const root = homeNav.routes()[0];
-                if (root?.name === 'chat' && root.item.rootId === rootId) {
+                const active = activeHostBakaSessionId(rootId);
+                if (
+                  (root?.name === 'baka' && root.rootId === rootId) ||
+                  (root?.name === 'chat' &&
+                    root.item.rootId === rootId &&
+                    (active === undefined || active === root.item.session.id))
+                ) {
                   homeNav.popToRoot();
                   selectTab(homeTab);
                 } else switchComputer(rootId);

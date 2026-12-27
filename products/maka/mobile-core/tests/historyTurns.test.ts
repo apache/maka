@@ -92,12 +92,12 @@ test('Baka publications follow the last live segment once, without moving reply 
   });
   const turns = groupHistoryTurns(
     [row('before', '1'), row('steer', '1', 'user'), row('after', '1'), imported],
-    new Map([['1', [{ key: 'bot/7/3', text: 'Published' }]]]),
+    new Map([['1', [{ key: 'baka/7/3', text: 'Published' }]]]),
   );
   assert.deepEqual(
     turns.map(({ key }) => key),
-    ['before', 'steer', 'after', 'bot/7/3', 'imported'],
+    ['before', 'steer', 'after', 'baka/7/3', 'imported'],
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
-  assert.equal(turns[3].botText, 'Published');
+  assert.equal(turns[3].bakaText, 'Published');
 });

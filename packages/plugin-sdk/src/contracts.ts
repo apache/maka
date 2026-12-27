@@ -2696,11 +2696,11 @@ export const contracts: {
           },
           resources: {},
         },
-        botOutbox: {
+        bakaOutbox: {
           mode: 'query',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -2736,7 +2736,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -2745,7 +2745,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -2753,15 +2753,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -2774,7 +2774,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -2786,7 +2786,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -2798,20 +2798,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -2843,11 +2843,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -2884,7 +2884,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -2906,15 +2906,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -2951,7 +2951,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -2962,14 +2962,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -2985,15 +2985,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3003,12 +3003,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -3018,7 +3018,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -3029,13 +3029,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3051,13 +3051,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -3090,7 +3090,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -3098,7 +3098,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -3122,16 +3122,16 @@ export const contracts: {
                   },
                   replyToMessageId: {
                     description:
-                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -6645,7 +6645,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -13264,13 +13264,13 @@ export const contracts: {
           },
           resources: {},
         },
-        dismissBotChoice: {
+        dismissBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismiss',
+            title: 'AgentBakaChoiceDismiss',
             description:
-              'Close an open Bot choice card on behalf of the user without waking the Bot.',
+              'Close an open Baka choice card on behalf of the user without waking the Baka.',
             type: 'object',
             properties: {
               sessionId: {
@@ -13297,8 +13297,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismissResult',
-            description: 'Atomic settlement outcome for `agent.dismissBotChoice`.',
+            title: 'AgentBakaChoiceDismissResult',
+            description: 'Atomic settlement outcome for `agent.dismissBakaChoice`.',
             oneOf: [
               {
                 description: 'Choice card was dismissed and removed from open_choices.',
@@ -13317,7 +13317,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: 'integer',
@@ -13351,7 +13351,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -13364,9 +13364,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -13403,7 +13403,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -13414,10 +13414,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -21583,12 +21583,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -21608,8 +21608,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -23973,12 +23972,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -23998,8 +23997,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -34274,12 +34272,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -34299,8 +34297,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -35663,12 +35660,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -35688,8 +35685,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -36976,11 +36972,11 @@ export const contracts: {
           },
           resources: {},
         },
-        markBotRead: {
+        markBakaRead: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotMarkRead',
+            title: 'AgentBakaMarkRead',
             description:
               'Acknowledge only the outbox sequence actually exposed in the foreground UI.',
             type: 'object',
@@ -37000,7 +36996,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -37008,15 +37004,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -37029,7 +37025,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -37041,7 +37037,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -37053,20 +37049,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -37098,11 +37094,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -37139,7 +37135,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -37161,15 +37157,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -37206,7 +37202,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -37217,14 +37213,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -37240,15 +37236,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -37258,12 +37254,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -37273,7 +37269,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -37284,13 +37280,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -37306,13 +37302,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -37345,7 +37341,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -37353,7 +37349,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -37377,16 +37373,16 @@ export const contracts: {
                   },
                   replyToMessageId: {
                     description:
-                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -41199,17 +41195,17 @@ export const contracts: {
           },
           resources: {},
         },
-        openBot: {
+        openBaka: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpen',
-            description: "Open this installation's Bot Session, creating it on first use.",
+            title: 'AgentBakaOpen',
+            description: "Open this installation's Baka Session, creating it on first use.",
             type: 'object',
             properties: {
               workspace: {
                 description:
-                  "Deprecated wire field retained for client compatibility; ignored on Bot creation\nbecause the Bot workspace is always fixed to the user's home directory.",
+                  "Deprecated wire field retained for client compatibility; ignored on Baka creation\nbecause the Baka workspace is always fixed to the user's home directory.",
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentWorkspaceSelection',
@@ -41304,10 +41300,10 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpened',
+            title: 'AgentBakaOpened',
             oneOf: [
               {
-                description: '`created` is false when the existing Bot Session was returned.',
+                description: '`created` is false when the existing Baka Session was returned.',
                 type: 'object',
                 properties: {
                   kind: {
@@ -41332,7 +41328,7 @@ export const contracts: {
                     const: 'rejected',
                   },
                   reason: {
-                    $ref: '#/$defs/AgentBotRejection',
+                    $ref: '#/$defs/AgentBakaRejection',
                   },
                 },
                 additionalProperties: false,
@@ -41340,10 +41336,10 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotRejection: {
+              AgentBakaRejection: {
                 oneOf: [
                   {
-                    description: 'The Bot mode is not enabled for this Agent.',
+                    description: 'The Baka mode is not enabled for this Agent.',
                     type: 'string',
                     const: 'disabled',
                   },
@@ -43039,7 +43035,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -43316,12 +43312,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -43341,8 +43337,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -49242,12 +49237,12 @@ export const contracts: {
           },
           resources: {},
         },
-        respondBotChoice: {
+        respondBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespond',
-            description: "Submit the user's decision for a Bot inline choice card.",
+            title: 'AgentBakaChoiceRespond',
+            description: "Submit the user's decision for a Baka inline choice card.",
             type: 'object',
             properties: {
               sessionId: {
@@ -49281,8 +49276,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespondResult',
-            description: 'Atomic settlement outcome for `agent.respondBotChoice`.',
+            title: 'AgentBakaChoiceRespondResult',
+            description: 'Atomic settlement outcome for `agent.respondBakaChoice`.',
             oneOf: [
               {
                 description:
@@ -49302,7 +49297,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   messageId: {
                     type: 'string',
@@ -49341,7 +49336,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -49370,9 +49365,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -49409,7 +49404,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -49420,10 +49415,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
               AgentSendRejection: {
                 type: 'string',
@@ -56019,7 +56014,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -56549,7 +56544,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -57123,7 +57118,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -57661,7 +57656,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -71639,12 +71634,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -71664,8 +71659,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -74234,12 +74228,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -74259,8 +74253,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -74460,11 +74453,11 @@ export const contracts: {
           },
           resources: {},
         },
-        watchBotOutbox: {
+        watchBakaOutbox: {
           mode: 'subscription',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -74500,7 +74493,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -74509,7 +74502,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -74517,15 +74510,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -74538,7 +74531,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -74550,7 +74543,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -74562,20 +74555,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -74607,11 +74600,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -74648,7 +74641,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -74670,15 +74663,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -74715,7 +74708,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -74726,14 +74719,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -74749,15 +74742,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -74767,12 +74760,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -74782,7 +74775,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -74793,13 +74786,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -74815,13 +74808,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -74854,7 +74847,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -74862,7 +74855,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -74886,16 +74879,16 @@ export const contracts: {
                   },
                   replyToMessageId: {
                     description:
-                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -76375,7 +76368,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -76949,7 +76942,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -77487,7 +77480,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -89197,8 +89190,8 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
-              botChoiceAutoExpire: {
-                $ref: '#/$defs/BotChoiceAutoExpire',
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
                 default: 'off',
               },
             },
@@ -89226,7 +89219,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
-              'botChoiceAutoExpire',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -89582,7 +89575,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -98017,10 +98010,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_choice_auto_expire',
+                        const: 'baka_choice_auto_expire',
                       },
                       value: {
-                        $ref: '#/$defs/BotChoiceAutoExpire',
+                        $ref: '#/$defs/BakaChoiceAutoExpire',
                       },
                     },
                     additionalProperties: false,
@@ -98348,7 +98341,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -101452,8 +101445,8 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
-              botChoiceAutoExpire: {
-                $ref: '#/$defs/BotChoiceAutoExpire',
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
                 default: 'off',
               },
             },
@@ -101481,7 +101474,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
-              'botChoiceAutoExpire',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -101837,7 +101830,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -116361,7 +116354,7 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
-                  botOutboxSequence: {
+                  bakaOutboxSequence: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
@@ -116406,7 +116399,7 @@ export const contracts: {
                   'id',
                   'accountId',
                   'generation',
-                  'botOutboxSequence',
+                  'bakaOutboxSequence',
                   'chunkIndex',
                   'conversationId',
                   'senderId',

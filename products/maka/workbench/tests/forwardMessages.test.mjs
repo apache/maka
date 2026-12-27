@@ -111,7 +111,7 @@ test('a partial history window reads the selected body at its own fence, preserv
 test('ineligible or vanished rows reject the batch before any source read', async () => {
   const a = item('a', 'longer', { text: 'long' });
   for (const invalid of [
-    { kind: 'bot' },
+    { kind: 'baka' },
     item('b', ''),
     item('b', 'reply', { role: 'assistant', finalOutput: false }),
     item('b', 'photo', { attachments: [{ id: 'photo' }] }),
