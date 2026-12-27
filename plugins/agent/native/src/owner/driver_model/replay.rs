@@ -287,6 +287,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 driver.media_projection(modalities),
                                 true,
                                 source.message.origin.as_ref(),
+                                (driver.include_user_message_ids
+                                    && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
                                 &driver.resources,
                                 &driver.cancellation,
                             )

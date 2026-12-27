@@ -5198,7 +5198,7 @@
   "Running · Same-network QR, web console, and computer invitations": "稼働中 · 同一ネットワークのQR、Webコンソール、PC招待に対応",
   "Stopped · Turn on to accept connections on your local network": "停止中 · オンにすると同一ネットワークからの接続を受け入れます",
   "Remote Access is connecting…": "リモートアクセスに接続中…",
-  "Original message": "Original message",
-  "Original message is unavailable": "Original message is unavailable",
-  "Return to previous position": "Return to previous position"
+  "Original message": "元のメッセージ",
+  "Original message is unavailable": "元のメッセージを表示できません",
+  "Return to previous position": "元の位置に戻る"
 }

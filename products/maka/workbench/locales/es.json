@@ -5198,7 +5198,7 @@
   "Running · Same-network QR, web console, and computer invitations": "En ejecución · QR en la misma red, consola web e invitaciones a equipos",
   "Stopped · Turn on to accept connections on your local network": "Detenido · Actívalo para aceptar conexiones en tu red local",
   "Remote Access is connecting…": "Conectando acceso remoto…",
-  "Original message": "Original message",
-  "Original message is unavailable": "Original message is unavailable",
-  "Return to previous position": "Return to previous position"
+  "Original message": "Mensaje original",
+  "Original message is unavailable": "El mensaje original no está disponible",
+  "Return to previous position": "Volver a la posición anterior"
 }

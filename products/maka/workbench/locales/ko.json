@@ -5198,7 +5198,7 @@
   "Running · Same-network QR, web console, and computer invitations": "실행 중 · 같은 네트워크 QR, 웹 콘솔 및 컴퓨터 초대 지원",
   "Stopped · Turn on to accept connections on your local network": "중지됨 · 켜면 같은 네트워크에서의 연결을 허용합니다",
   "Remote Access is connecting…": "원격 연결 중…",
-  "Original message": "Original message",
-  "Original message is unavailable": "Original message is unavailable",
-  "Return to previous position": "Return to previous position"
+  "Original message": "원본 메시지",
+  "Original message is unavailable": "원본 메시지를 사용할 수 없습니다",
+  "Return to previous position": "이전 위치로 돌아가기"
 }

@@ -21,6 +21,7 @@ import { effect, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import { summarizeTextExcerpt } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
@@ -290,25 +291,26 @@ export function DraftQuotes(props: {
           {() => {
             const current = () => replyEntry()!;
             const label = () => quoteLabel(current().quote);
+            const excerpt = () =>
+              summarizeTextExcerpt(current().quote.text) || current().quote.text;
             return (
               <View
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
-                  paddingLeft: 8,
+                  paddingLeft: 10,
                   paddingRight: 2,
                   paddingVertical: 3,
                   borderLeftWidth: 2,
                   borderLeftColor: C.accent,
-                  borderRadius: radius(6),
                 }}
               >
                 <Button
                   accessibilityLabel={
                     label()
-                      ? `${tr('Reply')} ${label()}: ${current().quote.text}`
-                      : `${tr('Reply')}: ${current().quote.text}`
+                      ? `${tr('Reply')} ${label()}: ${excerpt()}`
+                      : `${tr('Reply')}: ${excerpt()}`
                   }
                   onPress={() => props.owner.jumpToQuote?.(current().quote)}
                   style={{
@@ -317,8 +319,10 @@ export function DraftQuotes(props: {
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
-                    paddingVertical: 1,
-                    paddingHorizontal: 2,
+                    minHeight: 24,
+                    paddingVertical: 2,
+                    paddingHorizontal: 3,
+                    marginHorizontal: -3,
                     borderRadius: radius(4),
                   }}
                   hoverStyle={quietHoverStyle()}
@@ -333,7 +337,8 @@ export function DraftQuotes(props: {
                         lineHeight: 16,
                         fontWeight: fontWeights.medium,
                         color: C.secondary,
-                        flexShrink: 0,
+                        maxWidth: '45%',
+                        flexShrink: 1,
                       },
                       singleLineText,
                     ]}
@@ -352,7 +357,7 @@ export function DraftQuotes(props: {
                       singleLineText,
                     ]}
                   >
-                    {current().quote.text}
+                    {excerpt()}
                   </Text>
                 </Button>
                 <IconButton

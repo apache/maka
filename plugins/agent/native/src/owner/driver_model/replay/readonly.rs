@@ -174,6 +174,7 @@ pub(crate) async fn append_step_steering_and_notifications_readonly(
             media_projection,
             true,
             source.message.origin.as_ref(),
+            None,
             resources,
             cancellation,
         )

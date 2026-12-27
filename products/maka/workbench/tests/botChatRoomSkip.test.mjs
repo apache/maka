@@ -30,7 +30,12 @@ import {
   shouldAcknowledgeBotReply,
   summarizeBotReplyExcerpt,
 } from '../app/botTranscriptCore.ts';
-import { setDraftReplyQuote } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import {
+  appendDistinctDraftQuotes,
+  restoredDraftQuotes,
+  setDraftReplyQuote,
+  upsertDraftQuote,
+} from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
   bakaUserMessagePreviewLines,
   hasHardLineOverflow,
@@ -868,4 +873,52 @@ test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuo
   assert.equal(afterSecond.quotes.length, 2);
   assert.equal(afterSecond.quotes[0].sourceMessageId, 'bot/6');
   assert.equal(afterSecond.quotes[1].text, 'ordinary passage');
+
+  // Draft recovery must preserve the single-isReply invariant: active reply B stays sole reply.
+  const recovered = restoredDraftQuotes(afterSecond.quotes, [reply1, ordinaryQuote]);
+  assert.equal(recovered.filter((q) => q.isReply).length, 1);
+  assert.equal(recovered[0].sourceMessageId, 'bot/6');
+  assert.equal(recovered.length, 2);
+
+  // Restoring a reply into a draft with no active reply places it at index 0.
+  const restoredIntoPlain = restoredDraftQuotes([ordinaryQuote], [reply1]);
+  assert.equal(restoredIntoPlain.length, 2);
+  assert.equal(restoredIntoPlain[0].isReply, true);
+  assert.equal(restoredIntoPlain[0].sourceMessageId, 'bot/4');
+
+  // appendDistinctDraftQuotes and upsertDraftQuote also enforce a single reply target.
+  const appended = appendDistinctDraftQuotes(afterSecond.quotes, [reply1], []);
+  assert.ok(appended);
+  assert.equal(appended.filter((q) => q.isReply).length, 1);
+  assert.equal(appended[0].sourceMessageId, 'bot/4');
+
+  const upserted = upsertDraftQuote(afterSecond.quotes, reply1, []);
+  assert.ok(upserted);
+  assert.equal(upserted.quotes.filter((q) => q.isReply).length, 1);
+  assert.equal(upserted.quotes[0].sourceMessageId, 'bot/4');
+
+  // Two messages with identical first lines retain distinguishing body text + distinct IDs.
+  const sameHeadA = {
+    sequence: 10,
+    messageId: 'm10',
+    index: 0,
+    text: '## Summary\nFirst build succeeded on Windows.',
+    at: 3000,
+    turnId: 't-same',
+  };
+  const sameHeadB = {
+    sequence: 11,
+    messageId: 'm11',
+    index: 0,
+    text: '## Summary\nSecond build failed on macOS.',
+    at: 3001,
+    turnId: 't-same',
+  };
+  const rA = replyToBotMessage(sameHeadA, 'bot-session', 'Baka', 3002);
+  const rB = replyToBotMessage(sameHeadB, 'bot-session', 'Baka', 3003);
+  assert.ok(rA && rB);
+  assert.notEqual(rA.sourceMessageId, rB.sourceMessageId);
+  assert.notEqual(rA.text, rB.text);
+  assert.ok(rA.text.includes('Windows'));
+  assert.ok(rB.text.includes('macOS'));
 });

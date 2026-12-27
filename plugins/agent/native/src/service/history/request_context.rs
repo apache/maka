@@ -1390,6 +1390,7 @@ fn reconstruct_history_source<'a>(
                                 config.media_projection,
                                 false,
                                 None,
+                                None,
                                 resources,
                                 cancellation,
                             )
@@ -1408,6 +1409,7 @@ fn reconstruct_history_source<'a>(
                                     config.media_projection,
                                     false,
                                     src.message.origin.as_ref(),
+                                    None,
                                     resources,
                                     cancellation,
                                 )
@@ -1517,6 +1519,7 @@ async fn reconstruct_imported_snapshot(
                             maka_agent_facts::language::Language::EN,
                             media_projection,
                             false,
+                            None,
                             None,
                             resources,
                             cancellation,

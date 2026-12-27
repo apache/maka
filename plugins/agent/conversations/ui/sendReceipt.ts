@@ -159,21 +159,37 @@ function sameDraftQuote(left: QuoteRef, right: QuoteRef) {
 }
 
 export function restoredDraftQuotes(current: QuoteRef[], original: readonly QuoteRef[] = []) {
-  const quotes = [...current];
+  const quotes: QuoteRef[] = [];
+  let hasReply = false;
+  for (const existing of current) {
+    if (existing.isReply) {
+      if (hasReply) continue;
+      hasReply = true;
+    }
+    quotes.push(existing);
+  }
   for (const quote of original) {
+    if (quote.isReply) {
+      if (!hasReply) {
+        hasReply = true;
+        quotes.unshift(quote);
+      }
+      continue;
+    }
     if (!quotes.some((existing) => sameDraftQuote(existing, quote))) quotes.push(quote);
   }
   return quotes;
 }
 
 export function reloadedDraftQuotes(previous: QuoteRef[], current: QuoteRef[], saved: QuoteRef[]) {
-  if (current === previous) return { quotes: saved, limit: null };
-  const incoming = saved.filter(
+  const sanitizedSaved = restoredDraftQuotes(saved);
+  if (current === previous) return { quotes: sanitizedSaved, limit: null };
+  const incoming = sanitizedSaved.filter(
     (quote) => quote.transcript && !previous.some((old) => sameDraftQuote(old, quote)),
   );
   const next = restoredDraftQuotes(current, incoming);
   const limit = draftQuoteLimit(next);
-  return { quotes: limit ? saved : next, limit };
+  return { quotes: limit ? sanitizedSaved : next, limit };
 }
 
 /** Whether two quotes identify the same excerpt and source regardless of note. */
@@ -215,6 +231,7 @@ export function upsertDraftQuote(
   quote: QuoteRef,
   restoring: readonly QuoteRef[],
 ): { quotes: QuoteRef[]; index: number } | null {
+  if (quote.isReply) return setDraftReplyQuote(current, quote, restoring);
   const existing = current.findIndex((item) => sameQuoteSource(item, quote));
   if (existing >= 0) {
     const prev = current[existing];
@@ -262,9 +279,15 @@ export function appendDistinctDraftQuotes(
   incoming: readonly QuoteRef[],
   restoring: readonly QuoteRef[],
 ): QuoteRef[] | null {
-  const next = [...current];
+  const next = restoredDraftQuotes(current);
   for (const quote of incoming) {
     if (!quote.text.trim()) continue;
+    if (quote.isReply) {
+      const others = next.filter((existing) => !existing.isReply);
+      next.length = 0;
+      next.push({ ...quote, isReply: true }, ...others);
+      continue;
+    }
     if (!next.some((existing) => sameDraftQuote(existing, quote))) {
       next.push(quote);
     }

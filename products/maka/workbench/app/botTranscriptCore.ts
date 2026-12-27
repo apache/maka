@@ -92,6 +92,7 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
 }
 
 const REPLY_EXCERPT_MAX_CHARS = 120;
+const REPLY_CONTEXT_MAX_CHARS = 400;
 
 export function parseBotMessageSequence(sourceMessageId?: string | null): number | null {
   if (!sourceMessageId) return null;
@@ -171,9 +172,13 @@ export function replyToBotMessage(
   const excerpt = summarizeBotReplyExcerpt(message);
   if (!excerpt) return null;
   const fullText = message.text.trim() || excerpt;
+  const truncated = fullText.length > REPLY_CONTEXT_MAX_CHARS;
+  const text = truncated
+    ? `${fullText.slice(0, REPLY_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
+    : fullText;
   const label = workerTitle?.trim() ? `${name} · ${workerTitle.trim()}` : name;
   return {
-    text: excerpt,
+    text,
     label,
     sourceMessageId: `bot/${message.sequence}`,
     sourceTurnId: message.turnId,
@@ -182,7 +187,7 @@ export function replyToBotMessage(
       sessionId,
       sessionName: name,
       capturedAt: at,
-      truncated: excerpt !== fullText,
+      truncated,
     },
   };
 }

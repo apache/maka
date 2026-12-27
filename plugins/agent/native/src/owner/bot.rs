@@ -1707,6 +1707,21 @@ impl Owner {
                     let reply_to_message_id = match msg.reply_to_message_id.as_deref() {
                         Some(raw) => {
                             let queue = captured.durable.queue();
+                            let resolution = queue
+                                .resolve_message(
+                                    context.execution.session_id.clone(),
+                                    raw.to_owned(),
+                                )
+                                .await
+                                .map_err(|error| ToolError::Failed(error.to_string()))?;
+                            if !matches!(
+                                resolution,
+                                maka_agent_state::queue::MessageResolution::Delivered { .. }
+                            ) {
+                                return Err(ToolError::Failed(format!(
+                                    "replyToMessageId '{raw}' must refer to a delivered user message in this session"
+                                )));
+                            }
                             let entry = queue
                                 .message_entry(
                                     context.execution.session_id.clone(),
@@ -6272,6 +6287,119 @@ mod prompt_tests {
             Some(worker_id.as_str())
         );
         assert_eq!(msgs[1].worker_session_id, None);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_user_reply_to_message_id_projects_cleanly_accepts_delivered_and_rejects_undelivered()
+     {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, last_user, mock_ai, tool_call,
+        };
+        let seen_user_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_invalid_err = Arc::new(std::sync::Mutex::new(String::new()));
+        let extracted_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let prompt_capture = seen_user_prompt.clone();
+        let err_capture = seen_invalid_err.clone();
+        let id_capture = extracted_id_slot.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let prompt_capture = prompt_capture.clone();
+            let err_capture = err_capture.clone();
+            let id_capture = id_capture.clone();
+            async move {
+                match last_tool(&req) {
+                    None => {
+                        let prompt = last_user(&req).to_owned();
+                        if let Some(rest) = prompt.strip_prefix("[userMessageId: ")
+                            && let Some((id, _)) = rest.split_once("]\n")
+                        {
+                            *id_capture.lock().unwrap() = id.to_owned();
+                        }
+                        *prompt_capture.lock().unwrap() = prompt;
+                        // First try an undelivered/nonexistent replyToMessageId.
+                        tool_call(
+                            format!("call-send-invalid-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-reply-invalid",
+                                "messages": [{
+                                    "text": "Should be rejected.",
+                                    "replyToMessageId": "m-undelivered-target"
+                                }]
+                            }),
+                        )
+                    }
+                    Some(output) if output.contains("must refer to a delivered user message") => {
+                        *err_capture.lock().unwrap() = output.to_owned();
+                        let delivered_id = id_capture.lock().unwrap().clone();
+                        tool_call(
+                            format!("call-send-valid-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-reply-valid",
+                                "messages": [{
+                                    "text": "Replying directly to your delivered message.",
+                                    "replyToMessageId": delivered_id
+                                }]
+                            }),
+                        )
+                    }
+                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, None).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "check my exact message").await;
+        let sent_id = sent["messageId"]
+            .as_str()
+            .expect("sent messageId")
+            .to_owned();
+        fx.wait_done(&bot_id, &sent).await;
+
+        // Model prompt receives [userMessageId: ...] at projection time...
+        let projected = seen_user_prompt.lock().unwrap().clone();
+        assert!(
+            projected.contains(&format!(
+                "[userMessageId: {sent_id}]\ncheck my exact message"
+            )),
+            "expected projected userMessageId header, got: {projected:?}"
+        );
+        // ...while persisted queue content stays clean (unpolluted by [userMessageId: ...]).
+        let entry = fx
+            .owner
+            .durable
+            .queue()
+            .message_entry(bot_id.clone(), sent_id.clone())
+            .await
+            .unwrap()
+            .expect("delivered queue entry");
+        let bytes = fx
+            .owner
+            .durable
+            .queue()
+            .content(bot_id.clone(), entry.request.id, entry.request.source)
+            .await
+            .unwrap();
+        let source: maka_agent_facts::message::RootSourceMessage =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(source.message.content.text, "check my exact message");
+
+        // Undelivered target was rejected; delivered target succeeded and persisted.
+        assert!(
+            seen_invalid_err
+                .lock()
+                .unwrap()
+                .contains("must refer to a delivered user message")
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].reply_to_message_id.as_deref(),
+            Some(sent_id.as_str())
+        );
         fx.shutdown().await;
     }
 

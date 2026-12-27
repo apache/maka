@@ -66,6 +66,7 @@ pub(super) struct DriverExecutor {
     pub inputs: Arc<dyn Inputs>,
     pub instructions: Option<String>,
     pub isolate_excluded_conversation: bool,
+    pub include_user_message_ids: bool,
     pub cancellation: CancellationToken,
     pub root_observation: CancellationToken,
     pub prepared_private: Mutex<Option<PrivateLaunch>>,
@@ -1136,13 +1137,25 @@ impl ExternalPorts for DriverExecutor {
                     "external runtime requires original message input".into(),
                 ));
             };
-            let mut content = if source_messages
-                .iter()
-                .any(|source| source.message.origin.is_some())
-            {
+            let mut content = if source_messages.iter().any(|source| {
+                source.message.origin.is_some()
+                    || (self.include_user_message_ids && source.message.origin.is_none())
+            }) {
                 let attributed: Vec<_> = source_messages
                     .into_iter()
-                    .map(|source| source.into_attributed_input(view.spec.language))
+                    .map(|source| {
+                        let tag_id = (self.include_user_message_ids
+                            && source.message.origin.is_none())
+                        .then(|| source.message.message_id.clone());
+                        let mut input = source.into_attributed_input(view.spec.language);
+                        if let Some(id) = tag_id {
+                            input.display_text.get_or_insert_with(|| input.text.clone());
+                            input
+                                .text
+                                .insert_str(0, &format!("[userMessageId: {id}]\n"));
+                        }
+                        input
+                    })
                     .collect();
                 aggregate(&attributed)
             } else {

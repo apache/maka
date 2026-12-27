@@ -5198,7 +5198,7 @@
   "Running · Same-network QR, web console, and computer invitations": "Запущен · QR в одной сети, веб-консоль и приглашения компьютеров",
   "Stopped · Turn on to accept connections on your local network": "Остановлен · Включите, чтобы принимать подключения в локальной сети",
   "Remote Access is connecting…": "Подключение удалённого доступа…",
-  "Original message": "Original message",
-  "Original message is unavailable": "Original message is unavailable",
-  "Return to previous position": "Return to previous position"
+  "Original message": "Исходное сообщение",
+  "Original message is unavailable": "Исходное сообщение недоступно",
+  "Return to previous position": "Вернуться к предыдущей позиции"
 }
