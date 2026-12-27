@@ -236,6 +236,8 @@ export function ComposerPendingDock(props: {
   showQueue: boolean;
   compactDelivery: boolean;
   onOpenPending(): void;
+  onEdit(messageId: string): void;
+  onCloseEditor(): void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   generation?: number;
@@ -278,11 +280,6 @@ export function ComposerPendingDock(props: {
   const sameVersion = (message: QueuedMessage) =>
     message.generation === props.generation && message.revision === ctrl.queue()?.revision;
   const stale = (edit: QueueEdit) => !sameVersion(edit.base) || !rowPresent(edit.messageId);
-  const startEdit = async (messageId: string) => {
-    props.onExpandedChange(true);
-    const base = await ctrl.readQueuedMessage(messageId);
-    if (base) editing.set({ messageId, base, text: base.message });
-  };
   const steerItems = (key: string | undefined, text: string): MenuButtonItem[] => {
     const disabled = ctrl.queueBusy() || !!editing();
     const items: MenuButtonItem[] = [
@@ -291,7 +288,12 @@ export function ComposerPendingDock(props: {
     ];
     if (key)
       items.push(
-        { id: `edit:${key}`, label: tr('Edit'), icon: 'pencil', disabled },
+        {
+          id: `edit:${key}`,
+          label: tr('Edit'),
+          icon: 'pencil',
+          disabled: disabled || props.dictating,
+        },
         { id: `delete:${key}`, label: tr('Delete'), icon: 'trash', destructive: true, disabled },
       );
     return items;
@@ -299,7 +301,7 @@ export function ComposerPendingDock(props: {
   const selectSteer = (id: string, messageId: string) => {
     const key = ctrl.queuedSteers().get(messageId)?.menuKey;
     if (!key || ctrl.queueBusy() || editing()) return;
-    if (id === `edit:${key}`) void startEdit(messageId);
+    if (id === `edit:${key}`) props.onEdit(messageId);
     else if (id === `delete:${key}`) void ctrl.cancelQueuedMessage(messageId);
   };
   const reviewLatest = async () => {
@@ -314,16 +316,11 @@ export function ComposerPendingDock(props: {
     editing.set({ ...edit, base: edit.latest, latest: undefined });
     ctrl.clearQueueError();
   };
-  const closeEditor = () => {
-    composing.set(false);
-    editing.set(null);
-    ctrl.clearQueueError();
-  };
   const save = async () => {
     const edit = editing();
     if (!edit || composing() || stale(edit)) return;
     if (await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text))
-      closeEditor();
+      props.onCloseEditor();
   };
   const copy = createTextCopy();
   const copyEdit = () => {
@@ -334,7 +331,6 @@ export function ComposerPendingDock(props: {
     hapticSelection();
     if (!reduceMotion())
       LayoutAnimation.configureNext(LayoutAnimation.create(motion.normal, 'easeInEaseOut'));
-    if (props.expanded) composing.set(false);
     props.onExpandedChange(!props.expanded);
   };
 
@@ -344,7 +340,7 @@ export function ComposerPendingDock(props: {
         testID="composer-pending-dock"
         style={{ paddingBottom: 6, gap: 6, pointerEvents: 'box-none' }}
       >
-        <If when={deliveryCount()}>
+        <If when={deliveryCount() && !editing()}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <If when={foldedDelivery()}>
               <Button
@@ -537,12 +533,16 @@ export function ComposerPendingDock(props: {
             }}
           >
             <View
-              role="button"
-              accessibilityLabel={tr('Queued Messages ({count})', {
-                count: ctrl.queuedMessages().length,
-              })}
-              accessibilityState={{ expanded: props.expanded }}
-              onPress={toggle}
+              role={editing() ? 'header' : 'button'}
+              accessibilityLabel={
+                editing()
+                  ? tr('Edit queued message')
+                  : tr('Queued Messages ({count})', {
+                      count: ctrl.queuedMessages().length,
+                    })
+              }
+              accessibilityState={editing() ? undefined : { expanded: props.expanded }}
+              onPress={editing() ? undefined : toggle}
               activeStyle={{ backgroundColor: token('glass-action-bg') }}
               style={{
                 minHeight: 44,
@@ -559,15 +559,17 @@ export function ComposerPendingDock(props: {
                   ? tr('Edit queued message')
                   : tr('{count} queued', { count: ctrl.queuedMessages().length })}
               </Text>
-              <Text style={{ ...preview, flex: 1, color: token('glass-muted') }}>
-                {props.expanded ? '' : ctrl.queuedMessages()[0]?.preview}
-              </Text>
-              <View style={{ transform: [{ rotate: props.expanded ? '180deg' : '0deg' }] }}>
-                <Icon name="chevronDown" color={token('glass-muted')} size={14} />
-              </View>
+              <If when={!editing()}>
+                <Text style={{ ...preview, flex: 1, color: token('glass-muted') }}>
+                  {props.expanded ? '' : ctrl.queuedMessages()[0]?.preview}
+                </Text>
+                <View style={{ transform: [{ rotate: props.expanded ? '180deg' : '0deg' }] }}>
+                  <Icon name="chevronDown" color={token('glass-muted')} size={14} />
+                </View>
+              </If>
             </View>
 
-            <If when={props.expanded}>
+            <If when={props.expanded || editing()}>
               <DockRegion
                 inSheet={props.inSheet}
                 inlineLimit={175}
@@ -651,8 +653,12 @@ export function ComposerPendingDock(props: {
                             <DockAction
                               icon="compose"
                               label={tr('Edit queued message')}
-                              disabled={props.generation === undefined || ctrl.queueBusy()}
-                              onPress={() => void startEdit(entry().messageId)}
+                              disabled={
+                                props.generation === undefined ||
+                                ctrl.queueBusy() ||
+                                props.dictating
+                              }
+                              onPress={() => props.onEdit(entry().messageId)}
                             />
                             <DockAction
                               icon="trash"
@@ -690,14 +696,6 @@ export function ComposerPendingDock(props: {
                           borderRadius: spacing.controlRadius,
                         }}
                       />
-                      <If when={edit().latest && sameVersion(edit().latest!)}>
-                        <Text style={{ ...type.caption, color: token('glass-muted') }}>
-                          {tr('Current queued message')}
-                        </Text>
-                        <Text style={{ ...type.footnote, color: token('glass-foreground') }}>
-                          {edit().latest?.message}
-                        </Text>
-                      </If>
                       <View style={actions}>
                         <If
                           when={stale(edit())}
@@ -732,13 +730,21 @@ export function ComposerPendingDock(props: {
                             <DockAction label={tr('Keep my edit')} onPress={acceptLatest} />
                           </If>
                         </If>
-                        <DockAction label={tr('Copy edit')} onPress={copyEdit} />
                         <DockAction
                           label={tr('Cancel')}
                           disabled={ctrl.queueBusy()}
-                          onPress={closeEditor}
+                          onPress={props.onCloseEditor}
                         />
+                        <DockAction label={tr('Copy edit')} onPress={copyEdit} />
                       </View>
+                      <If when={edit().latest && sameVersion(edit().latest!)}>
+                        <Text style={{ ...type.caption, color: token('glass-muted') }}>
+                          {tr('Current queued message')}
+                        </Text>
+                        <Text style={{ ...type.footnote, color: token('glass-foreground') }}>
+                          {edit().latest?.message}
+                        </Text>
+                      </If>
                     </View>
                   )}
                 </If>
