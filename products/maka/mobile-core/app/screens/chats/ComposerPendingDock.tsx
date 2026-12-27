@@ -284,7 +284,12 @@ export function ComposerPendingDock(props: {
     const disabled = ctrl.queueBusy() || !!editing();
     const items: MenuButtonItem[] = [
       { id: 'detail', label: tr('Steer · Waiting for next step'), disabled: true },
-      { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !text },
+      {
+        id: key ? `copy:${key}` : 'copy:unavailable',
+        label: tr('Copy'),
+        icon: 'doc.on.doc',
+        disabled: !key || !text || disabled,
+      },
     ];
     if (key)
       items.push(
@@ -301,7 +306,9 @@ export function ComposerPendingDock(props: {
   const selectSteer = (id: string, messageId: string) => {
     const key = ctrl.queuedSteers().get(messageId)?.menuKey;
     if (!key || ctrl.queueBusy() || editing()) return;
-    if (id === `edit:${key}`) props.onEdit(messageId);
+    if (id === `copy:${key}`)
+      void ctrl.copyQueuedSteer(messageId, key, (message) => void copy(message, tr('Copied')));
+    else if (id === `edit:${key}`) props.onEdit(messageId);
     else if (id === `delete:${key}`) void ctrl.cancelQueuedMessage(messageId);
   };
   const reviewLatest = async () => {
@@ -457,8 +464,9 @@ export function ComposerPendingDock(props: {
                     };
                     const select = ({ id }: { id: string }) => {
                       const current = send();
-                      if (id === 'copy') void copy(text(), tr('Copied'));
-                      else if (current.state === 'queued') selectSteer(id, current.messageId);
+                      if (current.state === 'queued' && current.delivery === 'steer')
+                        selectSteer(id, current.messageId);
+                      else if (id === 'copy') void copy(text(), tr('Copied'));
                       else if (id === 'edit' && !props.dictating && ctrl.editPendingSend(send().id))
                         props.focusComposer();
                       else if (id === 'retry' && !props.dictating)
@@ -513,8 +521,7 @@ export function ComposerPendingDock(props: {
                         entry().preview,
                       )}
                       onSelect={({ id }) => {
-                        if (id === 'copy') void copy(entry().preview, tr('Copied'));
-                        else selectSteer(id, entry().messageId);
+                        selectSteer(id, entry().messageId);
                       }}
                     />
                   )}
