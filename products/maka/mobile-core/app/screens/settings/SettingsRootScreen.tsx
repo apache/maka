@@ -23,9 +23,11 @@ import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
+  directoryStatus,
   hostPath,
   hostStatusKind,
   hostStatusText,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
   isHostConnected,
@@ -172,10 +174,13 @@ export function SettingsRootScreen(props: {
           </If>
 
           {/* Section 1: Paired Computers */}
-          <InsetGroup>
-            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
-          </InsetGroup>
-          <InsetGroup header={savedHosts().length > 1 ? tr('Paired Computers') : undefined}>
+          <InsetGroup
+            header={
+              savedHosts().length > 1 || Boolean(joinedServer())
+                ? tr('Paired Computers')
+                : undefined
+            }
+          >
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
@@ -193,7 +198,7 @@ export function SettingsRootScreen(props: {
                     .join(' · ')}
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
-                  divider={savedHosts().length > 1}
+                  divider={savedHosts().length > 1 || Boolean(joinedServer())}
                   accessibilityLabel={tr('Computer: {name}', { name: host().hostName })}
                   onPress={() =>
                     savedHosts().length === 1
@@ -203,6 +208,20 @@ export function SettingsRootScreen(props: {
                 />
               )}
             </Each>
+            <If when={joinedServer()}>
+              {(server) => (
+                <GroupRow
+                  leading={
+                    <IconBadge name="globe" background={token('indigo')} size={28} iconSize={16} />
+                  }
+                  title={tr('Maka Server')}
+                  subtitle={directoryStatus() ?? server().origin}
+                  chevron
+                  divider={savedHosts().length > 1}
+                  onPress={props.onOpenServer}
+                />
+              )}
+            </If>
             <If when={savedHosts().length > 1}>
               <GroupRow
                 leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
