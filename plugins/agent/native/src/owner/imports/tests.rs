@@ -1138,3 +1138,113 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
     );
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn claude_code_files_that_a_tool_returned_are_copied() {
+    use maka_agent_facts::{history_snapshot::ImportedPart, tool_output::ProjectionPart};
+    let fixture = ImportFixture::open().await;
+    let source = fixture.source_root.join(".claude");
+    std::fs::create_dir_all(source.join("projects/demo")).unwrap();
+    let file = |kind: &str, mime: &str| json!({"type": kind, "source": {"type": "base64", "media_type": mime, "data": "Ynl0ZXM="}});
+    let mut parent = Value::Null;
+    let mut chat = String::new();
+    for (id, role, content) in [
+        ("ask", "user", json!([{"type": "text", "text": "Read it"}])),
+        (
+            "call",
+            "assistant",
+            json!([{"type": "tool_use", "id": "read", "name": "Read", "input": {}}]),
+        ),
+        (
+            "result",
+            "user",
+            json!([{"type": "tool_result", "tool_use_id": "read", "content": [
+                file("document", "application/pdf"),
+                file("image", "image/svg+xml"),
+                file("image", "image/PNG"),
+            ]}]),
+        ),
+    ] {
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "files", "cwd": "/work",
+            "timestamp": "2026-12-27T00:00:00.000Z",
+            "message": {"id": id, "role": role, "content": content},
+        });
+        parent = json!(id);
+        chat.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(source.join("projects/demo/files.jsonl"), chat).unwrap();
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source",
+                "revision": 0,
+                "id": null,
+                "name": "Claude Code",
+                "location": { "kind": "claude_code", "path": source.to_string_lossy() }
+            }),
+        )
+        .await;
+    let (copied, _) = fixture
+        .copy_entry(
+            saved["sources"][0]["id"].as_str().unwrap(),
+            saved["revision"].as_u64().unwrap(),
+            "files",
+            "projects/demo/files.jsonl",
+            "Files",
+        )
+        .await;
+
+    let (owner, request) = fixture
+        .data
+        .query(AdoptedImport(copied.clone()))
+        .await
+        .unwrap();
+    let (_, snapshot) = fixture
+        .state
+        .session_history(owner, copied.clone())
+        .captured_imported(request.id, CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let model = snapshot.model_messages(None, 20).await.unwrap();
+    let (ordinal, message) = model.items.last().unwrap();
+    let part: ImportedPart = snapshot
+        .with_imported_content(*ordinal, &message.parts[0], |reader| {
+            Ok(serde_json::from_reader(reader))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let ImportedPart::ToolReturn { result, .. } = part else {
+        panic!("not a tool result: {part:?}");
+    };
+    assert_eq!(result.artifacts.len(), 3);
+    result.body.projection.validate(&copied).unwrap();
+    let maka_agent_facts::tool_output::DurableToolProjection::Content { parts } =
+        result.body.projection
+    else {
+        panic!("no content");
+    };
+    let shown: Vec<String> = parts
+        .into_iter()
+        .map(|part| match part {
+            ProjectionPart::Text { text } => text
+                .split_once(" Reference: maka://runtime/attachments/")
+                .expect("a reference")
+                .0
+                .to_owned(),
+            other => other.media().unwrap().1.to_owned(),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "The tool returned a file (application/pdf, 5 bytes).",
+            "The tool returned a file (image/svg+xml, 5 bytes).",
+            "image/png",
+        ]
+    );
+    fixture.shutdown().await;
+}
