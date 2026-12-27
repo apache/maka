@@ -44,6 +44,29 @@ pub(super) fn enable_process_dpi_awareness() {
 }
 
 type Point = [i32; 2];
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionBlock {
+    SecureDesktop,
+    Locked,
+    Disconnected,
+}
+impl SessionBlock {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::SecureDesktop => "secure_desktop",
+            Self::Locked => "session_locked",
+            Self::Disconnected => "session_disconnected",
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::SecureDesktop => "Windows secure desktop is active",
+            Self::Locked => "Windows session is locked",
+            Self::Disconnected => "Windows session is disconnected",
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
     origin: Point,
@@ -768,6 +791,16 @@ impl Desktop {
     ) -> Result<Value, ToolError> {
         #[cfg(windows)]
         let _dpi = os::DpiAwarenessGuard::enter();
+        if let Some(block) = os::session_block() {
+            return Ok(json!({
+                "executed": 0,
+                "results": [],
+                "elements": [],
+                "unknownStep": null,
+                "stop": {"reason": block.reason(), "nextStep": 0},
+                "error": block.message(),
+            }));
+        }
         let rt = Handle::current();
         let cancel = cancel.child_token();
         let mut results = vec![];
@@ -1079,6 +1112,11 @@ impl Desktop {
                                 stop = Some("target_changed");
                                 break;
                             }
+                        }
+                        if let Some(block) = os::session_block() {
+                            stop = Some(block.reason());
+                            error = Some(block.message().to_string());
+                            break;
                         }
                         ensure!(!cancel.is_cancelled(), "Cancelled");
                         if matches!(step, Step::Drag { .. }) {

@@ -36,6 +36,9 @@ use platform_linux::{
 };
 use x11rb::connection::Connection;
 
+pub(super) fn session_block() -> Option<SessionBlock> {
+    None
+}
 pub(super) fn apps() -> Vec<InstalledApp> {
     installed_apps::list_installed_apps()
 }
