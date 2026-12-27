@@ -27,13 +27,12 @@ import {
 } from '../app/botTranscriptCore.ts';
 import {
   HistoryRows,
-  activityMessage,
+  canRegenerateFromText,
   historyFollowPosition,
   historyFollowTail,
   roomOnlyTurns,
   roomTurnNeedsBackfill,
   chatTurnVisibility,
-  senderSession,
   userAuthored,
 } from '../app/history.ts';
 import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
@@ -155,24 +154,48 @@ test('bot chat follow tail preserves host-origin anchor and closedStarts never s
   assert.deepEqual(historyFollowPosition(undefined, [], [25]), { kind: 'start' });
 });
 
-test('discovery openings are chat activity, not human input or reports from another session', () => {
-  const human = row('m1', 'Check releases', 1, { role: 'user', turnId: 't1' });
+test('discovery openings project as process activity, stay non-regenerable, and exclude sender sessions', () => {
+  const human = row('m1', 'Check releases', 1, {
+    role: 'user',
+    turnId: 't1',
+    attachments: [],
+    hasReferences: false,
+  });
   const opening = row('m2', 'Scheduled instructions', 2, {
     role: 'user',
     turnId: 't2',
     origin: { kind: 'discovery', taskId: 'task-1', title: 'Check releases' },
+    attachments: [],
+    hasReferences: false,
   });
-  const report = { kind: 'discovery_report', sessionId: 'worker-1' };
+  const report = row('m3', 'Findings', 3, {
+    role: 'user',
+    turnId: 't3',
+    origin: { kind: 'discovery_report', sessionId: 'worker-1' },
+    attachments: [],
+    hasReferences: false,
+  });
+  const history = new HistoryRows();
+  history.put([human, opening, report]);
 
-  assert.equal(activityMessage(human.origin), false);
-  assert.equal(userAuthored(human), true);
-  assert.equal(activityMessage(opening.origin), true);
-  assert.equal(userAuthored(opening), false);
-  assert.equal(senderSession(opening.origin), null);
-  assert.equal(activityMessage(report), true);
-  assert.equal(senderSession(report), 'worker-1');
+  assert.deepEqual([...history.senderIds], ['worker-1']);
+  assert.equal(historyFollowTail(history.ordered, 'chat'), human);
   assert.equal(historyFollowTail([human, opening], 'chat'), human);
   assert.equal(historyFollowTail([human, opening], 'conversation'), opening);
+  assert.equal(canRegenerateFromText(human), true);
+  assert.equal(canRegenerateFromText(opening), false);
+  assert.equal(canRegenerateFromText(report), false);
+
+  const projected = projectProcessGroups({
+    rows: [human, opening],
+    toolActivity: [],
+    activeTurnId: 't2',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), opening);
 });
 
 test('roomOnlyTurns identifies turns initiated solely by a Room while preserving direct and mixed turns', () => {

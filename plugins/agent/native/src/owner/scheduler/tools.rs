@@ -2594,6 +2594,33 @@ mod tests {
         .await
         .expect("script-triggered discovery should reach the worker");
         let prompt = seen_prompt.lock().await.clone().unwrap();
+        let origin_json = prompt
+            .lines()
+            .next()
+            .and_then(|line| {
+                maka_agent_facts::language::Language::all()
+                    .into_iter()
+                    .find_map(|lang| {
+                        line.strip_prefix(
+                            maka_agent_facts::message::MessageOrigin::prompt_header_prefix(lang),
+                        )
+                    })
+            })
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| {
+                panic!("expected discovery origin header in worker prompt: {prompt}")
+            });
+        let origin: serde_json::Value = serde_json::from_str(origin_json)
+            .unwrap_or_else(|err| panic!("invalid discovery origin header {origin_json}: {err}"));
+        assert_eq!(
+            origin,
+            json!({
+                "kind": "discovery",
+                "taskId": task_id,
+                "title": "Source watch",
+            }),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("Summary: watch.txt changed to changed shell=undefined"),
             "{prompt}"
