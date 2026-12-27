@@ -265,14 +265,16 @@ function PreviewBody(
   };
   const size = signal({ width: 0, height: 0 });
   const focused = signal(false);
-  const toolbarVisibility = () => (focused() && image() && url() ? 'hidden' : 'visible');
-  let zoomView: ScrollRef;
+  const toggleControls = () => focused.set(!focused());
+  const toolbarVisibility = () => (focused() ? 'hidden' : 'visible');
+  let zoomView: ScrollRef | undefined;
   let pendingTap: ReturnType<typeof setTimeout> | undefined;
   const pageWidth = computed(() => size().width);
   effect(() => {
     if (gallery()) pageWidth();
     url();
     zoomed.set(false);
+    focused.set(false);
     cleanup(() => clearTimeout(pendingTap));
   });
   const content = () => (
@@ -424,15 +426,15 @@ function PreviewBody(
                   testID="chat-image-preview"
                   onPress={({ clickCount, position }) => {
                     clearTimeout(pendingTap);
-                    if (clickCount === 1) {
-                      pendingTap = setTimeout(() => focused.set(!focused()), 280);
-                    } else if (clickCount === 2) {
-                      zoomView.zoomTo({
-                        scale: zoomed() ? 1 : 2.5,
-                        x: position.x,
-                        y: position.y,
-                        animated: !reduceMotion(),
-                      });
+                    if (clickCount === 0) toggleControls();
+                    else if (clickCount === 1) pendingTap = setTimeout(toggleControls, 300);
+                    else if (clickCount === 2) {
+                      const animated = !reduceMotion();
+                      zoomView?.zoomTo(
+                        zoomed()
+                          ? { scale: 1, animated }
+                          : { scale: 2.5, x: position.x, y: position.y, animated },
+                      );
                     }
                   }}
                   sharedElement={zoomSource(props.preview)}
@@ -451,6 +453,8 @@ function PreviewBody(
   return (
     <View
       testID="chat-image-preview-body"
+      onTouchStartCapture={() => clearTimeout(pendingTap)}
+      onPress={focused() ? () => focused.set(false) : undefined}
       pan={dismissPanEnabled() ? { y: drag } : undefined}
       panActivation={{ direction: 'down', activeOffsetY: 24 }}
       onPanEnd={
