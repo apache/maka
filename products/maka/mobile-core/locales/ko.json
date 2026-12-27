@@ -41,6 +41,7 @@
   "Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.": "iOS 설정에서 Maka의 카메라 접근을 허용하거나 페어링 링크를 붙여넣으세요.",
   "Allow additional permissions · Scope: {scope}": "추가 권한 허용 · 범위: {scope}",
   "Allow client capability?": "클라이언트 기능을 허용할까요?",
+  "Allow for this conversation": "이 대화에서 허용",
   "Allow once": "한 번만 허용",
   "Allow service call {name}?": "서비스 {name} 호출을 허용할까요?",
   "Allowed": "허용됨",

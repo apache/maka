@@ -41,6 +41,7 @@
   "Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.": "请在 iOS 设置中允许 Maka 使用相机以扫描电脑上的二维码，或改为粘贴配对链接。",
   "Allow additional permissions · Scope: {scope}": "允许额外权限 · 范围：{scope}",
   "Allow client capability?": "允许使用客户端能力？",
+  "Allow for this conversation": "允许本对话",
   "Allow once": "仅允许本次",
   "Allow service call {name}?": "允许调用服务 {name}？",
   "Allowed": "已允许",

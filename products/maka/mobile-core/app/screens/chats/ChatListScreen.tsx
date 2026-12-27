@@ -852,7 +852,7 @@ function SessionRow(props: {
               .join(' · ')}
           </Text>
           <If when={s().activity === 'waiting'}>
-            <Text style={{ ...type.caption, fontWeight: '600', color: token('warning') }}>
+            <Text style={{ ...type.caption, fontWeight: '600', color: token('warning-ink') }}>
               {pendingLabel()}
             </Text>
           </If>
