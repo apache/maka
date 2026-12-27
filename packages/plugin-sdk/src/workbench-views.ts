@@ -43,8 +43,8 @@ export interface RoomDirectory {
   searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
   observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
-  botSessionId?(rootId: string): string | null;
-  openBot?(rootId: string): Promise<string | null>;
+  bakaSessionId?(rootId: string): string | null;
+  openBaka?(rootId: string): Promise<string | null>;
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -121,9 +121,9 @@ export interface ConversationSessionHandle {
   revealConversation?(): void;
   searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
-  activeBotSessionId?(): string | null;
+  activeBakaSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
-  openBot(): Promise<string>;
+  openBaka(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
   openAutomations?(sessionFilter?: string | null): void;
   /** Closes Automations inside this Root's surface without changing the selected session. */
@@ -317,7 +317,7 @@ export interface QuickOpenSessionOptions {
   readonly preserveDraft?: boolean | undefined;
 }
 
-export type QuickBotDraftInput =
+export type QuickBakaDraftInput =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'files'; readonly paths: readonly string[] }
   | {
@@ -353,7 +353,7 @@ export interface QuickToolInput {
    * Stage text, files, or binary attachments into Baka's composer draft and open
    * Baka in the launcher without auto-sending.
    */
-  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
+  stageBakaDraft?(draft: QuickBakaDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */

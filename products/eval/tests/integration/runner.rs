@@ -1415,13 +1415,13 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
             let worker_calls = Arc::clone(&worker_calls_cb);
             let last_report = Arc::clone(&last_report_cb);
             async move {
-                let is_bot = req
+                let is_baka = req
                     .system_text
                     .as_deref()
                     .is_some_and(|text| text.contains("You are Baka"))
                     || req.tools.iter().any(|tool| tool.name == "sleep");
 
-                if is_bot {
+                if is_baka {
                     let calls = worker_calls.load(Ordering::SeqCst);
                     let report = last_report.lock().unwrap().clone();
                     let text = if calls == 4 || calls == 8 {

@@ -48,7 +48,7 @@ export async function confirmAfterProjectMcp<T>(
 
 export function sendReceiptFailure(
   receipt: Receipt | null | undefined,
-  options?: { isBot?: boolean },
+  options?: { isBaka?: boolean },
 ): { detail: UiText; retryable: boolean } | null {
   if (receipt?.kind !== 'recorded') return null;
   const outcome = receipt.outcome;
@@ -73,7 +73,7 @@ export function sendReceiptFailure(
     case 'workspace_unavailable':
       return {
         detail: message(
-          options?.isBot
+          options?.isBaka
             ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
             : 'Not sent. Choose a workspace, then retry.',
         ),

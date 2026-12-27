@@ -954,7 +954,7 @@ fn calculator_keeps_the_expression_for_retry_when_copy_fails() {
 #[test]
 fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "zzzz-unmatched")
         .unwrap();
@@ -1007,7 +1007,7 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
 #[test]
 fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_input() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "alpha")
         .unwrap();
@@ -2240,7 +2240,7 @@ fn pinned_section_header_aligns_left_with_projects_header() {
 }
 
 #[test]
-fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
+fn sidebar_baka_entry_does_not_render_baka_worker_rows() {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-baka-no-children.tsx",
         Size::new(px(360.0), px(640.0)),
@@ -2263,7 +2263,7 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
     app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
         .unwrap();
 
-    // Bot worker sub-sessions and overflow rows must NOT render under sidebar Baka.
+    // Baka worker sub-sessions and overflow rows must NOT render under sidebar Baka.
     for title in [
         "Review #8702",
         "Approve #8703",
@@ -2272,7 +2272,7 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
     ] {
         assert!(
             !app.screen().shows(title),
-            "sidebar must not render Bot worker row {title:?}; texts={:?}",
+            "sidebar must not render Baka worker row {title:?}; texts={:?}",
             app.screen().texts()
         );
     }

@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
-use maka_agent_api::contract::{BotMessage, BotOutbox, DiscoveryPublication, Observation, Queue};
+use maka_agent_api::contract::{BakaMessage, BakaOutbox, DiscoveryPublication, Observation, Queue};
 use maka_agent_facts::accounting::{Cost, ModelTotals, Tokens};
 use maka_agent_facts::configuration::ModelSelection;
 use maka_agent_facts::durable::RunId;
@@ -181,7 +181,7 @@ struct RunSnapshot {
 }
 
 #[derive(Debug, Clone)]
-struct BotCheckpoint {
+struct BakaCheckpoint {
     completed_turn: Option<String>,
     latest_run: Option<RunId>,
 }
@@ -609,16 +609,16 @@ async fn run_session(
 ) -> Result<DiscoveryReport, String> {
     let client = connect_host_client(host_proc, journal_path, budget).await?;
     let result = async {
-        let bot_id = open_bot(&client).await?;
+        let baka_id = open_baka(&client).await?;
         let observation: Observation =
-            query_typed(&client, "agent", "observe", json!({ "sessionId": bot_id })).await?;
+            query_typed(&client, "agent", "observe", json!({ "sessionId": baka_id })).await?;
         let session = observation.session;
-        if session.id != bot_id {
-            return Err("observe returned a different Bot session".into());
+        if session.id != baka_id {
+            return Err("observe returned a different Baka session".into());
         }
         if Path::new(&session.workspace.path) != home {
             return Err(format!(
-                "Bot workspace '{}' did not match isolated fixture home '{}'",
+                "Baka workspace '{}' did not match isolated fixture home '{}'",
                 session.workspace.path,
                 home.display()
             ));
@@ -647,7 +647,7 @@ async fn run_session(
                 return Err(format!("discovery plan still busy before round {round}"));
             }
             let known: BTreeSet<String> = snapshot.runs.iter().map(|run| run.id.clone()).collect();
-            let bot_turn_before = bot_checkpoint(&client, &bot_id, budget).await?;
+            let baka_turn_before = baka_checkpoint(&client, &baka_id, budget).await?;
             let started = tokio::time::Instant::now();
             trigger_now(&client, &task_id, snapshot.revision).await?;
             let run = wait_for_discovery_run(&client, &task_id, &known, budget).await?;
@@ -657,17 +657,17 @@ async fn run_session(
                     run.outcome, run.message
                 ));
             }
-            let report_admitted = run.message == "Report admitted to Bot";
-            wait_bot_idle(
+            let report_admitted = run.message == "Report admitted to Baka";
+            wait_baka_idle(
                 &client,
-                &bot_id,
-                report_admitted.then_some(bot_turn_before),
+                &baka_id,
+                report_admitted.then_some(baka_turn_before),
                 budget,
             )
             .await?;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-            let messages = read_new_outbox(&client, &bot_id, &mut last_sequence, budget).await?;
+            let messages = read_new_outbox(&client, &baka_id, &mut last_sequence, budget).await?;
             let usage_after = settled_usage(&client, budget).await?;
             if usage_after.summary.pending.models > 0 || usage_after.summary.pending.tools > 0 {
                 return Err(format!(
@@ -726,7 +726,7 @@ async fn run_session(
     }
 }
 
-fn notification_report(message: BotMessage) -> NotificationReport {
+fn notification_report(message: BakaMessage) -> NotificationReport {
     NotificationReport {
         sequence: message.sequence,
         message_id: message.message_id,
@@ -736,19 +736,19 @@ fn notification_report(message: BotMessage) -> NotificationReport {
     }
 }
 
-async fn open_bot(client: &maka_app_client::Client) -> Result<String, String> {
+async fn open_baka(client: &maka_app_client::Client) -> Result<String, String> {
     let mutation = client
-        .control(Uuid::new_v4(), "openBot", json!({}))
+        .control(Uuid::new_v4(), "openBaka", json!({}))
         .await
-        .map_err(|error| format!("agent.openBot open failed: {error}"))?;
-    let value = commit_value("agent.openBot", mutation).await?;
+        .map_err(|error| format!("agent.openBaka open failed: {error}"))?;
+    let value = commit_value("agent.openBaka", mutation).await?;
     match value.get("kind").and_then(Value::as_str) {
         Some("opened") => value
             .get("sessionId")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .ok_or_else(|| format!("openBot response is missing sessionId: {value}")),
-        _ => Err(format!("openBot rejected: {value}")),
+            .ok_or_else(|| format!("openBaka response is missing sessionId: {value}")),
+        _ => Err(format!("openBaka rejected: {value}")),
     }
 }
 
@@ -934,14 +934,14 @@ async fn wait_for_discovery_run(
     }
 }
 
-async fn bot_checkpoint(
+async fn baka_checkpoint(
     client: &maka_app_client::Client,
     session_id: &str,
     budget: Budget,
-) -> Result<BotCheckpoint, String> {
+) -> Result<BakaCheckpoint, String> {
     let observation: Observation = budget
         .run(
-            "reading Bot state",
+            "reading Baka state",
             query_typed(
                 client,
                 "agent",
@@ -950,22 +950,22 @@ async fn bot_checkpoint(
             ),
         )
         .await?;
-    Ok(BotCheckpoint {
+    Ok(BakaCheckpoint {
         completed_turn: observation.last_completed_turn_id,
         latest_run: observation.latest_run_id,
     })
 }
 
-async fn wait_bot_idle(
+async fn wait_baka_idle(
     client: &maka_app_client::Client,
     session_id: &str,
-    expected: Option<BotCheckpoint>,
+    expected: Option<BakaCheckpoint>,
     budget: Budget,
 ) -> Result<(), String> {
     loop {
         let observation: Observation = budget
             .run(
-                "waiting for Bot after discovery report",
+                "waiting for Baka after discovery report",
                 query_typed(
                     client,
                     "agent",
@@ -976,7 +976,7 @@ async fn wait_bot_idle(
             .await?;
         let queue: Queue = budget
             .run(
-                "waiting for Bot queue after discovery report",
+                "waiting for Baka queue after discovery report",
                 query_typed(client, "agent", "queue", json!({ "sessionId": session_id })),
             )
             .await?;
@@ -993,13 +993,13 @@ async fn wait_bot_idle(
             }
             if observation.latest_run_id != before.latest_run {
                 return Err(format!(
-                    "Bot execution after discovery report ended without completing a turn (latestRun={:?}, lastCompletedTurn={:?})",
+                    "Baka execution after discovery report ended without completing a turn (latestRun={:?}, lastCompletedTurn={:?})",
                     observation.latest_run_id.map(|id| id.to_string()),
                     observation.last_completed_turn_id
                 ));
             }
         }
-        budget.check("waiting for Bot after discovery report")?;
+        budget.check("waiting for Baka after discovery report")?;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -1009,16 +1009,16 @@ async fn read_new_outbox(
     session_id: &str,
     after: &mut u64,
     budget: Budget,
-) -> Result<Vec<BotMessage>, String> {
+) -> Result<Vec<BakaMessage>, String> {
     let mut messages = Vec::new();
     loop {
-        let page: BotOutbox = budget
+        let page: BakaOutbox = budget
             .run(
-                "reading Bot outbox",
+                "reading Baka outbox",
                 query_typed(
                     client,
                     "agent",
-                    "botOutbox",
+                    "bakaOutbox",
                     json!({ "sessionId": session_id, "after": *after, "limit": 100 }),
                 ),
             )
@@ -1026,12 +1026,12 @@ async fn read_new_outbox(
         messages.extend(page.messages);
         if let Some(next) = page.next_after {
             if next <= *after {
-                return Err("botOutbox pagination did not advance".into());
+                return Err("bakaOutbox pagination did not advance".into());
             }
             *after = next;
         } else {
             if page.through < *after {
-                return Err("botOutbox through moved backwards".into());
+                return Err("bakaOutbox through moved backwards".into());
             }
             *after = page.through;
             break;

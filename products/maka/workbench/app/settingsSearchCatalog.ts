@@ -58,7 +58,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'auto-dismiss-pending-choices',
       'Auto-dismiss pending choices',
-      'bot baka choice expire dismiss auto close 选择卡 过期 自动关闭',
+      'baka baka choice expire dismiss auto close 选择卡 过期 自动关闭',
     ],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],

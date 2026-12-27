@@ -1192,22 +1192,22 @@ impl DriverModel {
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
-        let bot_open_choices_digest = if !summary
+        let baka_open_choices_digest = if !summary
             && !matches!(mode, Preparation::ToolContinuation { .. })
             && !manual_continuation_admission
-            && driver.owner.settings.bot
-            && driver.owner.bot.is(&view.spec.session_id)
+            && driver.owner.settings.baka
+            && driver.owner.baka.is(&view.spec.session_id)
         {
             box_future(|| async {
                 let open_choices = driver
                     .owner
-                    .open_bot_choices(&view.spec.session_id)
+                    .open_baka_choices(&view.spec.session_id)
                     .await
                     .map_err(RunError::InvalidInput)?;
                 if open_choices.is_empty() {
                     Ok::<_, RunError>(None)
                 } else {
-                    let note = super::bot::format_open_choices_transient_note(&open_choices);
+                    let note = super::baka::format_open_choices_transient_note(&open_choices);
                     let digest = maka_agent_engine::digest(&note)?;
                     messages
                         .append(maka_model::prompt::Message::user(note))
@@ -1448,7 +1448,7 @@ impl DriverModel {
                     mode,
                     Preparation::Initial | Preparation::ToolContinuation { .. }
                 ) {
-                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some())
+                    let ephemeral_tail_messages = usize::from(baka_open_choices_digest.is_some())
                         + usize::from(step_effort.is_some());
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
@@ -1676,8 +1676,8 @@ impl DriverModel {
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
             });
-            if let Some(digest) = &bot_open_choices_digest {
-                projection_value["botOpenChoicesDigest"] = json!(digest);
+            if let Some(digest) = &baka_open_choices_digest {
+                projection_value["bakaOpenChoicesDigest"] = json!(digest);
             }
             if let Some(level) = step_effort {
                 projection_value["stepEffort"] = json!(level);

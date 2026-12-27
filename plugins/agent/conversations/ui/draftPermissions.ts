@@ -165,18 +165,18 @@ export type NewConversationStart =
  */
 export function resolveNewConversationStart(input: {
   sessionId: string | null;
-  botSessionId: string | null;
+  bakaSessionId: string | null;
   hasPendingWorkspace: boolean;
   recentWorkspacePath: string | null;
 }): NewConversationStart {
-  const { sessionId, botSessionId, hasPendingWorkspace, recentWorkspacePath } = input;
-  if (sessionId && sessionId !== botSessionId) {
+  const { sessionId, bakaSessionId, hasPendingWorkspace, recentWorkspacePath } = input;
+  if (sessionId && sessionId !== bakaSessionId) {
     return { kind: 'inherit-session', sessionId };
   }
   if (hasPendingWorkspace) {
     return sessionId !== null ? { kind: 'resume-pending' } : { kind: 'focus-pending' };
   }
-  if (sessionId && sessionId === botSessionId && recentWorkspacePath) {
+  if (sessionId && sessionId === bakaSessionId && recentWorkspacePath) {
     return { kind: 'directory', path: recentWorkspacePath };
   }
   return { kind: 'pick-workspace' };

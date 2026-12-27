@@ -258,12 +258,12 @@ export function sessionInvocation(
   session: Pick<AgentSession, 'id' | 'title' | 'kind'> & {
     readonly rootId?: string;
     readonly rootName?: string;
-    readonly isBot?: boolean;
+    readonly isBaka?: boolean;
   },
 ): string {
-  const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
+  const baseTitle = session.title || (session.isBaka ? 'Baka' : session.id);
   const displayTitle =
-    session.isBot && session.rootId && session.rootName
+    session.isBaka && session.rootId && session.rootName
       ? `${baseTitle} (${session.rootName})`
       : baseTitle;
   const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
@@ -274,19 +274,19 @@ export function sessionInvocation(
   return `[${marker}${label}](${target})`;
 }
 
-export function matchesBotMentionQuery(rawQuery: string, computerName?: string): boolean {
+export function matchesBakaMentionQuery(rawQuery: string, computerName?: string): boolean {
   const query = rawQuery.trim().toLowerCase();
   if (!query) return true;
   const compactQuery = query.replace(/\s+/g, '');
   const targets = computerName
     ? [
         'baka',
-        'maka bot',
+        'maka baka',
         computerName.toLowerCase(),
         `baka ${computerName}`.toLowerCase(),
-        `maka bot ${computerName}`.toLowerCase(),
+        `maka baka ${computerName}`.toLowerCase(),
       ]
-    : ['baka', 'maka bot'];
+    : ['baka', 'maka baka'];
   return targets.some(
     (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
   );

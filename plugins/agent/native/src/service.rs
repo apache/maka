@@ -114,10 +114,10 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
-            "openBot" => handler_rpc(&mut args, |owner, input, context| async move {
+            "openBaka" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .open_bot(decode(input)?, operation, context.scope())
+                    .open_baka(decode(input)?, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
@@ -1093,46 +1093,46 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
-            "markBotRead" => json_rpc(&mut args, |owner, input, context| async move {
+            "markBakaRead" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                encode(owner.mark_bot_read(decode(input)?).await?)
+                encode(owner.mark_baka_read(decode(input)?).await?)
             }),
-            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+            "respondBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceRespond = decode(input).map_err(HandlerError::from)?;
                 let operation = context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .respond_bot_choice(input, operation, context.scope())
+                    .respond_baka_choice(input, operation, context.scope())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "dismissBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceDismiss = decode(input).map_err(HandlerError::from)?;
+            "dismissBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceDismiss = decode(input).map_err(HandlerError::from)?;
                 context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .dismiss_bot_choice(input, context.scope())
+                    .dismiss_baka_choice(input, context.scope())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.bot_outbox(&decode(input)?).await?)
+            "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.baka_outbox(&decode(input)?).await?)
             }),
-            "watchBotOutbox" => json_rpc(&mut args, |owner, input, context| async move {
-                let input: BotOutboxRead = decode(input)?;
-                let mut changes = owner.bot_changes();
+            "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaOutboxRead = decode(input)?;
+                let mut changes = owner.baka_changes();
                 let mut through = None;
                 loop {
                     changes.borrow_and_update();
-                    let page = owner.bot_outbox(&input).await?;
+                    let page = owner.baka_outbox(&input).await?;
                     let observed = (
                         page.session_id.clone(),
                         page.active_session_id.clone(),
@@ -1150,8 +1150,8 @@ impl Handler for Agent {
                     }
                     tokio::select! {
                         biased;
-                        _ = context.scope().cancellation.cancelled() => return Err("bot_observation_cancelled".into()),
-                        result = changes.changed() => result.map_err(|_| "bot_observation_closed")?,
+                        _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                        result = changes.changed() => result.map_err(|_| "baka_observation_closed")?,
                     }
                 }
             }),

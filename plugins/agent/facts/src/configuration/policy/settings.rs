@@ -538,8 +538,8 @@ pub struct EnabledPatch {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename = "BotChoiceAutoExpire")]
-pub enum BotChoiceAutoExpire {
+#[schemars(rename = "BakaChoiceAutoExpire")]
+pub enum BakaChoiceAutoExpire {
     #[default]
     Off,
     #[serde(rename = "24h")]
@@ -550,7 +550,7 @@ pub enum BotChoiceAutoExpire {
     After7d,
 }
 
-impl BotChoiceAutoExpire {
+impl BakaChoiceAutoExpire {
     pub fn is_default(&self) -> bool {
         matches!(self, Self::Off)
     }

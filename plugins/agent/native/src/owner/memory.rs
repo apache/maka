@@ -151,17 +151,17 @@ pub(super) fn projection_from_snapshot(
 
 impl Owner {
     pub(crate) fn is_baka_memory_session(&self, session_id: &str) -> bool {
-        self.settings.bot && self.bot.is(session_id)
+        self.settings.baka && self.baka.is(session_id)
     }
 
     /// Whether `session_id` currently is or historically carried Baka memory context
     /// (active Baka, a restored former Baka, or a fork/revision inheriting Baka history).
     pub(super) async fn has_baka_memory_history(&self, session_id: &str) -> Result<bool, String> {
-        if !self.settings.bot {
+        if !self.settings.baka {
             return Ok(false);
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        self.inherits_bot_history(session_id).await
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        self.inherits_baka_history(session_id).await
     }
 
     pub(super) async fn memory_policy_with_epoch(&self) -> Result<(bool, bool, u64), String> {
@@ -655,14 +655,14 @@ mod tests {
         ));
     }
 
-    async fn open_bot(fx: &Boundary) -> String {
+    async fn open_baka(fx: &Boundary) -> String {
         fx.mutate(
-            "openBot",
+            "openBaka",
             json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
         )
         .await["sessionId"]
             .as_str()
-            .expect("bot session id")
+            .expect("baka session id")
             .to_owned()
     }
 
@@ -821,7 +821,7 @@ mod tests {
         let pinned_id = pinned["memory"]["id"].as_str().unwrap().to_owned();
         let pinned_short = short_memory_id(&pinned_id);
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
 
         // Turn 1: Baka runs ManageMemory(add) -> bumps data_version ONLY (not force_refresh_epoch).
         let run1 = send_and_wait(
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(loaded_ord, json!([]));
 
         // 2. Baka spawns worker child; then fork Baka into ordinary session
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         let _baka_run = send_and_wait(
             &fx,
             &baka,
@@ -1136,7 +1136,7 @@ mod tests {
             assert_eq!(res["kind"], "saved", "{res}");
         }
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         let _ = send_and_wait(
             &fx,
             &baka,
@@ -1185,7 +1185,7 @@ mod tests {
         )
         .await;
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         // Prime Baka's remembered backend via one normal turn first.
         let _ = send_and_wait(
             &fx,
@@ -1369,7 +1369,7 @@ mod tests {
         let full_id = created["memory"]["id"].as_str().unwrap().to_owned();
         let short = short_memory_id(&full_id);
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
 
         // Update via short ID + clearExpiry -> concise receipt (no content echoed) + force_refresh bumped
         let _ = send_and_wait(
@@ -1455,12 +1455,12 @@ mod tests {
 
         let fx = Boundary::open(mock, true).await;
 
-        // 1. Open Bot A, run a turn, then fork it into a branch inheriting Baka history.
-        let baka_a = open_bot(&fx).await;
+        // 1. Open Baka A, run a turn, then fork it into a branch inheriting Baka history.
+        let baka_a = open_baka(&fx).await;
         let _ = send_and_wait(
             &fx,
             &baka_a,
-            json!({ "message": "seed bot a", "backend": fx.backend() }),
+            json!({ "message": "seed baka a", "backend": fx.backend() }),
         )
         .await;
         let observed_a = fx.query("observe", json!({ "sessionId": baka_a })).await;
@@ -1472,7 +1472,7 @@ mod tests {
                     "sessionId": baka_a,
                     "expectedRevision": rev_a,
                     "position": { "kind": "end" },
-                    "title": "Forked from Bot A",
+                    "title": "Forked from Baka A",
                     "labels": [],
                     "side": false
                 }),
@@ -1482,7 +1482,7 @@ mod tests {
             .expect("forked session id")
             .to_owned();
 
-        // 2. Archive Bot A, open replacement Bot B, then restore Bot A as an ordinary session.
+        // 2. Archive Baka A, open replacement Baka B, then restore Baka A as an ordinary session.
         let archived_a = fx
             .mutate(
                 "changeSession",
@@ -1494,7 +1494,7 @@ mod tests {
             )
             .await;
         assert_eq!(archived_a["kind"], "changed", "{archived_a}");
-        let baka_b = open_bot(&fx).await;
+        let baka_b = open_baka(&fx).await;
         assert_ne!(baka_b, baka_a);
         let restored_a = fx
             .mutate(
@@ -1725,7 +1725,7 @@ mod tests {
         )
         .await;
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         // Prime Baka with one private turn first.
         let _ = send_and_wait(
             &fx,
@@ -1905,7 +1905,7 @@ mod tests {
             .await;
         }
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         let _ = send_and_wait(
             &fx,
             &baka,
@@ -1966,7 +1966,7 @@ mod tests {
         )
         .await;
 
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         // Private Baka turn invokes ManageMemory(list), putting the secret into historical tool results.
         let _ = send_and_wait(
             &fx,
@@ -2084,7 +2084,7 @@ mod tests {
             fx.owner.local_external_owner().is_none(),
             "test fixture must run with local_external == None"
         );
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
 
         // Prime Baka with 1 memory and 1 completed Run so a warm snapshot exists.
         fx.mutate(
@@ -2198,7 +2198,7 @@ mod tests {
 
         let fx =
             Boundary::open_full(mock, true, "danger_full_access", None, None, false, true).await;
-        let baka = open_bot(&fx).await;
+        let baka = open_baka(&fx).await;
         let ordinary = fx
             .create_session_with_tools("Ordinary Recall Session", &["Recall"])
             .await;

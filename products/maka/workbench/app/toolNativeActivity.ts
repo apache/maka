@@ -681,7 +681,7 @@ function scriptResult(value: unknown): ToolSection[] | null {
   return rows.length ? rows : null;
 }
 
-function botResult(value: unknown): ToolSection[] | null {
+function bakaResult(value: unknown): ToolSection[] | null {
   const result = record(value);
   if (typeof result?.count !== 'number') return null;
   return [
@@ -976,7 +976,7 @@ export const nativeToolPresentations: Record<string, ActivityPresentation> = {
         tr('Send a message to the user'),
         textItems(record(value)?.messages, 'text').join('\n\n'),
       ),
-    result: botResult,
+    result: bakaResult,
   },
   'maka.agent.Builtin@1/sleep': {
     title: () => tr('Wait for a new event'),

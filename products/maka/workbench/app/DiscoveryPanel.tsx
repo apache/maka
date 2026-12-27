@@ -501,7 +501,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     deleting.set(false);
     const effect = plan?.task.effect;
     const renewing = wasApproved(plan);
-    // A Bot-created plan opens with the profile it requested; approving still takes the user's click.
+    // A Baka-created plan opens with the profile it requested; approving still takes the user's click.
     const profile = plan ? discoveryWorkerTools(effect) : 'read_only';
     // Only a first approval starts from preset defaults. A lost grant starts with no optional tools.
     initialToolSelection = planSelection(plan) ?? (renewing ? {} : undefined);

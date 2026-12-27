@@ -1819,11 +1819,11 @@ async fn desktop_asks_a_side_question_beside_a_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_asks_a_side_question_beside_a_bot_reply() {
+async fn desktop_asks_a_side_question_beside_a_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({
         "kind": "model",
         "connectionId": fixture.selection["connectionId"],
@@ -1835,7 +1835,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         json!({
             "sessionId": fixture.session,
             "backend": backend,
-            "message": "Explain how the Bot delegates work.",
+            "message": "Explain how the Baka delegates work.",
         }),
     )
     .await;
@@ -1845,9 +1845,9 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .tool_call(
             "SendUser",
             json!({
-                "messageId": "bot-side-reply",
+                "messageId": "baka-side-reply",
                 "messages": [{
-                    "text": "The Bot coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BOT_SIDE_CONTEXT"
+                    "text": "The Baka coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BAKA_SIDE_CONTEXT"
                 }]
             }),
         )
@@ -1872,12 +1872,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     .await;
     let listed = desktop.sessions().await.len();
 
-    // Hover the Bot reply to reveal its bottom action bar, then open a side question.
+    // Hover the Baka reply to reveal its bottom action bar, then open a side question.
     let original = desktop.platform.text_input_target();
     let ask = desktop.control("Ask beside").await;
     desktop.hover_at(point(ask.center().x, ask.top() - px(12.)));
     let ask = desktop
-        .until("Ask beside did not appear on the Bot reply", || {
+        .until("Ask beside did not appear on the Baka reply", || {
             let [ask] = desktop.controls("Ask beside")[..] else {
                 return None;
             };
@@ -1887,7 +1887,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(ask.center());
     desktop.control("Close side question").await;
     desktop.target_after(original).await;
-    desktop.artifact("bot-side-1-ask");
+    desktop.artifact("baka-side-1-ask");
     assert_eq!(desktop.sessions().await.len(), listed);
 
     desktop
@@ -1897,8 +1897,8 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     let mut side = desktop.request(&mut fixture).await;
     let body = side.body.to_string();
     assert!(
-        body.contains("BOT_SIDE_CONTEXT"),
-        "Bot side question must inherit the Bot's SendUser history: {body}"
+        body.contains("BAKA_SIDE_CONTEXT"),
+        "Baka side question must inherit the Baka's SendUser history: {body}"
     );
     assert!(
         body.contains("How does worker delegation keep context separate?"),
@@ -1906,7 +1906,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     );
     assert!(
         body.contains("do not call SendUser or sleep"),
-        "Bot side question must carry direct-reply guidance: {body}"
+        "Baka side question must carry direct-reply guidance: {body}"
     );
     let tool_names: Vec<&str> = side.body["tools"]
         .as_array()
@@ -1920,23 +1920,23 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .collect();
     assert!(
         !tool_names.contains(&"SendUser") && !tool_names.contains(&"sleep"),
-        "Bot side question must not declare SendUser or sleep tools: {tool_names:?}"
+        "Baka side question must not declare SendUser or sleep tools: {tool_names:?}"
     );
     side.delta(
-        "Each worker runs in its own isolated session and reports its final outcome back to the Bot. BOT_SIDE_ANSWER",
+        "Each worker runs in its own isolated session and reports its final outcome back to the Baka. BAKA_SIDE_ANSWER",
     )
     .await;
     desktop
-        .wait("the Bot side answer did not finish", side.finish())
+        .wait("the Baka side answer did not finish", side.finish())
         .await;
     desktop.control("Simpler").await;
     desktop
         .control("Side question: How does worker delegation keep context separate?")
         .await;
-    desktop.artifact("bot-side-2-answered");
+    desktop.artifact("baka-side-2-answered");
     assert_eq!(desktop.sessions().await.len(), listed);
 
-    // Multi-turn follow-up inside the Bot side question card.
+    // Multi-turn follow-up inside the Baka side question card.
     desktop.press("Simpler").await;
     let mut simpler = desktop.request(&mut fixture).await;
     let simpler_body = simpler.body.to_string();
@@ -1945,18 +1945,18 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         "{simpler_body}"
     );
     simpler
-        .delta("Workers have separate histories so heavy tool output stays out of the Bot chat.")
+        .delta("Workers have separate histories so heavy tool output stays out of the Baka chat.")
         .await;
     desktop
-        .wait("the Bot side follow-up did not finish", simpler.finish())
+        .wait("the Baka side follow-up did not finish", simpler.finish())
         .await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-3-followup");
+    desktop.artifact("baka-side-3-followup");
 
-    // Bringing the side question back puts its session reference into MakaBot's main draft.
+    // Bringing the side question back puts its session reference into MakaBaka's main draft.
     desktop.press("Bring to the main conversation").await;
     desktop
-        .wait("the reference did not reach MakaBot's main draft", async {
+        .wait("the reference did not reach MakaBaka's main draft", async {
             loop {
                 let draft = desktop.copy_input().await;
                 if draft.starts_with(
@@ -1967,12 +1967,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
             }
         })
         .await;
-    desktop.artifact("bot-side-4-brought-back");
+    desktop.artifact("baka-side-4-brought-back");
 
-    // Closing and reopening via SideNotes under the Bot reply.
+    // Closing and reopening via SideNotes under the Baka reply.
     desktop.press("Got it, close").await;
     desktop
-        .until("the Bot side card did not close", || {
+        .until("the Baka side card did not close", || {
             desktop
                 .controls("Close side question")
                 .is_empty()
@@ -1984,7 +1984,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .await;
     desktop.control("Close side question").await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-5-reopened");
+    desktop.artifact("baka-side-5-reopened");
 
     // Wait for the reopened card's layout to settle before clicking Discard.
     let mut previous = None;
@@ -2002,7 +2002,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(discard.center());
     desktop
         .until(
-            "the discarded Bot side question stayed on the reply",
+            "the discarded Baka side question stayed on the reply",
             || {
                 (desktop.controls("Close side question").is_empty()
                     && desktop
@@ -4666,11 +4666,11 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
-async fn desktop_groups_folded_bot_turns_around_the_reply() {
+async fn desktop_groups_folded_baka_turns_around_the_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let observed = client
         .query("agent", "observe", json!({"sessionId":fixture.session}))
         .await
@@ -4701,7 +4701,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     }
     fixture.idle(&client, &fixture.session).await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    // Consecutive silent Bot turns share one grouped `Background work` row;
+    // Consecutive silent Baka turns share one grouped `Background work` row;
     // only the turn that replied keeps its own summary above the reply.
     let (first, reply, copy, background) = desktop
         .until(
@@ -4726,7 +4726,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             },
         )
         .await;
-    desktop.artifact("grouped-bot-turns");
+    desktop.artifact("grouped-baka-turns");
     // Desktop Baka replies render BakaReplyHeader (22pt) + 6pt gap above the body,
     // and reserve a 24pt hover action slot directly below the body with 0pt outer padding.
     assert_eq!(reply.top() - first.bottom(), px(28.));
@@ -4759,7 +4759,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             .len(),
         1
     );
-    desktop.artifact("grouped-bot-turns-expanded");
+    desktop.artifact("grouped-baka-turns-expanded");
 
     desktop.press_at(first_update.center());
     desktop
@@ -4767,7 +4767,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             (!desktop.controls("Process group").is_empty()).then_some(())
         })
         .await;
-    desktop.artifact("grouped-bot-turn-work-expanded");
+    desktop.artifact("grouped-baka-turn-work-expanded");
     desktop.press_at(first_update.center());
     desktop
         .until("refolding the update should hide its work", || {
@@ -4797,11 +4797,11 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_copies_individual_bot_reply_blocks() {
+async fn desktop_copies_individual_baka_reply_blocks() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
     let code = "def greet():\n    return 'Hello'";
@@ -4840,7 +4840,7 @@ async fn desktop_copies_individual_bot_reply_blocks() {
         })
         .await;
     buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-    desktop.artifact("bot-block-copy");
+    desktop.artifact("baka-block-copy");
     for (button, expected) in buttons.iter().zip([code, command]) {
         assert_eq!(
             desktop
@@ -4853,17 +4853,17 @@ async fn desktop_copies_individual_bot_reply_blocks() {
     fixture.finish().await;
 }
 
-async fn desktop_markdown_toc_loads_an_older_bot_reply() {
+async fn desktop_markdown_toc_loads_an_older_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     for n in 1..=5 {
         let prompt = if n == 4 {
             format!("Long turn\n{}", "Fill the history page.\n".repeat(4000))
         } else {
-            format!("Bot turn {n}")
+            format!("Baka turn {n}")
         };
         mutate(
             &client,
@@ -4896,10 +4896,10 @@ async fn desktop_markdown_toc_loads_an_older_bot_reply() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["text"] == "Bot turn 1")
+            .any(|row| row["text"] == "Baka turn 1")
     );
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let first = desktop.control("Jump to turn: Bot turn 1").await;
+    let first = desktop.control("Jump to turn: Baka turn 1").await;
     desktop.hover_at(first.center());
     let mut entries = desktop
         .until(
@@ -5502,7 +5502,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
     "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
-    "desktop_asks_a_side_question_beside_a_bot_reply",
+    "desktop_asks_a_side_question_beside_a_baka_reply",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_forwards_to_a_new_conversation_in_an_empty_project",
     "desktop_forwards_to_an_unopened_conversation_by_project",
@@ -5519,9 +5519,9 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
-    "desktop_groups_folded_bot_turns_around_the_reply",
-    "desktop_copies_individual_bot_reply_blocks",
-    "desktop_markdown_toc_loads_an_older_bot_reply",
+    "desktop_groups_folded_baka_turns_around_the_reply",
+    "desktop_copies_individual_baka_reply_blocks",
+    "desktop_markdown_toc_loads_an_older_baka_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
 
@@ -5585,8 +5585,8 @@ pub(crate) fn run(name: &str) {
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())
         }
-        "desktop_asks_a_side_question_beside_a_bot_reply" => {
-            runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
+        "desktop_asks_a_side_question_beside_a_baka_reply" => {
+            runtime.block_on(desktop_asks_a_side_question_beside_a_baka_reply())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())
@@ -5636,14 +5636,14 @@ pub(crate) fn run(name: &str) {
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
         }
-        "desktop_groups_folded_bot_turns_around_the_reply" => {
-            runtime.block_on(desktop_groups_folded_bot_turns_around_the_reply())
+        "desktop_groups_folded_baka_turns_around_the_reply" => {
+            runtime.block_on(desktop_groups_folded_baka_turns_around_the_reply())
         }
-        "desktop_copies_individual_bot_reply_blocks" => {
-            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
+        "desktop_copies_individual_baka_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_baka_reply_blocks())
         }
-        "desktop_markdown_toc_loads_an_older_bot_reply" => {
-            runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
+        "desktop_markdown_toc_loads_an_older_baka_reply" => {
+            runtime.block_on(desktop_markdown_toc_loads_an_older_baka_reply())
         }
         "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline" => {
             runtime.block_on(desktop_markdown_toc_tracks_multi_row_turns_and_long_outline())

@@ -160,17 +160,17 @@ impl Owner {
                 .into());
             }
         };
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| RestorationError {
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| RestorationError {
                 stage: Some(AuthorityStage::ToolBindings),
                 cause: RunError::InvalidInput(error.to_string()),
             })?;
         }
-        let is_bot = self.settings.bot && self.bot.is(&view.spec.session_id);
+        let is_baka = self.settings.baka && self.baka.is(&view.spec.session_id);
         let read_only_discovery = self.scheduler.investigation_profile(&view.spec.session_id)
             == Some(DiscoveryWorkerTools::ReadOnly);
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
-        let host_tools = !read_only_discovery && !is_bot && (model.is_some() || external_bridge);
+        let host_tools = !read_only_discovery && !is_baka && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
             self.mcp_projects.base_ready().await
         } else {
@@ -334,9 +334,9 @@ impl Owner {
             .collect();
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [
-            bot::SEND_USER,
-            bot::DISMISS_CHOICE,
-            bot::SLEEP,
+            baka::SEND_USER,
+            baka::DISMISS_CHOICE,
+            baka::SLEEP,
             super::image_generation::NAME,
             super::video_view::NAME,
         ]
@@ -527,7 +527,7 @@ impl Owner {
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
                         video_view_enabled: catalog.contains(super::video_view::NAME),
-                        include_user_message_ids: catalog.contains(super::bot::SEND_USER),
+                        include_user_message_ids: catalog.contains(super::baka::SEND_USER),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -624,7 +624,7 @@ impl Owner {
                             (None, None) => None,
                         };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        let include_user_message_ids = catalog.contains(super::bot::SEND_USER);
+                        let include_user_message_ids = catalog.contains(super::baka::SEND_USER);
                         driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),

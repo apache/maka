@@ -79,9 +79,9 @@ const CONTROL_METHODS: &[&str] = &[
     "setCompactionPrompt",
     "setSystemPrompt",
     "markRead",
-    "markBotRead",
-    "respondBotChoice",
-    "dismissBotChoice",
+    "markBakaRead",
+    "respondBakaChoice",
+    "dismissBakaChoice",
     "roomManage",
     "createRoomInvite",
     "revokeRoomInvite",
@@ -96,7 +96,7 @@ const CONTROL_METHODS: &[&str] = &[
     "changeSession",
     "changeSessionWorkspace",
     "fork",
-    "openBot",
+    "openBaka",
     "changeGoal",
     "schedule",
     "testScheduleScript",
@@ -1193,7 +1193,7 @@ impl Client {
         let session_id = if matches!(
             method,
             "create"
-                | "openBot"
+                | "openBaka"
                 | "joinRoom"
                 | "schedule"
                 | "project"

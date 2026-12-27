@@ -92,7 +92,7 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: 's_regular',
-      botSessionId: 's_baka',
+      bakaSessionId: 's_baka',
       hasPendingWorkspace: false,
       recentWorkspacePath: '/work/proj-a',
     }),
@@ -101,7 +101,7 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: 's_baka',
-      botSessionId: 's_baka',
+      bakaSessionId: 's_baka',
       hasPendingWorkspace: false,
       recentWorkspacePath: '/work/proj-a',
     }),
@@ -110,7 +110,7 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: 's_baka',
-      botSessionId: 's_baka',
+      bakaSessionId: 's_baka',
       hasPendingWorkspace: true,
       recentWorkspacePath: '/work/proj-a',
     }),
@@ -119,7 +119,7 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: 's_baka',
-      botSessionId: 's_baka',
+      bakaSessionId: 's_baka',
       hasPendingWorkspace: false,
       recentWorkspacePath: null,
     }),
@@ -128,7 +128,7 @@ test('in-surface new conversation never inherits Baka home workspace', () => {
   assert.deepEqual(
     resolveNewConversationStart({
       sessionId: null,
-      botSessionId: 's_baka',
+      bakaSessionId: 's_baka',
       hasPendingWorkspace: true,
       recentWorkspacePath: null,
     }),
