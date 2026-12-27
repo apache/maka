@@ -130,7 +130,7 @@ import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
 import { nearbyRows, scrollingSelectionStroke, type StrokeViewport } from './selectionStroke';
-import { catalogInsets, scrollOffset } from './selectionStrokeModel';
+import { catalogInsets, catalogKeyWindow, scrollOffset } from './selectionStrokeModel';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import {
   adjacentChatKey,
@@ -452,7 +452,7 @@ const swipeThreshold = 12;
 function rowGestures(
   selection: ChatSelection,
   viewport: () => StrokeViewport | undefined,
-  visible: () => Iterable<ScopedSession>,
+  visible: () => readonly string[],
   begin: (keys: string[]) => void,
 ) {
   const refs = new Map<string, ViewRef>();
@@ -520,23 +520,11 @@ function rowGestures(
       const target = viewport();
       if (touches.length !== 2 || !target || selection.busy()) return false;
       const radius = Math.ceil(size.height / rowMinHeight) + 1;
-      const items = visible()[Symbol.iterator]();
-      const keys: string[] = [];
-      function keyAt(index: number) {
-        while (index >= keys.length) {
-          const item = items.next();
-          if (item.done) return;
-          keys.push(item.value.key);
-        }
-        return keys[index];
-      }
-      let at = 0;
-      while (keyAt(at) !== key) {
-        if (at === keys.length) return false;
-        at++;
-      }
+      const at = visible().indexOf(key);
+      if (at < 0) return false;
+      const keys = catalogKeyWindow(at, visible);
       const nearby = nearbyRows(at, radius, (index) => {
-        const key = keyAt(index);
+        const key = keys.key(index);
         const view = key === undefined ? undefined : refs.get(key);
         if (view) return { key, view };
       });
@@ -544,14 +532,14 @@ function rowGestures(
         touches,
         size.width,
         target,
-        nearby,
+        (center) => nearby(keys.center(center)),
         () => !selection.busy(),
         apply,
       );
       if (!next) return false;
       stroke?.cancel();
-      mode.set(selection.editing() ? 'extending' : 'starting');
       stroke = next;
+      mode.set(selection.editing() ? 'extending' : 'starting');
       return true;
     },
     move({ touches }: GestureResponderEvent) {
@@ -1360,6 +1348,7 @@ export function ChatListScreen(props: {
     yield* recent;
   }
   cleanup(props.registerRows(visibleRows));
+  const visibleKeys = computed(() => Array.from(visibleRows(), ({ key }) => key));
   const choices = (limit?: number) => {
     const generations = new Map(
       connectedHosts()
@@ -1379,9 +1368,14 @@ export function ChatListScreen(props: {
   };
   const selection = {
     ...batch,
-    ...rowGestures(batch, () => viewport, visibleRows, begin),
+    ...rowGestures(batch, () => viewport, visibleKeys, begin),
   };
   cleanup(selection.resetGestures);
+  effect(() => {
+    if (!selection.multi()) return;
+    visibleKeys();
+    untracked(selection.layout);
+  });
   effect(() => {
     catalogScope();
     selection.resetGestures();
