@@ -200,6 +200,11 @@ import {
   draftCreation,
   draftHostPermissions,
   draftPermissionChange,
+  hasPendingDraftEdits,
+  resolveNewConversationStart,
+  resolvePendingWorkspaceTransition,
+  stashPendingDraft,
+  takePendingDraft,
 } from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import { encodeImportSettingsPage } from '../../../../products/maka/workbench/app/importConversationCore';
@@ -311,6 +316,7 @@ import {
   ownTitleBar,
   PANEL_INSET,
   topChromeBar,
+  tryRouteRootCreation,
 } from '../../../../products/maka/workbench/app/chrome';
 import {
   performSessionAction,
@@ -708,7 +714,9 @@ export function createConversationUi(
       untracked(() => void owner.refresh().catch(report));
     }
   });
-  const pending = signal<PendingDraft | null>(null);
+  const initialPending =
+    !side && platform.idiom !== 'terminal' ? takePendingDraft<PendingDraft>(host.rootId) : null;
+  const pending = signal<PendingDraft | null>(initialPending);
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
     const current = pending();
     if (current) pending.set({ ...current, ...patch, revision: current.revision + 1 });
@@ -718,7 +726,16 @@ export function createConversationUi(
     pending.set(next);
     for (const file of previous?.files ?? []) file.file.dispose();
   };
-  cleanup(() => replacePending(null));
+  cleanup(() => {
+    const current = pending();
+    if (!current) return;
+    if (!side && platform.idiom !== 'terminal' && hasPendingDraftEdits(current)) {
+      pending.set(null);
+      stashPendingDraft(host.rootId, current);
+      return;
+    }
+    replacePending(null);
+  });
   const recentWorkspaces = signal<RecentWorkspace[]>([]);
   const recentKnown = signal(platform.idiom === 'terminal' || !!side);
   const workspaceReady = signal(false);
@@ -978,6 +995,42 @@ export function createConversationUi(
       }
     },
   };
+  const loadPendingDefaultModel = () => {
+    const generation = ++pendingDefaultEpoch;
+    const canApplyDefault = () =>
+      alive &&
+      selected() === null &&
+      pendingDefaultEpoch === generation &&
+      pendingWorkspace() !== null &&
+      !pendingBackend() &&
+      !pendingModelChosen();
+    pendingDefaultRead = (async () => {
+      const saved = await readRecentModel();
+      if (!canApplyDefault() || saved.kind !== 'ready') return;
+      if (saved.model) {
+        updatePending({
+          backend: saved.model.backend,
+          backendLabel: saved.model.label ?? null,
+          rememberedModel: true,
+        });
+        void pendingModel.refreshModel();
+        return;
+      }
+      const page = await host.query('settings', 'connections', { kind: 'start' });
+      if (!canApplyDefault() || page.kind !== 'ready' || !page.defaultTarget) return;
+      updatePending({
+        backend: { kind: 'model', ...page.defaultTarget, thinkingLevel: null },
+        backendLabel: null,
+        rememberedModel: false,
+      });
+      await pendingModel.refreshModel();
+    })().catch(report);
+  };
+  if (initialPending) {
+    refreshDefaultAccess();
+    if (initialPending.backend) void pendingModel.refreshModel();
+    else loadPendingDefaultModel();
+  }
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   const composerEditor = signal<ComposerFocusHandle | null>(null);
@@ -1555,13 +1608,15 @@ export function createConversationUi(
       );
     });
   };
+
   const create = async (
     workspace: BrowserWorkspace,
     expectedSessionId = selected(),
     workspaceLabel?: string,
     remember = true,
+    options?: { alreadyOpen?: boolean },
   ) => {
-    if (!alive || selected() !== expectedSessionId) return;
+    if (!alive || (!options?.alreadyOpen && selected() !== expectedSessionId)) return;
     if (platform.idiom !== 'terminal') {
       if (pendingSending() || pendingFileBusy() || pendingCreateUncertain()) return;
       let recentWorkspace = workspace;
@@ -1577,46 +1632,48 @@ export function createConversationUi(
         if (!observed.session.workspace.worktree)
           recentWorkspace = { kind: 'directory', path: label };
       }
-      if (!(await shell()!.openSession(null)) || !alive || selected() !== null) return;
-      if (expectedSessionId === null && pendingWorkspace()) {
-        try {
-          await readPendingSession();
-        } catch (reason) {
-          report(reason);
-          return;
-        }
-        if (pendingCreated()) {
-          report(
-            new UiError(
-              'This conversation was already created. Finish sending it before changing workspaces.',
-            ),
-          );
-          return;
-        }
-        updatePending({
-          workspace,
-          workspaceLabel: label,
-          ...(pendingRole()?.scope === 'project' ? { role: null } : {}),
-        });
-        if (remember) rememberWorkspace(recentWorkspace, label);
-        pendingDraftGeneration.set(pendingDraftGeneration() + 1);
-        pendingModelInstance.set(null);
+      if (!options?.alreadyOpen) {
+        if (!(await shell()!.openSession(null)) || !alive || selected() !== null) return;
+      } else if (selected() !== null) {
+        return;
+      }
+      const transition = resolvePendingWorkspaceTransition({
+        currentWorkspace: pendingWorkspace(),
+        nextWorkspace: workspace,
+        fromDraftScreen: expectedSessionId === null,
+        hasEdits: hasPendingDraftEdits(pending()),
+        currentRoleScope: pendingRole()?.scope ?? null,
+      });
+      if (transition.kind === 'keep') {
         overlay.set(null);
         focusComposer();
         return;
       }
-      if (
-        pendingWorkspace() &&
-        (pendingText() ||
-          pendingFiles().length ||
-          pendingCreated() ||
-          pendingRole() !== null ||
-          pendingAccess() !== null ||
-          pendingRequests() !== null ||
-          pendingHostCapabilities()?.desktop === false ||
-          pendingHostCapabilities()?.browser === false ||
-          pendingModelChosen())
-      ) {
+      if (transition.kind === 'update-workspace') {
+        if (pendingCreated()) {
+          try {
+            await readPendingSession();
+          } catch (reason) {
+            report(reason);
+            return;
+          }
+          if (pendingCreated()) {
+            report(
+              new UiError(
+                'This conversation was already created. Finish sending it before changing workspaces.',
+              ),
+            );
+            return;
+          }
+        }
+        updatePending({
+          workspace,
+          workspaceLabel: label,
+          ...(transition.clearRole ? { role: null } : {}),
+        });
+        if (remember) rememberWorkspace(recentWorkspace, label);
+        pendingDraftGeneration.set(pendingDraftGeneration() + 1);
+        pendingModelInstance.set(null);
         overlay.set(null);
         focusComposer();
         return;
@@ -1639,7 +1696,6 @@ export function createConversationUi(
       });
       if (remember) rememberWorkspace(recentWorkspace, label);
       pendingDraftGeneration.set(pendingDraftGeneration() + 1);
-      const generation = ++pendingDefaultEpoch;
       pendingPicker.set(false);
       pendingModelGeneration += 1;
       pendingModelDetails.set({
@@ -1648,34 +1704,7 @@ export function createConversationUi(
       });
       pendingModelInstance.set(null);
       refreshDefaultAccess();
-      const canApplyDefault = () =>
-        alive &&
-        selected() === null &&
-        pendingDefaultEpoch === generation &&
-        pendingWorkspace() !== null &&
-        !pendingBackend() &&
-        !pendingModelChosen();
-      pendingDefaultRead = (async () => {
-        const saved = await readRecentModel();
-        if (!canApplyDefault() || saved.kind !== 'ready') return;
-        if (saved.model) {
-          updatePending({
-            backend: saved.model.backend,
-            backendLabel: saved.model.label ?? null,
-            rememberedModel: true,
-          });
-          void pendingModel.refreshModel();
-          return;
-        }
-        const page = await host.query('settings', 'connections', { kind: 'start' });
-        if (!canApplyDefault() || page.kind !== 'ready' || !page.defaultTarget) return;
-        updatePending({
-          backend: { kind: 'model', ...page.defaultTarget, thinkingLevel: null },
-          backendLabel: null,
-          rememberedModel: false,
-        });
-        await pendingModel.refreshModel();
-      })().catch(report);
+      loadPendingDefaultModel();
       overlay.set(null);
       focusComposer();
       return;
@@ -1812,9 +1841,34 @@ export function createConversationUi(
     withAutomationsLeave(() => {
       if (!alive || selected() !== sessionId) return;
       closeAutomations();
-      if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
-      else if (pendingWorkspace()) focusComposer();
-      else void openWorkspacePicker(sessionId);
+      const action = resolveNewConversationStart({
+        sessionId,
+        botSessionId: botSession() ?? null,
+        hasPendingWorkspace: pendingWorkspace() !== null,
+        recentWorkspacePath: recentWorkspaces()[0]?.path ?? null,
+      });
+      switch (action.kind) {
+        case 'inherit-session':
+          void create({ kind: 'session', sessionId: action.sessionId }, sessionId);
+          return;
+        case 'resume-pending':
+          void shell()!
+            .openSession(null)
+            .then((opened) => {
+              if (opened && alive && selected() === null) focusComposer();
+            })
+            .catch(report);
+          return;
+        case 'focus-pending':
+          focusComposer();
+          return;
+        case 'directory':
+          void create({ kind: 'directory', path: action.path }, sessionId, action.path, false);
+          return;
+        case 'pick-workspace':
+          void openWorkspacePicker(sessionId);
+          return;
+      }
     });
   };
   const removeSelected = async (sessionId: string) => {
@@ -2327,7 +2381,7 @@ export function createConversationUi(
       });
   };
   const commandNew = (context: ActionContext) => {
-    if (closeCommand(context)) newConversation(context.sessionId);
+    if (closeCommand(context) && !tryRouteRootCreation()) newConversation(context.sessionId);
   };
   // The Bot is one persistent Session per installation; the first open creates it
   // in the current conversation's workspace, later opens return the same Session.
@@ -4345,6 +4399,11 @@ export function createConversationUi(
       if (automationsView() !== null) automationsView.set(null);
     },
     automationsOpen,
+    draftOpen: () => pendingWorkspace() !== null,
+    openDraft(workspace, label) {
+      closeAutomations();
+      return create(workspace, null, label, true, { alreadyOpen: true });
+    },
     async leave(current = () => true) {
       if (!current()) return false;
       const generation = ++leaveGeneration;
@@ -4373,6 +4432,8 @@ export function createConversationUi(
         if (!(await confirmAutomationsLeave())) return false;
         shouldCloseAutomations = true;
       }
+      await pendingIntake();
+      if (!canLeave()) return false;
       if (owner) {
         await owner.captureScrollPosition();
         if (!(await owner.flushDraft())) return false;

@@ -32,6 +32,7 @@ import {
   projectHeaderComputer,
   remoteRowKey,
   resolveMultiComputerTargetRoot,
+  resolveNewConversationRoute,
   resolveSidebarSearch,
   recallDestination,
 } from '../app/sidebarMultiComputer.ts';
@@ -1147,4 +1148,60 @@ test('recall keeps identical session ids on different computers distinct and ope
     });
     assert.deepEqual(recallDestination(rootId, { kind: 'title', session }), { ref });
   }
+});
+
+test('resolveNewConversationRoute keeps top button and Cmd+N consistent across single, multi, filtered, and web', () => {
+  const connectedRemote = { ...remoteRoot, connected: true };
+  // Single connected local root routes directly to the local surface draft.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: localRoot.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot],
+    }),
+    { kind: 'surface' },
+  );
+  // Multi-computer with no filter opens the unified computer + workspace picker.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: localRoot.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'multi' },
+  );
+  // Computer filter targeting a remote root routes to that root.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: connectedRemote.rootId,
+      activeRootId: localRoot.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
+  // Computer filter back to local while currently viewing a remote root also routes to local
+  // (preventing Cmd+N from drifting onto the remote surface).
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: localRoot.rootId,
+      activeRootId: connectedRemote.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: localRoot.rootId },
+  );
+  // Web always opens the multi-target workspace picker.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: connectedRemote.rootId,
+      localRootId: null,
+      roots: [connectedRemote],
+      isWeb: true,
+    }),
+    { kind: 'multi' },
+  );
 });

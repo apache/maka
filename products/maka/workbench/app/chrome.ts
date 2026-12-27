@@ -23,7 +23,13 @@
 import { cleanup, computed, effect, host, platform, safeArea, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
-import { buildRestartMenuItem, canRestartFromParams } from './desktopMenuCore';
+import {
+  buildRestartMenuItem,
+  canRestartFromParams,
+  routeRootCreation,
+  tryRouteRootCreation,
+} from './desktopMenuCore';
+export { routeRootCreation, tryRouteRootCreation };
 import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
@@ -211,15 +217,6 @@ export function createTopChromeSidebar(options: {
   };
 }
 
-const ROOT_CREATION = Symbol.for('maka.workbench.rootCreation');
-const windowActions = globalThis as typeof globalThis & { [ROOT_CREATION]?: () => boolean };
-export function routeRootCreation(route: () => boolean) {
-  windowActions[ROOT_CREATION] = route;
-  return () => {
-    if (windowActions[ROOT_CREATION] === route) delete windowActions[ROOT_CREATION];
-  };
-}
-
 export interface MenuActions {
   newConversation(): void;
   chooseWorkspace(): void;
@@ -337,7 +334,7 @@ export function applicationMenu(actions: MenuActions) {
             label: tr('New conversation'),
             shortcut: 'mod+n',
             onSelect: () => {
-              if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
+              if (!tryRouteRootCreation()) actions.newConversation();
             },
           },
           { label: `${tr('Choose workspace')}…`, onSelect: actions.chooseWorkspace },
