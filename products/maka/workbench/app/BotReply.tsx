@@ -514,7 +514,7 @@ export function BotReply(props: {
                 paddingHorizontal: isSequenceHighlighted() ? 6 : 0,
                 marginHorizontal: isSequenceHighlighted() ? -6 : 0,
                 paddingTop: isSequenceHighlighted() ? 4 : 0,
-                paddingBottom: (useBakaHeader() ? 20 : 0) + (isSequenceHighlighted() ? 4 : 0),
+                paddingBottom: (useBakaHeader() ? 24 : 0) + (isSequenceHighlighted() ? 4 : 0),
                 marginVertical: isSequenceHighlighted() ? -4 : 0,
                 backgroundColor: isSequenceHighlighted() ? layered(C.sheet, 'selected') : undefined,
               }}
@@ -1013,7 +1013,7 @@ export function BotReply(props: {
                                 (hasText() || canReply() ? compactCopyInset : 0) +
                                 (isSequenceHighlighted() ? 6 : 0),
                               bottom: isSequenceHighlighted() ? 4 : 0,
-                              height: 20,
+                              height: 24,
                               flexDirection: 'row',
                               alignItems: 'center',
                               gap: 4,

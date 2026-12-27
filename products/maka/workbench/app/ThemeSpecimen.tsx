@@ -131,12 +131,8 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
     props.look,
     props.dark,
   );
-  const {
-    sheetElevation,
-    floatingElevation,
-    segmentedThumbStyle,
-    sidebarSelectedRowStyle,
-  } = lookDepth(props.look, props.dark);
+  const { sheetElevation, floatingElevation, segmentedThumbStyle, sidebarSelectedRowStyle } =
+    lookDepth(props.look, props.dark);
   const high = () => {
     const value = props.look();
     return !!value && lookChoice(value, 'contrast') === 'high';

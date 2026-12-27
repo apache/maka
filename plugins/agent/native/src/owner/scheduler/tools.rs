@@ -2684,7 +2684,10 @@ mod tests {
     #[tokio::test]
     async fn bot_creates_paused_discovery_script_plan_until_user_approval() {
         let mock = mock_ai(Arc::default(), |_, request, _| async move {
-            if last_user(&request) == "create-source-watch" {
+            if crate::owner::settings_test_support::strip_user_message_id_header(last_user(
+                &request,
+            )) == "create-source-watch"
+            {
                 if tools_after_last_user(&request) == 0 {
                     return tool_call(
                         "create".into(),

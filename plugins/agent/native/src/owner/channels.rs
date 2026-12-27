@@ -3477,7 +3477,8 @@ mod tests {
             );
         }
         if latest.contains("[Decision D") {
-            let summary = latest.lines().collect::<Vec<_>>().join(" | ");
+            let body = crate::owner::settings_test_support::strip_user_message_id_header(latest);
+            let summary = body.lines().collect::<Vec<_>>().join(" | ");
             return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
         }
         if latest.contains("D3 怎么画柱状图") {
