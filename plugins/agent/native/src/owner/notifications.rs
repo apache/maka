@@ -343,15 +343,23 @@ impl Owner {
             }
             basis.model = Some(model.clone());
         }
-        let message: MessageInput = render(basis.language).into();
+        let mut message: MessageInput = render(basis.language).into();
+        let unprepared_content = message.clone();
+        let submitted_content_digest = unprepared_content
+            .content_digest()
+            .map_err(|e| e.to_string())?;
+        if let Some(model) = &basis.model {
+            self.prepare_notification_effort(session_id, model, &origin, &mut message)
+                .await;
+        }
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin: Some(origin),
                 message_id: format!("m_{identity}"),
-                submitted_content_digest: message.content_digest().map_err(|e| e.to_string())?,
-                content: message.clone(),
+                submitted_content_digest,
+                content: message,
             },
-            unprepared_content: message,
+            unprepared_content,
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::TurnStarted,
             submitted_intent: None,

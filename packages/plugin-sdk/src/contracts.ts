@@ -89320,9 +89320,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -98108,9 +98111,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -101569,9 +101575,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',

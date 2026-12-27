@@ -132,6 +132,11 @@ static MIGRATIONS: &[Migration] = &[
         "explicit Host administrators",
         include_str!("../migrations/0018_host_admin.sql"),
     ),
+    Migration::sql(
+        19,
+        "dynamic effort",
+        include_str!("../migrations/0019_dynamic_effort.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

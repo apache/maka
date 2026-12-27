@@ -7230,6 +7230,7 @@ export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;

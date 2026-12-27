@@ -5668,6 +5668,7 @@ mod prompt_tests {
         policy_snap.policy.decisions.recommend_tools = false;
         policy_snap.policy.decisions.recommend_skills = false;
         policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = false;
         fx.config
             .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
             .await
@@ -5863,6 +5864,7 @@ mod prompt_tests {
         policy_snap.policy.decisions.recommend_tools = false;
         policy_snap.policy.decisions.recommend_skills = false;
         policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = false;
         fx.config
             .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
             .await
@@ -6407,6 +6409,402 @@ mod prompt_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             status_before
         );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_effort_routes_baka_turns_with_cache_safe_configuration_update_and_safety_gate()
+    {
+        use super::settings_test_support::{Boundary, mock_ai, tool_call};
+        use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
+        use maka_workspace_api::decisions_api::{
+            Answer, ChoiceProbability, ChoiceValue, EvaluationResult, Protocol, ResultValue,
+            ScoreProbability, Status, Usage, YES_NO_QUESTION,
+        };
+        use std::collections::VecDeque;
+
+        struct ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex<Vec<Value>>,
+            effort_replies: std::sync::Mutex<VecDeque<BTreeMap<String, Answer>>>,
+        }
+
+        impl maka_host_runtime::application::Handler for ScriptedEffortDecisions {
+            fn call(
+                &self,
+                name: String,
+                input: Value,
+                _context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                maka_host_runtime::application::HandlerResult,
+            > {
+                use maka_host_runtime::application::{HandlerError, HandlerValue};
+                match name.as_str() {
+                    "status" => {
+                        let status = Status {
+                            available: true,
+                            protocol: Some(Protocol::Jev),
+                        };
+                        Box::pin(async move {
+                            Ok(HandlerValue::Json(
+                                serde_json::to_value(status).expect("status json"),
+                            ))
+                        })
+                    }
+                    "evaluate" => {
+                        let answers = if input["questions"].get("effort_tier").is_some() {
+                            self.effort_inputs
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(input);
+                            self.effort_replies
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pop_front()
+                                .expect("scripted effort reply")
+                        } else {
+                            BTreeMap::from([(
+                                YES_NO_QUESTION.into(),
+                                Answer::Predicate { probability: 0.05 },
+                            )])
+                        };
+                        let value = EvaluationResult {
+                            model: "jev-latest".into(),
+                            answers,
+                            usage: Usage {
+                                input_tokens: 420,
+                                output_tokens: 0,
+                            },
+                        };
+                        Box::pin(async move {
+                            Ok(HandlerValue::Json(
+                                serde_json::to_value(ResultValue::Completed { value })
+                                    .expect("completed json"),
+                            ))
+                        })
+                    }
+                    other => {
+                        let msg = format!("unexpected method {other}");
+                        Box::pin(async move { Err(HandlerError::from(msg)) })
+                    }
+                }
+            }
+        }
+
+        let effort_reply =
+            |choice: &str, p_choice: f64, confidence: f64, p_deep: f64, score: f64| {
+                let rest = (1.0 - p_choice).max(0.0) / 2.0;
+                BTreeMap::from([
+                    (
+                        "effort_tier".into(),
+                        Answer::Choice {
+                            choice: ChoiceValue::Text(choice.into()),
+                            confidence,
+                            probabilities: ["low", "medium", "high"]
+                                .into_iter()
+                                .map(|label| ChoiceProbability {
+                                    value: ChoiceValue::Text(label.into()),
+                                    probability: if label == choice { p_choice } else { rest },
+                                })
+                                .collect(),
+                        },
+                    ),
+                    (
+                        "needs_deep_reasoning".into(),
+                        Answer::Predicate {
+                            probability: p_deep,
+                        },
+                    ),
+                    (
+                        "complexity_score".into(),
+                        Answer::Score {
+                            score,
+                            confidence: 0.9,
+                            probabilities: vec![ScoreProbability {
+                                value: 0,
+                                label: "l0".into(),
+                                probability: 1.0,
+                            }],
+                            legend: BTreeMap::new(),
+                        },
+                    ),
+                ])
+            };
+
+        let decisions = Arc::new(ScriptedEffortDecisions {
+            effort_inputs: std::sync::Mutex::new(Vec::new()),
+            effort_replies: std::sync::Mutex::new(VecDeque::from([
+                // Turn 1: normalized-margin confidence=0.60 with raw p_choice=0.88 -> Low.
+                effort_reply("low", 0.88, 0.60, 0.02, 0.35),
+                // Turn 2: raw choice=low contradicted by needs_deep_reasoning=0.72 -> High (anchor).
+                effort_reply("low", 0.80, 0.70, 0.72, 1.40),
+                // Proactive BotWorker wake -> Low.
+                effort_reply("low", 0.92, 0.88, 0.01, 0.20),
+            ])),
+        });
+
+        let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_for_mock = captured_bodies.clone();
+        let script = Arc::new(super::settings_test_support::Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let captured = captured_for_mock.clone();
+            let raw_body = req.raw_body.clone();
+            async move {
+                captured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(raw_body);
+                tool_call(
+                    format!("call-sleep-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": format!("m-effort-{n}"),
+                            "messages": [{ "text": format!("ok-{n}") }]
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+        let base_url = mock.base_url();
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+
+        // Register an OpenAI Responses connection anchored at High.
+        let responses_provider = serde_json::json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai-responses-compatible"
+        });
+        let rev = fx.config.catalog().await.expect("catalog").revision;
+        let maka_agent_facts::configuration::CatalogMutationResult::Committed {
+            connection: Some(responses_conn),
+            ..
+        } = fx
+            .config
+            .create_connection(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCatalogRevision": rev,
+                    "connection": {
+                        "slug": "responses-effort-fixture",
+                        "name": "Responses Effort Fixture",
+                        "provider": responses_provider,
+                        "configuration": { "baseUrl": base_url },
+                        "enabled": true,
+                        "enabledModelIds": ["responses-effort-model"],
+                        "modelOverrides": {
+                            "responses-effort-model": {
+                                "contextWindow": 128000,
+                                "codeMode": false,
+                                "apiProtocol": "openai-responses",
+                                "thinkingLevels": ["low", "medium", "high"],
+                                "defaultThinkingLevel": "high"
+                            }
+                        }
+                    }
+                }))
+                .expect("responses connection input"),
+            )
+            .await
+            .expect("create responses connection")
+        else {
+            panic!("expected committed responses connection");
+        };
+        let LoginPreparation::Ready(login) = fx
+            .config
+            .prepare_oauth_login(
+                serde_json::from_value(serde_json::json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": responses_conn.connection_id,
+                            "revision": responses_conn.revision,
+                            "provider": responses_provider,
+                            "slug": "responses-effort-fixture",
+                            "configuration": { "baseUrl": base_url }
+                        },
+                        "configuration": { "baseUrl": base_url }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "responses-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare credential")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    maka_agent_facts::provider::Credential {
+                        secret: "responses-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+
+        // Enable ONLY dynamic_effort (recommend_tools/recommend_skills/computer_risk all false).
+        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        policy_snap.policy.decisions.dynamic_effort = true;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .unwrap();
+
+        let bot_id = open_bot_on(&fx).await;
+        let responses_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": responses_conn.connection_id,
+            "modelId": "responses-effort-model",
+            "thinkingLevel": "high"
+        });
+
+        // Turn 1: trivial acknowledgement -> top-level anchor stays "high", tail inserts configuration_update(low).
+        let sent1 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "OK, got it!", "backend": responses_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        // Turn 2: complex debug turn -> safety gate overrides raw low to High -> no configuration_update.
+        let sent2 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({
+                    "message": "Debug why our distributed lock deadlocks across host restarts",
+                    "backend": responses_backend
+                }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent2).await;
+
+        let bodies = captured_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(bodies.len(), 2, "expected 2 Responses requests");
+        assert_eq!(bodies[0]["reasoning"]["effort"], "high");
+        assert_eq!(
+            bodies[0]["input"].as_array().and_then(|arr| arr.last()),
+            Some(&serde_json::json!({
+                "type": "configuration_update",
+                "reasoning": { "effort": "low" }
+            })),
+            "turn 1 must append cache-safe configuration_update(low) without mutating top-level effort"
+        );
+        assert_eq!(bodies[1]["reasoning"]["effort"], "high");
+        assert!(
+            !bodies[1]["input"]
+                .as_array()
+                .expect("turn 2 input array")
+                .iter()
+                .any(|item| item["type"] == "configuration_update"),
+            "turn 2 safety-gated to High must stay on the high anchor without emitting configuration_update"
+        );
+
+        // Proactive Baka wake notification routing uses surface=bot_wake and origin=bot_worker.
+        let model_source = crate::model::Source::select(
+            fx.config.clone(),
+            fx.owner.catalog.clone(),
+            fx.owner.credentials.clone(),
+            maka_agent_facts::configuration::ModelSelection {
+                host_root_id: None,
+                connection_id: responses_conn.connection_id.clone(),
+                model_id: "responses-effort-model".into(),
+                service_tier: None,
+            },
+            Some(ThinkingLevel::High),
+            bot_id.clone(),
+            fx.owner.revision.clone(),
+        )
+        .await
+        .expect("select responses model");
+        let mut wake_msg: MessageInput = "Worker finished: no errors found.".to_owned().into();
+        fx.owner
+            .prepare_notification_effort(
+                &bot_id,
+                &model_source.accepted,
+                &MessageOrigin::BotWorker {
+                    session_id: "worker-1".into(),
+                    run_id: None,
+                },
+                &mut wake_msg,
+            )
+            .await;
+        assert_eq!(
+            wake_msg
+                .turn_recommendations
+                .as_ref()
+                .and_then(|r| r.thinking_level),
+            Some(ThinkingLevel::Low)
+        );
+
+        // Verify all 3 effort evaluations carried expected surface/origin metadata.
+        let eval_inputs = decisions
+            .effort_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(eval_inputs.len(), 3);
+        assert_eq!(eval_inputs[0]["input"]["surface"], "bot");
+        assert_eq!(eval_inputs[1]["input"]["surface"], "bot");
+        assert_eq!(eval_inputs[2]["input"]["surface"], "bot_wake");
+        assert_eq!(eval_inputs[2]["input"]["origin"], "bot_worker");
+
+        // Disabling dynamic_effort emits zero additional effort evaluations and no configuration_update.
+        let mut policy_off = fx.config.runtime_policy().await.unwrap();
+        policy_off.policy.decisions.dynamic_effort = false;
+        fx.config
+            .replace_runtime_policy(policy_off.revision, policy_off.policy)
+            .await
+            .unwrap();
+        let sent3 = fx
+            .send(
+                &bot_id,
+                serde_json::json!({ "message": "Thanks!", "backend": responses_backend }),
+            )
+            .await;
+        fx.wait_done(&bot_id, &sent3).await;
+        assert_eq!(
+            decisions
+                .effort_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            3,
+            "dynamic_effort=false must not issue effort evaluations"
+        );
+        let bodies_after = captured_bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(bodies_after.len(), 3);
+        assert!(
+            !bodies_after[2]["input"]
+                .as_array()
+                .expect("turn 3 input array")
+                .iter()
+                .any(|item| item["type"] == "configuration_update")
+        );
+
         fx.shutdown().await;
     }
 }

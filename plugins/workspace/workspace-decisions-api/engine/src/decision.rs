@@ -938,8 +938,8 @@ mod tests {
             ]),
         };
 
-        // Bailian /v1/systemone returns normalized margin confidence alongside raw probabilities,
-        // plus extra top-level metadata (`request_id`, `latency_ms`, `usage.total_tokens`).
+        // Some JEV /v1/systemone servers return normalized margin confidence alongside raw
+        // probabilities, plus extra top-level metadata (`request_id`, `latency_ms`, `usage.total_tokens`).
         let (api, _) = test_api(
             settings.clone(),
             Some("sk-systemone"),

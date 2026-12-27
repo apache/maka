@@ -545,6 +545,10 @@
       "plugins/settings/store/migrations/0018_host_admin.sql": {
         "version": 18,
         "sha384": "d55b4341323beae1c126720348c08594cd1fedc4f3c50ffe700bf8606a88cb67b7bd052c47d5fa473a6af1d4d0e54bd3"
+      },
+      "plugins/settings/store/migrations/0019_dynamic_effort.sql": {
+        "version": 19,
+        "sha384": "09b74166eb27bf9940c927688f2c3d4c2f4aeafd25c752fdf14f922836d4634bde02788bf11e9ff4330eb338830b33b5"
       }
     },
     "deployment": {
