@@ -520,16 +520,22 @@ function parseScalarSpan(
   return { startIdx, endIdx, keyName, comment, parsedValue };
 }
 
+function matchTopLevelField(line: string, keyLower: string) {
+  const match = /^([\w"'-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
+  if (!match) return null;
+  // Native rename only rewrites bare title keys.
+  const key = keyLower === 'title' ? match[1]! : unquoteYamlScalar(match[1]!);
+  return key.toLowerCase() === keyLower ? match : null;
+}
+
 function findTopLevelScalarSpans(
   lines: readonly FrontmatterLine[],
   keyLower: string,
 ): TopLevelScalarSpan[] {
   const spans: TopLevelScalarSpan[] = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i]!.text;
-    if (!raw || raw.startsWith('#') || /^[ \t]/.test(raw)) continue;
-    const match = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/.exec(raw);
-    if (!match || match[1]!.toLowerCase() !== keyLower) continue;
+    const match = matchTopLevelField(lines[i]!.text, keyLower);
+    if (!match) continue;
     const span = parseScalarSpan(lines, i, match[1]!, match[2] ?? '');
     spans.push(span);
     i = span.endIdx;
@@ -548,9 +554,7 @@ interface TopLevelTagsSpan {
 function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsSpan[] {
   const spans: TopLevelTagsSpan[] = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i]!.text;
-    if (!raw || raw.startsWith('#') || /^[ \t]/.test(raw)) continue;
-    const match = /^(tags)[ \t]*:[ \t]*(.*)$/i.exec(raw);
+    const match = matchTopLevelField(lines[i]!.text, 'tags');
     if (!match) continue;
     const keyName = match[1]!;
     const { value, comment } = splitYamlInlineComment(match[2] ?? '');
