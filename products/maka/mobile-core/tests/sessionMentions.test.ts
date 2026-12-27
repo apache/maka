@@ -23,12 +23,18 @@ import {
   completionToken,
   referenceEdit,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
+import {
+  promptHistoryDirections,
+  stepPromptHistory,
+  touchPromptHistoryCursor,
+} from '../../workbench/app/promptHistory.ts';
 import { formatInlineMention, roomMentionAt } from '../../workbench/app/roomMessage.ts';
 import { userMessagePreview } from '../../../../plugins/shared/userMessagePreview.ts';
 import { roomAddress } from '../app/state/roomDraft.ts';
 import {
   draftCompletion,
   editMentionText,
+  insertMentionText,
   mentionContent,
   replaceMentionText,
   sessionMentions,
@@ -106,6 +112,58 @@ test('completing an edited name at the cursor leaves the adjacent remote mention
   const source = replaceMentionText(draft, edit, edit.text);
   assert.equal(source, studio + air);
   assert.deepEqual(roomAddress('room', source, undefined, []).mentions, ['shared', target]);
+});
+
+test('choosing a session with the exact typed label commits its URL without a native change', () => {
+  let source = '@Design please';
+  const draft = sessionMentions(source);
+  const range = caret('@Design'.length);
+  const token = draftCompletion(draft, range, completionToken);
+  const design = formatInlineMention('design', 'Design');
+  const edit = referenceEdit(draft.text, range, token, design.trimEnd());
+  const pending = insertMentionText(draft, edit, edit.text, (value) => (source = value));
+  assert.equal(source, design + 'please');
+  assert.equal(pending, undefined);
+});
+
+test('history switches destinations even when the visible prompt stays the same', () => {
+  const entries = [
+    formatInlineMention(target, 'Design') + 'ping',
+    formatInlineMention('shared', 'Design') + 'ping',
+  ];
+  const latest = stepPromptHistory(entries, null, '', -1)!;
+  let source = latest.text;
+  const older = stepPromptHistory(entries, latest.cursor, source, -1)!;
+  const draft = sessionMentions(source);
+  insertMentionText(
+    draft,
+    { start: 0, end: draft.text.length },
+    older.text,
+    (value) => (source = value),
+  );
+  assert.deepEqual(roomAddress('room', source, undefined, []).mentions, [target]);
+  assert.equal(stepPromptHistory(entries, older.cursor, source, 1)?.text, latest.text);
+});
+
+test('history keys use visible lines after moving the caret in a recalled prompt', () => {
+  const entries = [remote + 'ping\nline two'];
+  const { cursor, text } = stepPromptHistory(entries, null, '', -1)!;
+  const visible = sessionMentions(text).text;
+  const end = caret(visible.length);
+  const initial = touchPromptHistoryCursor(cursor, text, end, visible);
+  assert.deepEqual(promptHistoryDirections(entries, initial, text, end, visible), {
+    up: true,
+    down: true,
+  });
+  const moved = touchPromptHistoryCursor(initial, text, caret(2), visible);
+  assert.deepEqual(promptHistoryDirections(entries, moved, text, caret(2), visible), {
+    up: true,
+    down: false,
+  });
+  assert.deepEqual(promptHistoryDirections(entries, moved, text, end, visible), {
+    up: false,
+    down: true,
+  });
 });
 
 test('room references stay links without addressing a local agent', () => {
