@@ -1029,7 +1029,7 @@ impl NotesStore {
                 for entry in entries {
                     let entry = entry.map_err(|e| format!("notes_read_dir_failed: {e}"))?;
                     let file_name = entry.file_name();
-                    let Some(name) = file_name.to_str() else {
+                    let Some(name) = file_name.to_str().filter(|s| !s.starts_with('.')) else {
                         continue;
                     };
                     let child_path = entry.path();
@@ -3563,6 +3563,37 @@ mod tests {
                 assert!(moved_notes.is_empty());
             }
             other => panic!("expected FolderMoved for empty folder, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn move_folder_keeps_hidden_metadata_out_of_the_note_list() {
+        for hidden in ["._one.md", ".hidden/meta.md", ".DS_Store"] {
+            let (_guard, store) = test_store();
+            let note = write_note_sync(&store.notes_dir, "a/one", "# One").unwrap();
+            let metadata = store.notes_dir.join("a").join(hidden);
+            fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            fs::write(metadata, [0xff]).unwrap();
+
+            let result = store
+                .move_folder(MoveFolderInput {
+                    path: "a".into(),
+                    target_path: "b".into(),
+                })
+                .await;
+            assert_eq!(
+                result.map(|out| out.moved_notes),
+                Ok(vec![MovedNoteRef {
+                    from_id: note.id,
+                    to_id: "b/one".into(),
+                    revision: note.revision,
+                }])
+            );
+            let list = store.list(ListInput::default()).await.unwrap();
+            assert_eq!(list.notes.len(), 1);
+            assert_eq!(list.notes[0].id, "b/one");
+            let moved = store.notes_dir.join("b").join(hidden);
+            assert_eq!(fs::read(moved).unwrap(), [0xff]);
         }
     }
 
