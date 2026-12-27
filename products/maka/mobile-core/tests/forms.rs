@@ -20,6 +20,7 @@
 #![cfg(all(not(target_os = "ios"), not(target_os = "android")))]
 
 use maka_mobile_core::engine_config;
+use nsh_core::{ApproxTextEngine, Points, Size, TextEngine};
 use nsh_engine::HostChannel;
 use nsh_testing::Headless;
 use serde_json::json;
@@ -75,6 +76,7 @@ fn creation_actions_follow_live_form_state() {
     let mut bundle = maka_mobile_core::mobile_bundle();
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
     config.app = bundle.into();
+    config.viewport = Size::new(Points(402.0), Points(874.0));
     config.environment.os = nsh_core::platform::Os::Ios;
     config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
     let mut app = Headless::start(config).unwrap();
@@ -83,12 +85,20 @@ fn creation_actions_follow_live_form_state() {
     app.wait_for("role:button[Paste pairing link or connect manually]")
         .unwrap();
     app.press("role:button[Join Maka Server]").unwrap();
-    app.wait_for("Add a project on this computer to get started.")
-        .unwrap();
+    let help = "Add a project on this computer to get started.";
+    app.wait_for(help).unwrap();
     assert!(!app.screen().texts().join(" ").contains("Default workspace"));
     let chat = "role:button[Start Chat]";
     assert!(app.screen().accessibility_state(chat).unwrap().disabled);
     assert_header(&app, chat);
+    app.set_environment("AX5", |env| env.font_scale = 53.0 / 17.0)
+        .unwrap();
+    assert_header(&app, chat);
+    assert_text_fits(&app, "Cancel", true);
+    assert_text_fits(&app, "Start", true);
+    assert_text_fits(&app, help, false);
+    app.set_environment("Large", |env| env.font_scale = 1.0)
+        .unwrap();
     app.press("role:button[Cancel]").unwrap();
     app.press("role:button[Scan QR code on computer]").unwrap();
     app.wait_for("text:What should the agent accomplish?")
@@ -126,4 +136,25 @@ fn assert_header(app: &Headless, action: &str) {
     let submit = origin(action);
     assert_eq!(cancel.y, submit.y);
     assert!(cancel.x < submit.x);
+}
+
+fn assert_text_fits(app: &Headless, label: &str, single_line: bool) {
+    let view = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|node| node.text)
+        .find(|view| view.text.text == label)
+        .unwrap();
+    let size = view.content.size;
+    let mut full = (*view.text).clone();
+    full.max_lines = 0;
+    let needed = ApproxTextEngine.measure(
+        &ApproxTextEngine.prepare(&full),
+        (!single_line).then_some(size.width),
+    );
+    assert!(
+        needed.width <= size.width + Points(1.0) && needed.height <= size.height + Points(1.0),
+        "{label} needs {needed:?}, got {size:?}"
+    );
 }

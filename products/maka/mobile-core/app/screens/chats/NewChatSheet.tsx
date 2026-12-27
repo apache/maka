@@ -532,6 +532,7 @@ export function NewChatSheet(props: {
             when={workspaces().length > 0}
             else={
               <GroupRow
+                multiline
                 title={
                   !eligible(targetRootId())
                     ? tr('Offline')

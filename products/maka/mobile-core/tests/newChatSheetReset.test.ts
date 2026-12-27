@@ -135,6 +135,7 @@ const nshStub = [
   "export const platform = { os: 'ios' };",
   'export const token = (name) => name;',
   'export const reduceMotion = () => false;',
+  'export const fontScale = () => 1;',
   'export const keyboardFrame = () => ({ height: 0 });',
   'export const windowSize = () => ({ width: 320, height: 640 });',
   'export const safeArea = () => ({ top: 0, right: 0, bottom: 0, left: 0 });',
