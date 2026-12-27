@@ -185,6 +185,9 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   return { timestamp: last.timestamp, name, elapsed, usage, rate };
 }
 
+const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;
+const attachmentLink = new RegExp(String.raw`!?\[([^\[\]\n]*)\]\(${attachmentUri.source}\)`, 'g');
+
 // Only Host-attributed completions use the worker envelope. The body is editable text.
 export function workerReceipt(row: HistoryRow) {
   const origin = row.first.origin;
@@ -192,8 +195,8 @@ export function workerReceipt(row: HistoryRow) {
   const result = /<worker_result>\n([\s\S]*?)\n<\/worker_result>/.exec(row.text)?.[1];
   const failure = /<failure_reason>\n([\s\S]*?)\n<\/failure_reason>/.exec(row.text)?.[1];
   const excerpt = (failure ?? result)
-    ?.replace(/!?\[([^\[\]\n]*)\]\(maka:\/\/session\/[\w-]+\/attachments\/[\w-]+\)/g, '$1')
-    .replace(/maka:\/\/session\/[\w-]+\/attachments\/[\w-]+/g, '')
+    ?.replace(attachmentLink, '$1')
+    .replace(attachmentUri, '')
     .trim();
   return { sessionId: origin.sessionId, excerpt: excerpt || undefined };
 }
