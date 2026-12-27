@@ -800,83 +800,150 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
     let _ = drain.join();
 }
 
-/// A stdio MCP server whose `grow` tool adds the tool `grown` and announces the change.
-const GROWING_MCP_SERVER: &str = r#"
-require('fs').appendFileSync(process.argv[1], 'started\n');
-const tools = ['grow'];
+/// A stdio MCP server that announces changed tools: `grow` adds `grown`, `shrink` withdraws
+/// `extra` and answers once the release file exists.
+const CHANGING_MCP_SERVER: &str = r#"
+const fs = require('fs');
+const [log, release] = process.argv.slice(1);
+fs.appendFileSync(log, 'started\n');
+let tools = ['grow', 'shrink', 'extra'];
 const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+const change = (next) => {
+  tools = next;
+  send({ method: 'notifications/tools/list_changed' });
+};
 require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') {
     const { protocolVersion } = params;
     const capabilities = { tools: { listChanged: true } };
-    const serverInfo = { name: 'growing', version: '1' };
+    const serverInfo = { name: 'changing', version: '1' };
     send({ id, result: { protocolVersion, capabilities, serverInfo } });
   } else if (method === 'tools/list') {
     send({ id, result: { tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })) } });
   } else if (method === 'tools/call') {
-    if (params.name === 'grow') {
-      tools.push('grown');
-      send({ method: 'notifications/tools/list_changed' });
-    }
-    send({ id, result: { content: [{ type: 'text', text: `${params.name} answered` }] } });
+    const text = `${params.name} answered`;
+    const answer = () => send({ id, result: { content: [{ type: 'text', text }] } });
+    if (params.name === 'grow') change([...tools, 'grown']);
+    if (params.name !== 'shrink') return answer();
+    change(tools.filter((name) => name !== 'extra'));
+    fs.appendFileSync(log, 'shrunk\n');
+    const waiting = setInterval(() => {
+      if (!fs.existsSync(release)) return;
+      clearInterval(waiting);
+      answer();
+    }, 20);
   }
 });
 "#;
 
+/// A host whose only MCP server is `CHANGING_MCP_SERVER`. The model calls the tool its
+/// prompt names and then repeats the tool's answer.
+struct ChangingMcpHost {
+    env: TestEnv,
+    root: PathBuf,
+    log: PathBuf,
+    release: PathBuf,
+    serve: (Child, std::thread::JoinHandle<()>),
+    _mock: MockAiServer,
+}
+
+impl ChangingMcpHost {
+    async fn start() -> Self {
+        let mock = start_mock_ai(|req, _| {
+            let answer = req
+                .messages
+                .iter()
+                .rfind(|message| matches!(message.role, NormalizedRole::Tool));
+            let (plan, finish) = match answer {
+                Some(answer) => (TurnPlan::new().push_text(&answer.text), FinishReason::Stop),
+                None => {
+                    let prompt = req.raw_body["messages"].to_string();
+                    let tool = ["grown", "grow", "shrink"]
+                        .into_iter()
+                        .find(|tool| prompt.contains(&format!("Call {tool}")))
+                        .unwrap();
+                    let code = format!("text(await tools.mcp__changing__{tool}({{}}));");
+                    (
+                        TurnPlan::new().push_tool_call("call_mcp", "exec", json!({ "code": code })),
+                        FinishReason::ToolCalls,
+                    )
+                }
+            };
+            plan.with_usage(Usage::new(100, 20)).finish(finish)
+        })
+        .await;
+        let mut env = TestEnv::new();
+        let log = env.base_dir().join("mcp-log.txt");
+        let release = env.base_dir().join("mcp-release");
+        std::fs::create_dir_all(env.home.join(".maka")).unwrap();
+        let servers = json!({ "mcpServers": {
+            "changing": { "command": "node", "args": ["-e", CHANGING_MCP_SERVER, &log, &release] }
+        }});
+        std::fs::write(env.home.join(".maka/mcp.json"), servers.to_string()).unwrap();
+        let root = env.init_root("root-mcp", &mock.base_url(), "danger-full-access");
+        let serve = spawn_serve_host(&env, &root);
+        Self {
+            env,
+            root,
+            log,
+            release,
+            serve,
+            _mock: mock,
+        }
+    }
+
+    /// `maka run` in a session of its own, with a prompt that names `tool`.
+    fn call(&self, tool: &str) -> impl Future<Output = Output> + use<> {
+        let mut cmd = self.env.maka_command();
+        cmd.args(["run", "--root"])
+            .arg(&self.root)
+            .arg("--workspace")
+            .arg(&self.env.workspace)
+            .arg(format!("Call {tool}"));
+        run_cli(cmd, None)
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn stop(self) {
+        let (mut child, drain) = self.serve;
+        assert!(self.env.retire(&self.root).status.success());
+        assert!(child.wait().unwrap().success());
+        let _ = drain.join();
+    }
+}
+
 #[tokio::test]
 async fn run_keeps_the_mcp_server_that_changes_its_tools() {
-    let mock = start_mock_ai(|req, _| {
-        let answer = req
-            .messages
-            .iter()
-            .rfind(|message| matches!(message.role, NormalizedRole::Tool));
-        let (plan, finish) = match answer {
-            Some(answer) => (TurnPlan::new().push_text(&answer.text), FinishReason::Stop),
-            None => {
-                let prompt = req.raw_body["messages"].to_string();
-                let tool = if prompt.contains("Call grown") {
-                    "grown"
-                } else {
-                    "grow"
-                };
-                let code = format!("text(await tools.mcp__growing__{tool}({{}}));");
-                (
-                    TurnPlan::new().push_tool_call("call_mcp", "exec", json!({ "code": code })),
-                    FinishReason::ToolCalls,
-                )
-            }
-        };
-        plan.with_usage(Usage::new(100, 20)).finish(finish)
-    })
-    .await;
-
-    let mut env = TestEnv::new();
-    let starts = env.base_dir().join("mcp-starts.txt");
-    std::fs::create_dir_all(env.home.join(".maka")).unwrap();
-    let servers = json!({ "mcpServers": {
-        "growing": { "command": "node", "args": ["-e", GROWING_MCP_SERVER, &starts] }
-    }});
-    std::fs::write(env.home.join(".maka/mcp.json"), servers.to_string()).unwrap();
-    let root = env.init_root("root-mcp", &mock.base_url(), "danger-full-access");
-    let (mut serve_child, drain) = spawn_serve_host(&env, &root);
-
+    let host = ChangingMcpHost::start().await;
     for tool in ["grow", "grown"] {
-        let mut cmd = env.maka_command();
-        cmd.args(["run", "--root"])
-            .arg(&root)
-            .arg("--workspace")
-            .arg(&env.workspace)
-            .arg(format!("Call {tool}"));
-        let out = run_cli(cmd, None).await;
+        let out = host.call(tool).await;
         let answer = text_stdout(&out);
         assert!(answer.contains(&format!("{tool} answered")), "{answer}");
     }
-    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+    assert_eq!(host.log(), "started\n");
+    host.stop();
+}
 
-    assert!(env.retire(&root).status.success());
-    assert!(serve_child.wait().unwrap().success());
-    let _ = drain.join();
+#[tokio::test]
+async fn run_goes_on_when_a_later_run_finds_an_mcp_tool_withdrawn() {
+    let host = ChangingMcpHost::start().await;
+    let first = tokio::spawn(host.call("shrink"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !host.log().contains("shrunk") {
+        assert!(Instant::now() < deadline, "shrink was not called");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let later = host.call("grow").await;
+    assert!(text_stdout(&later).contains("grow answered"));
+    std::fs::write(&host.release, "").unwrap();
+    let first = first.await.unwrap();
+    assert!(text_stdout(&first).contains("shrink answered"));
+    assert_eq!(host.log(), "started\nshrunk\n");
+    host.stop();
 }
 
 #[tokio::test]
