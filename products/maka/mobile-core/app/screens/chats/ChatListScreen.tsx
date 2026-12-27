@@ -1226,6 +1226,8 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 }
 
 export function ChatListScreen(props: {
+  onPending?: () => void;
+  onBaka?: (rootId: string) => void;
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
@@ -1492,6 +1494,7 @@ export function ChatListScreen(props: {
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
   const openBaka = async (rootId: string, hostName: string) => {
     selection.dismiss();
+    if (props.onBaka) return props.onBaka(rootId);
     try {
       props.onOpenSession(await openHostBaka(rootId, hostName));
     } catch (cause) {
@@ -1689,6 +1692,9 @@ export function ChatListScreen(props: {
         },
       ];
     return [
+      ...(props.onPending
+        ? [{ key: 'pending', symbol: 'tray', label: tr('Pending'), onPress: props.onPending }]
+        : []),
       {
         key: 'compose',
         symbol: 'square.and.pencil',

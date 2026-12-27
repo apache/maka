@@ -155,6 +155,13 @@ export function isHostBakaSession(rootId: string, sessionId: string): boolean {
   return bakasByHost()[rootId]?.sessionId === sessionId;
 }
 
+// A missing live head is unknown; a live head without an active session needs an explicit open.
+export function activeHostBakaSessionId(rootId: string) {
+  const head = bakasByHost()[rootId];
+  if (!head || head.generation !== activeHostInfo(rootId)?.generation) return;
+  return head.activeSessionId ?? null;
+}
+
 export const scopedBakas = computed(() =>
   connectedHosts()
     .filter(
@@ -190,6 +197,24 @@ export async function openHostBaka(
   hostName: string,
   generation = activeHostInfo(rootId)?.generation,
 ): Promise<ScopedSession> {
+  const sub = activeSubscriptions.get(rootId);
+  if (sub && sub.connectionGeneration === generation && sub.restartingBaka) {
+    const item = await sub.restartingBaka;
+    if (
+      activeSubscriptions.get(rootId) === sub &&
+      activeHostBakaSessionId(rootId) === item.session.id
+    )
+      return item;
+  }
+  return requestHostBaka(rootId, hostName, generation);
+}
+
+async function requestHostBaka(
+  rootId: string,
+  hostName: string,
+  generation: number | undefined,
+): Promise<ScopedSession> {
+  const previous = untracked(bakasByHost)[rootId];
   const result = await hostMutate<ServiceMethods['agent']['openBaka']['output']>(
     'agent',
     'openBaka',
@@ -206,6 +231,17 @@ export async function openHostBaka(
     generation,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
+  // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
+  const heads = untracked(bakasByHost);
+  if (
+    previous?.activeSessionId &&
+    previous.generation === generation &&
+    previous.activeSessionId !== result.sessionId &&
+    heads[rootId] === previous
+  ) {
+    const { [rootId]: _, ...rest } = heads;
+    bakasByHost.set(rest);
+  }
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
@@ -232,13 +268,21 @@ export async function restartHostBaka(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
-  try {
-    const next = await openHostBaka(rootId, hostName, generation);
+  const sub = activeSubscriptions.get(rootId);
+  // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
+  const opening = Promise.resolve().then(async () => {
+    const next = await requestHostBaka(rootId, hostName, generation);
     if (next.session.id === sessionId || next.session.archived)
       throw new Error(tr('Could not open the conversation.'));
     return next;
+  });
+  if (sub && sub.connectionGeneration === generation) sub.restartingBaka = opening;
+  try {
+    return await opening;
   } catch (cause) {
     throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  } finally {
+    if (sub?.restartingBaka === opening) sub.restartingBaka = undefined;
   }
 }
 
@@ -252,6 +296,7 @@ interface SessionSubscription {
   stopBaka: HostWatch;
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
+  restartingBaka?: Promise<ScopedSession>;
   roomsRequest?: Promise<JoinedRooms>;
 }
 
