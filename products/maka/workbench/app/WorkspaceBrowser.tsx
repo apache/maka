@@ -64,11 +64,7 @@ import {
   controlHoverStyle,
   controlFocusStyle,
   controlDisabledStyle,
-  controlShadow,
   floatingStyle,
-  highContrast,
-  ink,
-  isDark,
   isTouchIdiom,
   lineWidth,
   PILL,
@@ -81,6 +77,11 @@ import {
   sidebarSelectedUsesSheet,
   stateLayer,
 } from './ui';
+import {
+  duplicateProjectNameCounts,
+  projectParentFolder,
+  shouldMergeProjectsHeader,
+} from './sidebarHierarchyCore';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
 import {
   bakaAvatarStatusKey,
@@ -331,6 +332,7 @@ function GuideLine(props: { last(): boolean; height(): number; offset?: () => nu
 function ConversationSortSwitch(props: {
   value: SidebarSortMode;
   onChange: (mode: SidebarSortMode) => void;
+  onWidthChange?: (width: number) => void;
 }) {
   const hoveredTab = signal<SidebarSortMode | null>(null);
   const options = (): readonly { value: SidebarSortMode; label: string }[] => [
@@ -342,6 +344,9 @@ function ConversationSortSwitch(props: {
     <Tabs
       orientation="horizontal"
       accessibilityLabel={tr('Conversation grouping')}
+      onLayout={({ bounds }) => {
+        if (bounds.size.width > 0) props.onWidthChange?.(bounds.size.width);
+      }}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
@@ -390,7 +395,7 @@ function ConversationSortSwitch(props: {
                   {
                     ...menuDetailTextStyle,
                     fontWeight: selected() ? fontWeights.semibold : fontWeights.regular,
-                    color: selected() || hovered() ? C.text : C.muted,
+                    color: selected() || hovered() ? C.text : C.secondary,
                   },
                   { numberOfLines: 1 },
                 ]}
@@ -405,15 +410,6 @@ function ConversationSortSwitch(props: {
   );
 }
 
-/** Parent folder name used to disambiguate duplicate sidebar project names. */
-function projectParentFolder(path: string | null): string | null {
-  if (!path) return null;
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  if (parts.length < 2) return null;
-  const parent = parts[parts.length - 2]!;
-  return parent.endsWith(':') ? null : parent;
-}
-
 /** What a branch is, for its row. Forks renamed or titled before the prefix still read as forks. */
 function branchCaption(session: { title: string; branch?: AgentSession['branch'] }): string {
   if (session.branch?.side) return tr('Side question');
@@ -422,22 +418,8 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
-  const sortBarWidth = signal(208);
-  const sessionSelectedRowStyle = () => {
-    if (
-      platform.idiom !== 'terminal' &&
-      sidebarSelectedUsesSheet() &&
-      !isDark() &&
-      !highContrast() &&
-      !('boxShadow' in controlShadow())
-    ) {
-      return {
-        backgroundColor: C.sheet,
-        boxShadow: `inset 0 0 0 1px ${ink(0.05)}`,
-      };
-    }
-    return sidebarSelectedRowStyle();
-  };
+  const sortBarWidth = signal(0);
+  const sortTabsWidth = signal(0);
   const selectedNavText = (selected: boolean) => ({
     ...sidebarLabelStyle,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
@@ -1334,21 +1316,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const hasPinnedGroup = computed(() => groups().some((group) => group.pinned));
   const draggingPinnedSession = () => Boolean(sessionDrop.state()?.item.session.pinned);
   const mergeProjectsHeader = () =>
-    showProjectsSection() &&
-    !hasPinnedGroup() &&
-    !draggingPinnedSession() &&
-    !canMarkAllRead() &&
-    !showComputerFilter() &&
-    sortBarWidth() >= 176;
-  const duplicateProjectNames = computed(() => {
-    const counts = new Map<string, number>();
-    for (const group of groups()) {
-      if (group.pinned) continue;
-      const nameKey = group.name.toLowerCase();
-      counts.set(nameKey, (counts.get(nameKey) ?? 0) + 1);
-    }
-    return counts;
-  });
+    shouldMergeProjectsHeader({
+      showProjectsSection: showProjectsSection(),
+      hasPinnedGroup: hasPinnedGroup(),
+      draggingPinnedSession: draggingPinnedSession(),
+      canMarkAllRead: canMarkAllRead(),
+      showComputerFilter: showComputerFilter(),
+      sortBarWidth: sortBarWidth(),
+      sortTabsWidth: sortTabsWidth(),
+    });
+  const duplicateProjectNames = computed(() => duplicateProjectNameCounts(groups()));
   const rowIds = computed(() => {
     if (platform.idiom === 'terminal') {
       return choosingWorkspace()
@@ -2172,6 +2149,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <ConversationSortSwitch
             value={sidebarPreferences.sortMode()}
             onChange={(mode) => sidebarPreferences.setSortMode(mode)}
+            onWidthChange={(width) => {
+              if (Math.abs(width - sortTabsWidth()) >= 1) sortTabsWidth.set(width);
+            }}
           />
           <View style={{ flex: 1, minWidth: 4 }} />
           <If when={mergeProjectsHeader()}>
@@ -3248,7 +3228,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 <Icon
                                   name={open() ? 'folderOpen' : 'folder'}
                                   size={sidebarIconSize()}
-                                  color={C.muted}
+                                  color={C.secondary}
                                 />
                               </If>
                               <Text
@@ -3259,7 +3239,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                         fontSize: fontSizes.small,
                                         lineHeight: 16,
                                         fontWeight: fontWeights.medium,
-                                        color: C.muted,
+                                        color: C.secondary,
                                         marginStart: 5,
                                         flex: 1,
                                         minWidth: 0,
@@ -3292,7 +3272,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <Icon
                               name={open() ? 'folderOpen' : 'folder'}
                               size={sidebarIconSize()}
-                              color={C.muted}
+                              color={C.secondary}
                             />
                             <Text
                               style={[
@@ -3300,7 +3280,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   fontSize: fontSizes.small,
                                   lineHeight: 16,
                                   fontWeight: fontWeights.medium,
-                                  color: C.muted,
+                                  color: C.secondary,
                                   marginStart: 5,
                                   flex: 1,
                                   minWidth: 0,
@@ -3858,7 +3838,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         ...(platform.idiom === 'terminal'
                           ? {}
                           : current()
-                            ? sessionSelectedRowStyle()
+                            ? sidebarSelectedRowStyle()
                             : {
                                 backgroundColor: props.beside?.().includes(key())
                                   ? stateLayer('selected')

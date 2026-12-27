@@ -158,6 +158,17 @@ export const lookElevation = (look: Look | null): Elevation =>
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
+/** Windows desktop default sans stack when a look omits `font-sans` (preserves CJK optical balance). */
+export const WINDOWS_DEFAULT_SANS_FONT = '"Noto Sans SC", "Microsoft YaHei", sans-serif';
+/**
+ * Resolves the effective sans-serif font stack for `look` on the given platform.
+ * Preserves the omitted `font-sans` = platform system font contract: non-Windows platforms
+ * and terminal surfaces stay `undefined` (native system font / `setTheme(null)`), while
+ * Windows graphical surfaces use `WINDOWS_DEFAULT_SANS_FONT` consistently in live UI and previews.
+ */
+export const resolveSansFont = (look: Look | null, os: string, idiom: string): string | undefined =>
+  look?.cssVars.theme['font-sans'] ??
+  (os === 'windows' && idiom !== 'terminal' ? WINDOWS_DEFAULT_SANS_FONT : undefined);
 // Lists as CSS writes them: each platform draws with the first family it has.
 export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
   serif: 'Georgia, "Songti SC", "Noto Serif CJK SC", serif',

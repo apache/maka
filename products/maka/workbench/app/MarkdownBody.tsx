@@ -99,6 +99,7 @@ export function chatMarkdownStyles(options: {
     (platform.idiom === 'desktop' || platform.idiom === 'mac') && platform.os !== 'web' && !compact;
   const proseStyles = desktopReply
     ? {
+        paragraph: reading,
         headingAfterRule: { marginTop: 0 },
         footnotes: {
           fontSize: fontSizes.secondary,
@@ -119,21 +120,33 @@ export function chatMarkdownStyles(options: {
     root: { ...reading, color },
     ...proseStyles,
     heading: {
-      ...headingStyle(18, 26, 24, -0.25, 0),
+      ...(desktopReply
+        ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
+        : headingStyle(fontSizes.title, 24, 22, -0.2, 2)),
       fontWeight: fontWeights.semibold,
       color,
     },
     heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
-    heading2: headingStyle(18, 26, 24, -0.25, 0),
-    heading3: headingStyle(fontSizes.title, 23, 21, -0.18, 1),
-    heading4: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
-    heading5: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
-    heading6: headingStyle(fontSizes.body, 21, 19, -0.1, 1),
+    heading2: desktopReply
+      ? headingStyle(fontSizes.section, 26, 24, -0.25, 0)
+      : headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+    heading3: desktopReply
+      ? headingStyle(fontSizes.title, 23, 21, -0.18, 1)
+      : headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
+    heading4: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading5: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading6: desktopReply
+      ? headingStyle(fontSizes.body, 21, 19, -0.1, 1)
+      : headingStyle(fontSizes.body, 22, 20, -0.1, 1),
     ...(terminal
       ? {}
       : {
           list: { gap: compact ? 2 : 4, paddingLeft: compact ? 0 : 4 },
-          ...(compact ? { listItemContent: { gap: 3 } } : {}),
+          listItemContent: { gap: compact ? 3 : 6 },
           listMarker: { color: C.secondary },
         }),
     blockquote: { borderLeftColor: C.line, color: C.secondary },

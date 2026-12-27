@@ -34,6 +34,7 @@ import {
   lookTokens,
   presetLooks,
   readLook,
+  resolveSansFont,
   sameLook,
   unchanged,
   type Look,
@@ -206,19 +207,17 @@ function createAppearanceOwner() {
       ring: primary,
     };
   };
-  const defaultSansFont =
-    platform.idiom === 'terminal' ? undefined : '"Noto Sans SC", "Microsoft YaHei", sans-serif';
   const applyTheme = (value: Look | null) => {
+    const font = resolveSansFont(value, platform.os, platform.idiom);
+    if (!value && !font) {
+      setTheme(null);
+      return;
+    }
     const resolved = value ?? presetLooks.default;
     const colors = {
       light: themeVars(resolved.cssVars.light, resolved),
       dark: themeVars(resolved.cssVars.dark, resolved),
     };
-    const font = value?.cssVars.theme['font-sans'] ?? defaultSansFont;
-    if (!value && !font) {
-      setTheme(null);
-      return;
-    }
     try {
       setTheme({
         cssVars: {
@@ -234,7 +233,7 @@ function createAppearanceOwner() {
       }
     }
   };
-  if (defaultSansFont) applyTheme(null);
+  if (resolveSansFont(null, platform.os, platform.idiom)) applyTheme(null);
   const showLook = (value: Look | null) => {
     const shown = value && value.base === 'default' && unchanged(value) ? null : value;
     const prev = look();

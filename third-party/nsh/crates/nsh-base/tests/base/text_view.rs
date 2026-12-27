@@ -6688,3 +6688,63 @@ fn updating_non_virtualized_content_style_does_not_remount_blocks() {
         "updating content_style must not tear down and remount TextView blocks"
     );
 }
+
+#[test]
+fn heading_after_rule_part_applies_only_to_headings_following_a_rule() {
+    const DOC: &str = "Intro paragraph.\n\n## After Paragraph\n\n---\n\n## After Rule";
+
+    #[component]
+    fn HeadingAfterRuleBaseline() -> impl IntoElement {
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(TextViewStyles::default()).markdown(DOC))
+    }
+
+    #[component]
+    fn HeadingAfterRuleStyled() -> impl IntoElement {
+        let styles = TextViewStyles {
+            heading_after_rule: Some(
+                Style::default()
+                    .with(
+                        StyleKey::MarginTop,
+                        StyleKey::MarginTop.number_value(0.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(styles).markdown(DOC))
+    }
+
+    let top_of =
+        |app: &mut Headless, text: &str| app.screen().layout(text).unwrap().unwrap().bounds.top().0;
+
+    let mut baseline = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleBaseline>())
+    })
+    .unwrap();
+    baseline.wait_for("After Rule").unwrap();
+    let baseline_after_para = top_of(&mut baseline, "After Paragraph");
+    let baseline_after_rule = top_of(&mut baseline, "After Rule");
+
+    let mut styled = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleStyled>())
+    })
+    .unwrap();
+    styled.wait_for("After Rule").unwrap();
+    let styled_after_para = top_of(&mut styled, "After Paragraph");
+    let styled_after_rule = top_of(&mut styled, "After Rule");
+
+    assert!(
+        (styled_after_para - baseline_after_para).abs() < 0.01,
+        "Part::HeadingAfterRule must not affect headings following a paragraph (baseline={baseline_after_para}, styled={styled_after_para})",
+    );
+    assert!(
+        baseline_after_rule - styled_after_rule > 0.5,
+        "Part::HeadingAfterRule (marginTop: 0) must tighten the heading following a rule (baseline={baseline_after_rule}, styled={styled_after_rule})",
+    );
+}

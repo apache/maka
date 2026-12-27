@@ -324,6 +324,8 @@ export const fontSizes = {
   /** A third-level heading in a reply: between reading text and a title. */
   subtitle: 15,
   title: 16,
+  /** A second-level section heading in desktop chat replies. */
+  section: 18,
   heading: 20,
   display: 24,
 } as const;
@@ -1047,7 +1049,7 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           boxShadow: `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.06 : 0.055)}`,
         };
       }
-      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.08)}`;
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.05)}`;
       const own = controlShadow();
       const boxShadow =
         'boxShadow' in own
@@ -1055,7 +1057,9 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           : lit()
             ? darkInk()
               ? `inset 0 1px 0 ${colors.highlight}, ${ring}`
-              : `${ring}, 0 1px 2px ${inked(0.06)}`
+              : high
+                ? `${ring}, 0 1px 2px ${inked(0.06)}`
+                : ring
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },

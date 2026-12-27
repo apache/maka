@@ -5519,15 +5519,14 @@ struct Resources {
     brush: ID2D1SolidColorBrush,
 }
 
-/// How much of NSH's extra gamma (above the system's) and of the enhanced
+/// How much of any extra gamma (above `system_gamma()`) and of the enhanced
 /// contrast text of `color` keeps. Windows itself draws light text on a
 /// dark background with more ink than dark text on light (about +15%
-/// grayscale, +20% ClearType at the system gamma of 1.8); NSH's gamma floor
-/// of 2.0 adds more on top, so light text on a dark background (a
-/// terminal's) looks bold next to other Windows apps. The extra eases off
-/// as the color gets light and is gone at 75% luminance, the light-on-dark
-/// factor Windows Terminal applies to enhanced contrast; the system gamma
-/// itself is kept, so light text stays as heavy as native apps draw it.
+/// grayscale, +20% ClearType at the system gamma of 1.8); easing enhanced
+/// contrast and any excess gamma above `system_gamma()` as the color gets
+/// light — down to zero at 75% luminance, the light-on-dark factor Windows
+/// Terminal applies — preserves the user's ClearType Tuner system gamma
+/// while keeping light text crisp next to native apps.
 fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
     let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
     (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)
