@@ -51,17 +51,17 @@ export function ApprovalButton(props: {
   const color = () => {
     switch (props.kind) {
       case 'allow':
-        return token(props.floating ? 'glass-primary-fg' : 'primary-foreground');
+        return token('glass-primary-fg');
       case 'deny':
         return token(props.floating ? 'glass-foreground' : 'approval-reject');
       case 'session':
-        return token(props.floating ? 'glass-accent' : 'primary');
+        return token('glass-accent');
     }
   };
   const fill = () => {
     switch (props.kind) {
       case 'allow':
-        return token(props.floating ? 'glass-accent' : 'primary');
+        return token('glass-accent');
       case 'deny':
         return token(props.floating ? 'surface-elevated' : 'surface-muted');
       case 'session':
