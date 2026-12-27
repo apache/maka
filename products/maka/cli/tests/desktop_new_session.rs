@@ -408,14 +408,14 @@ pub(crate) fn new_conversation_creates_and_selects_a_session_in_the_same_workspa
                 phase("real Desktop Host connection", HostClient::connect(&address, Some(epoch))).await?,
                 &sandbox.root, "desktop",
             )).await?;
-            let bot_read = phase("reserve Bot read marker in shell control custody", client.control(
-                Uuid::new_v4(), "markBotRead", json!({"sessionId":id,"through":2}),
+            let baka_read = phase("reserve Baka read marker in shell control custody", client.control(
+                Uuid::new_v4(), "markBakaRead", json!({"sessionId":id,"through":2}),
             )).await?;
-            let original = client.operation_for_control(bot_read.id()).await?;
+            let original = client.operation_for_control(baka_read.id()).await?;
             assert_eq!(original.session_id.as_deref(), Some(id.as_str()));
-            assert_eq!(original.method, "markBotRead");
+            assert_eq!(original.method, "markBakaRead");
             // This checks reservation custody, not an outbox domain mutation.
-            bot_read.close().await?;
+            baka_read.close().await?;
             desktop_client = Some(client.clone());
             bindings = Some(Bindings::new(client, runtime.handle().clone()));
             Ok::<_, String>((id, title, directory, model_choice))

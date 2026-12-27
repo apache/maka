@@ -62,6 +62,51 @@ const EVAL_CONNECTION_SLUG: &str = "eval-target";
 const UNBOUNDED_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const TERMINAL_SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[derive(Clone, Debug)]
+pub(crate) struct HostEnvironment {
+    pub home: PathBuf,
+    pub runtime: PathBuf,
+}
+
+impl HostEnvironment {
+    fn apply(&self, command: &mut Command) {
+        command
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.runtime.join("config"))
+            .env("XDG_DATA_HOME", self.runtime.join("data"))
+            .env("XDG_STATE_HOME", self.runtime.join("state"))
+            .env("XDG_CACHE_HOME", self.runtime.join("cache"))
+            .env("TMPDIR", self.runtime.join("tmp"))
+            .env("TMP", self.runtime.join("tmp"))
+            .env("TEMP", self.runtime.join("tmp"))
+            .env("NO_PROXY", "localhost,127.0.0.1,::1,host.docker.internal")
+            .env("no_proxy", "localhost,127.0.0.1,::1,host.docker.internal")
+            .env("MAKA_LOCALE", "en");
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HostInitSettings {
+    pub base_url: Option<String>,
+    pub api_key: String,
+    pub provider: String,
+    pub model_id: String,
+    pub sandbox_mode: SandboxMode,
+}
+
+impl From<&GuestRunRequest> for HostInitSettings {
+    fn from(req: &GuestRunRequest) -> Self {
+        Self {
+            base_url: req.base_url.clone(),
+            api_key: req.api_key.clone(),
+            provider: req.provider.clone(),
+            model_id: req.model_id.clone(),
+            sandbox_mode: req.sandbox_mode,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GuestRunRequest {
@@ -229,7 +274,7 @@ enum ObservedRun {
 }
 
 #[derive(Clone, Copy)]
-enum Budget {
+pub(crate) enum Budget {
     Unbounded,
     Deadline {
         at: tokio::time::Instant,
@@ -238,7 +283,7 @@ enum Budget {
 }
 
 impl Budget {
-    fn from_timeout_ms(timeout_ms: Option<NonZeroU64>) -> Result<Self, String> {
+    pub(crate) fn from_timeout_ms(timeout_ms: Option<NonZeroU64>) -> Result<Self, String> {
         match timeout_ms {
             Some(budget_ms) => tokio::time::Instant::now()
                 .checked_add(Duration::from_millis(budget_ms.get()))
@@ -248,7 +293,7 @@ impl Budget {
         }
     }
 
-    fn remaining(self, stage: &str) -> Result<Option<Duration>, String> {
+    pub(crate) fn remaining(self, stage: &str) -> Result<Option<Duration>, String> {
         match self {
             Self::Unbounded => Ok(None),
             Self::Deadline { at, budget_ms } => at
@@ -261,11 +306,11 @@ impl Budget {
         }
     }
 
-    fn check(self, stage: &str) -> Result<(), String> {
+    pub(crate) fn check(self, stage: &str) -> Result<(), String> {
         self.remaining(stage).map(|_| ())
     }
 
-    async fn run<T>(
+    pub(crate) async fn run<T>(
         self,
         stage: &str,
         fut: impl std::future::Future<Output = Result<T, String>>,
@@ -298,7 +343,7 @@ impl Budget {
         }
     }
 
-    async fn run_startup<T>(
+    pub(crate) async fn run_startup<T>(
         self,
         stage: &str,
         unbounded_timeout_error: &str,
@@ -441,12 +486,21 @@ async fn execute(
     let command_path = prepend_binary_dir_to_path(&maka_bin)?;
 
     let result = async {
-        let log_source = init_host(&maka_bin, &command_path, &state_root, &req, budget).await?;
+        let log_source = init_host(
+            &maka_bin,
+            &command_path,
+            &state_root,
+            &HostInitSettings::from(&req),
+            None,
+            budget,
+        )
+        .await?;
         let (inner, include_excerpt) = match spawn_host_serve(
             &maka_bin,
             &command_path,
             &state_root,
             &req.artifacts_dir,
+            None,
             budget,
         )
         .await
@@ -489,13 +543,11 @@ async fn execute(
     result
 }
 
-async fn run_session(
-    req: &GuestRunRequest,
-    canonical_workspace_str: &str,
-    journal_path: &Path,
+pub(crate) async fn connect_host_client(
     host_proc: &HostServerProcess,
+    journal_path: &Path,
     budget: Budget,
-) -> Result<GuestRunResult, String> {
+) -> Result<Client, String> {
     let host_client = budget
         .run_startup(
             "host readiness",
@@ -542,9 +594,18 @@ async fn run_session(
     let journal = Journal::open(journal_path)
         .await
         .map_err(|e| format!("failed to open client journal: {e}"))?;
-    let client = Client::new(host_client, journal, "receipts".into())
-        .map_err(|e| format!("failed to create maka app client: {e}"))?;
+    Client::new(host_client, journal, "receipts".into())
+        .map_err(|e| format!("failed to create maka app client: {e}"))
+}
 
+async fn run_session(
+    req: &GuestRunRequest,
+    canonical_workspace_str: &str,
+    journal_path: &Path,
+    host_proc: &HostServerProcess,
+    budget: Budget,
+) -> Result<GuestRunResult, String> {
+    let client = connect_host_client(host_proc, journal_path, budget).await?;
     let outcome = run_session_with_client(req, canonical_workspace_str, &client, budget).await;
     let close_res = client.close().await.map_err(|e| e.to_string());
     merge_teardown(outcome, "client close", close_res)
@@ -993,7 +1054,7 @@ async fn fetch_terminal_execution(
     Ok((execution, terminal))
 }
 
-async fn query_settled_usage_summary(
+pub(crate) async fn query_settled_usage_summary(
     client: &Client,
     settle_timeout: Duration,
 ) -> Result<UsageReport, String> {
@@ -1302,7 +1363,7 @@ async fn export_history(
     }
 }
 
-async fn query_typed<T: DeserializeOwned>(
+pub(crate) async fn query_typed<T: DeserializeOwned>(
     client: &Client,
     endpoint: &str,
     method: &str,
@@ -1316,7 +1377,15 @@ async fn query_typed<T: DeserializeOwned>(
         .map_err(|e| format!("{endpoint}.{method} response decode failed: {e}"))
 }
 
-async fn commit_typed<T: DeserializeOwned>(label: &str, mutation: Mutation) -> Result<T, String> {
+pub(crate) async fn commit_typed<T: DeserializeOwned>(
+    label: &str,
+    mutation: Mutation,
+) -> Result<T, String> {
+    let raw = commit_value(label, mutation).await?;
+    serde_json::from_value(raw).map_err(|e| format!("{label} receipt decode failed: {e}"))
+}
+
+pub(crate) async fn commit_value(label: &str, mutation: Mutation) -> Result<Value, String> {
     mutation
         .prepare()
         .await
@@ -1325,8 +1394,7 @@ async fn commit_typed<T: DeserializeOwned>(label: &str, mutation: Mutation) -> R
         .confirm()
         .await
         .map_err(|e| format!("{label} confirm failed: {e}"))?;
-    let raw = returned(reply)?;
-    serde_json::from_value(raw).map_err(|e| format!("{label} receipt decode failed: {e}"))
+    returned(reply)
 }
 
 fn returned(reply: OperationReply) -> Result<Value, String> {
@@ -1356,7 +1424,7 @@ fn returned(reply: OperationReply) -> Result<Value, String> {
     }
 }
 
-fn resolve_maka_binary() -> PathBuf {
+pub(crate) fn resolve_maka_binary() -> PathBuf {
     let name = format!("maka{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -1369,7 +1437,7 @@ fn resolve_maka_binary() -> PathBuf {
     PathBuf::from(name)
 }
 
-fn prepend_binary_dir_to_path(bin: &Path) -> Result<OsString, String> {
+pub(crate) fn prepend_binary_dir_to_path(bin: &Path) -> Result<OsString, String> {
     let existing = std::env::var_os("PATH");
     let Some(dir) = bin.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(existing.unwrap_or_default());
@@ -1377,26 +1445,30 @@ fn prepend_binary_dir_to_path(bin: &Path) -> Result<OsString, String> {
     crate::harbor::prepend_search_path(dir, existing.as_deref())
 }
 
-fn build_init_settings(req: &GuestRunRequest) -> Value {
+fn build_init_settings(settings: &HostInitSettings) -> Value {
     let mut connection = json!({
         "slug": EVAL_CONNECTION_SLUG,
         "name": "Eval Target",
-        "provider": req.provider,
-        "apiKey": req.api_key,
+        "provider": settings.provider,
+        "apiKey": settings.api_key,
         "enabled": true,
-        "enabledModelIds": [req.model_id],
+        "enabledModelIds": [settings.model_id],
     });
-    if let Some(base_url) = req.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(base_url) = settings
+        .base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         connection["configuration"] = json!({ "baseUrl": base_url });
     }
     json!({
         "chatDefaults": ChatDefaults {
-            sandbox_mode: req.sandbox_mode,
+            sandbox_mode: settings.sandbox_mode,
         },
         "connections": [connection],
         "defaultTarget": {
             "slug": EVAL_CONNECTION_SLUG,
-            "modelId": req.model_id,
+            "modelId": settings.model_id,
         }
     })
 }
@@ -1407,11 +1479,12 @@ struct HostInitOutput {
     root_id: String,
 }
 
-async fn init_host(
+pub(crate) async fn init_host(
     maka_bin: &Path,
     command_path: &OsStr,
     state_root: &Path,
-    req: &GuestRunRequest,
+    settings: &HostInitSettings,
+    host_env: Option<&HostEnvironment>,
     budget: Budget,
 ) -> Result<HostLogSource, String> {
     let rem = budget.remaining("host init")?;
@@ -1420,11 +1493,12 @@ async fn init_host(
         d.as_millis().clamp(1, 600_000) as u64
     });
     let init_timeout_arg = init_timeout_ms.to_string();
-    let settings = build_init_settings(req);
+    let settings = build_init_settings(settings);
     let payload = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
 
     let run_init = async {
-        let mut child = Command::new(maka_bin)
+        let mut command = Command::new(maka_bin);
+        command
             .args([
                 "host",
                 "init",
@@ -1440,7 +1514,11 @@ async fn init_host(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        if let Some(host_env) = host_env {
+            host_env.apply(&mut command);
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", maka_bin.display()))?;
 
@@ -1723,7 +1801,7 @@ async fn read_bootstrap_stderr(path: &Path) -> std::io::Result<String> {
     Ok(stderr_excerpt(&tail))
 }
 
-async fn host_diagnostics(
+pub(crate) async fn host_diagnostics(
     log_source: &HostLogSource,
     artifacts_dir: &Path,
     include_excerpt: bool,
@@ -1756,20 +1834,20 @@ async fn host_diagnostics(
     (!details.is_empty()).then(|| details.join("; "))
 }
 
-struct HostServerProcess {
+pub(crate) struct HostServerProcess {
     host: ManagedHost,
-    socket_path: String,
-    host_epoch: Uuid,
+    pub(crate) socket_path: String,
+    pub(crate) host_epoch: Uuid,
     stdout_drain: tokio::task::JoinHandle<()>,
 }
 
 impl HostServerProcess {
-    fn detach(mut self) {
+    pub(crate) fn detach(mut self) {
         self.host.detach();
         self.stdout_drain.abort();
     }
 
-    async fn shutdown(&mut self) -> Result<(), String> {
+    pub(crate) async fn shutdown(&mut self) -> Result<(), String> {
         let retire_res = tokio::time::timeout(
             Duration::from_secs(5),
             HostClient::retire_with_options(
@@ -1798,11 +1876,12 @@ impl HostServerProcess {
     }
 }
 
-async fn spawn_host_serve(
+pub(crate) async fn spawn_host_serve(
     maka_bin: &Path,
     command_path: &OsStr,
     state_root: &Path,
     artifacts_dir: &Path,
+    host_env: Option<&HostEnvironment>,
     budget: Budget,
 ) -> Result<HostServerProcess, String> {
     budget.check("host startup")?;
@@ -1822,6 +1901,10 @@ async fn spawn_host_serve(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file));
+
+    if let Some(host_env) = host_env {
+        host_env.apply(&mut cmd);
+    }
 
     let (mut host, stdout) = ManagedHost::spawn(cmd)?;
     let handshake: Result<Option<(tokio::task::JoinHandle<()>, String, Uuid)>, String> = budget

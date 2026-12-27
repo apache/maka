@@ -27,18 +27,67 @@ import {
   STAGE_BROWSER_TOOL_PROVIDER_CONTRACT,
 } from '../contract.ts';
 import { activate, close, controlService, deactivate, toolsService } from '../host.ts';
+import { MAX_OPEN_QUEUE_SIZE } from '../openQueue.ts';
+
+function createSubscriptionContext(options = {}) {
+  const emitted = [];
+  let cancelResolve = null;
+  let cancelled = false;
+  let emitCount = 0;
+  let releaseBlockedEmit = null;
+  const cancelPromise = new Promise((resolve) => {
+    cancelResolve = resolve;
+  });
+  return {
+    emitted,
+    cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      cancelResolve?.(null);
+      releaseBlockedEmit?.();
+    },
+    releaseEmit() {
+      const release = releaseBlockedEmit;
+      releaseBlockedEmit = null;
+      release?.();
+    },
+    context: {
+      async invoke(req) {
+        if (req.operation === 'emit') {
+          emitCount += 1;
+          if (options.failOnEmit === emitCount) {
+            throw new Error('simulated emit failure');
+          }
+          if (options.blockOnEmit === emitCount) {
+            await new Promise((resolve) => {
+              releaseBlockedEmit = resolve;
+            });
+          }
+          if (cancelled) throw new Error('Host subscription is closed');
+          emitted.push(req.value);
+          return null;
+        }
+        if (req.operation === 'waitCancelled') {
+          return cancelPromise;
+        }
+        throw new Error(`unexpected op: ${req.operation}`);
+      },
+    },
+  };
+}
 
 test('STAGE_BROWSER_TOOL_PROVIDER_CONTRACT matches sdk.contracts.toolProvider exactly', () => {
   assert.deepEqual(STAGE_BROWSER_TOOL_PROVIDER_CONTRACT, contracts.toolProvider);
 });
 
-test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge', async () => {
+test('stage-browser JS host exposes BrowserOpen toolProvider and native control subscription', async () => {
   const exports = await activate();
   try {
     assert.equal(exports.tools.contract.name, 'maka.agent.ToolProvider');
     assert.deepEqual(exports.tools.service, ['toolsService']);
     assert.equal(exports.control.contract.name, STAGE_BROWSER_CONTROL_CONTRACT_NAME);
     assert.deepEqual(exports.control.service, ['controlService']);
+    assert.equal(exports.control.contract.interface.methods.watchOpenRequests.mode, 'subscription');
 
     const listed = await toolsService.listTools();
     assert.equal(listed.tools.length, 1);
@@ -68,7 +117,33 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(blockedFile.isError, true);
     assert.equal(blockedFile.content.reason, 'unsupported_scheme');
 
-    const pollPromise = controlService.pollOpenRequests({ afterSeq: 0, timeoutMs: 5000 });
+    // Without an active desktop UI subscriber, BrowserOpen queues the request and reports ok: false
+    const queuedBeforeUi = await toolsService.callTool({
+      name: STAGE_BROWSER_OPEN_TOOL_NAME,
+      arguments: { url: 'https://example.com/pre-ui' },
+      sessionId: 'sess-42',
+    });
+    assert.equal(queuedBeforeUi.isError, false);
+    assert.equal(queuedBeforeUi.content.ok, false);
+    assert.equal(queuedBeforeUi.content.openedInStage, false);
+    assert.equal(queuedBeforeUi.content.queued, true);
+    assert.equal(queuedBeforeUi.content.reason, 'no_active_stage_ui');
+    assert.match(queuedBeforeUi.content.message, /No active desktop Stage Browser/);
+
+    // Connecting a subscription delivers pre-queued items and drains only after emit succeeds
+    const subCtx = createSubscriptionContext();
+    const watchPromise = controlService.watchOpenRequests(
+      { afterSeq: 0 },
+      undefined,
+      subCtx.context,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(subCtx.emitted.length, 1);
+    assert.equal(subCtx.emitted[0].requests.length, 1);
+    assert.equal(subCtx.emitted[0].requests[0].url, 'https://example.com/pre-ui');
+    assert.deepEqual((await controlService.snapshot()).requests, []);
+
     const opened = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
       arguments: {
@@ -82,54 +157,126 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(opened.content.ok, true);
     assert.equal(opened.content.url, 'http://localhost:3000/docs');
     assert.equal(opened.content.openedInStage, true);
+    assert.equal(opened.content.queued, undefined);
+    assert.equal(opened.content.reason, undefined);
 
-    const polled = await pollPromise;
-    assert.equal(polled.requests.length, 1);
-    assert.equal(polled.requests[0].url, 'http://localhost:3000/docs');
-    assert.equal(polled.requests[0].title, 'Local Docs');
-    assert.equal(polled.requests[0].newTab, true);
-    assert.equal(polled.requests[0].sessionId, 'sess-42');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(subCtx.emitted.length, 2);
+    assert.equal(subCtx.emitted[1].requests[0].url, 'http://localhost:3000/docs');
+    assert.equal(subCtx.emitted[1].requests[0].title, 'Local Docs');
+    assert.equal(subCtx.emitted[1].requests[0].newTab, true);
+    assert.equal(subCtx.emitted[1].requests[0].sessionId, 'sess-42');
+    assert.deepEqual((await controlService.snapshot()).requests, []);
 
-    const snap = await controlService.snapshot();
-    assert.equal(typeof snap.bootId, 'string');
-    assert.ok(snap.bootId.length > 0);
-    assert.equal(snap.seq, 1);
-    assert.equal(snap.requests.length, 0);
+    // Cancelling the subscription immediately deregisters the active UI subscriber
+    subCtx.cancel();
+    assert.equal(await watchPromise, null);
 
-    const queuedOnly = await toolsService.callTool({
+    const queuedAfterDisconnect = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
-      arguments: { url: 'https://example.com/queued' },
+      arguments: { url: 'https://example.com/after-disconnect' },
       sessionId: 'sess-42',
     });
-    assert.equal(queuedOnly.isError, false);
-    assert.equal(queuedOnly.content.ok, true);
-    assert.equal(queuedOnly.content.openedInStage, false);
-    assert.equal(queuedOnly.content.queued, true);
+    assert.equal(queuedAfterDisconnect.isError, false);
+    assert.equal(queuedAfterDisconnect.content.ok, false);
+    assert.equal(queuedAfterDisconnect.content.openedInStage, false);
+    assert.equal(queuedAfterDisconnect.content.queued, true);
+    assert.equal(queuedAfterDisconnect.content.reason, 'no_active_stage_ui');
 
     const queuedSnap = await controlService.snapshot();
-    assert.equal(queuedSnap.seq, 2);
+    assert.equal(queuedSnap.seq, 3);
     assert.equal(queuedSnap.requests.length, 1);
-    assert.equal(queuedSnap.requests[0].url, 'https://example.com/queued');
+    assert.equal(queuedSnap.requests[0].url, 'https://example.com/after-disconnect');
   } finally {
     await close();
   }
 });
 
-test('stage-browser JS host cleans up waiters on deactivate and resets cleanly on re-activation', async () => {
+test('stage-browser retains undelivered requests on emit failure and bounds queue under slow consumer backpressure', async () => {
+  await activate();
+  try {
+    await toolsService.callTool({
+      name: STAGE_BROWSER_OPEN_TOOL_NAME,
+      arguments: { url: 'https://example.com/must-not-drop' },
+      sessionId: 'sess-recover',
+    });
+
+    // Initial emit fails: request must remain in queue for the next subscriber
+    const failedInitial = createSubscriptionContext({ failOnEmit: 1 });
+    assert.equal(
+      await controlService.watchOpenRequests({ afterSeq: 0 }, undefined, failedInitial.context),
+      null,
+    );
+    assert.equal((await controlService.snapshot()).requests.length, 1);
+
+    // Reconnecting subscriber receives it and blocks on the 2nd emit (simulating slow consumer backpressure)
+    const slowSub = createSubscriptionContext({ blockOnEmit: 2 });
+    const slowWatch = controlService.watchOpenRequests({ afterSeq: 0 }, undefined, slowSub.context);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(slowSub.emitted.length, 1);
+    assert.equal(slowSub.emitted[0].requests[0].url, 'https://example.com/must-not-drop');
+    assert.deepEqual((await controlService.snapshot()).requests, []);
+
+    // Flood while emit #2 is blocked: queue stays bounded at MAX_OPEN_QUEUE_SIZE
+    for (let i = 0; i < MAX_OPEN_QUEUE_SIZE + 8; i += 1) {
+      await toolsService.callTool({
+        name: STAGE_BROWSER_OPEN_TOOL_NAME,
+        arguments: { url: `https://example.com/burst-${i}` },
+        sessionId: 'sess-recover',
+      });
+    }
+    const backpressureSnap = await controlService.snapshot();
+    assert.equal(backpressureSnap.requests.length, MAX_OPEN_QUEUE_SIZE);
+
+    // Slow consumer disconnects mid-backpressure: undelivered bounded tail remains queued
+    slowSub.cancel();
+    assert.equal(await slowWatch, null);
+    assert.equal((await controlService.snapshot()).requests.length, MAX_OPEN_QUEUE_SIZE);
+
+    // Fresh reconnect from last acknowledged seq (1) receives the bounded tail seamlessly
+    const recovered = createSubscriptionContext();
+    const recoveredWatch = controlService.watchOpenRequests(
+      { afterSeq: 1 },
+      undefined,
+      recovered.context,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(recovered.emitted.length, 1);
+    assert.equal(recovered.emitted[0].requests.length, MAX_OPEN_QUEUE_SIZE);
+    assert.equal(recovered.emitted[0].requests[0].url, 'https://example.com/burst-8');
+    assert.equal(
+      recovered.emitted[0].requests[MAX_OPEN_QUEUE_SIZE - 1].url,
+      `https://example.com/burst-${MAX_OPEN_QUEUE_SIZE + 7}`,
+    );
+    assert.deepEqual((await controlService.snapshot()).requests, []);
+
+    recovered.cancel();
+    assert.equal(await recoveredWatch, null);
+  } finally {
+    await close();
+  }
+});
+
+test('stage-browser JS host closes active subscriptions immediately on deactivate and resets cleanly', async () => {
   await activate();
   try {
     const firstSnap = await controlService.snapshot();
-    await toolsService.callTool({
-      name: STAGE_BROWSER_OPEN_TOOL_NAME,
-      arguments: { url: 'https://example.com/before-deactivate' },
-      sessionId: 'sess-1',
-    });
+    const subCtx = createSubscriptionContext();
+    const watchPromise = controlService.watchOpenRequests(
+      { afterSeq: 0 },
+      undefined,
+      subCtx.context,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(subCtx.emitted.length, 1);
+    assert.equal(subCtx.emitted[0].bootId, firstSnap.bootId);
 
-    const pendingPoll = controlService.pollOpenRequests({ afterSeq: 1, timeoutMs: 25_000 });
     await deactivate();
-    const resolvedPoll = await pendingPoll;
-    assert.equal(resolvedPoll.bootId, firstSnap.bootId);
-    assert.equal(resolvedPoll.requests.length, 0);
+    assert.equal(await watchPromise, null);
 
     assert.throws(() => toolsService.listTools(), /stage_browser_not_active/);
     assert.throws(() => controlService.snapshot(), /stage_browser_not_active/);

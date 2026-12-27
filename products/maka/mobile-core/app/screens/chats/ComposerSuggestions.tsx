@@ -62,7 +62,7 @@ import {
   type Command,
 } from './composerCandidates';
 
-import { sessionMentions } from '../../state/sessionMentions';
+import { draftCompletion, sessionMentions } from '../../state/sessionMentions';
 
 type Marker = '@' | '$' | '/';
 export function createSuggestions(options: {
@@ -71,7 +71,7 @@ export function createSuggestions(options: {
   enabled: () => boolean;
   composing: () => boolean;
   input: () => InputRef | undefined;
-  text: () => string;
+  display: () => ReturnType<typeof sessionMentions>;
   source: () => string;
   insert: (range: Selection, text: string) => void;
   backend: () => AgentBackendPreference | null;
@@ -84,7 +84,7 @@ export function createSuggestions(options: {
   const caret = signal<Selection | null>(null);
   const mode = signal<'history' | { source: string; fileStart?: number } | null>(null);
   const cursor = signal<PromptHistoryCursor | null>(null);
-  const text = computed(options.text);
+  const text = () => options.display().text;
   const selection = computed(() => {
     const range = caret();
     if (range) return range;
@@ -146,7 +146,7 @@ export function createSuggestions(options: {
     if (!canTrigger()) return;
     const source = text();
     const range = selection();
-    const existing = completionToken(source, range);
+    const existing = draftCompletion(options.display(), range, completionToken);
     input()?.focus();
     if (existing && source[existing.start] === marker) {
       mode.set({ source });
@@ -166,7 +166,7 @@ export function createSuggestions(options: {
     if (range.start !== range.end || !validSelection(source, range)) return null;
     if (m === 'history') return canRecall() ? { kind: 'history' as const } : null;
     if (m.source !== source) return null;
-    const token = completionToken(source, range);
+    const token = draftCompletion(options.display(), range, completionToken);
     if (!token || token.query.length > 256) return null;
     backendKey();
     return {

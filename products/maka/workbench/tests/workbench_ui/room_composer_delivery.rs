@@ -127,3 +127,44 @@ fn idle_remote_member_mention_keeps_the_delivery_toggle_hidden() {
         "mentioning an idle member must not surface the delivery toggle"
     );
 }
+
+#[test]
+fn archived_room_member_is_hidden_and_restored_in_room_inspector() {
+    let mut app = start_fixture();
+    app.wait_for("text:Composer ready").unwrap();
+    wait_draft_restored(&mut app);
+
+    app.send_host_event("fixture-mode", "archived-member".into())
+        .unwrap();
+    app.wait_for("text:Mode: archived-member").unwrap();
+    app.wait_for("text:Local Builder").unwrap();
+    assert!(
+        !app.screen().shows("Archived Builder"),
+        "archived member must be hidden from active Room members list"
+    );
+
+    app.send_host_event("fixture-mode", "restored-member".into())
+        .unwrap();
+    app.wait_for("text:Mode: restored-member").unwrap();
+    app.wait_for("text:Archived Builder").unwrap();
+}
+
+#[test]
+fn guest_room_renders_archived_host_agent_name_and_avatar_from_historical_participants() {
+    let mut app = start_fixture();
+    app.wait_for("text:Composer ready").unwrap();
+    wait_draft_restored(&mut app);
+
+    app.send_host_event("fixture-mode", "guest-archived-author".into())
+        .unwrap();
+    app.wait_for("text:Mode: guest-archived-author").unwrap();
+    app.wait_for("text:Historical update before archive")
+        .unwrap();
+    app.wait_for("text:Room Nick · Home").unwrap();
+    app.wait_for(&format!("text:avatar:{}", "a".repeat(64)))
+        .unwrap();
+    assert!(
+        !app.screen().shows("Deleted session"),
+        "guest view must resolve archived host agent name from historical participants"
+    );
+}

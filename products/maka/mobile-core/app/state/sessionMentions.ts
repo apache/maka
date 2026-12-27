@@ -42,6 +42,19 @@ export function sessionMentions(source: string) {
 type Display = ReturnType<typeof sessionMentions>;
 type Range = { start: number; end: number };
 
+export function draftCompletion<T extends Range>(
+  { text, links }: Display,
+  selection: Range,
+  match: (text: string, selection: Range) => T | null,
+) {
+  const token = match(text, selection);
+  if (!token) return null;
+  const link = links.find(({ start, end }) => start < token.end && token.start < end);
+  if (!link) return token;
+  // A file token can scan past the caret into the next @label, but a linked label is never a query.
+  return link.start < selection.start ? null : { ...token, end: link.start };
+}
+
 export function mentionContent({ text, links }: Display): TextViewInline[] {
   const content: TextViewInline[] = [];
   let at = 0;

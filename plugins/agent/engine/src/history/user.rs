@@ -32,8 +32,15 @@ pub(crate) fn project(
     steering: bool,
     language: Language,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    user_message_id: Option<&str>,
 ) -> Result<Message, RunError> {
     let text = references::text(content, resources, language)?;
+    let text = match (origin, user_message_id) {
+        (None, Some(message_id)) if !message_id.is_empty() => {
+            format!("[userMessageId: {message_id}]\n{text}")
+        }
+        _ => text,
+    };
     let text = if steering {
         let label = maka_agent_facts::i18n::history::steering_message_label(language);
         format!("{label}\n<user_query>\n{text}\n</user_query>")

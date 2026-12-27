@@ -105,6 +105,7 @@ let manualWebSocketRoot: string | undefined;
 
 type DeepLink =
   | SessionLink
+  | { target: 'restoreMirror'; generation: number; saved: string }
   | { target: 'roomInvite'; uri: string }
   | { target: 'activity' | 'chats' | 'newChat' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
@@ -112,6 +113,18 @@ const deepLinkRequest = signal<DeepLink | null>(null);
 
 export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
   deepLinkRequest.set({ target: 'session', ...target });
+}
+
+export function resumeConversation(saved: string | null, server: HostStateSnapshot['server']) {
+  const last = restoreConversation(saved, savedHosts(), server);
+  if (last?.target === 'restoreMirror') {
+    deepLinkRequest.set(last);
+    return;
+  }
+  deepLinkRequest.set(
+    last?.sessionId && !manualHostConnection(last.rootId) ? { target: 'session', ...last } : null,
+  );
+  return last?.rootId;
 }
 
 export const currentDeepLink = () => deepLinkRequest();
@@ -936,11 +949,9 @@ export function startHostPool() {
     ([{ pendingUri, ...initial }, saved]) => {
       applySnapshot(initial);
       savedConversation = saved;
-      const last = restoreConversation(saved, savedHosts());
-      launchComputer = last?.rootId;
       if (pendingUri) handleIncomingUrl(pendingUri);
-      else if (!currentDeepLink() && last?.sessionId && !manualHostConnection(last.rootId))
-        deepLinkRequest.set({ target: 'session', ...last });
+      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen())
+        launchComputer = resumeConversation(saved, initial.server);
       bootstrapped.set(true);
       refreshDirectory();
     },
