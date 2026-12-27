@@ -845,6 +845,7 @@ fn media_claims(item: &Value) -> Result<MediaClaims, Error> {
                         .or_else(|| value.get("url").and_then(Value::as_str))
                 })
             })
+            .or_else(|| value.get("audio_url").and_then(Value::as_str))
             .or_else(|| source.get("url").and_then(Value::as_str))
             .or_else(|| value.get("path").and_then(Value::as_str))
             .or_else(|| value.get("image_path").and_then(Value::as_str));

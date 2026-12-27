@@ -783,6 +783,57 @@ async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_it
 }
 
 #[tokio::test]
+async fn codex_keeps_the_sounds_of_users_and_tools() {
+    use maka_session_import::{ExactContent, ExactPart, MediaBody};
+    let asked = "data:audio/wav;base64,YXNrZWQ=";
+    let answered = "data:audio/wav;base64,YW5zd2VyZWQ=";
+    let raw = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Say this"},
+            {"type":"input_audio","audio_url":asked}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[
+            {"type":"text","text":"Say this"},
+            {"type":"audio","audio_url":asked}
+        ]}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"audio(clip)"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[
+            {"type":"input_text","text":"Spoken"},
+            {"type":"input_audio","audio_url":answered}
+        ]}}),
+    ]);
+    let (_, sink) = read_exact(&raw, "source").await.unwrap();
+    let mut sounds = Vec::new();
+    for part in sink.messages.into_iter().flat_map(|message| message.parts) {
+        match part {
+            ExactPart::Input { media, .. } => sounds.extend(media),
+            ExactPart::ToolReturn { projection, .. } => {
+                sounds.extend(projection.into_iter().filter_map(|content| match content {
+                    ExactContent::Media(media) => Some(media),
+                    ExactContent::Text(_) => None,
+                }));
+            }
+            ExactPart::Model { .. } => {}
+        }
+    }
+    let heard: Vec<_> = sounds
+        .iter()
+        .map(|sound| match &sound.body {
+            MediaBody::Inline(bytes) => (sound.mime_type.as_str(), bytes.as_slice()),
+            _ => panic!("the sound is stored in the chat itself"),
+        })
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            ("audio/wav", &b"asked"[..]),
+            ("audio/wav", &b"answered"[..])
+        ]
+    );
+}
+
+#[tokio::test]
 async fn codex_reads_delegated_thread_call_outputs_and_skips_configuration_update() {
     let raw = lines(vec![
         meta(),
