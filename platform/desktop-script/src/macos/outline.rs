@@ -1007,6 +1007,9 @@ impl Writer<'_> {
         {
             self.lines.push(Line::note(depth, SIDEBAR_NOTE.into()));
         }
+        if let Some(note) = self.nodes[index].drawn.filter(|_| index == 0) {
+            self.lines.push(Line::note(depth, note.into()));
+        }
         let mut others = 0;
         for child in self.child_indices(index) {
             if self.unnamed[child] {
@@ -1086,6 +1089,10 @@ impl Writer<'_> {
         }
         match node.role.as_str() {
             "AXMenu" => return self.children(index, depth),
+            super::picture::PANE => {
+                self.line(index, depth, node.name(), None);
+                return self.children(index, depth + 1);
+            }
             _ if matches!(
                 node.subrole.as_str(),
                 "AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton"
@@ -1384,6 +1391,9 @@ impl Writer<'_> {
             if more > 0 {
                 rest.push_str(&format!(" … {more} more"));
             }
+        }
+        if super::picture::at_right(self.nodes, index) {
+            rest.push_str(" (at the right)");
         }
         if let Some(id) = self.shown_id(index, name) {
             rest.push_str(&format!(" id={id}"));

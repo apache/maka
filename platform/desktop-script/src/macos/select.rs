@@ -63,6 +63,7 @@ pub fn role_word(node: &Node) -> String {
         ("AXStaticText", _) => "text",
         ("AXOutline" | "AXTable" | "AXList" | "AXGrid", _) => "list",
         ("AXScrollArea", _) => "area",
+        (super::picture::PANE, _) => "part",
         ("AXTabGroup", _) => "tabs",
         ("AXDisclosureTriangle", _) => "disclosure",
         ("AXIncrementor", _) => "stepper",

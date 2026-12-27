@@ -65,6 +65,9 @@ pub struct Node {
     pub columns: Vec<String>,
     /// A field whose text is a list of items, such as addresses. Its value joins them with commas.
     pub holds_items: bool,
+    /// The element was read from the picture of a window that tells nothing itself. The text is
+    /// what a model is told of such a window; the window carries it too.
+    pub drawn: Option<&'static str>,
 }
 
 impl Node {
@@ -284,6 +287,11 @@ impl Snapshot {
                 .iter()
                 .zip(&other.nodes)
                 .all(|(a, b)| alike(a, b))
+    }
+
+    /// Whether the copy was filled from the picture of the window.
+    pub fn is_drawn(&self) -> bool {
+        self.nodes.last().is_some_and(|node| node.drawn.is_some())
     }
 
     /// Whether a web page with something on it is in the copy.

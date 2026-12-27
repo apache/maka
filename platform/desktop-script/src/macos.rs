@@ -30,6 +30,7 @@ mod menu;
 mod outline;
 mod page;
 mod personal;
+mod picture;
 mod select;
 mod translate;
 mod tree;
@@ -406,6 +407,10 @@ pub struct MacDesktop {
     /// Whether the last copy of the window had a web page. A window without one is not looked at
     /// for what only pages show.
     paged: Cell<bool>,
+    /// Whether the last copy of the window was filled from its picture: the app tells nothing of
+    /// what happens in it, and only a look shows that something changed.
+    drawn: Cell<bool>,
+    eyes: picture::Eyes,
     /// The address of the page that the browser showed when the goal began, and the address that
     /// it showed last: none while it shows no page.
     began_at: RefCell<Option<String>>,
@@ -546,6 +551,7 @@ impl MacDesktop {
     /// which events are its own process's and not the person's.
     pub fn marking(mark: i64) -> Self {
         input::warm_up();
+        picture::warm_up();
         ax::set_default_timeout(1.5);
         let watcher = Watcher::new(mark);
         Self {
@@ -575,6 +581,8 @@ impl MacDesktop {
             held: None,
             halted: None,
             paged: Cell::new(false),
+            drawn: Cell::new(false),
+            eyes: picture::Eyes::default(),
             began_at: RefCell::new(None),
             beside_told: RefCell::new(Vec::new()),
             button_pressed: None,
@@ -1179,6 +1187,15 @@ impl MacDesktop {
             Ok(mut snapshot) => {
                 if let Some(now) = &mut snapshot {
                     self.name_made_buttons(now);
+                    if picture::is_hollow(&now.nodes)
+                        && let Some(window) = input::window_number(&now.elements[0])
+                    {
+                        let start = Instant::now();
+                        self.eyes.fill(now, window);
+                        now.took += start.elapsed();
+                    }
+                    self.drawn
+                        .set(now.nodes.last().is_some_and(|node| node.drawn.is_some()));
                 }
                 if let (Some(now), Some(pending)) = (&snapshot, &self.pending)
                     && let (Some(changed), Some(before)) = (&pending.page_changed, &pending.before)
@@ -1291,6 +1308,9 @@ impl MacDesktop {
         let Some(before) = pending.before.as_ref().filter(|_| pending.watched) else {
             return true;
         };
+        if before.is_drawn() || now.is_drawn() {
+            return !now.shows_what(before);
+        }
         if before.has_page() && now.has_page() {
             return pending.page_changed.as_ref().is_some_and(Cell::get)
                 || !now.shows_page_of(before);
@@ -1302,6 +1322,12 @@ impl MacDesktop {
     /// element after the action, or the element shows something else than before it, or did not
     /// exist before it and the app has reported a change.
     fn is_fresh(&self, pending: &Pending, snapshot: &Snapshot, index: usize, value: &str) -> bool {
+        if snapshot.nodes[index].drawn.is_some() {
+            return pending
+                .before
+                .as_ref()
+                .is_some_and(|before| !select::shows(&before.nodes, value));
+        }
         let inside = &snapshot.elements[index..snapshot.nodes[index].end];
         if self
             .signals
@@ -2067,6 +2093,9 @@ impl MacDesktop {
     ) -> Result<(), AxFailure> {
         let element = &snapshot.elements[index];
         let node = &snapshot.nodes[index];
+        if node.drawn.is_some() {
+            return self.point_at(snapshot, index, permit);
+        }
         let pressed = match node.role.as_str() {
             "AXRow" if node.selected => Err(AxFailure::Refused),
             "AXRow" => select_row(snapshot, index, permit),
@@ -2352,6 +2381,22 @@ impl MacDesktop {
                 "AXTextField" | "AXTextArea" | "AXComboBox"
             )
         });
+        let mut secret = false;
+        // A window that draws itself does not say where the keyboard is, and shows typed text.
+        // How often it shows the text before the keys, when it is such a window.
+        let shown = if into_text || !text.chars().any(char::is_alphanumeric) {
+            None
+        } else {
+            self.snapshot(false, COPY)?.filter(|now| now.is_drawn())
+        }
+        .map(|now| {
+            secret = picture::asks_for_secret(&now.nodes);
+            picture::shows_end(&now.nodes, text)
+        });
+        let drawn = shown.is_some();
+        if secret {
+            return Err(Stop::for_person(PASSWORD));
+        }
         if self.gave_way()? {
             return Err(self.keyboard_in_doubt());
         }
@@ -2381,19 +2426,43 @@ impl MacDesktop {
         let keys: String = text
             .chars()
             .map(|c| match c {
-                '×' if !into_text => '*',
-                '÷' if !into_text => '/',
-                '\u{2212}' if !into_text => '-',
+                '×' if !(into_text || drawn) => '*',
+                '÷' if !(into_text || drawn) => '/',
+                '\u{2212}' if !(into_text || drawn) => '-',
                 other => other,
             })
             .collect();
         at = Instant::now();
-        self.keys(pid, &keys, into_text, &permit)?;
+        self.keys(pid, &keys, into_text || drawn, &permit)?;
         self.pending = Some(Pending {
             event: Some(self.input.posted),
             ..Pending::new(Kind::Typing, at)
         });
-        if let Some(before) = before {
+        if let Some(shown) = shown {
+            self.catch_up();
+            // A sent message leaves the field and stands among the others a moment later.
+            let limit = Duration::from_millis(1500);
+            loop {
+                let now = self.snapshot(false, COPY)?;
+                if now
+                    .as_ref()
+                    .is_none_or(|now| picture::shows_end(&now.nodes, text) > shown)
+                {
+                    break;
+                }
+                if at.elapsed() >= limit {
+                    let reason = format!(
+                        "the keys went to no field: the window does not show the text{}",
+                        picture::NO_KEYBOARD
+                    );
+                    return Err(now.map_or_else(
+                        || Stop::new(reason.clone()),
+                        |now| self.stop_near(&now, reason.clone()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        } else if let Some(before) = before {
             self.catch_up();
             let limit = Duration::from_millis(600);
             // What a browser reports while a page takes keys says nothing of the keys.
@@ -4823,7 +4892,11 @@ impl MacDesktop {
             // when the action has had ample time and has changed nothing.
             let due = pending.at.elapsed() >= pending.limit()
                 || self.is_fresh(pending, &snapshot, index, &value);
-            if due && self.holds(&snapshot.elements[index], &value) {
+            // What was read from a picture has no element that could be asked again.
+            if due
+                && (snapshot.nodes[index].drawn.is_some()
+                    || self.holds(&snapshot.elements[index], &value))
+            {
                 self.in_vain = !self.effect_seen(pending, &snapshot);
                 self.pending = None;
                 return Ok(value);
