@@ -801,12 +801,13 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
 }
 
 /// A stdio MCP server that announces changed tools: `grow` adds `grown`, `shrink` withdraws
-/// `extra` and answers once the release file exists.
+/// `extra` and answers once the release file exists, `spoil` makes later listings fail.
 const CHANGING_MCP_SERVER: &str = r#"
 const fs = require('fs');
 const [log, release] = process.argv.slice(1);
 fs.appendFileSync(log, 'started\n');
-let tools = ['grow', 'shrink', 'extra'];
+let tools = ['grow', 'shrink', 'spoil', 'extra'];
+let spoiled = false;
 const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
 const change = (next) => {
   tools = next;
@@ -814,20 +815,28 @@ const change = (next) => {
 };
 require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
+  // The host answered the ping, so it has read the notification sent before it.
+  if (id === 'read') return fs.appendFileSync(log, 'shrunk\n');
   if (method === 'initialize') {
     const { protocolVersion } = params;
     const capabilities = { tools: { listChanged: true } };
     const serverInfo = { name: 'changing', version: '1' };
     send({ id, result: { protocolVersion, capabilities, serverInfo } });
   } else if (method === 'tools/list') {
+    fs.appendFileSync(log, `${spoiled ? 'refused' : 'listed'} ${tools}\n`);
+    if (spoiled) return send({ id, error: { code: -32603, message: 'spoiled' } });
     send({ id, result: { tools: tools.map((name) => ({ name, inputSchema: { type: 'object' } })) } });
   } else if (method === 'tools/call') {
     const text = `${params.name} answered`;
     const answer = () => send({ id, result: { content: [{ type: 'text', text }] } });
     if (params.name === 'grow') change([...tools, 'grown']);
+    if (params.name === 'spoil') {
+      spoiled = true;
+      change(tools);
+    }
     if (params.name !== 'shrink') return answer();
     change(tools.filter((name) => name !== 'extra'));
-    fs.appendFileSync(log, 'shrunk\n');
+    send({ id: 'read', method: 'ping' });
     const waiting = setInterval(() => {
       if (!fs.existsSync(release)) return;
       clearInterval(waiting);
@@ -859,7 +868,7 @@ impl ChangingMcpHost {
                 Some(answer) => (TurnPlan::new().push_text(&answer.text), FinishReason::Stop),
                 None => {
                     let prompt = req.raw_body["messages"].to_string();
-                    let tool = ["grown", "grow", "shrink"]
+                    let tool = ["grown", "grow", "shrink", "spoil"]
                         .into_iter()
                         .find(|tool| prompt.contains(&format!("Call {tool}")))
                         .unwrap();
@@ -908,6 +917,24 @@ impl ChangingMcpHost {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// Starts a run that calls `shrink` and returns once the host knows of the withdrawn
+    /// tool. The call goes on until `release`.
+    async fn shrink(&self) -> tokio::task::JoinHandle<Output> {
+        let run = tokio::spawn(self.call("shrink"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.log().contains("shrunk") {
+            assert!(Instant::now() < deadline, "shrink was not called");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run
+    }
+
+    async fn release(&self, run: tokio::task::JoinHandle<Output>) {
+        std::fs::write(&self.release, "").unwrap();
+        let answer = run.await.unwrap();
+        assert!(text_stdout(&answer).contains("shrink answered"));
+    }
+
     fn stop(self) {
         let (mut child, drain) = self.serve;
         assert!(self.env.retire(&self.root).status.success());
@@ -924,25 +951,43 @@ async fn run_keeps_the_mcp_server_that_changes_its_tools() {
         let answer = text_stdout(&out);
         assert!(answer.contains(&format!("{tool} answered")), "{answer}");
     }
-    assert_eq!(host.log(), "started\n");
+    assert_eq!(
+        host.log(),
+        "started\nlisted grow,shrink,spoil,extra\nlisted grow,shrink,spoil,extra,grown\n"
+    );
     host.stop();
 }
 
 #[tokio::test]
 async fn run_goes_on_when_a_later_run_finds_an_mcp_tool_withdrawn() {
     let host = ChangingMcpHost::start().await;
-    let first = tokio::spawn(host.call("shrink"));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !host.log().contains("shrunk") {
-        assert!(Instant::now() < deadline, "shrink was not called");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let first = host.shrink().await;
     let later = host.call("grow").await;
     assert!(text_stdout(&later).contains("grow answered"));
-    std::fs::write(&host.release, "").unwrap();
-    let first = first.await.unwrap();
-    assert!(text_stdout(&first).contains("shrink answered"));
-    assert_eq!(host.log(), "started\nshrunk\n");
+    let log = "started\nlisted grow,shrink,spoil,extra\nshrunk\nlisted grow,shrink,spoil\n";
+    assert_eq!(host.log(), log);
+    host.release(first).await;
+    assert_eq!(host.log(), log);
+    host.stop();
+}
+
+#[tokio::test]
+async fn run_goes_on_when_a_later_run_reconnects_the_mcp_server() {
+    let host = ChangingMcpHost::start().await;
+    let first = host.shrink().await;
+    // The second run shares the connection of the first. The third cannot list the tools
+    // over it and starts the server again, which retires the second run's layer.
+    for tool in ["spoil", "grow"] {
+        let out = host.call(tool).await;
+        let answer = text_stdout(&out);
+        assert!(answer.contains(&format!("{tool} answered")), "{answer}");
+    }
+    assert_eq!(
+        host.log(),
+        "started\nlisted grow,shrink,spoil,extra\nshrunk\nlisted grow,shrink,spoil\n\
+         refused grow,shrink,spoil\nstarted\nlisted grow,shrink,spoil,extra\n"
+    );
+    host.release(first).await;
     host.stop();
 }
 

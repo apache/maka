@@ -291,23 +291,6 @@ struct Snapshot {
     overrides: BTreeSet<String>,
     layer_servers: BTreeMap<String, LiveServer>,
 }
-impl Snapshot {
-    /// This layer after `next` replaced it under the same revision. It keeps only the
-    /// connections `next` did not take over.
-    fn replaced_by(&self, next: &Self) -> Self {
-        Self {
-            scope: self.scope.clone(),
-            acquired: AtomicU64::new(0),
-            catalog: self.catalog.clone(),
-            servers: self
-                .servers
-                .as_ref()
-                .map(|servers| servers.except(next.servers.as_ref())),
-            overrides: self.overrides.clone(),
-            layer_servers: self.layer_servers.clone(),
-        }
-    }
-}
 #[derive(Default)]
 struct Snapshots {
     revisions: BTreeMap<String, Arc<Snapshot>>,
@@ -317,12 +300,22 @@ struct Snapshots {
     /// soon as the last active Run releases its catalog.
     pending_retirement: BTreeMap<String, String>,
     clients: BTreeMap<String, Client>,
-    // Layers reopened under the same revision. Admitted Runs may still hold them;
-    // the connections a layer did not hand over close once nothing references its catalog.
+    // Layers reopened under the same revision. Admitted Runs may still hold them, so a
+    // connection that several layers share closes with the last of them.
     replaced: Vec<Arc<Snapshot>>,
     /// Monotonic fence bumped on every consent decision or configuration retirement so
     /// an in-flight slow `start()` cannot publish a snapshot superseded while connecting.
     mutation_epoch: u64,
+}
+impl Snapshots {
+    /// Every layer whose connections are still in use or may be used again.
+    fn layers(&self) -> Vec<Arc<Snapshot>> {
+        self.revisions
+            .values()
+            .chain(&self.replaced)
+            .cloned()
+            .collect()
+    }
 }
 pub(crate) enum Prepared {
     Ready(Arc<Catalog>),
@@ -845,12 +838,29 @@ impl Projects {
         Some((snapshot.clone(), snapshot.catalog.clone()))
     }
     fn publish_reopened(snapshots: &mut Snapshots, revision: String, opened: Snapshot) {
-        let opened = Arc::new(opened);
-        if let Some(replaced) = snapshots.revisions.insert(revision, opened.clone()) {
-            snapshots
-                .replaced
-                .push(Arc::new(replaced.replaced_by(&opened)));
+        let replaced = snapshots.revisions.insert(revision, Arc::new(opened));
+        snapshots.replaced.extend(replaced);
+    }
+    /// Closes the connections of the `retired` layers, except those a `kept` layer shares.
+    async fn close_layers(
+        &self,
+        retired: &[Arc<Snapshot>],
+        kept: &[Arc<Snapshot>],
+    ) -> Result<(), String> {
+        let mut failure = None;
+        for (index, layer) in retired.iter().enumerate() {
+            let others = kept.iter().chain(&retired[..index]);
+            if let Some(servers) = &layer.servers
+                && let Err(error) = servers
+                    .except(others.filter_map(|other| other.servers.as_ref()))
+                    .close()
+                    .await
+            {
+                failure.get_or_insert(error.message.clone());
+                self.retain_transport_cleanup(error);
+            }
         }
+        failure.map_or(Ok(()), Err)
     }
     async fn verify_proposal_still_valid(&self, proposal: &Proposal) -> Result<(), String> {
         let fresh = self.propose(proposal.workspace_ref.clone()).await?;
@@ -1405,18 +1415,8 @@ impl Projects {
             if retired.is_empty() {
                 return Ok(());
             }
-            let mut failure = None;
-            for snapshot in retired {
-                if let Some(servers) = &snapshot.servers
-                    && let Err(error) = servers.close().await
-                {
-                    failure.get_or_insert(error.message.clone());
-                    self.retain_transport_cleanup(error);
-                }
-            }
-            if let Some(failure) = failure {
-                return Err(failure);
-            }
+            let kept = self.snapshots.read().expect("MCP snapshots").layers();
+            self.close_layers(&retired, &kept).await?;
         }
     }
     /// Detach published snapshots whose on-disk configuration or trust decision
@@ -1616,15 +1616,7 @@ impl Projects {
     pub async fn close(&self) -> Result<(), String> {
         self.stop.cancel();
         let _drain_prunes = self.prune_gate.write().await;
-        let snapshots: Vec<_> = {
-            let snapshots = self.snapshots.read().expect("MCP snapshots");
-            snapshots
-                .revisions
-                .values()
-                .chain(&snapshots.replaced)
-                .cloned()
-                .collect()
-        };
+        let layers = self.snapshots.read().expect("MCP snapshots").layers();
         let mut error = self.close_clients().await.err();
         if let Some(failure) = self
             .cleanup_failures
@@ -1634,14 +1626,7 @@ impl Projects {
         {
             error.get_or_insert(failure.message().to_owned());
         }
-        for snapshot in snapshots {
-            if let Some(servers) = &snapshot.servers
-                && let Err(cause) = servers.close().await
-            {
-                error.get_or_insert(cause.message.clone());
-                self.retain_transport_cleanup(cause);
-            }
-        }
-        error.map_or(Ok(()), Err)
+        let closed = self.close_layers(&layers, &[]).await;
+        error.map_or(closed, Err)
     }
 }

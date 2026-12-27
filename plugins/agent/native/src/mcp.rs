@@ -180,7 +180,9 @@ impl Server {
         match self.connection.refresh(config, cancellation).await {
             Ok(connection) => Some(Self::new(config, self.generation.clone(), connection)),
             Err(error) => {
-                tracing::warn!(server = %config.name, %error, "MCP tools could not be listed again; reconnecting");
+                if !cancellation.is_cancelled() {
+                    tracing::warn!(server = %config.name, %error, "MCP tools could not be listed again; reconnecting");
+                }
                 None
             }
         }
@@ -346,21 +348,18 @@ impl Servers {
         }
         self.servers.push(server);
     }
-    /// Only the connections that `kept` does not hold, so that closing them leaves `kept` open.
-    pub(super) fn except(&self, kept: Option<&Self>) -> Self {
+    /// Only the connections that none of `kept` holds, so that closing them leaves `kept` open.
+    pub(super) fn except<'a>(&self, kept: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut servers = self.servers.clone();
+        for kept in kept {
+            servers.retain(|server| {
+                kept.servers
+                    .iter()
+                    .all(|other| other.generation != server.generation)
+            });
+        }
         Self {
-            servers: self
-                .servers
-                .iter()
-                .filter(|server| {
-                    !kept.is_some_and(|kept| {
-                        kept.servers
-                            .iter()
-                            .any(|other| other.generation == server.generation)
-                    })
-                })
-                .cloned()
-                .collect(),
+            servers,
             ..Self::default()
         }
     }
