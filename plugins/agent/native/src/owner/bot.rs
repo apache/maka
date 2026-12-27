@@ -3181,14 +3181,21 @@ fn send_user_fingerprint(
     let has_worker_sources = messages.iter().any(|m| m.worker_session_id.is_some());
     let has_choices = normalized_choices.iter().any(Option::is_some);
     let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
+    type ReplyFingerprintRow<'a> = (
+        &'a str,
+        &'a [String],
+        Option<&'a choices::NormalizedChoiceInput>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    type WorkerFingerprintRow<'a> = (
+        &'a str,
+        &'a [String],
+        Option<&'a choices::NormalizedChoiceInput>,
+        Option<&'a str>,
+    );
     let bytes = if has_reply_targets {
-        let canonical: Vec<(
-            &str,
-            &[String],
-            Option<&choices::NormalizedChoiceInput>,
-            Option<&str>,
-            Option<&str>,
-        )> = messages
+        let canonical: Vec<ReplyFingerprintRow<'_>> = messages
             .iter()
             .zip(normalized_choices.iter())
             .map(|(m, c)| {
@@ -3203,12 +3210,7 @@ fn send_user_fingerprint(
             .collect();
         serde_json::to_vec(&(&canonical, discovery))?
     } else if has_worker_sources {
-        let canonical: Vec<(
-            &str,
-            &[String],
-            Option<&choices::NormalizedChoiceInput>,
-            Option<&str>,
-        )> = messages
+        let canonical: Vec<WorkerFingerprintRow<'_>> = messages
             .iter()
             .zip(normalized_choices.iter())
             .map(|(m, c)| {
@@ -7709,11 +7711,36 @@ mod prompt_tests {
         };
 
         // Subtest 1: Real background start_bot_wake classifies outside producer_gate and goals.gate.
+        // Commit the watch and enable dynamic effort before the worker runs so RunFinished always
+        // wakes start_bot_wake (bot.storage.batch does not emit CommitTopic::BotWatches).
         let worker_wake = spawn_child_session("Wake Worker").await;
+        let healthy_watch = fx
+            .owner
+            .bot
+            .watch_mutation(&worker_wake)
+            .await
+            .expect("watch mutation");
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            fx.owner
+                .bot
+                .storage
+                .batch(vec![healthy_watch])
+                .await
+                .expect("commit watch");
+            set_dynamic_effort(&fx, true).await;
+            armed.store(true, Ordering::SeqCst);
+        }
+        let worker_off_backend = serde_json::json!({
+            "kind": "model",
+            "connectionId": conn_id,
+            "modelId": "gpt-5.4",
+            "thinkingLevel": "off"
+        });
         let wake_sent = fx
             .send(
                 &worker_wake,
-                serde_json::json!({ "message": "Worker done", "backend": gpt_high_backend }),
+                serde_json::json!({ "message": "Worker done", "backend": worker_off_backend }),
             )
             .await;
         fx.wait_done(&worker_wake, &wake_sent).await;
@@ -7724,21 +7751,6 @@ mod prompt_tests {
             .await
             .expect("latest worker run")
             .expect("worker run id");
-        let healthy_watch = fx
-            .owner
-            .bot
-            .watch_mutation(&worker_wake)
-            .await
-            .expect("watch mutation");
-
-        set_dynamic_effort(&fx, true).await;
-        armed.store(true, Ordering::SeqCst);
-        fx.owner
-            .bot
-            .storage
-            .batch(vec![healthy_watch])
-            .await
-            .expect("commit watch");
 
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
@@ -7841,7 +7853,18 @@ mod prompt_tests {
         let bad_view = fx.owner.durable.frontier(bad_run).await.expect("bad view");
         let bad_session = fx.owner.session(&bad_recipient).await.expect("bad session");
 
-        let retire_recipient = spawn_child_session("Retire Recipient").await;
+        // Order retire_recipient < canary_recipient lexicographically so next_completion_batch
+        // always processes retire_recipient in Batch 1 (hitting the barrier and skipping on Pass 2)
+        // before Batch 2 delivers canary_recipient as a deterministic Pass 2 completion fence.
+        let (retire_recipient, canary_recipient) = {
+            let first = spawn_child_session("Subtest 3 Recipient A").await;
+            let second = spawn_child_session("Subtest 3 Recipient B").await;
+            if first < second {
+                (first, second)
+            } else {
+                (second, first)
+            }
+        };
         let retire_seed = fx
             .send(
                 &retire_recipient,
@@ -7867,6 +7890,31 @@ mod prompt_tests {
             .session(&retire_recipient)
             .await
             .expect("retire session");
+        let canary_seed = fx
+            .send(
+                &canary_recipient,
+                serde_json::json!({ "message": "Seed canary recipient", "backend": gpt_low_backend }),
+            )
+            .await;
+        fx.wait_done(&canary_recipient, &canary_seed).await;
+        let canary_run = fx
+            .owner
+            .durable
+            .latest_run(canary_recipient.clone())
+            .await
+            .expect("canary run")
+            .expect("canary run id");
+        let canary_view = fx
+            .owner
+            .durable
+            .frontier(canary_run)
+            .await
+            .expect("canary view");
+        let canary_session = fx
+            .owner
+            .session(&canary_recipient)
+            .await
+            .expect("canary session");
 
         let worker_comp = spawn_child_session("Completion Worker").await;
         let comp_sent = fx
@@ -7887,81 +7935,84 @@ mod prompt_tests {
             .as_str()
             .expect("completion messageId");
 
-        set_dynamic_effort(&fx, true).await;
-        armed.store(true, Ordering::SeqCst);
-        // Broken route recipient + bot_id (High -> Low) + other_recipient (Low -> High) on same run.
-        fx.owner
-            .store
-            .register_message_completion(
-                &fx.owner.prefix,
-                &worker_comp,
-                comp_msg_id,
-                &bad_recipient,
-                serde_json::json!({
-                    "source": {
-                        "sessionId": bad_recipient,
-                        "turnId": bad_view.spec.turn_id,
-                        "runId": bad_run,
-                    },
-                    "model": {
-                        "connectionId": "missing-connection-id",
-                        "modelId": "gpt-5.4",
-                        "thinkingLevel": "high",
-                    },
-                    "workspace": bad_session.configuration.workspace,
-                    "binding": bad_session.configuration.binding,
-                }),
-            )
-            .await
-            .expect("register broken completion");
-        fx.owner
-            .store
-            .register_message_completion(
-                &fx.owner.prefix,
-                &worker_comp,
-                comp_msg_id,
-                &bot_id,
-                serde_json::json!({
-                    "source": {
-                        "sessionId": bot_id,
-                        "turnId": bot_view.spec.turn_id,
-                        "runId": bot_run,
-                    },
-                    "model": {
-                        "connectionId": conn_id,
-                        "modelId": "gpt-5.4",
-                        "thinkingLevel": "high",
-                    },
-                    "workspace": bot_session.configuration.workspace,
-                    "binding": bot_session.configuration.binding,
-                }),
-            )
-            .await
-            .expect("register bot completion");
-        fx.owner
-            .store
-            .register_message_completion(
-                &fx.owner.prefix,
-                &worker_comp,
-                comp_msg_id,
-                &other_recipient,
-                serde_json::json!({
-                    "source": {
-                        "sessionId": other_recipient,
-                        "turnId": other_view.spec.turn_id,
-                        "runId": other_run,
-                    },
-                    "model": {
-                        "connectionId": conn_id,
-                        "modelId": "gpt-5.4",
-                        "thinkingLevel": "low",
-                    },
-                    "workspace": other_session.configuration.workspace,
-                    "binding": other_session.configuration.binding,
-                }),
-            )
-            .await
-            .expect("register other completion");
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            set_dynamic_effort(&fx, true).await;
+            armed.store(true, Ordering::SeqCst);
+            // Broken route recipient + bot_id (High -> Low) + other_recipient (Low -> High) on same run.
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &bad_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": bad_recipient,
+                            "turnId": bad_view.spec.turn_id,
+                            "runId": bad_run,
+                        },
+                        "model": {
+                            "connectionId": "missing-connection-id",
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": bad_session.configuration.workspace,
+                        "binding": bad_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register broken completion");
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &bot_id,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": bot_id,
+                            "turnId": bot_view.spec.turn_id,
+                            "runId": bot_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "high",
+                        },
+                        "workspace": bot_session.configuration.workspace,
+                        "binding": bot_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register bot completion");
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &other_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": other_recipient,
+                            "turnId": other_view.spec.turn_id,
+                            "runId": other_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "low",
+                        },
+                        "workspace": other_session.configuration.workspace,
+                        "binding": other_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register other completion");
+        }
 
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
@@ -8047,10 +8098,14 @@ mod prompt_tests {
 
         // Subtest 3: Retiring a caller's completions while producer_gate is released for external
         // Decision I/O must prevent Pass 2 of that same pass from re-enqueuing the retired watch.
-        // Hold producer_gate across registration, then immediately drive run_completion_delivery_pass
-        // during spawn_completion_delivery's 250ms coalesce window so we await Pass 2 directly.
-        let retire_pass = {
-            let pause_producer = fx.owner.producer_gate.lock().await;
+        // Drive this through the single background completion delivery loop with a same-batch
+        // canary recipient so Pass 2 completion is observed without racing a manual pass.
+        {
+            let _pause_producer = fx.owner.producer_gate.lock().await;
+            fx.owner
+                .retire_caller_completions(&bad_recipient)
+                .await
+                .expect("retire broken recipient from subtest 2");
             armed.store(true, Ordering::SeqCst);
             fx.owner
                 .store
@@ -8076,14 +8131,31 @@ mod prompt_tests {
                 )
                 .await
                 .expect("register retire completion");
-            drop(pause_producer);
-            let owner_for_retire = fx.owner.clone();
-            tokio::spawn(async move {
-                owner_for_retire
-                    .run_completion_delivery_pass_with_clock(|| 2_000)
-                    .await
-            })
-        };
+            fx.owner
+                .store
+                .register_message_completion(
+                    &fx.owner.prefix,
+                    &worker_comp,
+                    comp_msg_id,
+                    &canary_recipient,
+                    serde_json::json!({
+                        "source": {
+                            "sessionId": canary_recipient,
+                            "turnId": canary_view.spec.turn_id,
+                            "runId": canary_run,
+                        },
+                        "model": {
+                            "connectionId": conn_id,
+                            "modelId": "gpt-5.4",
+                            "thinkingLevel": "low",
+                        },
+                        "workspace": canary_session.configuration.workspace,
+                        "binding": canary_session.configuration.binding,
+                    }),
+                )
+                .await
+                .expect("register canary completion");
+        }
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("retire completion entered effort evaluation");
@@ -8091,19 +8163,45 @@ mod prompt_tests {
             .retire_caller_completions(&retire_recipient)
             .await
             .expect("retire caller completions while unlocked");
+        let mut queue_commits = fx
+            .owner
+            .store
+            .subscribe_topic(maka_event_log::CommitTopic::Queue);
         release.notify_one();
-        retire_pass
-            .await
-            .expect("retire pass join")
-            .expect("retire pass ok");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                queue_commits.borrow_and_update();
+                if fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(canary_recipient.clone(), comp_identity.clone())
+                    .await
+                    .expect("canary queue entry")
+                    .is_some()
+                {
+                    break;
+                }
+                queue_commits
+                    .changed()
+                    .await
+                    .expect("queue commit topic stays open");
+            }
+        })
+        .await
+        .expect("canary completion must be enqueued by Pass 2");
+        assert_eq!(
+            read_queued_effort(canary_recipient.clone(), comp_identity.clone()).await,
+            Some(ThinkingLevel::High)
+        );
         assert_eq!(
             decisions
                 .effort_inputs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .len(),
-            4,
-            "expected retire pass to run Pass 1 classification before Pass 2 skipped retired watch"
+            5,
+            "expected retire pass to run Pass 1 classification for both watches before Pass 2 skipped retired watch"
         );
         assert!(
             fx.owner
@@ -8115,6 +8213,7 @@ mod prompt_tests {
                 .is_none(),
             "retired completion watch must not be re-enqueued by Pass 2"
         );
+        fx.wait_idle(&canary_recipient).await;
 
         // Subtest 4: Anchor/model drift between classification and commit discards stale effort.
         let high_model = crate::model::Source::select(
@@ -8304,9 +8403,10 @@ mod prompt_tests {
             workers.push((id, run));
         }
 
+        // Stop the background bot wake loop before driving run_bot_wake_pass() directly so it
+        // cannot contend on producer_gate or consume the injected Pass 1 route failure.
+        fx.owner.stop_bot_wake().await;
         set_dynamic_effort(&fx, true).await;
-        // Commit both watches and immediately drive run_bot_wake_pass() during start_bot_wake's
-        // 250ms coalesce window so our explicit pass observes the injected Pass 1 route error.
         let mut mutations = Vec::new();
         for (worker, _) in &workers {
             mutations.push(

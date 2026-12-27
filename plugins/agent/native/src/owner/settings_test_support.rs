@@ -119,6 +119,12 @@ pub(crate) fn last_user(request: &NormalizedRequest) -> &str {
         .map_or("", |message| message.text.as_str())
 }
 
+pub(crate) fn strip_user_message_id_header(text: &str) -> &str {
+    text.strip_prefix("[userMessageId: ")
+        .and_then(|rest| rest.split_once("]\n"))
+        .map_or(text, |(_, body)| body)
+}
+
 pub(crate) fn last_tool(request: &NormalizedRequest) -> Option<&str> {
     request
         .messages

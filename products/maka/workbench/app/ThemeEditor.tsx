@@ -710,7 +710,9 @@ function FontRows(props: { picking: Picking }) {
           }
           const picked = value as FontChoice;
           appearance.changeLook(
-            withFont(picked === 'system' ? systemFontFor(appearance.shown()) : fontFamilies[picked]),
+            withFont(
+              picked === 'system' ? systemFontFor(appearance.shown()) : fontFamilies[picked],
+            ),
             true,
           );
         }}

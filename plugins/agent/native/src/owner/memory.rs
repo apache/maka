@@ -1314,7 +1314,9 @@ mod tests {
                         }
                     }
                 }
-                let last = last_user(&req);
+                let last = crate::owner::settings_test_support::strip_user_message_id_header(
+                    last_user(&req),
+                );
                 if last.starts_with("update:") && tools_after_last_user(&req) == 0 {
                     let short_id = last.trim_start_matches("update:").trim();
                     return tool_call(

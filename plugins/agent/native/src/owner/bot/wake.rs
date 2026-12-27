@@ -193,13 +193,35 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
+    pub(super) async fn stop_bot_wake(&self) {
+        self.bot_wake_stop.cancel();
+        let mut stopped = self.bot_wake_stopped.subscribe();
+        let _ = stopped.wait_for(|done| *done).await;
+    }
+
     pub(in crate::owner) fn start_bot_wake(self: &Arc<Self>) {
         if !self.settings.bot {
             return;
         }
+        #[cfg(test)]
+        self.bot_wake_stopped.send_replace(false);
         let owner = self.clone();
         self.background(move |stop| async move {
             use maka_event_log::CommitTopic;
+
+            #[cfg(test)]
+            struct StopGuard(tokio::sync::watch::Sender<bool>);
+            #[cfg(test)]
+            impl Drop for StopGuard {
+                fn drop(&mut self) {
+                    self.0.send_replace(true);
+                }
+            }
+            #[cfg(test)]
+            let _stop_guard = StopGuard(owner.bot_wake_stopped.clone());
+            #[cfg(test)]
+            let wake_stop = owner.bot_wake_stop.clone();
 
             let mut commits = owner.store.subscribe_topic(CommitTopic::BotWatches);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
@@ -214,6 +236,10 @@ impl Owner {
                 interactions.borrow_and_update();
                 registration.borrow_and_update();
                 if stop.is_cancelled() {
+                    return;
+                }
+                #[cfg(test)]
+                if wake_stop.is_cancelled() {
                     return;
                 }
                 let result = owner.run_bot_wake_pass().await;
@@ -234,19 +260,47 @@ impl Owner {
                         }
                     }
                 };
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(POLL), if outcome.needs_poll_retry => {},
-                    result = commits.changed() => if result.is_err() { return; },
-                    result = runs.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
-                    result = completions.changed(), if outcome.awaiting_completions => if result.is_err() { return; },
-                    result = interactions.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
-                    result = registration.changed() => if result.is_err() { return; },
+                #[cfg(test)]
+                if wake_stop.is_cancelled() {
+                    return;
+                }
+                let wait_next = async {
+                    tokio::select! {
+                        () = stop.cancelled() => false,
+                        () = tokio::time::sleep(POLL), if outcome.needs_poll_retry => true,
+                        result = commits.changed() => result.is_ok(),
+                        result = runs.changed(), if owner.bot.session().is_some() => result.is_ok(),
+                        result = completions.changed(), if outcome.awaiting_completions => result.is_ok(),
+                        result = interactions.changed(), if owner.bot.session().is_some() => result.is_ok(),
+                        result = registration.changed() => result.is_ok(),
+                    }
+                };
+                #[cfg(test)]
+                let should_continue = tokio::select! {
+                    () = wake_stop.cancelled() => false,
+                    keep_going = wait_next => keep_going,
+                };
+                #[cfg(not(test))]
+                let should_continue = wait_next.await;
+                if !should_continue {
+                    return;
                 }
                 // Coalesce a burst of completed worker runs.
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {},
+                let coalesce = async {
+                    tokio::select! {
+                        () = stop.cancelled() => false,
+                        () = tokio::time::sleep(Duration::from_millis(250)) => true,
+                    }
+                };
+                #[cfg(test)]
+                let keep_going = tokio::select! {
+                    () = wake_stop.cancelled() => false,
+                    ok = coalesce => ok,
+                };
+                #[cfg(not(test))]
+                let keep_going = coalesce.await;
+                if !keep_going {
+                    return;
                 }
             }
         });

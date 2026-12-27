@@ -333,6 +333,10 @@ pub(crate) struct Owner {
     pub(super) durable: maka_agent_state::Store,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
+    #[cfg(test)]
+    bot_wake_stop: CancellationToken,
+    #[cfg(test)]
+    bot_wake_stopped: tokio::sync::watch::Sender<bool>,
     physical_changes: tokio::sync::watch::Sender<()>,
     pub(crate) progress: worker_progress::Registry,
     pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
@@ -865,6 +869,10 @@ impl Owner {
             durable,
             services: context.services().clone(),
             wake_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            bot_wake_stop: CancellationToken::new(),
+            #[cfg(test)]
+            bot_wake_stopped: tokio::sync::watch::channel(true).0,
             physical_changes: tokio::sync::watch::channel(()).0,
             prefix,
             data_source,

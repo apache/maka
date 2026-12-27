@@ -1512,9 +1512,10 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
             },
         )
         .await;
-    desktop.press("Return to latest").await;
+    desktop
+        .return_to_latest("Thinking · Activity line 134")
+        .await;
     let latest = desktop.control("Thinking · Activity line 134").await;
-    assert!(desktop.controls("Return to latest").is_empty());
     let scroll = |position, distance| {
         use nsh_terminal::{ScrollDelta, TouchPhase};
         for (phase, dy) in [(TouchPhase::Started, distance), (TouchPhase::Ended, 0.)] {
@@ -4726,9 +4727,11 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
         )
         .await;
     desktop.artifact("grouped-bot-turns");
-    assert_eq!(reply.top() - first.bottom(), px(8.));
-    assert_eq!(copy.top() - reply.bottom(), px(8.));
-    assert_eq!(background.top() - copy.bottom(), px(8.));
+    // Desktop Baka replies render BakaReplyHeader (22pt) + 6pt gap above the body,
+    // and reserve a 24pt hover action slot directly below the body with 0pt outer padding.
+    assert_eq!(reply.top() - first.bottom(), px(28.));
+    assert_eq!(copy.top() - reply.bottom(), px(0.));
+    assert_eq!(background.top() - copy.bottom(), px(0.));
     assert_eq!(desktop.controls("Turn work details").len(), 1);
     assert_eq!(desktop.controls("Background work").len(), 1);
 

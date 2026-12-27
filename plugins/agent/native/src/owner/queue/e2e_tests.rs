@@ -185,7 +185,9 @@ async fn remote_edit_queue_rejects_non_user_origins_and_preserves_reorder_contra
     let script = Arc::new(Script::default());
     let mock = mock_ai(script, move |_, request, n| {
         let (h, r) = (h.clone(), r.clone());
-        let text = last_user(&request).to_owned();
+        let text =
+            crate::owner::settings_test_support::strip_user_message_id_header(last_user(&request))
+                .to_owned();
         async move {
             if text.contains("spawn-watched-worker") && tools_after_last_user(&request) == 0 {
                 return tool_call(
@@ -428,7 +430,9 @@ async fn session_send_to_bot_defaults_to_queue_without_completion_while_non_bot_
             bt.clone(),
             pt.clone(),
         );
-        let text = last_user(&request).to_owned();
+        let text =
+            crate::owner::settings_test_support::strip_user_message_id_header(last_user(&request))
+                .to_owned();
         async move {
             if text.contains("worker-report-to-bot") {
                 if !rb.is_cancelled() {
