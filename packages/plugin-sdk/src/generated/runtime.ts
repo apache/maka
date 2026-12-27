@@ -5694,6 +5694,9 @@ export type HostRequest =
       value: unknown;
     }
   | {
+      operation: 'waitCancelled';
+    }
+  | {
       operation: 'call';
       import: string;
       provider?: number;
