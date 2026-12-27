@@ -19,41 +19,29 @@
 
 import { platform, signal, Storage } from 'nsh';
 import { SECOND_MIN, WORKBENCH_CELL } from './sideCardLayout';
+import {
+  ALL_SIDEBAR_FEATURES,
+  DEFAULT_PINNED_SIDEBAR_FEATURES,
+  SIDEBAR_PREFERENCES_STORAGE_KEY,
+  loadSidebarPreferencesFromStorage,
+  migratePinnedSidebarFeatures,
+  normalizePinnedSidebarFeatures,
+  normalizeSidebarSortMode,
+  toggleSidebarFeature,
+  type SidebarFeature,
+  type SidebarSortMode,
+} from './sidebarPreferencesCore';
 
-export type SidebarFeature = 'bot' | 'automations' | 'rooms';
-export type SidebarSortMode = 'project' | 'group' | 'time';
-
-export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations', 'rooms'];
-export const DEFAULT_PINNED_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations'];
-
-const VALID_FEATURES = new Set<string>(ALL_SIDEBAR_FEATURES);
-const VALID_SORT_MODES = new Set<string>(['project', 'group', 'time']);
-
-export function normalizePinnedSidebarFeatures(raw: unknown): SidebarFeature[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_PINNED_SIDEBAR_FEATURES];
-  const seen = new Set<SidebarFeature>();
-  for (const entry of raw) {
-    if (typeof entry === 'string' && VALID_FEATURES.has(entry)) {
-      seen.add(entry as SidebarFeature);
-    }
-  }
-  return ALL_SIDEBAR_FEATURES.filter((feature) => seen.has(feature));
-}
-
-export function normalizeSidebarSortMode(raw: unknown): SidebarSortMode {
-  return typeof raw === 'string' && VALID_SORT_MODES.has(raw)
-    ? (raw as SidebarSortMode)
-    : 'project';
-}
-
-export function toggleSidebarFeature(
-  current: readonly SidebarFeature[],
-  feature: SidebarFeature,
-): SidebarFeature[] {
-  const next = new Set(current);
-  if (!next.delete(feature)) next.add(feature);
-  return ALL_SIDEBAR_FEATURES.filter((item) => next.has(item));
-}
+export {
+  ALL_SIDEBAR_FEATURES,
+  DEFAULT_PINNED_SIDEBAR_FEATURES,
+  migratePinnedSidebarFeatures,
+  normalizePinnedSidebarFeatures,
+  normalizeSidebarSortMode,
+  toggleSidebarFeature,
+  type SidebarFeature,
+  type SidebarSortMode,
+};
 
 export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
   const expanded = signal(true);
@@ -117,11 +105,14 @@ export function createStagePreference(store: Pick<typeof Storage, 'getItem' | 's
   };
 }
 
-const STORAGE_KEY = 'sidebar-preferences';
+const STORAGE_KEY = SIDEBAR_PREFERENCES_STORAGE_KEY;
 type Field = 'pinnedFeatures' | 'sortMode';
 
-function createSidebarPreferencesOwner() {
-  const supported = platform.idiom !== 'terminal';
+export function createSidebarPreferencesOwner(
+  store: Pick<typeof Storage, 'getItem' | 'setItem'> = Storage,
+  isSupported: boolean = platform.idiom !== 'terminal',
+) {
+  const supported = isSupported;
   const pinnedFeatures = signal<SidebarFeature[]>([...DEFAULT_PINNED_SIDEBAR_FEATURES]);
   const sortMode = signal<SidebarSortMode>('project');
 
@@ -144,7 +135,7 @@ function createSidebarPreferencesOwner() {
             sortMode: sortMode(),
           });
           try {
-            await Storage.setItem(STORAGE_KEY, payload);
+            await store.setItem(STORAGE_KEY, payload);
           } catch {
             continue;
           }
@@ -156,8 +147,8 @@ function createSidebarPreferencesOwner() {
   };
 
   return {
-    layout: createSidebarPreference(Storage),
-    stage: createStagePreference(Storage),
+    layout: createSidebarPreference(store),
+    stage: createStagePreference(store),
     pinnedFeatures: () => pinnedFeatures(),
     isPinned: (feature: SidebarFeature) => pinnedFeatures().includes(feature),
     sortMode: () => sortMode(),
@@ -177,16 +168,16 @@ function createSidebarPreferencesOwner() {
       if (!supported) return Promise.resolve();
       if (initialized) return loading ?? Promise.resolve();
       initialized = true;
-      loading = Storage.getItem(STORAGE_KEY)
-        .then((raw) => {
-          if (!raw) return;
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
-          if (!parsed || typeof parsed !== 'object') return;
-          if (!dirty.has('pinnedFeatures') && 'pinnedFeatures' in parsed) {
-            pinnedFeatures.set(normalizePinnedSidebarFeatures(parsed.pinnedFeatures));
+      loading = loadSidebarPreferencesFromStorage(store, {
+        pinnedFeatures: pinnedFeatures(),
+        sortMode: sortMode(),
+      })
+        .then((loaded) => {
+          if (!dirty.has('pinnedFeatures') && loaded.pinnedFeatures !== undefined) {
+            pinnedFeatures.set(loaded.pinnedFeatures);
           }
-          if (!dirty.has('sortMode') && 'sortMode' in parsed) {
-            sortMode.set(normalizeSidebarSortMode(parsed.sortMode));
+          if (!dirty.has('sortMode') && loaded.sortMode !== undefined) {
+            sortMode.set(loaded.sortMode);
           }
         })
         .catch(() => undefined)

@@ -22,15 +22,13 @@ import test from 'node:test';
 import {
   BrowserOpenQueue,
   MAX_OPEN_QUEUE_SIZE,
-  MAX_OPEN_QUEUE_WAITERS,
   MAX_SESSION_ID_LENGTH,
   sanitizeSessionId,
 } from '../openQueue.ts';
 
-test('BrowserOpenQueue validates URLs, enforces bounded ring buffer, and wakes long-poll waiters', async () => {
+test('BrowserOpenQueue retains entries until emit acknowledgement and stays bounded under backpressure', () => {
   const queue = new BrowserOpenQueue();
 
-  // Reject unsafe & non-explicit schemes
   const badScheme = queue.enqueue({
     url: 'javascript:alert(1)',
     sessionId: 'sess-1',
@@ -44,8 +42,25 @@ test('BrowserOpenQueue validates URLs, enforces bounded ring buffer, and wakes l
   });
   assert.equal(bareHost.ok, false);
 
-  // Start long-poll before enqueue
-  const waitPromise = queue.poll(0, 5000);
+  let wakeCount = 0;
+  let closed = false;
+  const sub = queue.subscribe({
+    afterSeq: 0,
+    wake() {
+      wakeCount += 1;
+    },
+    onClose() {
+      closed = true;
+    },
+  });
+  assert.equal(sub.active, true);
+  assert.equal(queue.subscriberCount, 1);
+
+  const initial = sub.nextEvent();
+  assert.equal(initial.seq, 0);
+  assert.deepEqual(initial.requests, []);
+  sub.acknowledge(initial);
+
   const enqueued = queue.enqueue({
     url: 'http://localhost:3000/preview',
     title: 'Dev Preview',
@@ -54,104 +69,115 @@ test('BrowserOpenQueue validates URLs, enforces bounded ring buffer, and wakes l
     nowMs: 1700000000000,
   });
   assert.equal(enqueued.ok, true);
+  if (enqueued.ok) assert.equal(enqueued.deliveredToActiveUi, true);
+  assert.equal(wakeCount, 1);
+  assert.equal(sub.hasPending(), true);
 
-  const pollReply = await waitPromise;
-  assert.equal(pollReply.seq, 1);
-  assert.equal(pollReply.requests.length, 1);
-  assert.equal(pollReply.requests[0].url, 'http://localhost:3000/preview');
-  assert.equal(pollReply.requests[0].title, 'Dev Preview');
-  assert.equal(pollReply.requests[0].newTab, true);
-  assert.equal(pollReply.requests[0].sessionId, 'sess-1');
+  // Entry remains in the ring buffer until acknowledged after a successful emit
+  assert.equal(queue.snapshot().requests.length, 1);
 
-  // Once delivered to an active waiter, the request is drained so workbench reload does not replay it
-  const afterDeliveredSnap = queue.snapshot();
-  assert.equal(afterDeliveredSnap.seq, 1);
-  assert.deepEqual(afterDeliveredSnap.requests, []);
+  const live = sub.nextEvent();
+  assert.equal(live.seq, 1);
+  assert.equal(live.requests.length, 1);
+  assert.equal(live.requests[0].url, 'http://localhost:3000/preview');
+  assert.equal(live.requests[0].title, 'Dev Preview');
+  assert.equal(live.requests[0].newTab, true);
+  assert.equal(live.requests[0].sessionId, 'sess-1');
+  sub.acknowledge(live);
 
-  // Requests enqueued without any active waiter stay queued for immediate poll / snapshot
-  const queuedNoWaiter = queue.enqueue({
-    url: 'https://queued.example.com/pending',
-    sessionId: 'sess-1',
-  });
-  assert.equal(queuedNoWaiter.ok, true);
-  if (queuedNoWaiter.ok) assert.equal(queuedNoWaiter.deliveredToActiveUi, false);
-  const immediate = await queue.poll(1, 5000);
-  assert.equal(immediate.requests.length, 1);
-  assert.equal(immediate.requests[0].url, 'https://queued.example.com/pending');
-
-  // Polling with the acknowledged cursor drains the pre-activation request so future reloads stay clean
-  const acked = await queue.poll(2, 0);
-  assert.deepEqual(acked.requests, []);
+  // Once acknowledged, delivered entries are drained so workbench reload does not replay them
+  assert.equal(sub.hasPending(), false);
   assert.deepEqual(queue.snapshot().requests, []);
 
-  // Ring buffer cap (enqueued while no active UI waiter is listening)
-  for (let i = 0; i < MAX_OPEN_QUEUE_SIZE + 10; i++) {
-    const res = queue.enqueue({
-      url: `https://example.com/${i}`,
-      sessionId: 'sess-1',
-    });
-    assert.equal(res.ok, true);
+  // Under slow-consumer backpressure, the single ring buffer still enforces MAX_OPEN_QUEUE_SIZE
+  for (let i = 0; i < MAX_OPEN_QUEUE_SIZE + 10; i += 1) {
+    queue.enqueue({ url: `https://example.com/${i}`, sessionId: 'sess-cap' });
   }
   const snap = queue.snapshot();
   assert.equal(snap.requests.length, MAX_OPEN_QUEUE_SIZE);
-  assert.equal(snap.seq, 2 + MAX_OPEN_QUEUE_SIZE + 10);
-
-  // Closing wakes any pending poll immediately
-  const closingWait = queue.poll(snap.seq, 10_000);
-  queue.close();
-  const afterClose = await closingWait;
-  assert.deepEqual(afterClose.requests, []);
-});
-
-test('BrowserOpenQueue caps concurrent waiters and sanitizes sessionId', async () => {
-  assert.equal(sanitizeSessionId('   '), 'unknown');
-  assert.equal(sanitizeSessionId(null), 'unknown');
-  assert.equal(sanitizeSessionId('a'.repeat(400)).length, MAX_SESSION_ID_LENGTH);
-
-  const queue = new BrowserOpenQueue();
-  const pending = [];
-  for (let i = 0; i < MAX_OPEN_QUEUE_WAITERS + 4; i++) {
-    pending.push(queue.poll(0, 10_000));
-  }
-  assert.equal(queue.waiterCount, MAX_OPEN_QUEUE_WAITERS);
-
-  // The 4 oldest evicted waiters should already have resolved with empty requests
-  const evicted = await Promise.all(pending.slice(0, 4));
-  for (const res of evicted) {
-    assert.deepEqual(res.requests, []);
-  }
-
-  queue.close();
-  await Promise.all(pending.slice(4));
-  assert.equal(queue.waiterCount, 0);
-});
-
-test('BrowserOpenQueue reports deliveredToActiveUi accurately and detects host restart via bootId even when seq === afterSeq', async () => {
-  const queue1 = new BrowserOpenQueue({ bootId: 'boot-1' });
-  const rNoWaiter = queue1.enqueue({ url: 'https://example.com/a', sessionId: 'sess-1' });
-  assert.equal(rNoWaiter.ok, true);
-  if (rNoWaiter.ok) assert.equal(rNoWaiter.deliveredToActiveUi, false);
-
-  const poll1 = queue1.poll(1, 5000, 'boot-1');
-  const rWithWaiter = queue1.enqueue({ url: 'https://example.com/b', sessionId: 'sess-1' });
-  assert.equal(rWithWaiter.ok, true);
-  if (rWithWaiter.ok) assert.equal(rWithWaiter.deliveredToActiveUi, true);
-  const reply1 = await poll1;
-  assert.equal(reply1.bootId, 'boot-1');
-  assert.equal(reply1.seq, 2);
-
-  // Simulate host restart with new bootId and the SAME seq (2 === cursor 2)
-  const queue2 = new BrowserOpenQueue({ bootId: 'boot-2' });
-  queue2.enqueue({ url: 'https://example.com/after-restart-1', sessionId: 'sess-1' });
-  queue2.enqueue({ url: 'https://example.com/after-restart-2', sessionId: 'sess-1' });
-
-  const restartReply = await queue2.poll(2, 5000, 'boot-1');
-  assert.equal(restartReply.bootId, 'boot-2');
-  assert.equal(restartReply.seq, 2);
-  assert.deepEqual(
-    restartReply.requests.map((r) => r.url),
-    ['https://example.com/after-restart-1', 'https://example.com/after-restart-2'],
+  assert.equal(snap.requests[0].url, 'https://example.com/10');
+  assert.equal(
+    snap.requests[snap.requests.length - 1].url,
+    `https://example.com/${MAX_OPEN_QUEUE_SIZE + 9}`,
   );
-  queue1.close();
-  queue2.close();
+
+  // Unsubscribing without acknowledging leaves unacknowledged entries in the queue for reconnect
+  sub.unsubscribe();
+  assert.equal(closed, false);
+  assert.equal(queue.subscriberCount, 0);
+  assert.equal(queue.snapshot().requests.length, MAX_OPEN_QUEUE_SIZE);
+
+  queue.close();
+});
+
+test('BrowserOpenQueue preserves unacknowledged initial batch across failed emit and closes cleanly', () => {
+  const queue = new BrowserOpenQueue();
+  const preQueued = queue.enqueue({
+    url: 'https://queued.example.com/pending',
+    sessionId: 'sess-1',
+  });
+  assert.equal(preQueued.ok, true);
+  if (preQueued.ok) assert.equal(preQueued.deliveredToActiveUi, false);
+
+  // First subscriber reads nextEvent() but disconnects before acknowledge()
+  const failedSub = queue.subscribe({
+    afterSeq: 0,
+    wake() {},
+    onClose() {},
+  });
+  assert.equal(failedSub.nextEvent().requests.length, 1);
+  failedSub.unsubscribe();
+
+  // Entry is still present in the ring buffer for the reconnecting subscriber
+  assert.equal(queue.snapshot().requests.length, 1);
+
+  let closeNotified = false;
+  const recoveredSub = queue.subscribe({
+    afterSeq: 0,
+    bootId: queue.bootId,
+    wake() {},
+    onClose() {
+      closeNotified = true;
+    },
+  });
+  const recovered = recoveredSub.nextEvent();
+  assert.equal(recovered.requests.length, 1);
+  assert.equal(recovered.requests[0].url, 'https://queued.example.com/pending');
+  recoveredSub.acknowledge(recovered);
+  assert.deepEqual(queue.snapshot().requests, []);
+
+  queue.close();
+  assert.equal(closeNotified, true);
+  assert.equal(queue.subscriberCount, 0);
+
+  assert.equal(sanitizeSessionId(null), 'unknown');
+  assert.equal(sanitizeSessionId('   '), 'unknown');
+  assert.equal(
+    sanitizeSessionId('a'.repeat(MAX_SESSION_ID_LENGTH + 50)).length,
+    MAX_SESSION_ID_LENGTH,
+  );
+});
+
+test('BrowserOpenQueue detects host restart via bootId even when seq === afterSeq', () => {
+  const restarted = new BrowserOpenQueue({ bootId: 'boot-2' });
+  restarted.enqueue({ url: 'https://after-restart.example.com/1', sessionId: 'sess-1' });
+  restarted.enqueue({ url: 'https://after-restart.example.com/2', sessionId: 'sess-1' });
+
+  const sub = restarted.subscribe({
+    afterSeq: 2,
+    bootId: 'boot-1',
+    wake() {},
+    onClose() {},
+  });
+  const initial = sub.nextEvent();
+  assert.equal(initial.bootId, 'boot-2');
+  assert.equal(initial.seq, 2);
+  assert.equal(initial.requests.length, 2);
+  assert.equal(initial.requests[0].url, 'https://after-restart.example.com/1');
+  assert.equal(initial.requests[1].url, 'https://after-restart.example.com/2');
+  sub.acknowledge(initial);
+  assert.deepEqual(restarted.snapshot().requests, []);
+
+  sub.unsubscribe();
+  restarted.close();
 });

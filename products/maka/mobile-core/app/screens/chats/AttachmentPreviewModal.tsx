@@ -28,6 +28,7 @@ import {
   platform,
   reduceMotion,
   Scroll,
+  type ScrollRef,
   signal,
   type Signal,
   Text,
@@ -249,7 +250,10 @@ function PreviewBody(
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
   const drag = createAnimatedValue(0);
-  const titlePanEnabled = () => props.nativeZoom() === false || reduceMotion();
+  const dismissPanEnabled = () => !zoomed() && (props.nativeZoom() === false || reduceMotion());
+  effect(() => {
+    if (!dismissPanEnabled()) drag.set(0);
+  });
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
@@ -277,11 +281,22 @@ function PreviewBody(
     }
   };
   const size = signal({ width: 0, height: 0 });
+  const focused = signal(false);
+  const toggleControls = () => focused.set(!focused());
+  const toolbarVisibility = () => (focused() ? 'hidden' : 'visible');
+  let zoomView: ScrollRef | undefined;
+  let pendingTap: ReturnType<typeof setTimeout> | undefined;
+  const cancelTap = () => clearTimeout(pendingTap);
+  // Raw touch capture on Android lets the dismiss gate intercept a pinch before Scroll sees it.
+  // Its press-down inside Scroll waits one tap timeout before firing.
+  const android = platform.os === 'android';
   const pageWidth = computed(() => size().width);
   effect(() => {
-    pageWidth();
+    if (gallery()) pageWidth();
     url();
     zoomed.set(false);
+    focused.set(false);
+    cleanup(cancelTap);
   });
   const content = () => (
     <If
@@ -419,6 +434,7 @@ function PreviewBody(
             >
               <Scroll
                 testID="chat-image-preview-zoom"
+                ref={(view) => (zoomView = view)}
                 minimumZoomScale={1}
                 maximumZoomScale={4}
                 onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1.01)}
@@ -429,6 +445,21 @@ function PreviewBody(
               >
                 <PreviewImage
                   testID="chat-image-preview"
+                  onPressDown={android ? cancelTap : undefined}
+                  onPress={({ clickCount, position }) => {
+                    cancelTap();
+                    if (clickCount === 0) toggleControls();
+                    else if (clickCount === 1)
+                      pendingTap = setTimeout(toggleControls, android ? 400 : 300);
+                    else if (clickCount === 2) {
+                      const animated = !reduceMotion();
+                      zoomView?.zoomTo(
+                        zoomed()
+                          ? { scale: 1, animated }
+                          : { scale: 2.5, x: position.x, y: position.y, animated },
+                      );
+                    }
+                  }}
                   sharedElement={zoomSource(props.preview)}
                   src={file()}
                   accessibilityLabel={info()?.name}
@@ -445,6 +476,20 @@ function PreviewBody(
   return (
     <View
       testID="chat-image-preview-body"
+      onTouchStartCapture={android ? undefined : cancelTap}
+      onPress={focused() ? () => focused.set(false) : undefined}
+      pan={dismissPanEnabled() ? { y: drag } : undefined}
+      panActivation={dismissPanEnabled() ? { direction: 'down', activeOffsetY: 24 } : undefined}
+      onPanEnd={
+        dismissPanEnabled()
+          ? (event) => {
+              if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
+                props.preview.close();
+              else if (reduceMotion()) drag.set(0);
+              else drag.spring(0, { velocity: event.velocity.y });
+            }
+          : undefined
+      }
       style={{
         flex: 1,
         translate: [0, drag],
@@ -455,20 +500,16 @@ function PreviewBody(
         gap: 8,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
+      <View
+        style={{
+          visibility: toolbarVisibility(),
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 12,
+          gap: 8,
+        }}
+      >
         <View
-          pan={titlePanEnabled() ? { y: drag } : undefined}
-          panActivation={{ direction: 'down' }}
-          onPanEnd={
-            titlePanEnabled()
-              ? (event) => {
-                  if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
-                    props.preview.close();
-                  else if (reduceMotion()) drag.set(0);
-                  else drag.spring(0, { velocity: event.velocity.y });
-                }
-              : undefined
-          }
           style={{
             ...previewGlass(),
             flex: 1,
@@ -554,7 +595,15 @@ function PreviewBody(
         </If>
       </View>
       <If when={url() || gallery()}>
-        <View style={{ alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
+        <View
+          style={{
+            visibility: toolbarVisibility(),
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingBottom: 8,
+          }}
+        >
           <If when={shareFailed()}>
             <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
               {tr('Could not share attachment')}

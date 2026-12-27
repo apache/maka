@@ -20,7 +20,9 @@
 export const NEW_CHAT_CONNECT_TIMEOUT_MS = 15_000;
 
 export function isPendingDeepLink(link: { target: string } | null | undefined): boolean {
-  return link?.target === 'session' || link?.target === 'newChat';
+  return (
+    link?.target === 'session' || link?.target === 'newChat' || link?.target === 'restoreMirror'
+  );
 }
 
 export interface NewChatLinkWaitOptions<TLink> {
@@ -110,4 +112,31 @@ export function consumeUnpairedRootLink(
     return false;
   clear();
   return true;
+}
+
+export type SessionLink = {
+  target: 'session';
+  rootId?: string;
+  sessionId: string;
+  sourceRoot?: string;
+  binding?: string;
+};
+
+export function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined {
+  const match = /^maka:\/\/(?:root\/([a-f0-9]{64})\/)?session\/([A-Za-z0-9_-]+)$/.exec(url);
+  if (match)
+    return {
+      target: 'session',
+      rootId: match[1] ?? sourceRoot,
+      sessionId: match[2]!,
+      sourceRoot,
+    };
+}
+
+export function allowsSessionHost(
+  link: SessionLink,
+  host: { rootId: string; mirrored?: boolean; ephemeral?: boolean },
+) {
+  // An explicit URL must not grant access to a different server or temporary connection.
+  return host.rootId === link.sourceRoot || (!host.mirrored && !host.ephemeral);
 }

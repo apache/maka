@@ -211,7 +211,7 @@ pub(super) fn parse_channel_command(text: &str) -> Option<ChannelCommand> {
 
 /// Fail-closed DM boundary check per channel kind so group chats can never list or attach
 /// to personal desktop conversations.
-pub(super) fn is_direct_message_target(
+pub(in crate::owner) fn is_direct_message_target(
     channel_kind: &str,
     conversation_id: &str,
     sender_id: &str,
@@ -480,7 +480,7 @@ pub(super) async fn list_recent_desktop_sessions(
     stop: &CancellationToken,
 ) -> Result<Vec<ContinuableSession>, String> {
     const MAX_CATALOG_PAGES: usize = 16;
-    owner.bot.load().await.map_err(|error| error.to_string())?;
+    owner.baka.load().await.map_err(|error| error.to_string())?;
     let mut candidates = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut unpinned_count = 0usize;
@@ -512,7 +512,7 @@ pub(super) async fn list_recent_desktop_sessions(
             {
                 continue;
             }
-            if owner.bot.is_or_was(&session.id).await? {
+            if owner.baka.is_or_was(&session.id).await? {
                 continue;
             }
             if !session.pinned {
@@ -554,8 +554,8 @@ pub(super) async fn load_continuable_session(
     if !owner.owns(session_id) {
         return Ok(None);
     }
-    owner.bot.load().await.map_err(|error| error.to_string())?;
-    if owner.bot.is_or_was(session_id).await? {
+    owner.baka.load().await.map_err(|error| error.to_string())?;
+    if owner.baka.is_or_was(session_id).await? {
         return Ok(None);
     }
     let stored = match owner.session(session_id).await {

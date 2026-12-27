@@ -77,13 +77,13 @@ pub enum MessageOrigin {
         goal_id: String,
         objective: String,
     },
-    /// A worker conversation created by the Bot finished a run or needs attention.
-    BotWorker {
+    /// A worker conversation created by Baka finished a run or needs attention.
+    BakaWorker {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<crate::durable::RunId>,
     },
-    /// A scheduled investigation submitted findings for the Bot to review.
+    /// A scheduled investigation submitted findings for Baka to review.
     DiscoveryReport {
         session_id: String,
     },
@@ -178,7 +178,7 @@ impl MessageOrigin {
             Self::SessionCompletion { .. }
             | Self::RoomSpace { .. }
             | Self::CrossRoot { .. }
-            | Self::BotWorker { .. }
+            | Self::BakaWorker { .. }
             | Self::DiscoveryReport { .. }
             | Self::Discovery { .. } => {}
         }
@@ -293,7 +293,7 @@ impl MessageOrigin {
                 }
                 Ok(())
             }
-            Self::BotWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
+            Self::BakaWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
                 crate::interaction::entity_id(session_id)
             }
         }
@@ -434,11 +434,42 @@ pub fn validate_sources(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ThinkingLevelState {
+    #[default]
+    Empty,
+    All(crate::execution::ThinkingLevel),
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThinkingLevelBatch(ThinkingLevelState);
+
+impl ThinkingLevelBatch {
+    pub fn push(&mut self, level: Option<crate::execution::ThinkingLevel>) {
+        self.0 = match (self.0, level) {
+            (ThinkingLevelState::Incomplete, _) | (_, None) => ThinkingLevelState::Incomplete,
+            (ThinkingLevelState::Empty, Some(level)) => ThinkingLevelState::All(level),
+            (ThinkingLevelState::All(prev), Some(level)) => {
+                ThinkingLevelState::All(prev.max(level))
+            }
+        };
+    }
+
+    pub fn finish(self) -> Option<crate::execution::ThinkingLevel> {
+        match self.0 {
+            ThinkingLevelState::All(level) => Some(level),
+            ThinkingLevelState::Empty | ThinkingLevelState::Incomplete => None,
+        }
+    }
+}
+
 /// Matches the client-source aggregate, including UTF-16 inline reference offsets.
 pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> MessageInput {
     let mut result = MessageInput::from("");
     let mut display = String::new();
     let mut offset = 0u64;
+    let mut thinking_levels = ThinkingLevelBatch::default();
     for (index, content) in contents.into_iter().enumerate() {
         if index > 0 {
             result.text.push_str("\n\n");
@@ -467,8 +498,14 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         if content.stage_context.is_some() {
             result.stage_context = content.stage_context.clone();
         }
+        thinking_levels.push(
+            content
+                .turn_recommendations
+                .as_ref()
+                .and_then(|rec| rec.thinking_level),
+        );
         if let Some(recommendations) = &content.turn_recommendations
-            && !recommendations.is_empty()
+            && recommendations.has_prompt_recommendations()
         {
             let target = result
                 .turn_recommendations
@@ -499,6 +536,12 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
+    if let Some(level) = thinking_levels.finish() {
+        result
+            .turn_recommendations
+            .get_or_insert_with(Default::default)
+            .thinking_level = Some(level);
+    }
     if display != result.text {
         result.display_text = Some(display);
     }
@@ -509,6 +552,56 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
         target
             .get_or_insert_with(Vec::new)
             .extend_from_slice(source);
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::MessageOrigin;
+    use crate::language::Language;
+    use serde_json::json;
+
+    #[test]
+    fn discovery_round_trips_as_a_single_localized_source_line() {
+        let origin = MessageOrigin::Discovery {
+            task_id: "task_1-a".into(),
+            title: "Check \"releases\"\n每日".into(),
+        };
+        let wire = json!({
+            "kind": "discovery", "taskId": "task_1-a", "title": "Check \"releases\"\n每日"
+        });
+        assert_eq!(origin.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(&origin).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<MessageOrigin>(wire).unwrap(),
+            origin
+        );
+
+        for language in Language::all() {
+            let header = origin.prompt_header(language);
+            let (line, body) = header.split_once('\n').unwrap();
+            assert_eq!(body, "");
+            let metadata = line
+                .strip_prefix(crate::i18n::session::message_source_prefix(language))
+                .unwrap()
+                .strip_suffix(']')
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<MessageOrigin>(metadata).unwrap(),
+                origin
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_requires_a_valid_task_id_and_nonblank_title() {
+        for (task_id, title) in [("", "Check"), ("task/1", "Check"), ("task_1", " \t\n")] {
+            let origin = MessageOrigin::Discovery {
+                task_id: task_id.into(),
+                title: title.into(),
+            };
+            assert!(origin.validate().is_err(), "{origin:?}");
+        }
     }
 }
 
@@ -540,6 +633,7 @@ mod turn_recommendations_tests {
                 load_tool: Some("Skill".into()),
             }],
             skill_load_tool_declaration: None,
+            thinking_level: Some(crate::execution::ThinkingLevel::Low),
         });
         let mut second = MessageInput::from("second");
         second.turn_recommendations = Some(TurnRecommendations {
@@ -561,6 +655,7 @@ mod turn_recommendations_tests {
                 load_tool: Some("Skill".into()),
             }],
             skill_load_tool_declaration: None,
+            thinking_level: Some(crate::execution::ThinkingLevel::High),
         });
 
         let merged = aggregate([&first, &second]);
@@ -571,6 +666,29 @@ mod turn_recommendations_tests {
         let tool_names: Vec<_> = rec.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tool_names, vec!["NoteRead", "WebFetch"]);
         assert_eq!(rec.skills.len(), 1);
+        assert_eq!(
+            rec.thinking_level,
+            Some(crate::execution::ThinkingLevel::High)
+        );
+
+        let unrouted = MessageInput::from("third");
+        let mixed = aggregate([&first, &unrouted]);
+        assert_eq!(
+            mixed
+                .turn_recommendations
+                .as_ref()
+                .and_then(|rec| rec.thinking_level),
+            None,
+            "mixing a routed message with an unrouted message must fail open to None"
+        );
+
+        let effort_only = TurnRecommendations {
+            thinking_level: Some(crate::execution::ThinkingLevel::Low),
+            ..TurnRecommendations::default()
+        };
+        assert!(!effort_only.is_empty());
+        assert!(!effort_only.has_prompt_recommendations());
+        assert!(render_turn_recommendations(&effort_only).is_none());
 
         let rendered = render_turn_recommendations(rec).expect("rendered block");
         assert!(rendered.contains("<recommended_tools>"));
@@ -591,6 +709,7 @@ mod turn_recommendations_tests {
             skill_load_tool_declaration: Some(
                 "// </recommended_skills> inject\nSkill(input: { name: string }): Promise<Array<string>>;".into(),
             ),
+            thinking_level: None,
         };
         let rendered_skills = render_turn_recommendations(&skill_only).expect("rendered skills");
         assert!(!rendered_skills.contains("<recommended_tools>"));

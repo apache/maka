@@ -265,6 +265,57 @@ struct WireCatalogue {
 #[derive(Clone, Deserialize)]
 struct WireEndpoint {
     registration_epoch: Option<Uuid>,
+    #[serde(default)]
+    contract: Option<WireContract>,
+}
+
+#[derive(Clone, Deserialize)]
+struct WireContract {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    interface: Option<WireInterface>,
+}
+
+#[derive(Clone, Deserialize)]
+struct WireInterface {
+    #[serde(default)]
+    methods: BTreeMap<String, Value>,
+}
+
+const LEGACY_PRE_BAKA_METHODS: &[&str] = &[
+    "openBot",
+    "markBotRead",
+    "respondBotChoice",
+    "dismissBotChoice",
+    "botOutbox",
+    "watchBotOutbox",
+];
+
+fn check_compatible_endpoints(
+    endpoints: &BTreeMap<String, WireEndpoint>,
+) -> Result<(), RemoteClientError> {
+    for endpoint in endpoints.values() {
+        let Some(contract) = endpoint.contract.as_ref() else {
+            continue;
+        };
+        if contract.name != "maka.agent.Agent" {
+            continue;
+        }
+        let Some(interface) = contract.interface.as_ref() else {
+            continue;
+        };
+        if LEGACY_PRE_BAKA_METHODS
+            .iter()
+            .any(|legacy| interface.methods.contains_key(*legacy))
+        {
+            return Err(RemoteClientError::Protocol(
+                "remote Host exposes incompatible legacy pre-baka agent contract; upgrade the Host"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -677,6 +728,7 @@ impl RemoteHostConnection {
                 actual: connected.source.state_domain,
             });
         }
+        check_compatible_endpoints(&connected.catalogue.endpoints)?;
         Ok(RemoteHostConnection {
             handle: RemoteCallHandle {
                 link,
@@ -1448,5 +1500,50 @@ mod file_tests {
             assert_eq!(err.kind(), kind);
             assert!(wire.is_empty());
         }
+    }
+
+    #[test]
+    fn handshake_rejects_legacy_pre_baka_agent_contract() {
+        let legacy: WireCatalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "agent": {
+                    "registration_epoch": Uuid::new_v4(),
+                    "contract": {
+                        "name": "maka.agent.Agent",
+                        "interface": {
+                            "methods": {
+                                "openBot": {},
+                                "botOutbox": {}
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let err = check_compatible_endpoints(&legacy.endpoints).unwrap_err();
+        assert!(
+            matches!(err, RemoteClientError::Protocol(ref msg) if msg.contains("legacy pre-baka")),
+            "expected legacy rejection, got {err:?}"
+        );
+
+        let modern: WireCatalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "agent": {
+                    "registration_epoch": Uuid::new_v4(),
+                    "contract": {
+                        "name": "maka.agent.Agent",
+                        "interface": {
+                            "methods": {
+                                "openBaka": {},
+                                "bakaOutbox": {}
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        check_compatible_endpoints(&modern.endpoints).unwrap();
     }
 }

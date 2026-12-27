@@ -82,6 +82,8 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  codeTextStyle,
+  fontSizes,
   lineWidth,
   quietFocusStyle,
   radius,
@@ -499,7 +501,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     deleting.set(false);
     const effect = plan?.task.effect;
     const renewing = wasApproved(plan);
-    // A Bot-created plan opens with the profile it requested; approving still takes the user's click.
+    // A Baka-created plan opens with the profile it requested; approving still takes the user's click.
     const profile = plan ? discoveryWorkerTools(effect) : 'read_only';
     // Only a first approval starts from preset defaults. A lost grant starts with no optional tools.
     initialToolSelection = planSelection(plan) ?? (renewing ? {} : undefined);
@@ -1083,9 +1085,62 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             <If
               when={!editingPlan() || editingPlan()!.task.schedule.kind === 'interval'}
               else={
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Discovery existing schedule')}
-                </Text>
+                <If
+                  when={editingPlan()?.task.schedule.kind === 'script'}
+                  else={
+                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      {tr('Discovery existing schedule')}
+                    </Text>
+                  }
+                >
+                  {() => (
+                    <View style={{ gap: 6 }}>
+                      <View style={{ gap: 2 }}>
+                        <Text
+                          style={{
+                            ...bodyTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                          }}
+                        >
+                          {tr('Script condition')}
+                        </Text>
+                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          {(() => {
+                            const plan = editingPlan();
+                            if (!plan || plan.task.schedule.kind !== 'script') return '';
+                            return formatScheduleCaption(plan.task.schedule, plan.timezone, zone);
+                          })()}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          borderRadius: radius(8),
+                          backgroundColor: C.surface,
+                          borderWidth: lineWidth(),
+                          borderColor: C.lineSoft,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <Scroll style={{ maxHeight: 200 }} contentStyle={{ padding: 12 }}>
+                          <Text
+                            style={{
+                              ...codeTextStyle,
+                              fontSize: fontSizes.caption,
+                              color: C.text,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {(() => {
+                              const schedule = editingPlan()?.task.schedule;
+                              return schedule?.kind === 'script' ? schedule.source : '';
+                            })()}
+                          </Text>
+                        </Scroll>
+                      </View>
+                    </View>
+                  )}
+                </If>
               }
             >
               <SettingsSelect
