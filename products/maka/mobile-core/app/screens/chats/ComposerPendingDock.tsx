@@ -34,11 +34,8 @@ import {
 } from 'nsh';
 import { ContextMenu, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { tr } from '../../locale';
-import {
-  canRetryPendingSend,
-  sendPreview,
-  type createConversationController,
-} from '../../state/chat';
+import { canRetryPendingSend, type createConversationController } from '../../state/chat';
+import { pendingSendBubble } from '../../state/steerQueue';
 import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
@@ -286,8 +283,7 @@ export function ComposerPendingDock(props: {
     const base = await ctrl.readQueuedMessage(messageId);
     if (base) editing.set({ messageId, base, text: base.message });
   };
-  const steerItems = (messageId: string, text: string): MenuButtonItem[] => {
-    const key = ctrl.steerKeys().get(messageId);
+  const steerItems = (key: string | undefined, text: string): MenuButtonItem[] => {
     const disabled = ctrl.queueBusy() || !!editing();
     const items: MenuButtonItem[] = [
       { id: 'detail', label: tr('Steer · Waiting for next step'), disabled: true },
@@ -301,7 +297,7 @@ export function ComposerPendingDock(props: {
     return items;
   };
   const selectSteer = (id: string, messageId: string) => {
-    const key = ctrl.steerKeys().get(messageId);
+    const key = ctrl.queuedSteers().get(messageId)?.menuKey;
     if (!key || ctrl.queueBusy() || editing()) return;
     if (id === `edit:${key}`) void startEdit(messageId);
     else if (id === `delete:${key}`) void ctrl.cancelQueuedMessage(messageId);
@@ -397,8 +393,9 @@ export function ComposerPendingDock(props: {
               >
                 <Each of={visibleSends()} key={(send) => send.id}>
                   {(send) => {
+                    const bubble = computed(() => pendingSendBubble(send(), ctrl.queuedSteers()));
                     const text = computed(() => {
-                      const preview = sendPreview(send().draft);
+                      const { preview } = bubble();
                       return ctrl.isRoom() ? roomText(preview) : preview;
                     });
                     const failed = () => send().state === 'failed';
@@ -422,7 +419,7 @@ export function ComposerPendingDock(props: {
                     const items = (): MenuButtonItem[] => {
                       const current = send();
                       if (current.state === 'queued' && current.delivery === 'steer')
-                        return steerItems(current.messageId, text());
+                        return steerItems(bubble().menuKey, text());
                       const copyItem = {
                         id: 'copy',
                         label: tr('Copy'),
@@ -515,7 +512,10 @@ export function ComposerPendingDock(props: {
                       accessibilityLabel={
                         entry().preview + ' · ' + tr('Steer · Waiting for next step')
                       }
-                      items={steerItems(entry().messageId, entry().preview)}
+                      items={steerItems(
+                        ctrl.queuedSteers().get(entry().messageId)?.menuKey,
+                        entry().preview,
+                      )}
                       onSelect={({ id }) => {
                         if (id === 'copy') void copy(entry().preview, tr('Copied'));
                         else selectSteer(id, entry().messageId);
