@@ -232,7 +232,7 @@ function PreviewBody(
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
   const drag = createAnimatedValue(0);
-  const titlePanEnabled = () => props.nativeZoom() === false || reduceMotion();
+  const dismissPanEnabled = () => !zoomed() && (props.nativeZoom() === false || reduceMotion());
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
@@ -428,6 +428,18 @@ function PreviewBody(
   return (
     <View
       testID="chat-image-preview-body"
+      pan={dismissPanEnabled() ? { y: drag } : undefined}
+      panActivation={{ direction: 'down' }}
+      onPanEnd={
+        dismissPanEnabled()
+          ? (event) => {
+              if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
+                props.preview.close();
+              else if (reduceMotion()) drag.set(0);
+              else drag.spring(0, { velocity: event.velocity.y });
+            }
+          : undefined
+      }
       style={{
         flex: 1,
         translate: [0, drag],
@@ -440,18 +452,6 @@ function PreviewBody(
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
-          pan={titlePanEnabled() ? { y: drag } : undefined}
-          panActivation={{ direction: 'down' }}
-          onPanEnd={
-            titlePanEnabled()
-              ? (event) => {
-                  if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
-                    props.preview.close();
-                  else if (reduceMotion()) drag.set(0);
-                  else drag.spring(0, { velocity: event.velocity.y });
-                }
-              : undefined
-          }
           style={{
             ...previewGlass(),
             flex: 1,
