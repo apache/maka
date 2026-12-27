@@ -1969,11 +1969,49 @@ pub fn clipboard_command_unasked(goal: &str, item: &str) -> bool {
     const COMMANDS: &[&str] = &["copy", "cut", "paste", "复制", "拷贝", "剪切", "粘贴"];
     let item = item.trim().to_lowercase();
     let first = item.split_whitespace().next().unwrap_or_default();
-    (COMMANDS.contains(&first)
+    // "Export to Clipboard" is a copy by another name.
+    let onto = ["clipboard", "pasteboard", "剪贴板", "剪切板", "剪贴簿"]
+        .iter()
+        .any(|word| item.contains(word))
+        && !item.starts_with("show")
+        && !item.starts_with("显示");
+    (onto
+        || COMMANDS.contains(&first)
         || COMMANDS
             .iter()
             .any(|word| !word.is_ascii() && item.starts_with(word)))
         && !asks_for_clipboard(goal)
+}
+
+/// Whether a line asks the app for a new item, such as a folder, that a list then shows.
+pub fn makes_item(command: &Command) -> bool {
+    let makes = |name: &str| {
+        let name = name.trim().to_lowercase();
+        name == "+"
+            || [
+                "new ",
+                "add ",
+                "create ",
+                "duplicate",
+                "新建",
+                "新增",
+                "添加",
+                "创建",
+                "复制",
+            ]
+            .iter()
+            .any(|word| name.starts_with(word))
+    };
+    match command {
+        Command::Menu { path, .. } => path.last().is_some_and(|name| makes(name)),
+        Command::Context { path, .. } => path.last().is_some_and(|name| makes(name)),
+        Command::Click { target } => makes(&target.name),
+        Command::Key { chord } => matches!(
+            chord.to_lowercase().as_str(),
+            "cmd+n" | "cmd+shift+n" | "shift+cmd+n" | "cmd+d"
+        ),
+        _ => false,
+    }
 }
 
 /// A figure of two digits or more that an answer gives and that the lines did not write. `typed`
@@ -2348,6 +2386,38 @@ pub fn only_opens(goal: &str, names: &[&str]) -> bool {
     named && opens && !rest.contains(char::is_alphanumeric)
 }
 
+/// Whether the goal asks for the app to stand in front of the person's other windows while it is
+/// operated: "bring WeChat to the front and search for …". The app and the wish stand in one
+/// clause, so that "without bringing it to the front" and a wish about another app do not count.
+pub fn asks_in_front(goal: &str, names: &[&str]) -> bool {
+    const WISHES: &[&str] = &[
+        "到前台",
+        "到最前",
+        "到前面",
+        "于前台",
+        "to the front",
+        "to the foreground",
+        "in the foreground",
+        "to front",
+    ];
+    const REFUSALS: &[&str] = &["不", "别", "无需", "勿"];
+    const LATIN_REFUSALS: &[&str] = &["not", "don't", "don’t", "never", "without", "no need"];
+    let goal = goal.to_lowercase();
+    goal.split(['，', '。', '；', '！', '？', ',', ';', '!', '?', '\n'])
+        .flat_map(|clause| clause.split(". "))
+        .any(|clause| {
+            names
+                .iter()
+                .map(|name| name.trim().to_lowercase())
+                .any(|name| !name.is_empty() && !places(clause, &name).is_empty())
+                && WISHES.iter().any(|wish| clause.contains(wish))
+                && !REFUSALS.iter().any(|word| clause.contains(word))
+                && !LATIN_REFUSALS
+                    .iter()
+                    .any(|word| !places(clause, word).is_empty())
+        })
+}
+
 /// What the name of a menu item starts with when the item switches something of the app on or off.
 const SWITCHES: &[&str] = &[
     "show", "hide", "enable", "disable", "turn on", "turn off", "allow", "always", "never", "显示",
@@ -2464,6 +2534,37 @@ mod tests {
     }
 
     #[test]
+    fn an_export_to_the_clipboard_is_a_copy() {
+        assert!(clipboard_command_unasked(
+            "停止录制，并保存录制文件",
+            "导出到剪贴板"
+        ));
+        assert!(!clipboard_command_unasked(
+            "把录制结果复制到剪贴板",
+            "导出到剪贴板"
+        ));
+        assert!(!clipboard_command_unasked(
+            "停止录制，并保存录制文件",
+            "导出…"
+        ));
+    }
+
+    #[test]
+    fn a_new_folder_is_an_item_that_a_line_makes() {
+        assert!(makes_item(&Command::Menu {
+            path: vec!["文件".into(), "新建文件夹".into()],
+            to: None
+        }));
+        assert!(makes_item(&Command::Key {
+            chord: "cmd+shift+n".into()
+        }));
+        assert!(!makes_item(&Command::Menu {
+            path: vec!["文件".into(), "重新命名".into()],
+            to: None
+        }));
+    }
+
+    #[test]
     fn words_that_only_ask_or_forbid_a_change_are_a_question() {
         for goal in [
             "Which theme is on?",
@@ -2514,6 +2615,25 @@ mod tests {
             assert!(!only_opens(goal, &wechat), "{goal}");
         }
         assert!(only_opens("打开系统设置", &["System Settings", "系统设置"]));
+    }
+
+    #[test]
+    fn a_goal_brings_an_app_to_the_front_only_when_it_asks_for_that_app() {
+        let wechat = ["WeChat", "微信"];
+        for goal in [
+            "现在开始演示：把微信切到前台并最大化。然后在微信顶部搜索框输入「maka core」",
+            "Bring WeChat to the front, then search for maka core",
+        ] {
+            assert!(asks_in_front(goal, &wechat), "{goal}");
+        }
+        for goal in [
+            "在微信里搜索 maka core",
+            "不要把微信切到前台，搜索 maka core",
+            "Search WeChat for maka core without bringing it to the front",
+            "把计算器切到前台，再到微信里搜索 maka core",
+        ] {
+            assert!(!asks_in_front(goal, &wechat), "{goal}");
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ mod outline;
 mod page;
 mod personal;
 mod picture;
+mod rows;
 mod select;
 mod translate;
 mod tree;
@@ -60,6 +61,7 @@ pub use apps::only as only_apps;
 use ax::{Attributes, AxFailure, Element};
 use input::Input;
 use outline::Limits;
+pub use picture::glance;
 use select::{Found, Purpose, role_word};
 use tree::{Node, Reader, Snapshot};
 use watch::{Signals, Watcher};
@@ -68,6 +70,8 @@ use watch::{Signals, Watcher};
 /// no page waits once more.
 const FIRST_PAGE: Duration = Duration::from_millis(3000);
 const AGAIN_PAGE: Duration = Duration::from_millis(1200);
+/// How long a window without a change and without a sign of work is waited for.
+const AT_REST: Duration = Duration::from_secs(10);
 /// How long a command waits for the element it names.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// How long a command waits for an element whose name the caller has not been shown. Such a
@@ -427,6 +431,11 @@ pub struct MacDesktop {
     button_pressed: Option<Instant>,
     /// The commands that this goal chose in the menu of an icon in the menu bar.
     icon_commands: Vec<String>,
+    /// What the rows of the window were called before a line made a new item in it, until a line
+    /// has named that item.
+    made: Option<Vec<String>>,
+    /// The rows that a line of this goal named by their own words.
+    rows_named: Vec<String>,
     /// The controls beside the main part of a page that a line of this goal was refused once.
     beside_told: RefCell<Vec<String>>,
     shown_at: RefCell<Option<String>>,
@@ -591,6 +600,8 @@ impl MacDesktop {
             beside_told: RefCell::new(Vec::new()),
             button_pressed: None,
             icon_commands: Vec::new(),
+            made: None,
+            rows_named: Vec::new(),
             sent: None,
             made_buttons: RefCell::new(Vec::new()),
             goal_began: None,
@@ -1906,8 +1917,8 @@ impl MacDesktop {
         Ok(Outcome::Done)
     }
 
-    /// Brings the target app to the front when the goal is to open it and nothing else. This is
-    /// the one case in which a goal takes the front from the person.
+    /// Brings the target app to the front when the goal is to open it and nothing else, or asks
+    /// for that in words. No other goal takes the front from the person.
     fn present_if_asked(&mut self, gate: &mut Gate) -> Result<(), Stop> {
         let app = &self.target()?.app;
         let names = [
@@ -1915,11 +1926,9 @@ impl MacDesktop {
             app.localized.as_str(),
             app.bundle_id.as_str(),
         ];
-        if !self
-            .goal
-            .as_ref()
-            .is_some_and(|goal| guard::only_opens(goal, &names))
-        {
+        if !self.goal.as_ref().is_some_and(|goal| {
+            guard::only_opens(goal, &names) || guard::asks_in_front(goal, &names)
+        }) {
             return Ok(());
         }
         let app = app.clone();
@@ -2011,6 +2020,7 @@ impl MacDesktop {
                 continue;
             }
             self.check_press(&snapshot, index)?;
+            self.note_row(&snapshot, index, selector);
             if snapshot.nodes[index].drawn.is_some()
                 && let (Some(goal), Some(name)) = (self.said(), snapshot.nodes[index].value_text())
                 && let Some(other) = select::other_name(&goal, &name)
@@ -2426,6 +2436,21 @@ impl MacDesktop {
         // A list with the keyboard takes letters as the start of a row's name and goes to that
         // row: the text is written nowhere, and another row is chosen than the lines chose.
         if keys_choose_a_row(&role_of(&focus), text) {
+            if let Some((snapshot, row)) = self.made_row(Duration::from_millis(1500))? {
+                let field = rows::fields(&snapshot.nodes, row)[0];
+                return self.fill_found(
+                    snapshot,
+                    field,
+                    &Selector {
+                        role: None,
+                        name: String::new(),
+                        index: None,
+                        within: None,
+                    },
+                    text,
+                    gate,
+                );
+            }
             let what = focus
                 .as_ref()
                 .map(|focus| outline::describe(&focus.nodes, 0))
@@ -2454,6 +2479,12 @@ impl MacDesktop {
             .filter(|_| !text.trim().is_empty())
         {
             return Err(keys_choose(&popup));
+        }
+        if let Some(element) = element
+            .as_ref()
+            .filter(|_| !on_page && takes_text(&role_of(&focus)) && !text.trim().is_empty())
+        {
+            self.check_row_with_keyboard(element)?;
         }
         let control = focus
             .as_ref()
@@ -2670,12 +2701,253 @@ impl MacDesktop {
     }
 
     fn fill(&mut self, selector: &Selector, text: &str, gate: &mut Gate) -> Result<Outcome, Stop> {
+        if let Some((snapshot, field)) = self.field_of_made(selector)? {
+            return self.fill_found(snapshot, field, selector, text, gate);
+        }
         let (snapshot, index) = loop {
             let found = self.locate(selector, Purpose::Type)?;
             if !self.gave_way()? {
                 break found;
             }
         };
+        if let Some(row) = rows::around(&snapshot.nodes, index)
+            .filter(|_| snapshot.page_of(index).is_none() && snapshot.nodes[index].takes_text())
+        {
+            self.note_row(&snapshot, index, selector);
+            self.check_row(&snapshot, row, &selector.name)?;
+        }
+        self.fill_found(snapshot, index, selector, text, gate)
+    }
+
+    /// Keeps the name of the row that a line chose by words that stand in the row itself. A
+    /// number, or the name of a field that every row has, does not say which row is meant.
+    fn note_row(&mut self, snapshot: &Snapshot, index: usize, selector: &Selector) {
+        if selector.index.is_some() || snapshot.page_of(index).is_some() {
+            return;
+        }
+        let Some(name) =
+            rows::around(&snapshot.nodes, index).and_then(|row| rows::name(&snapshot.nodes, row))
+        else {
+            return;
+        };
+        let (called, says) = (name.to_lowercase(), |text: &str| {
+            !text.trim().is_empty()
+                && text.trim().chars().count() * 2 >= rows::stem(&name).0.chars().count()
+        });
+        if [Some(&selector.name), selector.within.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|text| says(text) && called.contains(&text.trim().to_lowercase()))
+        {
+            self.rows_named.push(name);
+        }
+    }
+
+    /// Refuses to write into a row that neither the goal nor a line has named: what stands there
+    /// is lost, as the name of another file is.
+    fn check_row(&self, snapshot: &Snapshot, row: usize, field: &str) -> Result<(), Stop> {
+        let nodes = &snapshot.nodes;
+        let Some(goal) = self.said().filter(|_| rows::has_fellows(nodes, row)) else {
+            return Ok(());
+        };
+        let Some(name) = rows::name(nodes, row)
+            .filter(|name| !self.rows_named.contains(name) && !rows::asked_for(&goal, nodes, row))
+        else {
+            return Ok(());
+        };
+        let selected = (0..nodes.len())
+            .filter(|&at| nodes[at].is("AXRow") && nodes[at].selected)
+            .find_map(|at| rows::name(nodes, at));
+        let selected = selected
+            .map(|name| format!(" The selected row is {name:?}."))
+            .unwrap_or_default();
+        let how = rows::how_to_name(
+            if field.is_empty() { "Name" } else { field },
+            "name of the row",
+        );
+        Err(self.stop_near(snapshot, format!("this would write over {name:?}, a row that the goal does not name, so nothing was written.{selected} Name the row that the text is for: {how}")))
+    }
+
+    /// The same for keys that go to the field with the keyboard.
+    fn check_row_with_keyboard(&mut self, element: &Element) -> Result<(), Stop> {
+        let Some(snapshot) = self.snapshot(false, COPY)? else {
+            return Ok(());
+        };
+        let Some(row) = snapshot
+            .elements
+            .iter()
+            .position(|one| one == element)
+            .and_then(|index| rows::around(&snapshot.nodes, index))
+        else {
+            return Ok(());
+        };
+        if self
+            .made
+            .as_ref()
+            .is_some_and(|before| rows::made_since(&snapshot.nodes, before) == Some(row))
+        {
+            self.made = None;
+            return Ok(());
+        }
+        self.check_row(&snapshot, row, "")
+    }
+
+    /// The row of the item that a line of this goal made and none has named yet. An app shows it
+    /// some time after the command.
+    fn made_row(&mut self, limit: Duration) -> Result<Option<(Arc<Snapshot>, usize)>, Stop> {
+        let Some(before) = self.made.clone() else {
+            return Ok(None);
+        };
+        let began = Instant::now();
+        loop {
+            let seen = self.signals.count();
+            let now = self.snapshot(false, COPY)?;
+            if let Some(found) = now
+                .as_ref()
+                .and_then(|now| rows::made_since(&now.nodes, &before).map(|row| (now.clone(), row)))
+            {
+                self.made = None;
+                return Ok(Some(found));
+            }
+            if began.elapsed() >= limit {
+                return Ok(None);
+            }
+            self.wait_for_news(seen, now.as_deref());
+        }
+    }
+
+    /// The field that a line means which names a field and no row, after a line that made an item:
+    /// the field of the new row, and not the one that has its number in the list.
+    fn field_of_made(
+        &mut self,
+        selector: &Selector,
+    ) -> Result<Option<(Arc<Snapshot>, usize)>, Stop> {
+        if self.made.is_none() || selector.within.is_some() {
+            return Ok(None);
+        }
+        let Some(now) = self.snapshot(false, COPY)? else {
+            return Ok(None);
+        };
+        let alike = self.named_like(
+            &now.nodes,
+            &Selector {
+                index: None,
+                ..selector.clone()
+            },
+            Purpose::Type,
+        );
+        if alike.is_empty()
+            || alike
+                .iter()
+                .any(|&(index, _)| rows::around(&now.nodes, index).is_none())
+        {
+            return Ok(None);
+        }
+        let Some((snapshot, row)) = self.made_row(Duration::from_millis(1500))? else {
+            return Ok(None);
+        };
+        let alike = self.named_like(
+            &snapshot.nodes,
+            &Selector {
+                index: None,
+                ..selector.clone()
+            },
+            Purpose::Type,
+        );
+        let field = alike
+            .iter()
+            .map(|&(index, _)| index)
+            .find(|&index| rows::around(&snapshot.nodes, index) == Some(row));
+        Ok(field.map(|field| (snapshot, field)))
+    }
+
+    /// Puts the keyboard into the field of a row, as the app has it when a person edits a name.
+    /// A list shows a text that is set on a field which is not edited, and never keeps it.
+    fn edit_in_row(
+        &mut self,
+        snapshot: &Snapshot,
+        index: usize,
+        row: usize,
+        permit: &Permit,
+    ) -> Result<(), Stop> {
+        let element = &snapshot.elements[index];
+        let keyboard = |this: &Self| {
+            this.target
+                .as_ref()
+                .and_then(|target| target.element.get("AXFocusedUIElement").ok())
+                .and_then(|raw| raw.element())
+        };
+        let role = |element: &Element| {
+            element
+                .get("AXRole")
+                .ok()
+                .and_then(|raw| raw.text())
+                .unwrap_or_default()
+        };
+        for attempt in 0..3 {
+            if attempt > 0 {
+                let _ = select_row(snapshot, row, permit);
+                self.take_keyboard()?;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let _ = element.set_flag("AXFocused", true, permit);
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_millis(250) {
+                match keyboard(self) {
+                    // A list that kept the keyboard did not begin the editing.
+                    Some(focused)
+                        if matches!(
+                            role(&focused).as_str(),
+                            "AXOutline" | "AXTable" | "AXList" | "AXBrowser"
+                        ) => {}
+                    _ => return Ok(()),
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        let name = rows::name(&snapshot.nodes, row).unwrap_or_default();
+        Err(self.stop_near(snapshot, format!("the row {name:?} did not begin to be edited, so nothing was written. Select it with click row {name:?}, choose the app's own command to rename or edit it in the menus, then type the text")))
+    }
+
+    /// Waits until a row shows what was written into it. A list that still shows the old text and
+    /// not the new one did not take it.
+    fn check_row_took(&mut self, was: &str, wanted: &str) -> Result<(), Stop> {
+        let began = Instant::now();
+        loop {
+            let seen = self.signals.count();
+            let Some(now) = self.snapshot(false, COPY)? else {
+                return Ok(());
+            };
+            let shows = |text: &str| {
+                now.nodes.iter().enumerate().any(|(at, node)| {
+                    rows::around(&now.nodes, at).is_some()
+                        && node
+                            .value_text()
+                            .is_some_and(|value| tree::clean(&value).trim() == text.trim())
+                })
+            };
+            // A dialog about the new text is for the lines that follow.
+            if shows(wanted)
+                || !shows(was) && began.elapsed() > Duration::from_millis(300)
+                || self.front_window().is_some_and(|window| is_over(&window))
+            {
+                return Ok(());
+            }
+            if began.elapsed() > Duration::from_millis(1500) {
+                return Err(self.stop_near(&now, format!("the list did not take the text: it still shows {was:?} and no {wanted:?}. Nothing was changed")));
+            }
+            self.wait_for_news(seen, Some(&now));
+        }
+    }
+
+    fn fill_found(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        index: usize,
+        selector: &Selector,
+        text: &str,
+        gate: &mut Gate,
+    ) -> Result<Outcome, Stop> {
         let (node, element) = (&snapshot.nodes[index], &snapshot.elements[index]);
         if node.is_secure() {
             return Err(Stop::for_person(PASSWORD));
@@ -2933,7 +3205,11 @@ impl MacDesktop {
             return self.fill(selector, text, gate);
         };
         let at = Instant::now();
-        let _ = element.set_flag("AXFocused", true, &permit);
+        let row = rows::around(&snapshot.nodes, index).filter(|_| !on_page);
+        match row {
+            Some(row) => self.edit_in_row(&snapshot, index, row, &permit)?,
+            None => _ = element.set_flag("AXFocused", true, &permit),
+        }
         // The number field of a page holds a number, not a text: read as a text only, it would
         // seem not to have taken the value, and the keys would write the value a second time.
         let shown = |raw: ax::Raw| {
@@ -2956,6 +3232,16 @@ impl MacDesktop {
                 .or_else(|| raw.number().map(|now| now.to_string()))
         };
         let was = shows();
+        // The ending of a file's name stays when the new name has none, as when a person types
+        // over the part that the app selected.
+        let ending = row
+            .and(was.as_deref())
+            .map(|was| rows::stem(was).1)
+            .filter(|ending| {
+                !ending.is_empty() && !text.trim().is_empty() && rows::stem(text).1.is_empty()
+            });
+        let whole = ending.map(|ending| format!("{}{ending}", text.trim_end()));
+        let text = whole.as_deref().unwrap_or(text);
         let set =
             element.is_settable("AXValue") && element.set_text("AXValue", text, &permit).is_ok();
         let wanted = tree::clean(text);
@@ -3054,6 +3340,14 @@ impl MacDesktop {
             watched,
             ..Pending::new(Kind::Typing, at)
         });
+        if row.is_some()
+            && (submits || in_cell)
+            && let Some(was) =
+                was.filter(|was| !was.trim().is_empty() && tree::clean(was) != wanted)
+        {
+            self.catch_up();
+            self.check_row_took(&was, &wanted)?;
+        }
         Ok(Outcome::Done)
     }
 
@@ -5329,6 +5623,10 @@ impl MacDesktop {
             Some((before, (pending.at + PATIENCE).min(deadline)))
         });
         let mut last: Option<Arc<Snapshot>> = None;
+        let asked = self
+            .said()
+            .is_some_and(|said| said.to_lowercase().contains(&text.trim().to_lowercase()));
+        let mut still = Instant::now();
         loop {
             let seen = self.signals.count();
             let late = Instant::now() >= deadline;
@@ -5338,6 +5636,29 @@ impl MacDesktop {
                 }
                 other => other,
             };
+            // A text that the model made up does not come. A window at rest that shows no work
+            // under way is not waited for to the end, unless the person's words say the text.
+            let changed = last
+                .as_ref()
+                .zip(snapshot.as_ref())
+                .is_none_or(|(last, now)| !now.shows_what(last));
+            let works = |now: &Snapshot| {
+                now.nodes.iter().any(|node| {
+                    matches!(
+                        node.role.as_str(),
+                        "AXProgressIndicator" | "AXBusyIndicator"
+                    )
+                })
+            };
+            if changed || snapshot.as_deref().is_none_or(works) || asked {
+                still = Instant::now();
+            }
+            if let Some(now) = snapshot
+                .as_ref()
+                .filter(|now| still.elapsed() >= AT_REST && !select::shows(&now.nodes, text))
+            {
+                return Err(self.stop_near(now, format!("{text:?} did not appear, and nothing in the window has changed for {} s: do not wait for it again, look at what the window shows", AT_REST.as_secs())));
+            }
             match &snapshot {
                 Some(snapshot) if select::shows(&snapshot.nodes, text) => {
                     let waits = stale.as_ref().is_some_and(|(before, until)| {
@@ -5406,6 +5727,14 @@ impl MacDesktop {
             && let Some(snapshot) = self.snapshot(false, COPY)?
         {
             check_wall(&snapshot.nodes, None)?;
+        }
+        if guard::makes_item(command) {
+            self.catch_up();
+            self.made = self
+                .snapshot(false, COPY)?
+                .filter(|now| !now.has_page())
+                .map(|now| rows::names(&now.nodes))
+                .filter(|names| !names.is_empty());
         }
         let outcome = match command {
             Command::Click { target } => self.click(target, gate),
@@ -5937,6 +6266,8 @@ impl Desktop for MacDesktop {
         self.button_pressed = None;
         self.sent = None;
         self.icon_commands.clear();
+        self.made = None;
+        self.rows_named.clear();
         self.made_buttons.borrow_mut().clear();
         self.goal_began = Some(Instant::now());
         self.shown_at.replace(None);

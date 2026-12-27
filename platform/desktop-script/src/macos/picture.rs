@@ -586,6 +586,22 @@ pub fn asks_for_secret(nodes: &[Node]) -> bool {
 
 /// The picture of one window without its shadow, in the screen's own resolution.
 fn capture(window: u32) -> Option<CFRetained<CGImage>> {
+    picture(window, 0)
+}
+
+/// The same with one pixel for each point, for the person to look at. A window has a picture
+/// while others cover it. `None` without the permission to record the screen, which this does
+/// not ask for.
+pub fn glance(window: u32) -> Option<CFRetained<CGImage>> {
+    const NOMINAL_RESOLUTION: u32 = 1 << 4;
+    // SAFETY: plain query without arguments.
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        return None;
+    }
+    picture(window, NOMINAL_RESOLUTION)
+}
+
+fn picture(window: u32, options: u32) -> Option<CFRetained<CGImage>> {
     const ONLY_THIS_WINDOW: u32 = 1 << 3;
     const WITHOUT_SHADOW: u32 = 1 << 0;
     type Capture = unsafe extern "C-unwind" fn(CGRect, u32, u32, u32) -> *mut CGImage;
@@ -605,7 +621,7 @@ fn capture(window: u32) -> Option<CFRetained<CGImage>> {
         },
     };
     // SAFETY: plain arguments; the image comes with a +1 retain count.
-    let image = unsafe { capture(null, ONLY_THIS_WINDOW, window, WITHOUT_SHADOW) };
+    let image = unsafe { capture(null, ONLY_THIS_WINDOW, window, WITHOUT_SHADOW | options) };
     // SAFETY: see above.
     NonNull::new(image).map(|image| unsafe { CFRetained::from_raw(image) })
 }
