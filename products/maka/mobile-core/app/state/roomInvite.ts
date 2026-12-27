@@ -30,12 +30,15 @@ export function roomComputer(host: SavedHostItem | undefined, generation?: numbe
   const { rootId, peerId } = host;
   return {
     rootId,
+    scope: JSON.stringify([peerId, binding]),
     matches: (current: SavedHostItem | undefined, currentGeneration?: number) =>
       current?.rootId === rootId &&
       current.peerId === peerId &&
       (notificationBinding(current) ?? currentGeneration) === binding,
   };
 }
+
+export type RoomComputer = NonNullable<ReturnType<typeof roomComputer>>;
 
 export function defaultInviteComputer(hosts: SavedHostItem[]) {
   if (hosts.length === 1 && !hosts[0].mirrored) return roomComputer(hosts[0]);

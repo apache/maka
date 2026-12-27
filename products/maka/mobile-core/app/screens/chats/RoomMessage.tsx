@@ -85,10 +85,12 @@ export function RoomAvatar(props: {
   sessionId?: string;
   avatarId?: string | null;
   size?: number;
+  scope?: string;
+  generation?: () => number | undefined;
 }) {
   const size = props.size ?? 28;
   const url = signal<string | null>(
-    cachedRoomAvatarUrl(props.rootId, props.sessionId, props.avatarId),
+    cachedRoomAvatarUrl(props.rootId, props.sessionId, props.avatarId, props.scope),
   );
   const loaded = signal(false);
   const failed = signal(false);
@@ -106,19 +108,28 @@ export function RoomAvatar(props: {
     const rootId = props.rootId;
     const sessionId = props.sessionId;
     const avatarId = props.avatarId;
+    const scope = props.scope;
+    const generation = props.generation?.();
     failed.set(false);
     if (!rootId || !sessionId || !avatarId) {
       setUrl(null);
       return;
     }
-    const cached = cachedRoomAvatarUrl(rootId, sessionId, avatarId);
+    const cached = cachedRoomAvatarUrl(rootId, sessionId, avatarId, scope);
     if (cached) {
       setUrl(cached);
       return;
     }
     setUrl(null);
-    void loadRoomAvatarUrl(rootId, sessionId, avatarId).then((resolved) => {
-      if (!alive || props.avatarId !== avatarId) return;
+    if (props.generation && generation === undefined) return;
+    void loadRoomAvatarUrl(rootId, sessionId, avatarId, { scope, generation }).then((resolved) => {
+      if (
+        !alive ||
+        props.avatarId !== avatarId ||
+        props.scope !== scope ||
+        (props.generation && props.generation() !== generation)
+      )
+        return;
       if (resolved) setUrl(resolved);
       else failed.set(true);
     });
@@ -345,6 +356,8 @@ export function RoomTranscriptItem(
     rootId?: string;
     sessionId?: string;
     ownerAvatarId?: string | null;
+    avatarScope?: string;
+    avatarGeneration?: () => number | undefined;
     motionKey?: string;
     onLink: (url: string) => void;
     message: AgentRoomMessage;
@@ -484,6 +497,8 @@ export function RoomTranscriptItem(
                 name={name()}
                 rootId={props.rootId}
                 sessionId={props.sessionId}
+                scope={props.avatarScope}
+                generation={props.avatarGeneration}
                 avatarId={
                   sender() === 'human'
                     ? (props.ownerAvatarId ?? props.members.get('human')?.avatarId)

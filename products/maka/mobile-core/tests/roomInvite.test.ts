@@ -48,6 +48,7 @@ test('Room recovery keeps the chosen identity across a dial, not a replacement a
   assert.ok(chosen.matches({ ...studio, hostName: 'Office' }, 2));
   assert.ok(!chosen.matches(undefined));
   assert.ok(!chosen.matches({ ...studio, peerId: 'other' }, 2));
+  assert.ok(!chosen.matches({ ...studio, pairingId: 'new' }, 1));
   assert.ok(!chosen.matches({ ...studio, pairingId: 'new' }, 2));
   const mirror = { ...studio, mirrored: true, serverBinding: 'server-1' };
   const selected = roomComputer(mirror)!;
@@ -56,12 +57,26 @@ test('Room recovery keeps the chosen identity across a dial, not a replacement a
   assert.ok(!selected.matches(studio, 4));
 });
 
+test('Room draft and avatar ownership stays with the chosen identity across reconnects', () => {
+  const paired = roomComputer(studio, 1)!;
+  const afterReconnect = roomComputer(studio, 2)!;
+  const replacement = roomComputer({ ...studio, pairingId: 'replacement' }, 2)!;
+  const otherPeer = roomComputer({ ...studio, peerId: 'other' }, 2)!;
+  const mirror = roomComputer({ ...studio, mirrored: true, serverBinding: 'server-1' }, 2)!;
+  const scope = paired.scope;
+  assert.equal(afterReconnect.scope, scope);
+  assert.notEqual(replacement.scope, scope);
+  assert.notEqual(otherPeer.scope, scope);
+  assert.notEqual(mirror.scope, scope);
+});
+
 test('a temporary computer can preview only on the explicitly chosen live connection', () => {
   const temp = { ...studio, ephemeral: true };
   assert.equal(roomComputer(temp), undefined);
   const selected = roomComputer(temp, 1)!;
   assert.ok(selected.matches(temp, 1));
   assert.ok(!selected.matches(temp, 2));
+  assert.notEqual(selected.scope, roomComputer(temp, 2)!.scope);
 });
 
 const preview = {

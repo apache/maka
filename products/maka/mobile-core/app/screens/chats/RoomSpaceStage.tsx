@@ -65,7 +65,12 @@ import {
   type RoomSpaceBinding,
 } from '../../../../workbench/app/roomSpacesCore';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
-import { registerSpaceWebAssets, unregisterSpaceWebAssets, watchHost } from '../../bridge';
+import {
+  hostQuery,
+  registerSpaceWebAssets,
+  unregisterSpaceWebAssets,
+  watchHost,
+} from '../../bridge';
 import { currentLocale, tr } from '../../locale';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { settingsRpc } from '../../state/settings/rpc';
@@ -337,7 +342,6 @@ export function IosRoomSpaceStage(props: {
   onEscape: () => void;
   onOpenSpaces: () => void;
 }): JSX.Element {
-  const rpc = settingsRpc(props.rootId);
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
   const activeSpaceId = computed(() => props.spaceId);
   const uiSource = signal<string | null>(null);
@@ -345,7 +349,7 @@ export function IosRoomSpaceStage(props: {
   const webUrl = signal<string | undefined>(undefined);
   const webBridgeScript = signal<string | undefined>(undefined);
   const contentHash = signal<string | undefined>(undefined);
-  const spaceToken = signal<string | null>(null);
+  const spaceToken = signal<{ token: string; generation: number } | null>(null);
   const isGuest = signal(false);
   const isCommunity = signal(false);
   const connectError = signal<string | null>(null);
@@ -496,7 +500,7 @@ export function IosRoomSpaceStage(props: {
               registeredWebMountId = mountId;
               const url = buildSpaceWebUrl(mountId, entry);
               batch(() => {
-                spaceToken.set(frame.token);
+                spaceToken.set({ token: frame.token, generation: connection });
                 uiRuntime.set('webview');
                 webUrl.set(url);
                 webBridgeScript.set(script);
@@ -515,7 +519,7 @@ export function IosRoomSpaceStage(props: {
         mountGen += 1;
         releaseRegisteredMount();
         batch(() => {
-          spaceToken.set(frame.token);
+          spaceToken.set({ token: frame.token, generation: connection });
           uiRuntime.set('nsh');
           webUrl.set(undefined);
           webBridgeScript.set(undefined);
@@ -567,10 +571,13 @@ export function IosRoomSpaceStage(props: {
     cleanup(disconnect);
   });
 
-  const renderSurface = (activeToken: string) => {
-    const events = createRoomSpaceViewEvents(activeToken, {
-      currentToken: () => untracked(spaceToken),
-      send: (input) => rpc.query('agent', 'roomSpaceSend', input),
+  const renderSurface = (active: { token: string; generation: number }) => {
+    const events = createRoomSpaceViewEvents(active.token, {
+      currentToken: () =>
+        props.active() && generation() === active.generation
+          ? (untracked(spaceToken)?.token ?? null)
+          : null,
+      send: (input) => hostQuery('agent', 'roomSpaceSend', input, props.rootId, active.generation),
       deliverMessage(payload) {
         if (!deliverMessage(payload)) queuedMessages.push(payload);
       },
@@ -734,7 +741,7 @@ export function useRoomSpaceLayout(options: {
   enabled?: () => boolean;
   guest: boolean;
 }) {
-  const rpc = settingsRpc(options.rootId, options.generation);
+  const rpc = settingsRpc(options.rootId, options.generation, options.generation);
   const layout = signal<RoomLayout>(defaultChatLayout());
   const installedSpaces = signal<InstalledRoomSpaceOption[]>([]);
   const catalogError = signal<string | null>(null);
