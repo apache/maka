@@ -295,6 +295,25 @@ impl Boundary {
         Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
     }
 
+    pub(crate) async fn open_with_room_network(
+        mock: MockAiServer,
+        rooms: Arc<dyn crate::owner::joined_rooms::RoomNetwork>,
+    ) -> Self {
+        Self::open_full_with_decisions(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(rooms),
+        )
+        .await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
         bot: bool,
@@ -359,6 +378,7 @@ impl Boundary {
             false,
             decisions,
             model_observation,
+            None,
         )
         .await
     }
@@ -376,6 +396,7 @@ impl Boundary {
             true,
             false,
             decisions,
+            None,
             None,
         )
         .await
@@ -400,6 +421,7 @@ impl Boundary {
             recall,
             None,
             None,
+            None,
         )
         .await
     }
@@ -415,6 +437,7 @@ impl Boundary {
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -551,6 +574,7 @@ impl Boundary {
             recall,
             decisions,
             model_observation,
+            rooms,
         )
         .await;
         Self {
@@ -601,6 +625,7 @@ impl Boundary {
         recall: bool,
         decisions: Option<Arc<dyn maka_host_runtime::application::Handler>>,
         model_observation: Option<crate::model::Observation>,
+        rooms: Option<Arc<dyn crate::owner::joined_rooms::RoomNetwork>>,
     ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -620,6 +645,7 @@ impl Boundary {
                     let state = agent_state.clone();
                     let helper = helper.clone();
                     let owner_tx = owner_tx.clone();
+                    let rooms = rooms.clone();
                     Box::pin(async move {
                         match super::Owner::open(
                             context,
@@ -629,6 +655,7 @@ impl Boundary {
                             helper,
                             crate::Resources {
                                 model_observation,
+                                rooms,
                                 ..crate::Resources::default()
                             },
                         )
@@ -1054,6 +1081,7 @@ impl Boundary {
             self.recall,
             None,
             None,
+            None,
         )
         .await;
         self.revision += 1;
@@ -1082,6 +1110,7 @@ impl Boundary {
             external,
             false,
             self.recall,
+            None,
             None,
             None,
         )

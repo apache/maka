@@ -103,6 +103,7 @@ export function RoomInfoSheet(props: {
   const disabled = () => busy() || generation() == null || session().archived;
   const ownerDisplayName = () => state()?.ownerDisplayName?.trim() || undefined;
   const members = () => state()?.members ?? [];
+  const activeMembers = () => members().filter((m) => !m.unavailable && !m.archived);
   const membersById = computed(
     () => new Map(members().map((member) => [roomMemberId(member), member])),
   );
@@ -444,7 +445,7 @@ export function RoomInfoSheet(props: {
                     </MenuButton>
                   }
                 />
-                <Each of={members()} key={roomMemberId}>
+                <Each of={activeMembers()} key={roomMemberId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
                     const canRename = () => !member().unavailable;
@@ -829,6 +830,9 @@ export function JoinedRoomInfoSheet(props: {
   const membersById = computed(
     () => new Map((state()?.members ?? []).map((member) => [roomMemberId(member), member])),
   );
+  const activeMembers = computed(() =>
+    (state()?.members ?? []).filter((member) => !member.unavailable && !member.archived),
+  );
   const ownGuestAgent = computed(() =>
     (state()?.members ?? []).find((member) => {
       const guest = guestMember(member.sessionId);
@@ -1009,9 +1013,9 @@ export function JoinedRoomInfoSheet(props: {
           <BannerNotice tone="destructive" title={work.error() || String(state.error())} />
         </If>
         <If when={state()}>
-          {(room) => (
+          {() => (
             <InsetGroup elevated header={tr('Room members')}>
-              <Each of={room().members} key={roomMemberId}>
+              <Each of={activeMembers()} key={roomMemberId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
                   const displayTitle = () =>
@@ -1076,7 +1080,7 @@ export function JoinedRoomInfoSheet(props: {
                           </MenuButton>
                         )
                       }
-                      divider={canManageAgent() || index() + 1 < room().members.length}
+                      divider={canManageAgent() || index() + 1 < activeMembers().length}
                     />
                   );
                 }}

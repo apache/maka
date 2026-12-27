@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
+import { platform, cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
@@ -92,8 +92,6 @@ export function SettingsRootScreen(props: {
   onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
-  onOpenDevice: (rootId: string) => void;
-  onOpenHostSetting: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
@@ -154,7 +152,7 @@ export function SettingsRootScreen(props: {
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={tr('Settings')}
+      title={platform.os === 'ios' ? tr('Me') : tr('Settings')}
       headerLargeTitle
       headerTransparent
       headerBackgroundOnScroll
@@ -174,13 +172,7 @@ export function SettingsRootScreen(props: {
           </If>
 
           {/* Section 1: Paired Computers */}
-          <InsetGroup
-            header={
-              savedHosts().length > 1 || Boolean(joinedServer())
-                ? tr('Paired Computers')
-                : undefined
-            }
-          >
+          <InsetGroup header={tr('Paired Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
@@ -198,13 +190,9 @@ export function SettingsRootScreen(props: {
                     .join(' · ')}
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
-                  divider={savedHosts().length > 1 || Boolean(joinedServer())}
+                  divider
                   accessibilityLabel={tr('Computer: {name}', { name: host().hostName })}
-                  onPress={() =>
-                    savedHosts().length === 1
-                      ? props.onOpenDevice(host().rootId)
-                      : props.onOpenComputer(host().rootId)
-                  }
+                  onPress={() => props.onOpenComputer(host().rootId)}
                 />
               )}
             </Each>
@@ -217,24 +205,18 @@ export function SettingsRootScreen(props: {
                   title={tr('Maka Server')}
                   subtitle={directoryStatus() ?? server().origin}
                   chevron
-                  divider={savedHosts().length > 1}
+                  divider
                   onPress={props.onOpenServer}
                 />
               )}
             </If>
-            <If when={savedHosts().length > 1}>
-              <GroupRow
-                leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
-                title={tr('Add Computer…')}
-                tone="primary"
-                onPress={openAddComputerFlow}
-              />
-            </If>
+            <GroupRow
+              leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
+              title={tr('Add Computer…')}
+              tone="primary"
+              onPress={openAddComputerFlow}
+            />
           </InsetGroup>
-
-          <If when={savedHosts().length === 1}>
-            <HostSettingsRows rootId={savedHosts()[0].rootId} onOpen={props.onOpenHostSetting} />
-          </If>
 
           {/* Section 2: This iPhone (Local Preferences) */}
           <InsetGroup header={tr('This iPhone')}>

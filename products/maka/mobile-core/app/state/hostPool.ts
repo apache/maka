@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { restoreConversation } from './lastConversation';
 import { createUsageHosts } from './usageHosts';
 import {
   followScanLink,
@@ -31,6 +32,8 @@ import {
   lifecycle,
   network,
   openUrl,
+  Storage,
+  platform,
   signal,
   untracked,
   UrlScheme,
@@ -69,6 +72,20 @@ import type { StatusKind } from '../ui/StatusDot';
 import { hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
+
+const bookmarkKey = 'maka.ios.lastConversation';
+let launchComputer: string | undefined;
+export const initialComputer = () => launchComputer;
+let savedConversation: string | null = null;
+export function rememberConversation(next: string | null) {
+  if (savedConversation === next) return;
+  savedConversation = next;
+  const write = next ? Storage.setItem(bookmarkKey, next) : Storage.removeItem(bookmarkKey);
+  void write.catch((cause) => {
+    console.warn('Could not save the last conversation', cause);
+    if (savedConversation === next) savedConversation = null;
+  });
+}
 
 const bootstrapped = signal(false);
 const bootstrapError = signal<string | null>(null);
@@ -908,10 +925,22 @@ export function startHostPool() {
   });
 
   setInterval(refreshDirectory, 15_000);
-  void bootstrap().then(
-    ({ pendingUri, ...initial }) => {
+  const bookmark =
+    platform.os === 'ios'
+      ? Storage.getItem(bookmarkKey).catch((cause) => {
+          console.warn('Could not read the last conversation', cause);
+          return null;
+        })
+      : null;
+  void Promise.all([bootstrap(), bookmark]).then(
+    ([{ pendingUri, ...initial }, saved]) => {
       applySnapshot(initial);
+      savedConversation = saved;
+      const last = restoreConversation(saved, savedHosts());
+      launchComputer = last?.rootId;
       if (pendingUri) handleIncomingUrl(pendingUri);
+      else if (!currentDeepLink() && last?.sessionId && !manualHostConnection(last.rootId))
+        deepLinkRequest.set({ target: 'session', ...last });
       bootstrapped.set(true);
       refreshDirectory();
     },

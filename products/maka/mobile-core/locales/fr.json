@@ -1095,5 +1095,7 @@
   "Custom relay": "Relais personnalisé",
   "Connect with custom relay": "Se connecter via le relais personnalisé",
   "This device has no camera. Paste a Maka Server invitation link instead.": "Cet appareil n'a pas d'appareil photo. Collez plutôt un lien d'invitation Maka Server.",
-  "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "Cet appareil n'a pas d'appareil photo. Collez plutôt un lien copié depuis Réglages → Accès à distance sur votre ordinateur."
+  "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "Cet appareil n'a pas d'appareil photo. Collez plutôt un lien copié depuis Réglages → Accès à distance sur votre ordinateur.",
+  "Message {name}\u2026": "Message à {name}…",
+  "What can I help you with?": "Comment puis-je vous aider ?"
 }
