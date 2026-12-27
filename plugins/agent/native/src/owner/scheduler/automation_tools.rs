@@ -118,6 +118,7 @@ impl AutomationTools {
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
             "Desktop",
+            "Bakadive",
             "Browser",
             "CreateGoal",
             image_generation::NAME,

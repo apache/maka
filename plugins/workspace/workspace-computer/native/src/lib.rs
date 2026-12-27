@@ -145,6 +145,7 @@ impl Computer {
 
         let tool = match name {
             "desktop" => "Desktop",
+            "bakadive" => "Bakadive",
             "browser" => "Browser",
             _ => return Err(failed("Unknown Computer method")),
         };
@@ -184,9 +185,20 @@ impl Computer {
             }
             let mut value = if name == "desktop" {
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
-                let work = maka_computer_use::desktop::Work::parse(request)?;
-                let required = work.permissions();
+                let required = maka_computer_use::system_permission::required(&request);
                 if !required.is_empty() && maka_computer_use::system_permission::supported() {
+                    system_permission::ensure(self, &call, basis, required, &operation, &cancel)
+                        .await?;
+                }
+                native
+                    .desktop(self.configuration.desktop, request, safety, cancel.clone())
+                    .await?
+            } else if name == "bakadive" {
+                let request: api::BakadiveRequest =
+                    serde_json::from_value(input).map_err(failed)?;
+                if maka_computer_use::system_permission::supported() {
+                    let required =
+                        &[maka_agent_facts::interaction::SystemPermissionGrant::Accessibility];
                     system_permission::ensure(self, &call, basis, required, &operation, &cancel)
                         .await?;
                 }
@@ -195,14 +207,7 @@ impl Computer {
                     context: context.clone(),
                 });
                 native
-                    .work(
-                        self.configuration.desktop,
-                        work,
-                        model,
-                        safety,
-                        cancel.clone(),
-                        language,
-                    )
+                    .bakadive(request.goal, model, safety, cancel.clone(), language)
                     .await?
             } else {
                 use maka_computer_use as cua;

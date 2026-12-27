@@ -173,48 +173,6 @@ mod steps;
 #[path = "desktop/native.rs"]
 mod steps;
 
-/// One Desktop call: steps, or on macOS a whole goal. A goal comes alone.
-pub enum Work {
-    Steps(DesktopRequest),
-    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
-    Goal(String),
-}
-
-impl Work {
-    pub fn parse(mut request: DesktopRequest) -> Result<Self, ToolError> {
-        let Some(goal) = request.goal.take() else {
-            return Ok(Self::Steps(request));
-        };
-        if !request.steps.is_empty() || request.target.is_some() || request.observation.is_some() {
-            return Err(failed(
-                "Pass goal alone: it takes no target, observation or steps",
-            ));
-        }
-        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
-        {
-            if goal.trim().is_empty() {
-                return Err(failed("goal is empty"));
-            }
-            Ok(Self::Goal(goal))
-        }
-        #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
-        {
-            drop(goal);
-            Err(failed(
-                "A Desktop goal runs on macOS only: pass steps instead",
-            ))
-        }
-    }
-
-    pub fn permissions(&self) -> &'static [maka_agent_facts::interaction::SystemPermissionGrant] {
-        match self {
-            Self::Steps(request) => crate::system_permission::required(request),
-            #[cfg(all(feature = "native-desktop", target_os = "macos"))]
-            Self::Goal(_) => &[maka_agent_facts::interaction::SystemPermissionGrant::Accessibility],
-        }
-    }
-}
-
 pub struct Session {
     pub confirmation: crate::cursor::Confirmation,
     #[cfg(feature = "native-desktop")]
@@ -342,45 +300,45 @@ impl Session {
             ))
         }
     }
-    pub async fn work(
+    /// Runs a whole task in the apps of this Mac.
+    pub async fn bakadive(
         &self,
-        destination: Destination,
-        work: Work,
+        goal: String,
         model: Arc<dyn crate::Completion>,
         safety: Arc<dyn crate::Safety>,
         cancel: CancellationToken,
         language: Language,
     ) -> Result<Value, ToolError> {
         #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
-        let _ = (&model, language);
-        match work {
-            Work::Steps(request) => self.desktop(destination, request, safety, cancel).await,
-            #[cfg(all(feature = "native-desktop", target_os = "macos"))]
-            Work::Goal(goal) => {
-                if destination == Destination::Windows {
-                    return Err(failed("Windows desktop requires WSL"));
-                }
-                let Some(device) = goal::Device::take(&cancel).await else {
-                    return Ok(goal::cancelled());
-                };
-                let replies = tokio_util::task::TaskTracker::new();
-                let host = self.desktop.lock().map_err(failed)?.cursor.clone();
-                let job = goal::Job {
-                    show: goal::Show::new(host, language, &goal),
-                    goal,
-                    model,
-                    safety,
-                    cancel,
-                    runtime: tokio::runtime::Handle::current(),
-                    replies: replies.clone(),
-                };
-                let result = goal::submit(job, self.desktop.clone(), device)?
-                    .await
-                    .map_err(|_| failed("The desktop goal worker stopped"));
-                replies.close();
-                replies.wait().await;
-                result?
+        {
+            let _ = (goal, model, safety, cancel, language);
+            Err(failed("Bakadive runs on macOS only"))
+        }
+        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+        {
+            if goal.trim().is_empty() {
+                return Err(failed("goal is empty"));
             }
+            let Some(device) = goal::Device::take(&cancel).await else {
+                return Ok(goal::cancelled());
+            };
+            let replies = tokio_util::task::TaskTracker::new();
+            let host = self.desktop.lock().map_err(failed)?.cursor.clone();
+            let job = goal::Job {
+                show: goal::Show::new(host, language, &goal),
+                goal,
+                model,
+                safety,
+                cancel,
+                runtime: tokio::runtime::Handle::current(),
+                replies: replies.clone(),
+            };
+            let result = goal::submit(job, self.desktop.clone(), device)?
+                .await
+                .map_err(|_| failed("The bakadive worker stopped"));
+            replies.close();
+            replies.wait().await;
+            result?
         }
     }
     pub async fn close(&mut self) -> Result<(), ToolError> {
@@ -412,49 +370,6 @@ mod interrupt_tests {
         // Subsequent mouse/key activity must not downgrade a recorded Escape emergency stop.
         state.record(PhysicalStop::Activity);
         assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
-    }
-}
-
-#[cfg(test)]
-mod work_tests {
-    use super::Work;
-    use serde_json::json;
-
-    fn parse(request: serde_json::Value) -> Result<Work, String> {
-        Work::parse(serde_json::from_value(request).unwrap()).map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn a_goal_comes_alone() {
-        assert!(matches!(
-            parse(json!({"steps": [{"op": "apps"}]})),
-            Ok(Work::Steps(request)) if request.steps.len() == 1
-        ));
-        for with in [
-            json!({"goal": "Add 1 and 2", "steps": [{"op": "apps"}]}),
-            json!({"goal": "Add 1 and 2", "target": "Calculator"}),
-            json!({"goal": "Add 1 and 2", "observation": "o1"}),
-        ] {
-            assert!(parse(with).is_err_and(|error| error.contains("goal alone")));
-        }
-    }
-
-    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
-    #[test]
-    fn a_goal_needs_words() {
-        assert!(matches!(
-            parse(json!({"goal": "Add 1 and 2"})),
-            Ok(Work::Goal(goal)) if goal == "Add 1 and 2"
-        ));
-        assert!(parse(json!({"goal": " \n"})).is_err());
-    }
-
-    #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
-    #[test]
-    fn a_goal_is_refused_where_no_engine_is_built_in() {
-        assert!(
-            parse(json!({"goal": "Add 1 and 2"})).is_err_and(|error| error.contains("macOS only"))
-        );
     }
 }
 

@@ -250,6 +250,12 @@ export const serviceToolPresentations: Record<string, ActivityPresentation> = {
     arguments: (value) => computerArguments('desktop', value),
     result: computerResult,
   },
+  'maka.workspace.Computer@1/bakadive': {
+    title: () => 'bakadive',
+    icon: 'app',
+    arguments: (value) => section('Goal', record(value)?.goal),
+    result: computerResult,
+  },
   'maka.workspace.Computer@1/browser': {
     title: () => 'Browser',
     icon: 'globe',

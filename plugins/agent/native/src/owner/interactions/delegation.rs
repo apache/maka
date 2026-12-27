@@ -239,7 +239,7 @@ impl Owner {
         }
         if let Some(execution) = scope.identity.agent() {
             if matches!(record.request, InteractionRequest::SessionApproval { .. })
-                || matches!(&record.request, InteractionRequest::ServiceApproval { tool_name, .. } if matches!(tool_name.as_str(), "Desktop" | "Browser"))
+                || matches!(&record.request, InteractionRequest::ServiceApproval { tool_name, .. } if matches!(tool_name.as_str(), "Desktop" | "Bakadive" | "Browser"))
             {
                 return Ok(NativeMutation::Returned(InteractionResult::Rejected {
                     reason: InteractionRejection::HumanActionRequired,

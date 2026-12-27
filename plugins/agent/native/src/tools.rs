@@ -687,7 +687,9 @@ pub(crate) fn catalog(
                             || contract != &computer_contract
                             || !matches!(
                                 (selection.name.as_str(), selection.method.as_str()),
-                                ("Desktop", "desktop") | ("Browser", "browser")
+                                ("Desktop", "desktop")
+                                    | ("Bakadive", "bakadive")
+                                    | ("Browser", "browser")
                             )
                     }
                 }

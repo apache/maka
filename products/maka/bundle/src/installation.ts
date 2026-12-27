@@ -106,7 +106,14 @@ export function installation(
     'computer',
     'desktop',
     'Desktop',
-    'Observe and control a host window or screen. On macOS, when the person asks for something to be done or looked up in a desktop app (they name the app, such as Calculator or System Settings, or a window), do it in that app, not with Shell and not from memory: pass their whole request unchanged as goal and nothing else. One call runs it to its end, and the reply has the answer in results[0].answer, the lines that ran in results[0].lines and a failure in error. For single steps instead, pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
+    'Observe and control a host window or screen. Pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
+    'computer',
+  );
+  add(
+    'computer',
+    'bakadive',
+    'Bakadive',
+    'Do a whole task in the apps of this Mac: open an app, read, click and type in it as the user would, also where the user is signed in. Pass their whole request unchanged as goal. One call runs it to its end: results[0].answer has the answer, results[0].lines the steps that ran, and error what went wrong.',
     'computer',
   );
   add(

@@ -41,7 +41,7 @@ pub(super) async fn current(
         return Err(failed("Explore mode does not allow Computer Use"));
     }
     let enabled = match tool {
-        "Desktop" => configuration.host_capabilities.desktop,
+        "Desktop" | "Bakadive" => configuration.host_capabilities.desktop,
         "Browser" => configuration.host_capabilities.browser,
         _ => false,
     };

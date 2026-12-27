@@ -53,7 +53,7 @@ impl RunAccess {
         cancellation: CancellationToken,
         computer: bool,
     ) -> Result<(Arc<NativeCallContext>, Arc<BoundCall>), ToolError> {
-        if computer && !matches!(tool.as_str(), "Desktop" | "Browser") {
+        if computer && !matches!(tool.as_str(), "Desktop" | "Bakadive" | "Browser") {
             return Err(ToolError::Failed("Unknown computer capability".into()));
         }
         let (target, _) = self.check_call_origin_fast(&call, Some(&tool)).await?;
@@ -199,7 +199,7 @@ impl Interactions for BoundCall {
                         .await
                 }
                 InteractionRequest::ServiceApproval { .. } => {
-                    if matches!(self.tool.as_str(), "Desktop" | "Browser")
+                    if matches!(self.tool.as_str(), "Desktop" | "Bakadive" | "Browser")
                         && let Some(original) = self.host_original.get()
                     {
                         self.access
@@ -886,7 +886,7 @@ impl ComputerAccess for BoundCall {
     }
 }
 
-/// The model that this run was admitted with, which is the only one a Desktop goal may ask: the
+/// The model that this run was admitted with, which is the only one Bakadive may ask: the
 /// request carries what the screen shows. A run of an external agent has no such model, and
 /// neither the default model nor a later choice of the Session stands in for it.
 fn script_model(
@@ -895,7 +895,7 @@ fn script_model(
     match backend {
         maka_agent_facts::durable::BackendSpec::Model { descriptor, .. } => Ok(descriptor),
         _ => Err(ToolError::Failed(
-            "A Desktop goal takes its script from the model of its own run, and this run has none: pass steps instead"
+            "Bakadive takes its script from the model of its own run, and this run has none: use Desktop instead"
                 .into(),
         )),
     }
@@ -910,7 +910,7 @@ mod script_model_tests {
     };
 
     #[test]
-    fn a_run_of_an_external_agent_gives_a_desktop_goal_no_model() {
+    fn a_run_of_an_external_agent_gives_bakadive_no_model() {
         let descriptor = ContentRef {
             digest: String::new(),
             bytes: 0,
@@ -929,7 +929,7 @@ mod script_model_tests {
         };
         for backend in [external, BackendSpec::Historical {}] {
             let refused = script_model(&backend).unwrap_err().to_string();
-            assert!(refused.contains("pass steps instead"), "{refused}");
+            assert!(refused.contains("use Desktop instead"), "{refused}");
         }
     }
 }

@@ -51,7 +51,7 @@ pub struct CellChange {
     pub at: UnixMillis,
     pub event: CellEvent,
 }
-const DESKTOP_HINT: &str = "Desktop operates the apps of this computer like a person: it opens them, clicks, types and reads. When the request names an app or a window, do it there, also when Shell or your own knowledge could answer (a sum in Calculator, a version in System Settings):";
+const BAKADIVE_HINT: &str = "does a whole task in the apps of this computer as the user would by hand: it opens an app, reads, clicks and types in it, also in apps where the user is signed in (WeChat, Slack, Mail, social feeds), and needs no API. When the user names an app, or wants something that only an app shows, call it first: before Shell, which need not check that the app is installed, and also when your own knowledge could answer (a sum in Calculator, a version in System Settings). Their asking to look at or operate their own app is consent to do so: do not ask again, and never say that you cannot reach an app before you have tried.";
 
 impl CellChange {
     pub fn new(event: CellEvent, at: UnixMillis) -> Self {
@@ -358,29 +358,25 @@ impl CodeCells {
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
         let language = self.0.executor.language();
         let mut definitions = Self::cell_definitions_for(availability, language);
-        // The whole-goal form takes its script from the model of the run, which only a native
-        // run has. By its bare name in the deferred list a model does not learn that it can
-        // operate apps at all.
-        if cfg!(target_os = "macos")
-            && availability
-                .all()
-                .nested()
-                .definitions()
-                .any(|d| d.name == "Desktop")
+        // By its bare name in the deferred list a model does not learn that it can operate apps.
+        if availability
+            .all()
+            .nested()
+            .definitions()
+            .any(|d| d.name == "Bakadive")
         {
-            let (prefix, call) = match language {
-                maka_agent_facts::execution::CodeLanguage::JavaScript => (
-                    "//",
-                    "tools.Desktop({goal: \"<their whole request, unchanged>\"})",
-                ),
-                maka_agent_facts::execution::CodeLanguage::Python => (
-                    "#",
-                    "await tools.Desktop({\"goal\": \"<their whole request, unchanged>\"})",
-                ),
+            let call = match language {
+                maka_agent_facts::execution::CodeLanguage::JavaScript => {
+                    "tools.Bakadive({goal: \"<their whole request, unchanged>\"})"
+                }
+                maka_agent_facts::execution::CodeLanguage::Python => {
+                    "await tools.Bakadive({\"goal\": \"<their whole request, unchanged>\"})"
+                }
             };
+            // First, because a model overlooks it at the end of this long description.
             definitions[0]
                 .description
-                .push_str(&format!("{prefix} {DESKTOP_HINT} {call}\n"));
+                .insert_str(0, &format!("{call} {BAKADIVE_HINT}\n\n"));
         }
         definitions
     }

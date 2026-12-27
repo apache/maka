@@ -472,8 +472,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   ];
   if (computerMethods.length && !configuration.computer)
     throw new Error('Computer tools require an explicit native installation');
-  if (computerMethods.some((method) => !['desktop', 'browser'].includes(method)))
-    throw new Error('Model Computer tools select only desktop and browser');
+  if (computerMethods.some((method) => !['desktop', 'bakadive', 'browser'].includes(method)))
+    throw new Error('Model Computer tools select only desktop, bakadive and browser');
   if (computerMethods.length)
     host.instances['workspace-computer'] = node('workspace-computer', {
       ...configuration.computer,

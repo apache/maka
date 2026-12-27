@@ -32,10 +32,13 @@ pub enum DesktopTarget {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct BakadiveRequest {
+    /// The user's whole request, unchanged.
+    pub goal: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DesktopRequest {
-    /// The whole desktop task as the person asked for it, unchanged. Runs it to its end and returns the answer. macOS only; pass nothing else with it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
     /// Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
     pub target: Option<DesktopTarget>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the target changed.
@@ -409,7 +412,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn two_mutations_accept_distinct_actions_and_logical_points() {
+    fn mutations_accept_distinct_actions_and_logical_points() {
         let desktop = json!({"target":{"app":"Example","windowId":7},"steps":[
             {"op":"hold","target":"shift"},
             {"op":"press","keys":"l","durationMs":180},
@@ -423,12 +426,15 @@ mod tests {
         assert!(validate("Desktop", &desktop).is_ok());
         assert!(validate("Browser", &browser).is_ok());
         assert!(validate("Browser", &desktop).is_err());
+        assert!(validate("Bakadive", &json!({"goal": "Open Calculator"})).is_ok());
+        assert!(validate("Bakadive", &desktop).is_err());
         assert!(validate("Desktop", &browser).is_err());
         let Interface::Service { methods } = contract().interface else {
             panic!()
         };
-        assert_eq!(methods.len(), 6);
+        assert_eq!(methods.len(), 7);
         assert_eq!(methods["browser"].output, methods["desktop"].output);
+        assert_eq!(methods["bakadive"].output, methods["desktop"].output);
         assert!(
             methods["desktop"].input["properties"]["steps"]
                 .get("maxItems")

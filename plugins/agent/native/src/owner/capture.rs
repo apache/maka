@@ -322,13 +322,18 @@ impl Owner {
                         .and_then(crate::executor::Accepted::editing_tools)
                 }),
         )?;
-        let excluded = match (host_capabilities.desktop, host_capabilities.browser) {
-            (true, true) => &[][..],
-            (false, true) => &["Desktop"][..],
-            (true, false) => &["Browser"][..],
-            (false, false) => &["Desktop", "Browser"][..],
-        };
-        let catalog = catalog.excluding(excluded);
+        let mut excluded = Vec::new();
+        if !host_capabilities.desktop {
+            excluded.push("Desktop");
+        }
+        // Bakadive drives macOS apps with a script from the model of a native run.
+        if !host_capabilities.desktop || !cfg!(target_os = "macos") || basis.executor.is_some() {
+            excluded.push("Bakadive");
+        }
+        if !host_capabilities.browser {
+            excluded.push("Browser");
+        }
+        let catalog = catalog.excluding(&excluded);
         let selection = crate::tools::SelectionSnapshot {
             definitions: catalog.definitions().cloned().collect(),
             direct_only: catalog.direct_only_names().into_iter().collect(),
