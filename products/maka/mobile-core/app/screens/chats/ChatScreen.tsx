@@ -2337,7 +2337,7 @@ export function ChatScreen(
   const MessageCaption = (props: { row: DisplayTurn | RoomTranscriptRow; body?: HistoryRow }) => (
     <If
       when={
-        !selection.active() && showsDetails(props.body?.key ?? props.row.key)
+        !editingLayout() && showsDetails(props.body?.key ?? props.row.key)
           ? messageCaption(props.row, props.body)
           : ''
       }
@@ -2393,7 +2393,7 @@ export function ChatScreen(
         onPreviewImage={openPreview}
         share={props.share}
         onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
-        selecting={selection.active()}
+        selecting={editingLayout()}
         canQuote={canQuote()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -2465,14 +2465,16 @@ export function ChatScreen(
 
   let headSize: { key: string; height: number } | undefined;
   const messageRows = new Map<string, ViewRef>();
-  const stroking = signal(false);
+  const strokeMode = signal<'starting' | 'extending' | null>(null);
+  // Reflowing replies under the fingers makes List re-anchor and sweep untouched messages.
+  const editingLayout = computed(() => selection.active() && strokeMode() !== 'starting');
   let firstDown: number | undefined;
   let stroke: ReturnType<typeof scrollingSelectionStroke>;
   const endStroke = () => {
     firstDown = undefined;
     stroke?.cancel();
     stroke = undefined;
-    stroking.set(false);
+    strokeMode.set(null);
   };
   const strokeGeneration = computed(selectionGeneration);
   effect(() => {
@@ -2515,7 +2517,7 @@ export function ChatScreen(
       if (messageRows.get(key) === row) messageRows.delete(key);
     });
     const share = computed(() => {
-      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
+      if (ctrl.isRoom() || editingLayout() || props.turn.role !== 'assistant') return;
       const reply = candidate()?.exportable;
       if (!reply) return;
       return replyShare(
@@ -2558,6 +2560,7 @@ export function ChatScreen(
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
               position={selection.index(key)! + 1}
+              overlay={!editingLayout()}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -2566,10 +2569,10 @@ export function ChatScreen(
         </If>
         <View
           testID={props.turn.role === 'user' ? 'chat-user' : undefined}
-          style={{ flex: 1, minWidth: 0 }}
+          style={{ flex: 1, minWidth: 0, pointerEvents: strokeMode() ? 'none' : 'auto' }}
         >
           <SwipeReply
-            disabled={selection.active() || stroking()}
+            disabled={selection.active() || !!strokeMode()}
             at={(props.turn.bodies.at(-1)?.first ?? props.turn.first).timestamp}
             canReply={(props.turn.role === 'user' || hasReply()) && actions.canQuote()}
             onReply={() => actions.quoteReply(appendQuote)}
@@ -2627,12 +2630,13 @@ export function ChatScreen(
             style={{ width: '100%', gap: 4 }}
           >
             <ReplyActions
+              senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
                 hasReply: props.hasReply,
               })}
               enabled={canShowReplyActions({
-                selecting: selection.active(),
+                selecting: editingLayout(),
                 hasReply: props.hasReply,
                 turn: props.turn,
                 activeRunId: ctrl.runTarget()?.runId,
@@ -2702,7 +2706,7 @@ export function ChatScreen(
             sessionId={sessionId}
             quotes={props.turn.quotes ?? []}
             onLocate={
-              selection.active()
+              editingLayout()
                 ? undefined
                 : (quote) => props.onLocate({ quote, from: props.turn.first })
             }
@@ -2723,7 +2727,7 @@ export function ChatScreen(
                   onLink={onLink}
                   row={row()}
                   details={detailsAction(props.turn.key)}
-                  selecting={selection.active()}
+                  selecting={editingLayout()}
                   onSelectMessages={props.onSelectMessages}
                   canQuote={canQuote()}
                   onQuote={quoteMessage}
@@ -4200,10 +4204,10 @@ export function ChatScreen(
         <List
           ref={(ref) => transcriptRef.set(ref)}
           // NSH blocks ancestor pans, not the responder's own UIScrollView. Rows recycle.
-          scrollable={!stroking()}
+          scrollable={!strokeMode()}
           onStartShouldSetResponderCapture={captureStroke}
           onResponderGrant={() => {
-            stroking.set(true);
+            strokeMode.set(selection.active() ? 'extending' : 'starting');
             return true;
           }}
           onResponderStart={({ touches }) => {
@@ -4219,7 +4223,7 @@ export function ChatScreen(
           }}
           onResponderReject={endStroke}
           onResponderTerminate={endStroke}
-          onResponderTerminationRequest={() => !stroking()}
+          onResponderTerminationRequest={() => !strokeMode()}
           testID="chat-transcript"
           each={transcript()}
           keyExtractor={(item) => item.key}
