@@ -259,6 +259,13 @@ export function MessageBody(props: {
     if (!parsed || !view || sourceId()) return;
     return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
   });
+  // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
+  const showMenu = computed(() => !props.selecting && isQuotable(props.row));
+  const quoteEnabled = computed(() => props.canQuote);
+  const detailsLabel = computed(() => props.details.label);
+  const canSelectMessages = computed(() => !!props.onSelectMessages);
+  const canShare = computed(() => !!props.share && isFinalBody(props.row));
+  const canAskSide = computed(() => !!props.onAskSide);
   const quoteSelection = () => {
     const text = selectedExcerpt();
     if (text && !props.selecting && props.canQuote) props.onQuote(props.row, text);
@@ -282,7 +289,7 @@ export function MessageBody(props: {
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         contextMenu={
-          !props.selecting && isQuotable(props.row)
+          showMenu()
             ? [
                 { role: 'copy' },
                 { role: 'selectAll' },
@@ -290,20 +297,24 @@ export function MessageBody(props: {
                 {
                   label: tr('Quote selection'),
                   symbol: 'quote.bubble',
-                  disabled: !props.canQuote,
+                  disabled: !quoteEnabled(),
                   onSelect: quoteSelection,
                 },
-                { ...props.details, symbol: 'info.circle' },
-                ...(props.onSelectMessages
+                {
+                  label: detailsLabel(),
+                  symbol: 'info.circle',
+                  onSelect: () => props.details.onSelect(),
+                },
+                ...(canSelectMessages()
                   ? [
                       {
                         label: tr('Select messages'),
                         symbol: 'checkmark.circle',
-                        onSelect: props.onSelectMessages,
+                        onSelect: () => props.onSelectMessages?.(),
                       },
                     ]
                   : []),
-                ...(props.share && isFinalBody(props.row)
+                ...(canShare()
                   ? [
                       {
                         label: tr('Share or export selection…'),
@@ -317,7 +328,7 @@ export function MessageBody(props: {
                       },
                     ]
                   : []),
-                ...(props.onAskSide
+                ...(canAskSide()
                   ? [
                       {
                         label: tr('Ask Side Question'),
