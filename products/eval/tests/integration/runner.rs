@@ -1517,8 +1517,15 @@ async fn discovery_eval_reports_misses_repeats_latency_and_cost() {
         .expect("start mock-ai server");
 
     let out_dir = env.tmp.join("discovery-out");
+    let long_tmp = env
+        .tmp
+        .join("long-temporary-directory-name-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    std::fs::create_dir_all(&long_tmp).unwrap();
     let mut cmd = env.eval_command();
     cmd.env("EVAL_API_KEY", "sk-eval-key")
+        .env("TMPDIR", &long_tmp)
+        .env("TMP", &long_tmp)
+        .env("TEMP", &long_tmp)
         .args(["discovery", "--out"])
         .arg(&out_dir)
         .args([
