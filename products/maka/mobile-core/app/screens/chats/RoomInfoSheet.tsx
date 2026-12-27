@@ -812,19 +812,19 @@ export function JoinedRoomInfoSheet(props: {
   });
   const canManageAgent = () => liveRoom().mode === 'collaborate';
   const canMutate = () => !work.busy() && generation() !== undefined && !state.error();
-  const bot = resource(
+  const baka = resource(
     () => (canManageAgent() ? generation() : undefined),
     async () => {
-      const head = await rpc.query('agent', 'botOutbox', { limit: 0 });
+      const head = await rpc.query('agent', 'bakaOutbox', { limit: 0 });
       if (!head.sessionId) return null;
-      let botTitle = tr('Local Baka');
+      let bakaTitle = tr('Local Baka');
       try {
         const observed = await rpc.query('agent', 'observe', { sessionId: head.sessionId });
-        if (observed.session.title) botTitle = observed.session.title;
+        if (observed.session.title) bakaTitle = observed.session.title;
       } catch {
         // Keep fallback label.
       }
-      return { id: head.sessionId, title: botTitle };
+      return { id: head.sessionId, title: bakaTitle };
     },
   );
   const membersById = computed(
@@ -841,13 +841,13 @@ export function JoinedRoomInfoSheet(props: {
   );
   const agentChoices = computed((): MenuButtonItem[] => {
     const boundId = liveRoom().localSessionId;
-    const localBot = bot();
+    const localBaka = baka();
     const items: MenuButtonItem[] = [];
-    if (localBot) {
+    if (localBaka) {
       items.push({
-        id: localBot.id,
+        id: localBaka.id,
         label: tr('Local Baka'),
-        icon: boundId === localBot.id ? 'checkmark' : 'sparkles',
+        icon: boundId === localBaka.id ? 'checkmark' : 'sparkles',
       });
     }
     for (const item of hostSessions(rootId)) {
@@ -856,7 +856,7 @@ export function JoinedRoomInfoSheet(props: {
         candidate.archived ||
         candidate.incognito ||
         candidate.kind === 'room' ||
-        candidate.id === localBot?.id
+        candidate.id === localBaka?.id
       ) {
         continue;
       }
@@ -871,10 +871,10 @@ export function JoinedRoomInfoSheet(props: {
   const bindAgent = (targetSessionId: string) => {
     if (!canManageAgent() || !canMutate()) return;
     return work.run(async () => {
-      const localBot = bot();
+      const localBaka = baka();
       const sessionTitle =
-        localBot?.id === targetSessionId
-          ? localBot.title
+        localBaka?.id === targetSessionId
+          ? localBaka.title
           : hostSessions(rootId).find((s) => s.session.id === targetSessionId)?.session.title ||
             targetSessionId;
       const currentAgentTitle = ownGuestAgent()?.title;

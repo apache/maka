@@ -954,7 +954,7 @@ fn calculator_keeps_the_expression_for_retry_when_copy_fails() {
 #[test]
 fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "zzzz-unmatched")
         .unwrap();
@@ -1007,7 +1007,7 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
 #[test]
 fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_input() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "alpha")
         .unwrap();
@@ -2240,7 +2240,7 @@ fn pinned_section_header_aligns_left_with_projects_header() {
 }
 
 #[test]
-fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
+fn sidebar_baka_entry_does_not_render_baka_worker_rows() {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-baka-no-children.tsx",
         Size::new(px(360.0), px(640.0)),
@@ -2263,7 +2263,7 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
     app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
         .unwrap();
 
-    // Bot worker sub-sessions and overflow rows must NOT render under sidebar Baka.
+    // Baka worker sub-sessions and overflow rows must NOT render under sidebar Baka.
     for title in [
         "Review #8702",
         "Approve #8703",
@@ -2272,7 +2272,7 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
     ] {
         assert!(
             !app.screen().shows(title),
-            "sidebar must not render Bot worker row {title:?}; texts={:?}",
+            "sidebar must not render Baka worker row {title:?}; texts={:?}",
             app.screen().texts()
         );
     }
@@ -2284,4 +2284,71 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
         "sidebar must not render a Baka worker overflow row; texts={:?}",
         app.screen().texts()
     );
+}
+
+#[test]
+fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/role-select.tsx",
+        Size::new(px(960.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Start in Project A: both personal roles and Project A's role appear.
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("role:button[project a helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+
+    // Select Project A's project-scoped role, gate Project B's first watchRoles snapshot,
+    // then switch workspace to Project B: stale Project A roles must clear immediately
+    // and never appear while Project B is still loading.
+    app.press("role:button[project a helper]").unwrap();
+    app.wait_for("text:selected:project-a-helper").unwrap();
+    app.send_host_event("fixture.gate", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-b").unwrap();
+    app.wait_for("text:selected:none").unwrap();
+
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("text:Loading…").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "stale project A role must not be selectable before project B snapshot arrives"
+    );
+    assert!(
+        !app.screen().shows("maka regular"),
+        "previous workspace roles must clear while new workspace snapshot is pending"
+    );
+
+    // Release Project B's first snapshot: Project B's roles and personal roles appear.
+    app.send_host_event("fixture.release", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("role:button[project b helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "project A role must not appear after switching workspace to project B"
+    );
+    assert!(
+        !app.screen().shows("Loading…"),
+        "loading indicator must clear once project B snapshot arrives"
+    );
+
+    // Selecting a personal (user-scoped) role must persist across workspace switches.
+    app.press("role:button[maka regular]").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
 }

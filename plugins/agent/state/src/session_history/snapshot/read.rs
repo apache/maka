@@ -949,6 +949,10 @@ impl<'c> TransactionSnapshot<'c> {
     pub(super) fn id(&self) -> SnapshotId {
         self.id
     }
+    #[cfg(test)]
+    pub(super) fn manifest_ref(&self) -> ContentRef {
+        self.manifest.clone()
+    }
     pub(super) fn manifest(&self) -> Result<Manifest, StoreError> {
         self.authorize()?;
         let manifest: Manifest = decode_registered(self.c, self.id, &self.manifest, None)?;

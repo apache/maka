@@ -197,7 +197,7 @@ impl PreparedAgentSend {
         Ok(queued)
     }
 
-    pub(super) fn execute_for_bot_choice(
+    pub(super) fn execute_for_baka_choice(
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<(Prepared<maka_agent_state::queue::QueueCommit>, bool), StoreError> {
@@ -206,7 +206,7 @@ impl PreparedAgentSend {
             Some(copies) => copies.execute(connection)?,
             None => (false, maka_event_log::writeback::Notification::NONE),
         };
-        let (mut queued, steered) = self.queue.execute_for_bot_choice(connection)?;
+        let (mut queued, steered) = self.queue.execute_for_baka_choice(connection)?;
         queued.changed |= copy_changed;
         queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
@@ -349,8 +349,8 @@ impl Owner {
         if self.rooms()?.exists(id).await.map_err(|e| e.to_string())? {
             return Err("agent_room_has_no_backend".into());
         }
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
         let session = self.mutable_session(id).await?;
         if session.archived {
@@ -427,10 +427,10 @@ impl Owner {
         let mcp_floor = self
             .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
             .await?;
-        let is_bot = self.settings.bot && self.bot.is(id);
+        let is_baka = self.settings.baka && self.baka.is(id);
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
-        let selected_catalog = if read_only_discovery || is_bot || (external && !host_bridge) {
+        let selected_catalog = if read_only_discovery || is_baka || (external && !host_bridge) {
             self.mcp_projects.base_ready().await
         } else {
             match self
@@ -444,7 +444,7 @@ impl Owner {
                 }
             }
         };
-        let selected_catalog = if read_only_discovery || is_bot {
+        let selected_catalog = if read_only_discovery || is_baka {
             selected_catalog
         } else {
             self.mcp_projects.with_client(id, selected_catalog)?
@@ -456,7 +456,7 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
-        let baka_memory_eligible = is_bot
+        let baka_memory_eligible = is_baka
             && !matches!(pins, PinCapture::Excluded)
             && snapshot.policy.memory.enabled
             && snapshot.policy.memory.agent_read_enabled;
@@ -468,18 +468,18 @@ impl Owner {
             maka_agent_facts::memory::MemoryAdmission::Unknown
         };
         let automatic_memory_epoch = None;
-        let core = if is_bot {
-            bot::bot_prompt(
+        let core = if is_baka {
+            baka::baka_prompt(
                 language,
                 allowed_tools.as_deref().unwrap_or_default(),
                 input_modalities,
             )
         } else {
-            bot::ordinary_prompt(
+            baka::ordinary_prompt(
                 language,
                 &self.settings,
                 allowed_tools.as_deref(),
-                self.settings.bot && self.inherits_bot_history(id).await?,
+                self.settings.baka && self.inherits_baka_history(id).await?,
             )
         };
         let behavior = self
@@ -541,7 +541,7 @@ impl Owner {
                 session.configuration.compaction_prompt.as_deref(),
                 &snapshot,
                 language,
-                is_bot,
+                is_baka,
             )),
             collaboration_mode: session.configuration.collaboration_mode,
             background_kind: BackgroundKind::Interactive,
@@ -715,7 +715,7 @@ impl Owner {
             reply_to: _,
         } = input;
         let has_baka_memory_history = self.has_baka_memory_history(&id).await?;
-        let is_bot = self.bot.is(&id);
+        let is_baka = self.baka.is(&id);
         let channel_origin = if origin.is_none() && has_baka_memory_history {
             self.configuration
                 .channel_inbox_origin_for_operation(operation.operation)
@@ -724,7 +724,7 @@ impl Owner {
         } else {
             None
         };
-        let from_channel = is_bot && channel_origin.is_some();
+        let from_channel = is_baka && channel_origin.is_some();
         let is_non_dm_channel = channel_origin.as_ref().is_some_and(|ch| {
             !super::channels::is_direct_message_target(
                 &ch.channel_kind,
@@ -740,9 +740,9 @@ impl Owner {
         let memory_isolated = has_baka_memory_history && (is_room_origin || is_non_dm_channel);
         let delivery = if memory_isolated {
             SendDelivery::Queue
-        } else if is_bot {
+        } else if is_baka {
             match origin {
-                Some(MessageOrigin::Session { .. }) if self.settings.bot => {
+                Some(MessageOrigin::Session { .. }) if self.settings.baka => {
                     delivery.unwrap_or(SendDelivery::Queue)
                 }
                 _ => delivery.unwrap_or(SendDelivery::Steer),
@@ -917,8 +917,8 @@ impl Owner {
                     tool_discovery: basis.tool_discovery,
                     deferred_tools,
                     available_skills: available_skills.as_ref(),
-                    surface: if is_bot {
-                        decisions::effort::EffortSurface::Bot
+                    surface: if is_baka {
+                        decisions::effort::EffortSurface::Baka
                     } else {
                         decisions::effort::EffortSurface::Chat
                     },

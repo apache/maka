@@ -137,14 +137,14 @@ async fn create_session(
         .to_owned()
 }
 
-async fn open_bot(fx: &Boundary) -> String {
+async fn open_baka(fx: &Boundary) -> String {
     fx.mutate(
-        "openBot",
+        "openBaka",
         json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
     )
     .await["sessionId"]
         .as_str()
-        .expect("bot session id")
+        .expect("baka session id")
         .to_owned()
 }
 
@@ -580,24 +580,24 @@ async fn native_without_memory_projection_keeps_original_wire_prefix_fast_path()
 }
 
 #[tokio::test]
-async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallback_and_strips_noise()
-{
+async fn native_with_memory_projection_and_makabaka_uses_visible_dialogue_fallback_and_strips_noise()
+ {
     const MEMORY_SENTINEL: &str = "SECRET_MEMORY_PROJECTION_SENTINEL_789";
-    const BOT_THINKING: &str = "SECRET_BOT_THINKING_NOISE";
-    const BOT_INTERNAL_TEXT: &str = "SECRET_BOT_INTERNAL_MONOLOGUE";
+    const BAKA_THINKING: &str = "SECRET_BAKA_THINKING_NOISE";
+    const BAKA_INTERNAL_TEXT: &str = "SECRET_BAKA_INTERNAL_MONOLOGUE";
     const ORDINARY_THINKING: &str = "SECRET_ORDINARY_THINKING_NOISE";
 
     let ordinary_saw_memory = Arc::new(AtomicBool::new(false));
-    let bot_saw_memory = Arc::new(AtomicBool::new(false));
+    let baka_saw_memory = Arc::new(AtomicBool::new(false));
     let ordinary_tool_step = Arc::new(AtomicBool::new(false));
     let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
     let ord_mem = ordinary_saw_memory.clone();
-    let bot_mem = bot_saw_memory.clone();
+    let baka_mem = baka_saw_memory.clone();
     let ord_tool = ordinary_tool_step.clone();
     let seen = seen_predictions.clone();
     let mock = mock_ai(Arc::new(Script::default()), move |_, request, _| {
         let ord_mem = ord_mem.clone();
-        let bot_mem = bot_mem.clone();
+        let baka_mem = baka_mem.clone();
         let ord_tool = ord_tool.clone();
         let seen = seen.clone();
         async move {
@@ -615,21 +615,21 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
             }
             if request.tools.iter().any(|t| t.name == "SendUser") {
                 if full.contains(MEMORY_SENTINEL) {
-                    bot_mem.store(true, Ordering::SeqCst);
+                    baka_mem.store(true, Ordering::SeqCst);
                 }
                 if last_tool(&request).is_some() {
                     return Some(
                         TurnPlan::new()
-                            .push_reasoning(BOT_THINKING)
-                            .push_text(BOT_INTERNAL_TEXT)
+                            .push_reasoning(BAKA_THINKING)
+                            .push_text(BAKA_INTERNAL_TEXT)
                             .with_usage(Usage::new(20, 8))
                             .finish(FinishReason::Stop),
                     );
                 }
                 return Some(
                     TurnPlan::new()
-                        .push_reasoning(BOT_THINKING)
-                        .push_text(BOT_INTERNAL_TEXT)
+                        .push_reasoning(BAKA_THINKING)
+                        .push_text(BAKA_INTERNAL_TEXT)
                         .push_tool_call(
                             "send-1",
                             "SendUser",
@@ -703,16 +703,16 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
     }
 
     // Baka WITH memory projection uses visible-dialogue fallback and strips memory + internal noise.
-    let bot_session = open_bot(&fx).await;
-    let bot_turn_mem = send_and_wait(
+    let baka_session = open_baka(&fx).await;
+    let baka_turn_mem = send_and_wait(
         &fx,
-        &bot_session,
+        &baka_session,
         json!({ "message": "How did the staging deploy go?", "backend": fx.backend() }),
     )
     .await;
-    assert!(bot_saw_memory.load(Ordering::SeqCst));
+    assert!(baka_saw_memory.load(Ordering::SeqCst));
     assert_eq!(
-        predict(&fx, &bot_session, &bot_turn_mem).await["suggestion"],
+        predict(&fx, &baka_session, &baka_turn_mem).await["suggestion"],
         "Check production metrics too"
     );
     {
@@ -726,22 +726,22 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
         );
         assert!(
             !text.contains(MEMORY_SENTINEL)
-                && !text.contains(BOT_THINKING)
-                && !text.contains(BOT_INTERNAL_TEXT)
+                && !text.contains(BAKA_THINKING)
+                && !text.contains(BAKA_INTERNAL_TEXT)
                 && !text.contains("deploy-msg-1")
         );
     }
 
     // Baka WITHOUT memory read still uses visible-dialogue fallback and strips noise.
     set_memory_read(&fx, false).await;
-    let bot_turn = send_and_wait(
+    let baka_turn = send_and_wait(
         &fx,
-        &bot_session,
+        &baka_session,
         json!({ "message": "Any follow-up alerts?", "backend": fx.backend() }),
     )
     .await;
     assert_eq!(
-        predict(&fx, &bot_session, &bot_turn).await["suggestion"],
+        predict(&fx, &baka_session, &baka_turn).await["suggestion"],
         "Check production metrics too"
     );
     {
@@ -755,14 +755,14 @@ async fn native_with_memory_projection_and_makabot_uses_visible_dialogue_fallbac
         );
         assert!(
             !text.contains(MEMORY_SENTINEL)
-                && !text.contains(BOT_THINKING)
-                && !text.contains(BOT_INTERNAL_TEXT)
+                && !text.contains(BAKA_THINKING)
+                && !text.contains(BAKA_INTERNAL_TEXT)
                 && !text.contains("deploy-msg-1")
         );
     }
 
     enable_predictions(&fx, true, None).await;
-    assert!(predict(&fx, &bot_session, &bot_turn).await["suggestion"].is_null());
+    assert!(predict(&fx, &baka_session, &baka_turn).await["suggestion"].is_null());
     assert_eq!(seen_predictions.lock().await.len(), 3);
 }
 
@@ -852,7 +852,7 @@ async fn compaction_summary_and_context_compact_runs_never_leak_into_predictions
     ));
     enable_predictions(&fx, false, None).await;
 
-    let session = open_bot(&fx).await;
+    let session = open_baka(&fx).await;
     let _ = send_and_wait(
         &fx,
         &session,
@@ -933,9 +933,9 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
     })
     .await;
 
-    let mut fx = Boundary::open_bot_with_external(mock, Some(codex_enabled())).await;
+    let mut fx = Boundary::open_baka_with_external(mock, Some(codex_enabled())).await;
     let session = create_session(&fx, "codex-session", codex_backend(), Some(json!([]))).await;
-    let bot_session = open_bot(&fx).await;
+    let baka_session = open_baka(&fx).await;
     let (turn_id, silent_turn) = seed_executor_history(&mut fx, async |history| {
         let turn_id = commit_executor_run(
             &history,
@@ -947,7 +947,7 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
         .await;
         let silent_turn = commit_executor_run(
             &history,
-            &bot_session,
+            &baka_session,
             "Scheduled background check: nothing urgent",
             Some(MessageOrigin::Automation {
                 automation_id: "auto-patrol-1".into(),
@@ -984,13 +984,13 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
         assert!(!text.contains(EXT_REASONING) && !text.contains("SECRET_EXTERNAL_TOOL_OUTPUT"));
     }
 
-    assert!(predict(&fx, &bot_session, &silent_turn).await["suggestion"].is_null());
+    assert!(predict(&fx, &baka_session, &silent_turn).await["suggestion"].is_null());
     assert_eq!(seen_predictions.lock().await.len(), 1);
 
-    let bot_visible_turn = seed_executor_history(&mut fx, async |history| {
+    let baka_visible_turn = seed_executor_history(&mut fx, async |history| {
         commit_executor_run(
             &history,
-            &bot_session,
+            &baka_session,
             "Check deployment health",
             None,
             Some(("hidden", "All healthy.")),
@@ -999,18 +999,18 @@ async fn external_executor_predictions_respect_fallback_model_and_ordinary_sessi
     })
     .await;
     assert_eq!(
-        predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"],
+        predict(&fx, &baka_session, &baka_visible_turn).await["suggestion"],
         "Open a PR with the parser refactor"
     );
     assert_eq!(seen_predictions.lock().await.len(), 2);
 
     enable_predictions(&fx, true, Some(fallback)).await;
-    assert!(predict(&fx, &bot_session, &bot_visible_turn).await["suggestion"].is_null());
+    assert!(predict(&fx, &baka_session, &baka_visible_turn).await["suggestion"].is_null());
     assert_eq!(seen_predictions.lock().await.len(), 2);
 }
 
 #[tokio::test]
-async fn external_executor_handles_high_fact_stream_failed_retries_failed_history_and_bot_patrols()
+async fn external_executor_handles_high_fact_stream_failed_retries_failed_history_and_baka_patrols()
 {
     let seen_predictions = Arc::new(AsyncMutex::new(Vec::<NormalizedRequest>::new()));
     let seen = seen_predictions.clone();
@@ -1026,7 +1026,7 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
     })
     .await;
 
-    let mut fx = Boundary::open_bot_with_external(mock, Some(codex_enabled())).await;
+    let mut fx = Boundary::open_baka_with_external(mock, Some(codex_enabled())).await;
     enable_predictions(
         &fx,
         false,
@@ -1107,13 +1107,13 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
         );
     }
 
-    // 2. MakaBot with 30 silent patrols (> old 24-run cap) still recovers the prior visible user turn.
-    let bot_session = open_bot(&fx).await;
+    // 2. MakaBaka with 30 silent patrols (> old 24-run cap) still recovers the prior visible user turn.
+    let baka_session = open_baka(&fx).await;
     let followup_turn = seed_executor_history(&mut fx, async |history| {
         let _ = commit_executor_run(
             &history,
-            &bot_session,
-            "PRIOR_VISIBLE_BOT_TOPIC",
+            &baka_session,
+            "PRIOR_VISIBLE_BAKA_TOPIC",
             None,
             None,
         )
@@ -1121,7 +1121,7 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
         for i in 0..30 {
             let _ = commit_executor_run(
                 &history,
-                &bot_session,
+                &baka_session,
                 &format!("SILENT_PATROL_{i}"),
                 Some(MessageOrigin::Automation {
                     automation_id: format!("auto-{i}"),
@@ -1131,20 +1131,20 @@ async fn external_executor_handles_high_fact_stream_failed_retries_failed_histor
             )
             .await;
         }
-        commit_executor_run(&history, &bot_session, "Any update on that?", None, None).await
+        commit_executor_run(&history, &baka_session, "Any update on that?", None, None).await
     })
     .await;
     assert_eq!(
-        predict(&fx, &bot_session, &followup_turn).await["suggestion"],
+        predict(&fx, &baka_session, &followup_turn).await["suggestion"],
         "Ship the release"
     );
     let captured = seen_predictions.lock().await;
     assert_eq!(captured.len(), 2);
-    let bot_text = all_request_text(&captured[1]);
+    let baka_text = all_request_text(&captured[1]);
     assert!(
-        bot_text.contains("PRIOR_VISIBLE_BOT_TOPIC") && bot_text.contains("Any update on that?")
+        baka_text.contains("PRIOR_VISIBLE_BAKA_TOPIC") && baka_text.contains("Any update on that?")
     );
-    assert!(!bot_text.contains("SILENT_PATROL_"));
+    assert!(!baka_text.contains("SILENT_PATROL_"));
 }
 
 #[tokio::test]

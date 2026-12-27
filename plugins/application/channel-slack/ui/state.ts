@@ -74,14 +74,14 @@ export interface SlackChannelAccount {
   readonly pairings: readonly SlackPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly SlackChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -160,7 +160,7 @@ export function createSlackSettingsStore(
   host?: Pick<UiHost, 'settingsMutation'> | undefined,
 ) {
   const accounts = signal<readonly SlackChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const profiles = signal<Record<string, SlackAccountProfile>>({});
   const loading = signal(true);
   const busy = signal(false);

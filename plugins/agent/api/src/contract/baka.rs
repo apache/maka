@@ -1,0 +1,413 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! The Baka is a mode of this Agent: one persistent Session per installation that
+//! speaks to its user only through `SendUser`. Ordinary model output stays internal.
+use super::*;
+
+/// Open this installation's Baka Session, creating it on first use.
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaOpen")]
+pub struct BakaOpen {
+    /// Deprecated wire field retained for client compatibility; ignored on Baka creation
+    /// because the Baka workspace is always fixed to the user's home directory.
+    #[serde(default)]
+    pub workspace: Option<WorkspaceSelection>,
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub title: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBakaOpened")]
+pub enum BakaOpened {
+    /// `created` is false when the existing Baka Session was returned.
+    Opened {
+        session_id: String,
+        created: bool,
+    },
+    Rejected {
+        reason: BakaRejection,
+    },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentBakaRejection")]
+pub enum BakaRejection {
+    /// The Baka mode is not enabled for this Agent.
+    Disabled,
+    /// The Session could not be created; see the creation reason.
+    CreationRejected,
+    /// No workspace was given and no Host filesystem root is available.
+    NoWorkspace,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaOutboxRead")]
+pub struct BakaOutboxRead {
+    /// Return messages with a sequence greater than this cursor, oldest first.
+    #[serde(default)]
+    pub after: u64,
+    /// Return the newest messages strictly before this sequence, ordered oldest first.
+    #[serde(default)]
+    pub before: Option<u64>,
+    /// Return the newest messages at the tail of the outbox, ordered oldest first.
+    #[serde(default)]
+    pub tail: bool,
+    /// Most messages to return, at most 100. Zero reads only the head
+    /// (`sessionId` and `through`).
+    #[serde(default = "default_limit")]
+    #[schemars(range(max = 100))]
+    pub limit: u32,
+    /// Read this Session's records instead of the current Baka's, so a Baka that was
+    /// replaced can still be read. Reading grants nothing: only the current Baka
+    /// speaks.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+fn default_limit() -> u32 {
+    100
+}
+
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// One attachment delivered by the Baka inside a `SendUser` message.
+/// Always owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaAttachment")]
+pub struct BakaAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: maka_agent_facts::attachment::AttachmentKind,
+}
+
+/// Selection cardinality for an inline Baka decision prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentBakaChoiceMode")]
+pub enum BakaChoiceMode {
+    #[default]
+    Single,
+    Multi,
+}
+
+/// One selectable option inside a `BakaChoicePrompt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoiceOption")]
+pub struct BakaChoiceOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Who dismissed an open Baka choice card without submitting a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentBakaChoiceDismissActor")]
+pub enum BakaChoiceDismissActor {
+    Baka,
+    User,
+    System,
+}
+
+/// Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoiceResolution")]
+pub struct BakaChoiceResolution {
+    pub selected_option_ids: Vec<String>,
+    pub selected_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub resolved_at: i64,
+    /// Stable user message id enqueued for this decision (always present for both Followup and Steering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Turn id created for this decision when delivered as a standalone Followup/new Turn;
+    /// omitted when steered into an already-active Run step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Present when this card was closed without a user decision (optional reason stored in `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_by: Option<BakaChoiceDismissActor>,
+}
+
+impl BakaChoiceResolution {
+    pub fn is_dismissed(&self) -> bool {
+        self.dismissed_by.is_some()
+    }
+}
+
+/// Non-blocking structured decision prompt attached to a Baka outbox message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoicePrompt")]
+pub struct BakaChoicePrompt {
+    pub id: String,
+    pub prompt: String,
+    pub mode: BakaChoiceMode,
+    pub options: Vec<BakaChoiceOption>,
+    #[serde(default)]
+    pub allow_other: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<BakaChoiceResolution>,
+}
+
+impl BakaChoicePrompt {
+    pub fn is_open(&self) -> bool {
+        self.resolution.is_none()
+    }
+}
+
+/// One message the Baka deliberately sent to its user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaMessage")]
+pub struct BakaMessage {
+    /// Original investigation behind this publication, independent of later Baka Turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryPublication>,
+    /// Monotonic position in the outbox, starting at 1.
+    pub sequence: u64,
+    /// The model-chosen idempotency key of the `SendUser` call.
+    pub message_id: String,
+    /// Position of this message within its `SendUser` call.
+    pub index: u32,
+    pub text: String,
+    /// Optional attachments delivered alongside or instead of text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BakaAttachment>,
+    /// Optional non-blocking inline choice card attached to this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<BakaChoicePrompt>,
+    /// Milliseconds since the Unix epoch when the message was recorded.
+    pub at: i64,
+    /// The Turn whose work sent this message, so clients can show it as that
+    /// Turn's reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Worker Session whose completion or result this message reports, when known
+    /// from structured attribution (never guessed from text, title, or ordering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<String>,
+    /// Optional user message ID in this Baka session that this message explicitly replies to.
+    /// Host-validated at publish time; omitted for ordinary adjacent Q&A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentDiscoveryPublication")]
+pub struct DiscoveryPublication {
+    pub record_id: String,
+    pub worker_session_id: String,
+    pub worker_turn_id: String,
+}
+
+/// Most recent discovery association added after a Baka message was published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaDiscoveryLink")]
+pub struct BakaDiscoveryLink {
+    pub revision: u64,
+    pub message_id: String,
+    pub turn_id: Option<String>,
+    pub discovery: DiscoveryPublication,
+}
+
+/// Most recent inline choice resolution written in place without advancing the unread cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoiceResolutionUpdate")]
+pub struct BakaChoiceResolutionUpdate {
+    pub revision: u64,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub choice_id: String,
+    pub resolution: BakaChoiceResolution,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaOutbox")]
+pub struct BakaOutbox {
+    pub enabled: bool,
+    /// The registered Baka Session, including while archived or awaiting replacement.
+    pub session_id: Option<String>,
+    /// On the unscoped outbox, the Session that openBaka would reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    /// Whether the Session that was read is, or once was, a Baka Session.
+    pub is_baka: bool,
+    /// Highest sequence recorded so far; 0 when empty.
+    pub through: u64,
+    /// Updates existing messages without advancing the unread cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_link: Option<BakaDiscoveryLink>,
+    /// Updates an existing message's inline choice resolution without advancing the unread cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_resolution: Option<BakaChoiceResolutionUpdate>,
+    /// Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+    /// resolutions (including dismissals) so watch coalescing applies multiple cards losslessly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_resolutions: Vec<BakaChoiceResolutionUpdate>,
+    /// Currently open choice cards (unresolved), ordered by sequence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_choices: Vec<BakaOpenChoice>,
+    #[schemars(length(max = 100))]
+    pub messages: Vec<BakaMessage>,
+    /// Durable, monotonic acknowledgement of messages actually shown to the user.
+    pub read_through: u64,
+    /// Latest `SendUser` text, bounded for list previews. Never internal model output.
+    #[schemars(length(max = 160))]
+    pub preview: String,
+    /// Pass as `after` to read the next page; absent when caught up.
+    pub next_after: Option<u64>,
+    /// Pass as `before` to read an older page; absent once the start of the outbox is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+}
+
+/// Acknowledge only the outbox sequence actually exposed in the foreground UI.
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaMarkRead")]
+pub struct BakaMarkRead {
+    pub session_id: String,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub through: u64,
+}
+
+/// Submit the user's decision for a Baka inline choice card.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoiceRespond")]
+pub struct BakaChoiceRespond {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+    pub sequence: u64,
+    #[schemars(length(min = 1))]
+    pub choice_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Atomic settlement outcome for `agent.respondBakaChoice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBakaChoiceRespondResult")]
+pub enum BakaChoiceRespondResult {
+    /// Choice resolution and user decision message were committed atomically.
+    Resolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BakaChoiceResolution,
+        message_id: String,
+        choice_resolution_revision: u64,
+    },
+    /// Choice was already resolved earlier; no duplicate user message was sent.
+    AlreadyResolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BakaChoiceResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_resolution_revision: Option<u64>,
+    },
+    /// Underlying message dispatch could not be accepted; card stays unresolved for retry.
+    Rejected { reason: SendRejection },
+}
+
+/// Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaOpenChoice")]
+pub struct BakaOpenChoice {
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub at: i64,
+    pub choices: BakaChoicePrompt,
+}
+
+/// Close an open Baka choice card on behalf of the user without waking the Baka.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaChoiceDismiss")]
+pub struct BakaChoiceDismiss {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+    pub sequence: u64,
+    #[schemars(length(min = 1))]
+    pub choice_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Atomic settlement outcome for `agent.dismissBakaChoice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBakaChoiceDismissResult")]
+pub enum BakaChoiceDismissResult {
+    /// Choice card was dismissed and removed from open_choices.
+    Dismissed {
+        sequence: u64,
+        choice_id: String,
+        resolution: BakaChoiceResolution,
+        choice_resolution_revision: u64,
+    },
+    /// Choice card was already resolved or dismissed earlier.
+    AlreadyResolved {
+        sequence: u64,
+        choice_id: String,
+        resolution: BakaChoiceResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_resolution_revision: Option<u64>,
+    },
+}

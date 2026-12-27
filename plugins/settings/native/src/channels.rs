@@ -212,13 +212,13 @@ fn require_unconstrained(context: &Context) -> Result<(), String> {
 
 pub(crate) struct DeploymentIndex {
     host_packages: BTreeMap<InstanceId, String>,
-    bot_installations: Vec<Installation>,
+    baka_installations: Vec<Installation>,
 }
 
 impl DeploymentIndex {
     pub(crate) fn new(plan: &maka_plugin_core::plan::Plan) -> Self {
         let mut host_packages = BTreeMap::new();
-        let mut bot_installations = Vec::new();
+        let mut baka_installations = Vec::new();
         for (id, node) in plan.instances() {
             if node.disabled {
                 continue;
@@ -227,14 +227,14 @@ impl DeploymentIndex {
                 continue;
             };
             host_packages.insert(id.clone(), node.package.id.clone());
-            if node.configuration.get("bot").and_then(Value::as_bool) == Some(true)
+            if node.configuration.get("baka").and_then(Value::as_bool) == Some(true)
                 && matches!(
                     &entry.implementation,
                     Implementation::Native { implementation }
                         if implementation == maka_agent_api::IMPLEMENTATION
                 )
             {
-                bot_installations.push(Installation {
+                baka_installations.push(Installation {
                     id: node.identity.clone(),
                     name: node.path.join(" / "),
                 });
@@ -242,7 +242,7 @@ impl DeploymentIndex {
         }
         Self {
             host_packages,
-            bot_installations,
+            baka_installations,
         }
     }
 
@@ -310,7 +310,7 @@ pub(crate) async fn read(
         .map_err(|_| "settings_store_unavailable")?;
     super::connections::encode(Snapshot {
         channels,
-        installations: deployment.bot_installations.clone(),
+        installations: deployment.baka_installations.clone(),
     })
 }
 
@@ -325,7 +325,7 @@ pub(crate) async fn save(
     context.operation().ok_or("settings_mutation_required")?;
     let input: Save = decode(input)?;
     if !deployment
-        .bot_installations
+        .baka_installations
         .iter()
         .any(|i| i.id == input.installation_id)
     {

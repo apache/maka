@@ -21,7 +21,7 @@ import { effect, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { summarizeTextExcerpt } from '../../../../products/maka/workbench/app/botTranscriptCore';
+import { summarizeTextExcerpt } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
 import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {

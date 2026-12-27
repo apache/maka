@@ -54,8 +54,8 @@ const HIGH_SCORE_MIN: f64 = 2.00;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::owner) enum EffortSurface {
     Chat,
-    Bot,
-    BotWake,
+    Baka,
+    BakaWake,
     Background,
 }
 
@@ -63,8 +63,8 @@ impl EffortSurface {
     fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::Bot => "bot",
-            Self::BotWake => "bot_wake",
+            Self::Baka => "baka",
+            Self::BakaWake => "baka_wake",
             Self::Background => "background",
         }
     }
@@ -93,7 +93,7 @@ fn origin_label(origin: Option<&MessageOrigin>) -> &'static str {
         Some(MessageOrigin::Session { .. }) => "session",
         Some(MessageOrigin::Room { .. }) => "room",
         Some(MessageOrigin::RoomSpace { .. }) => "room_space",
-        Some(MessageOrigin::BotWorker { .. }) => "bot_worker",
+        Some(MessageOrigin::BakaWorker { .. }) => "baka_worker",
         Some(MessageOrigin::SessionCompletion { .. }) => "session_completion",
         Some(MessageOrigin::Automation { .. }) => "automation",
         Some(MessageOrigin::Goal { .. }) => "goal",
@@ -498,7 +498,7 @@ mod tests {
         // Explicit Off is never overridden.
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
-                surface: EffortSurface::Bot,
+                surface: EffortSurface::Baka,
                 protocol: &ProviderKind::OpenaiResponses,
                 ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::Off),
@@ -536,7 +536,7 @@ mod tests {
         // Single non-Off level cannot vary dynamically.
         assert!(
             build_effort_evaluation(&EffortRoutingInput {
-                surface: EffortSurface::BotWake,
+                surface: EffortSurface::BakaWake,
                 protocol: &ProviderKind::Anthropic,
                 ephemeral_effort: true,
                 anchor: Some(ThinkingLevel::High),

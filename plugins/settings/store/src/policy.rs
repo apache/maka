@@ -329,25 +329,25 @@ impl ConfigurationStore {
             .await
     }
 
-    pub async fn set_bot_choice_auto_expire(
+    pub async fn set_baka_choice_auto_expire(
         &self,
         expected_revision: u64,
-        value: maka_agent_facts::configuration::policy::BotChoiceAutoExpire,
+        value: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
     ) -> Result<RuntimePolicyMutationResult> {
         let input =
             maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
                 "expectedRevision": expected_revision,
-                "operation": { "kind": "set_bot_choice_auto_expire", "value": value }
+                "operation": { "kind": "set_baka_choice_auto_expire", "value": value }
             }))
             .map_err(ConfigError::Invalid)?;
-        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBotChoiceAutoExpire {
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBakaChoiceAutoExpire {
             value,
         } = input.operation
         else {
-            unreachable!("normalized set_bot_choice_auto_expire operation")
+            unreachable!("normalized set_baka_choice_auto_expire operation")
         };
         self.update_policy(expected_revision, move |policy| {
-            policy.bot_choice_auto_expire = value
+            policy.baka_choice_auto_expire = value
         })
         .await
     }

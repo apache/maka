@@ -159,7 +159,7 @@ fn binding() -> ModelBinding {
 }
 
 fn worker() -> Option<MessageOrigin> {
-    Some(MessageOrigin::BotWorker {
+    Some(MessageOrigin::BakaWorker {
         session_id: "worker-1".into(),
         run_id: None,
     })

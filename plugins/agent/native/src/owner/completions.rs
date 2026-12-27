@@ -1246,7 +1246,7 @@ impl Owner {
                     }
                 }
                 let effort = effort_pass.applied(recipient, &identity);
-                let recipient_is_bot = self.is_bot_session(recipient).await?;
+                let recipient_is_baka = self.is_baka_session(recipient).await?;
                 let Some(prepared) = self
                     .enqueue_candidates(
                         (recipient, &identity),
@@ -1259,10 +1259,10 @@ impl Owner {
                                 &result,
                                 language,
                             );
-                            if recipient_is_bot {
+                            if recipient_is_baka {
                                 text.push('\n');
                                 text.push_str(
-                                    &maka_agent_facts::i18n::bot::worker_attribution_hint(
+                                    &maka_agent_facts::i18n::baka::worker_attribution_hint(
                                         language,
                                         worker_session,
                                     ),
@@ -1382,7 +1382,7 @@ impl Owner {
                 .map_err(|e| e.to_string())?;
         }
         if self.admit_notification(notification).await? {
-            self.mark_bot_completion(&entry.session_id, &entry.message_id, &entry.recipient)
+            self.mark_baka_completion(&entry.session_id, &entry.message_id, &entry.recipient)
                 .await?;
             self.store
                 .settle_message_completion(&self.prefix, &entry.key, None)
@@ -1431,7 +1431,7 @@ impl Owner {
         Ok(())
     }
     async fn retire_completion(&self, entry: &Completion) -> Result<(), String> {
-        if self.bot.is(&entry.recipient)
+        if self.baka.is(&entry.recipient)
             && let Some(notification) = &entry.notification
             && self
                 .store
@@ -1462,7 +1462,7 @@ impl Owner {
                     .map_err(|e| e.to_string())?,
                 maka_agent_state::queue::MessageResolution::Missing
             ) {
-                self.mark_bot_completion(&entry.session_id, &entry.message_id, &entry.recipient)
+                self.mark_baka_completion(&entry.session_id, &entry.message_id, &entry.recipient)
                     .await?;
             }
         }
@@ -1472,13 +1472,13 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
-    async fn mark_bot_completion(
+    async fn mark_baka_completion(
         &self,
         worker: &str,
         message: &str,
         recipient: &str,
     ) -> Result<(), String> {
-        if self.bot.is(recipient)
+        if self.baka.is(recipient)
             && self
                 .store
                 .get_session::<StoredSessionConfiguration>(worker)
@@ -1498,7 +1498,7 @@ impl Owner {
                 .map_err(|e| e.to_string())?
                 == Some(run)
         {
-            self.bot
+            self.baka
                 .mark_completion(worker, run)
                 .await
                 .map_err(|e| e.to_string())?;

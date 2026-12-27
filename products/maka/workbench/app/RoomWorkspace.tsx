@@ -723,11 +723,11 @@ export function createRoomWorkspace(options: {
     const id = room.localSessionId;
     if (!id) return;
     try {
-      const [{ session }, { isBot }] = await Promise.all([
+      const [{ session }, { isBaka }] = await Promise.all([
         host.query('agent', 'observe', { sessionId: id }),
-        host.query('agent', 'botOutbox', { sessionId: id, limit: 0 }),
+        host.query('agent', 'bakaOutbox', { sessionId: id, limit: 0 }),
       ]);
-      if (alive && leaving() === room && !isBot && !session.archived) archiveTarget.set(session);
+      if (alive && leaving() === room && !isBaka && !session.archived) archiveTarget.set(session);
     } catch (reason) {
       if (alive && leaving() === room) error.set(reasonText(reason));
     }

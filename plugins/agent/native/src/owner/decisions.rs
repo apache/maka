@@ -985,8 +985,8 @@ impl Owner {
             return None;
         }
         let supported_levels = model.declared_thinking_levels();
-        let surface = if self.bot.is(session_id) {
-            effort::EffortSurface::BotWake
+        let surface = if self.baka.is(session_id) {
+            effort::EffortSurface::BakaWake
         } else {
             effort::EffortSurface::Background
         };

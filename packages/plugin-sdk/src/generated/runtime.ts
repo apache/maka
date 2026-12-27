@@ -111,7 +111,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
-  | BotChoiceAutoExpire
+  | BakaChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -1431,7 +1431,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
-export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
+export type BakaChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -2119,8 +2119,8 @@ export type SettingsPreferencesMutation =
       value: DictationPolicy;
     }
   | {
-      kind: 'bot_choice_auto_expire';
-      value: BotChoiceAutoExpire;
+      kind: 'baka_choice_auto_expire';
+      value: BakaChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -5041,7 +5041,7 @@ export type MessageOrigin =
       objective: string;
     }
   | {
-      kind: 'bot_worker';
+      kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
     }
@@ -6583,10 +6583,10 @@ export interface AgentConfiguration {
    */
   todo?: boolean;
   /**
-   * Enable the Bot mode: one persistent Session that reaches its user only
+   * Enable the Baka mode: one persistent Session that reaches its user only
    * through `SendUser`, with a Host-owned outbox.
    */
-  bot?: boolean;
+  baka?: boolean;
   /**
    * Generate a bounded auxiliary title for automatically named conversations.
    */
@@ -7671,7 +7671,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
-  botChoiceAutoExpire?: BotChoiceAutoExpire;
+  bakaChoiceAutoExpire?: BakaChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -8582,7 +8582,7 @@ export interface AgentScheduledSummary {
   approved: boolean;
   status: Status;
   /**
-   * A Bot-created one-time discovery that no longer needs approval.
+   * A Baka-created one-time discovery that no longer needs approval.
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
