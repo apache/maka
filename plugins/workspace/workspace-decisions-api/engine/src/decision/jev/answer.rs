@@ -47,8 +47,9 @@ impl<'de> Deserialize<'de> for Answer {
 
 // Read typed numbers directly: internally tagged Serde buffering turns JSON
 // arbitrary_precision decimals into private maps before f64 can decode them.
+// Unknown diagnostic keys inside an answer object (such as gateway latency or
+// margin metadata) are ignored while cross-variant fields remain rejected below.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnswerWire {
     #[serde(rename = "type")]
     kind: Kind,
@@ -70,6 +71,7 @@ enum Kind {
     Noul,
     Choice,
     Score,
+    Refusal,
 }
 
 impl<'de> Deserialize<'de> for Kind {
@@ -79,9 +81,10 @@ impl<'de> Deserialize<'de> for Kind {
             "noul" => Ok(Self::Noul),
             "choice" => Ok(Self::Choice),
             "score" => Ok(Self::Score),
+            "refusal" => Ok(Self::Refusal),
             _ => Err(serde::de::Error::unknown_variant(
                 &kind,
-                &["noul", "choice", "score"],
+                &["noul", "choice", "score", "refusal"],
             )),
         }
     }
@@ -97,7 +100,7 @@ impl TryFrom<AnswerWire> for Answer {
                 noul: Some(noul),
                 choice: None,
                 score: None,
-                confidence: None,
+                confidence: _,
                 probabilities: None,
                 legend: None,
             } => Ok(Self::Noul { noul }),
@@ -106,28 +109,58 @@ impl TryFrom<AnswerWire> for Answer {
                 noul: None,
                 choice: Some(choice),
                 score: None,
-                confidence: Some(confidence),
+                confidence,
                 probabilities: Some(probabilities),
                 legend: None,
-            } => Ok(Self::Choice {
-                choice,
-                confidence,
-                probabilities,
-            }),
+            } => {
+                let confidence = match confidence {
+                    Some(value) => value,
+                    None => *probabilities
+                        .get(&choice)
+                        .ok_or("choice missing from probabilities")?,
+                };
+                Ok(Self::Choice {
+                    choice,
+                    confidence,
+                    probabilities,
+                })
+            }
             AnswerWire {
                 kind: Kind::Score,
                 noul: None,
                 choice: None,
                 score: Some(score),
-                confidence: Some(confidence),
-                probabilities: Some(probabilities),
-                legend: Some(legend),
-            } => Ok(Self::Score {
-                score,
                 confidence,
-                probabilities,
+                probabilities: Some(probabilities),
                 legend,
-            }),
+            } => {
+                let confidence = match confidence {
+                    Some(value) => value,
+                    None => probabilities
+                        .values()
+                        .copied()
+                        .filter(|value| value.is_finite())
+                        .fold(f64::NEG_INFINITY, f64::max),
+                };
+                if !confidence.is_finite() {
+                    return Err("score missing valid confidence or probabilities");
+                }
+                Ok(Self::Score {
+                    score,
+                    confidence,
+                    probabilities,
+                    legend,
+                })
+            }
+            AnswerWire {
+                kind: Kind::Refusal,
+                noul: None,
+                choice: None,
+                score: None,
+                confidence: _,
+                probabilities: None,
+                legend: None,
+            } => Ok(Self::Refusal),
             _ => Err("fields do not match the Jev answer type"),
         }
     }

@@ -71,6 +71,10 @@ pub struct ExactMessage {
     pub provider_metadata: Value,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Imported turn streams carry owned MessageInput inline without an extra allocation per user turn"
+)]
 pub enum ExactPart {
     Input {
         content: MessageInput,

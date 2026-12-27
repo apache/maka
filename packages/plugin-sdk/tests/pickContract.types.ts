@@ -104,7 +104,7 @@ export const largeAgentSubset = pickContract(contracts.agent, [
   'attachmentImage',
   'attachmentIsImage',
   'loadedMemories',
-  'botOutbox',
+  'bakaOutbox',
   'catalog',
   'changeGoal',
   'changeMemory',

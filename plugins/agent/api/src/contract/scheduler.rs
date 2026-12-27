@@ -45,7 +45,7 @@ pub enum ScheduledEffect {
         model: ModelSelection,
         thinking_level: Option<maka_agent_facts::execution::ThinkingLevel>,
     },
-    /// Investigation in a fresh worker. The target is the current Bot.
+    /// Investigation in a fresh worker. The target is the current Baka.
     Discovery {
         target: ScheduledTarget,
         model: ModelSelection,
@@ -264,7 +264,7 @@ pub struct ScheduledSummary {
     pub script: bool,
     pub approved: bool,
     pub status: maka_scheduler::task::Status,
-    /// A Bot-created one-time discovery that no longer needs approval.
+    /// A Baka-created one-time discovery that no longer needs approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background_followup: bool,
     pub next_fire_at: Option<i64>,

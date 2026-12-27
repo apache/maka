@@ -18,7 +18,7 @@
  */
 
 import type { Spec } from '@json-render/core';
-import { cleanup, effect, signal, Text, untracked, View } from 'nsh';
+import { computed, signal, Text, View } from 'nsh';
 import { TextView } from 'nsh/base';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
@@ -26,63 +26,128 @@ import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
-import { SpecSession, type SpecFrame } from './spec/session.ts';
 import {
-  Button,
-  C,
-  captionTextStyle,
-  controlHoverStyle,
-  PILL,
-  quietFocusStyle,
-  radius,
-} from './ui';
+  createSpecRetryState,
+  SpecSession,
+  type SpecRetryControl,
+  type SpecRetryTarget,
+} from './spec/session.ts';
+import { SpecProblem } from './spec/SpecProblem';
+import { ActionButton, Button, C, captionTextStyle, PILL, quietFocusStyle, radius } from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
+
+function SpecSource(props: { source(): string }) {
+  return (
+    <TextView
+      document={{ blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }] }}
+      selectable
+      renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
+      codeBlockActions={codeBlockActions()}
+      styles={codeBlockStyles(C.text, 12)}
+    />
+  );
+}
+
+function SpecSourceToggle(props: { source(): string }) {
+  const shown = signal(false);
+  const label = () => (shown() ? tr('Hide spec source') : tr('Show spec source'));
+  return (
+    <>
+      <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+        <Button
+          accessibilityLabel={label()}
+          style={{ padding: 4, borderRadius: radius(PILL) }}
+          focusStyle={quietFocusStyle()}
+          onPress={() => shown.set(!shown())}
+        >
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{label()}</Text>
+        </Button>
+      </View>
+      <If when={shown()}>
+        <SpecSource source={props.source} />
+      </If>
+    </>
+  );
+}
+
+function FailedSpec(props: {
+  source(): string;
+  reason(): string;
+  card?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
+}) {
+  const submitting = signal(false);
+  const retry = createSpecRetryState({
+    reason: props.reason,
+    target: props.card,
+    retrySpec: props.retrySpec,
+    format: (summary, target) => {
+      if (target) {
+        return summary
+          ? tr(
+              'Interface #{index} of {count} failed to render ({reason}). Please regenerate interface #{index} as a valid `spec` block.',
+              { index: target.index, count: target.count, reason: summary },
+            )
+          : tr(
+              'Interface #{index} of {count} failed to render. Please regenerate interface #{index} as a valid `spec` block.',
+              { index: target.index, count: target.count },
+            );
+      }
+      return summary
+        ? tr(
+            'The previous interface failed to render ({reason}). Please regenerate it as a valid `spec` block.',
+            { reason: summary },
+          )
+        : tr(
+            'The previous interface failed to render. Please regenerate it as a valid `spec` block.',
+          );
+    },
+    onSubmittingChange: (next) => submitting.set(next),
+  });
+  const busy = () => submitting() || retry.busy();
+
+  return (
+    <SpecProblem
+      reason={props.reason()}
+      source={() => (
+        <If when={props.source().trim().length > 0}>
+          <SpecSource source={props.source} />
+        </If>
+      )}
+      actions={
+        <If when={retry.canRetry()}>
+          <ActionButton
+            label={tr('Ask Agent to regenerate')}
+            tone="default"
+            icon="refresh"
+            disabled={busy()}
+            onPress={() => void retry.trigger()}
+          />
+        </If>
+      }
+    />
+  );
+}
 
 export function SpecView(props: {
   source(): string;
   streaming?(): boolean;
   sessionId?: string;
+  card?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
   const session = new SpecSession();
-  const frame = signal<SpecFrame>(
-    session.ingest(
-      untracked(() => props.source()),
-      untracked(() => props.streaming?.() ?? false),
-    ),
-  );
-  const sourceShown = signal(false);
-
-  const unsubscribe = session.subscribeFrame(() => {
-    const latest = session.getFrame();
-    if (latest !== untracked(frame)) {
-      frame.set(latest);
-    }
-  });
-
-  effect(() => {
-    const src = props.source();
-    const isStreaming = props.streaming?.() ?? false;
-    const next = session.ingest(src, isStreaming);
-    if (next !== untracked(frame)) {
-      frame.set(next);
-    }
-  });
-
-  cleanup(unsubscribe);
-
-  const sourceLabel = () => (sourceShown() ? tr('Hide spec source') : tr('Show spec source'));
+  const frame = computed(() => session.ingest(props.source(), props.streaming?.() ?? false));
   const readySpec = (): Spec | null => {
     const current = frame();
     return current.kind === 'ready' ? current.spec : null;
   };
-  const statusText = () => {
+  const reason = () => {
     const current = frame();
-    return current.kind === 'error'
-      ? tr('Interface unavailable: {reason}', { reason: current.reason })
-      : tr('Rendering interface…');
+    return current.kind === 'error' ? current.reason : '';
   };
 
   return (
@@ -95,36 +160,17 @@ export function SpecView(props: {
           sessionId={props.sessionId}
           openLink={props.openLink}
         />
+        <SpecSourceToggle source={props.source} />
       </If>
-      <If when={frame().kind !== 'ready'}>
-        <Text
-          style={{
-            ...captionTextStyle,
-            color: frame().kind === 'error' ? C.danger : C.muted,
-          }}
-        >
-          {statusText()}
-        </Text>
+      <If when={frame().kind === 'loading'}>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' }}>
-        <Button
-          accessibilityLabel={sourceLabel()}
-          style={{ padding: 4, borderRadius: radius(PILL) }}
-          focusStyle={quietFocusStyle()}
-          onPress={() => sourceShown.set(!sourceShown())}
-        >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{sourceLabel()}</Text>
-        </Button>
-      </View>
-      <If when={sourceShown() || frame().kind === 'error'}>
-        <TextView
-          document={{
-            blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }],
-          }}
-          selectable
-          renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
-          codeBlockActions={codeBlockActions()}
-          styles={codeBlockStyles(C.text, 12)}
+      <If when={frame().kind === 'error'}>
+        <FailedSpec
+          source={props.source}
+          reason={reason}
+          card={props.card}
+          retrySpec={props.retrySpec}
         />
       </If>
     </View>

@@ -76,6 +76,7 @@ const DEFAULT_DECISION_POLICY: DecisionPolicy = {
   recommendTools: true,
   recommendSkills: true,
   computerRisk: false,
+  dynamicEffort: false,
 };
 
 export function createDecisionModelSettings(

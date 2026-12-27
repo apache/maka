@@ -130,22 +130,33 @@ struct ManagerScenario: App {
         await manager.update(running: 0, waiting: 0, observedAt: old.observedAt).value
         try await Task.sleep(for: .seconds(2.5))
         guard renewed.activityState == .active, renewed.contentState.running == 4 else { throw Failure.noActivity }
-        await manager.end().value
-        let final = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
-        let probe: Activity<MakaActivity>
+
+        // ActivityKit can end an activity while its last snapshot still describes running work.
         if #available(iOS 16.2, *) {
-            probe = try Activity.request(attributes: MakaActivity(), content: ActivityContent(state: expired, staleDate: nil), pushType: nil)
-            await probe.end(ActivityContent(state: final, staleDate: nil), dismissalPolicy: .default)
-            print("ENDED PROBE: after default = \(probe.activityState), listed = \(Activity<MakaActivity>.activities.contains { $0.id == probe.id })")
-            await probe.end(nil, dismissalPolicy: .immediate)
+            await renewed.end(nil, dismissalPolicy: .default)
         } else {
-            probe = try Activity.request(attributes: MakaActivity(), contentState: expired, pushType: nil)
-            await probe.end(using: final, dismissalPolicy: .default)
-            print("ENDED PROBE: after default = \(probe.activityState), listed = \(Activity<MakaActivity>.activities.contains { $0.id == probe.id })")
-            await probe.end(using: nil, dismissalPolicy: .immediate)
+            await renewed.end(using: nil, dismissalPolicy: .default)
         }
-        print("ENDED PROBE: after immediate = \(probe.activityState), listed = \(Activity<MakaActivity>.activities.contains { $0.id == probe.id })")
+        try await eventually(.notRetained) {
+            Activity<MakaActivity>.activities.contains {
+                $0.id == renewed.id && $0.activityState == .ended && !$0.contentState.finished
+            }
+        }
+        await manager.update(running: 5, waiting: 0, observedAt: Date()).value
+        guard let replacement = Activity<MakaActivity>.activities.first(where: { $0.activityState == .active }),
+              replacement.id != renewed.id, replacement.contentState.running == 5 else { throw Failure.notReplaced }
+        try await eventually(.notDismissed) {
+            !Activity<MakaActivity>.activities.contains { $0.id == renewed.id }
+        }
+        await manager.update(running: 0, waiting: 1, observedAt: Date()).value
+        try await eventually(.notUpdated) {
+            replacement.activityState == .active && replacement.contentState.waiting == 1
+        }
+        await manager.end().value
     }
 }
 
-enum Failure: Error { case noActivity, lostWaiting, waitingNotEnded, runningNotEnded, miniValue, message }
+enum Failure: Error {
+    case noActivity, lostWaiting, waitingNotEnded, runningNotEnded, miniValue, message
+    case notRetained, notReplaced, notDismissed, notUpdated
+}

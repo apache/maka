@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import {
   bakaAvatarStatusKey,
   deriveBakaAvatarState,
-  needsStandaloneBotSelfCatalog,
+  needsStandaloneBakaSelfCatalog,
 } from '../app/bakaAvatarState.ts';
 import {
   createBakaAvatarDriver,
@@ -35,7 +35,7 @@ import {
   stepBakaAvatarMotion,
   triggerBakaAvatarWakeBurst,
 } from '../app/bakaAvatarMotion.ts';
-import { resolveBotHiddenTailAnchorKey } from '../app/botTranscriptCore.ts';
+import { resolveBakaHiddenTailAnchorKey } from '../app/bakaTranscriptCore.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const localesDir = join(here, '..', 'locales');
@@ -56,10 +56,10 @@ test('deriveBakaAvatarState defaults to idle when nothing is active, unread, or 
   assert.equal(deriveBakaAvatarState({}), 'idle');
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ lastRunTerminal: 'completed' }),
+      localBakaSession: session({ lastRunTerminal: 'completed' }),
       localWorkers: [session({ lastRunTerminal: 'cancelled', hasUnread: true })],
       localOpenChoiceCount: 0,
-      localBotUnread: false,
+      localBakaUnread: false,
     }),
     'idle',
   );
@@ -69,28 +69,28 @@ test('deriveBakaAvatarState resolves each of the five states in single-root mode
   // has-news strictly follows outbox unread
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
-      localBotUnread: true,
+      localBakaSession: session(),
+      localBakaUnread: true,
     }),
     'has-news',
   );
   // Viewing Baka suppresses has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
-      localBotUnread: true,
-      localBotSelected: true,
+      localBakaSession: session(),
+      localBakaUnread: true,
+      localBakaSelected: true,
     }),
     'idle',
   );
 
-  // thinking via bot self working, active children, working live worker, or retrying receipt
+  // thinking via baka self working, active children, working live worker, or retrying receipt
   assert.equal(
-    deriveBakaAvatarState({ localBotSession: session({ activity: 'working' }) }),
+    deriveBakaAvatarState({ localBakaSession: session({ activity: 'working' }) }),
     'thinking',
   );
   assert.equal(
-    deriveBakaAvatarState({ localBotSession: session({ hasActiveChildren: true }) }),
+    deriveBakaAvatarState({ localBakaSession: session({ hasActiveChildren: true }) }),
     'thinking',
   );
   assert.equal(
@@ -99,10 +99,10 @@ test('deriveBakaAvatarState resolves each of the five states in single-root mode
   );
   assert.equal(deriveBakaAvatarState({ localReceipts: ['retrying'] }), 'thinking');
 
-  // waiting-for-you via open choices, bot waiting, worker waiting, or blocked/awaitingAccess receipt
+  // waiting-for-you via open choices, baka waiting, worker waiting, or blocked/awaitingAccess receipt
   assert.equal(deriveBakaAvatarState({ localOpenChoiceCount: 1 }), 'waiting-for-you');
   assert.equal(
-    deriveBakaAvatarState({ localBotSession: session({ activity: 'waiting' }) }),
+    deriveBakaAvatarState({ localBakaSession: session({ activity: 'waiting' }) }),
     'waiting-for-you',
   );
   assert.equal(
@@ -112,10 +112,10 @@ test('deriveBakaAvatarState resolves each of the five states in single-root mode
   assert.equal(deriveBakaAvatarState({ localReceipts: ['awaitingAccess'] }), 'waiting-for-you');
   assert.equal(deriveBakaAvatarState({ localReceipts: ['blocked'] }), 'waiting-for-you');
 
-  // failed via unhandled bot-self failure (cleared when botSelf.hasUnread clears) or transient worker receipt
+  // failed via unhandled baka-self failure (cleared when bakaSelf.hasUnread clears) or transient worker receipt
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ lastRunTerminal: 'failed', hasUnread: true }),
+      localBakaSession: session({ lastRunTerminal: 'failed', hasUnread: true }),
     }),
     'failed',
   );
@@ -126,10 +126,10 @@ test('deriveBakaAvatarState enforces strict precedence: failed > waiting-for-you
   // failed beats waiting-for-you, thinking, and has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ lastRunTerminal: 'failed', hasUnread: true }),
+      localBakaSession: session({ lastRunTerminal: 'failed', hasUnread: true }),
       localWorkers: [session({ activity: 'waiting' }), session({ activity: 'working' })],
       localOpenChoiceCount: 3,
-      localBotUnread: true,
+      localBakaUnread: true,
     }),
     'failed',
   );
@@ -137,11 +137,11 @@ test('deriveBakaAvatarState enforces strict precedence: failed > waiting-for-you
   // transient worker failed receipt also beats waiting-for-you, thinking, and has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'working' }),
+      localBakaSession: session({ activity: 'working' }),
       localWorkers: [session({ activity: 'waiting' })],
       localReceipts: ['failed'],
       localOpenChoiceCount: 2,
-      localBotUnread: true,
+      localBakaUnread: true,
     }),
     'failed',
   );
@@ -149,10 +149,10 @@ test('deriveBakaAvatarState enforces strict precedence: failed > waiting-for-you
   // waiting-for-you beats thinking and has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'working' }),
+      localBakaSession: session({ activity: 'working' }),
       localWorkers: [session({ activity: 'working' })],
       localOpenChoiceCount: 1,
-      localBotUnread: true,
+      localBakaUnread: true,
     }),
     'waiting-for-you',
   );
@@ -160,24 +160,24 @@ test('deriveBakaAvatarState enforces strict precedence: failed > waiting-for-you
   // thinking beats has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'working' }),
-      localBotUnread: true,
+      localBakaSession: session({ activity: 'working' }),
+      localBakaUnread: true,
     }),
     'thinking',
   );
 
-  // Already-read or archived bot failures do not trigger failed, even if outbox has unrelated unread news
+  // Already-read or archived baka failures do not trigger failed, even if outbox has unrelated unread news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ lastRunTerminal: 'failed', hasUnread: false }),
-      localBotUnread: true,
+      localBakaSession: session({ lastRunTerminal: 'failed', hasUnread: false }),
+      localBakaUnread: true,
     }),
     'has-news',
   );
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ archived: true, lastRunTerminal: 'failed', hasUnread: true }),
-      localBotUnread: false,
+      localBakaSession: session({ archived: true, lastRunTerminal: 'failed', hasUnread: true }),
+      localBakaUnread: false,
     }),
     'idle',
   );
@@ -185,7 +185,11 @@ test('deriveBakaAvatarState enforces strict precedence: failed > waiting-for-you
   // Active working run supersedes a prior failed terminal while in progress
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'working', lastRunTerminal: 'failed', hasUnread: true }),
+      localBakaSession: session({
+        activity: 'working',
+        lastRunTerminal: 'failed',
+        hasUnread: true,
+      }),
     }),
     'thinking',
   );
@@ -196,9 +200,9 @@ test('regression #1: historical failed idle workers never stick avatar in failed
   // opening Baka or Mark All Read, so it must NOT trigger persistent failed.
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [session({ activity: 'idle', lastRunTerminal: 'failed', hasUnread: true })],
-      localBotUnread: false,
+      localBakaUnread: false,
     }),
     'idle',
   );
@@ -206,7 +210,7 @@ test('regression #1: historical failed idle workers never stick avatar in failed
   // While a live worker failure receipt is active (12s window), avatar shows failed.
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: ['failed'],
     }),
@@ -216,7 +220,7 @@ test('regression #1: historical failed idle workers never stick avatar in failed
   // Once the transient receipt expires or is replaced by retry/completion, avatar recovers.
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: ['retrying'],
     }),
@@ -224,7 +228,7 @@ test('regression #1: historical failed idle workers never stick avatar in failed
   );
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: ['completed'],
     }),
@@ -232,12 +236,16 @@ test('regression #1: historical failed idle workers never stick avatar in failed
   );
 });
 
-test('regression #2: silent wakeup setting botSelf.hasUnread without outboxUnread stays idle', () => {
-  // Single-root: silent background wakeup marks bot session row unread without an outbox message.
+test('regression #2: silent wakeup setting bakaSelf.hasUnread without outboxUnread stays idle', () => {
+  // Single-root: silent background wakeup marks baka session row unread without an outbox message.
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'idle', hasUnread: true, lastRunTerminal: 'completed' }),
-      localBotUnread: false,
+      localBakaSession: session({
+        activity: 'idle',
+        hasUnread: true,
+        lastRunTerminal: 'completed',
+      }),
+      localBakaUnread: false,
     }),
     'idle',
   );
@@ -247,7 +255,7 @@ test('regression #2: silent wakeup setting botSelf.hasUnread without outboxUnrea
     { rootId: 'local', connected: true },
     { rootId: 'remote-a', connected: true },
   ];
-  const botStates = new Map([
+  const bakaStates = new Map([
     [
       'local',
       {
@@ -271,14 +279,14 @@ test('regression #2: silent wakeup setting botSelf.hasUnread without outboxUnrea
   ]);
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ hasUnread: true }),
+      localBakaSession: session({ hasUnread: true }),
       localWorkers: [],
-      localBotUnread: false,
+      localBakaUnread: false,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -294,7 +302,7 @@ test('regression #3: sticky selectedWorker snapshots in sidebar workers do not c
   ];
   // Remote sidebar `workers` contains a stale sticky selectedRemoteWorker snapshot (still showing
   // activity='working' or failed), while live `activeWorkers` is empty because the run ended.
-  const botStates = new Map([
+  const bakaStates = new Map([
     [
       'local',
       {
@@ -322,14 +330,14 @@ test('regression #3: sticky selectedWorker snapshots in sidebar workers do not c
 
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
-      localBotUnread: false,
+      localBakaUnread: false,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -338,14 +346,14 @@ test('regression #3: sticky selectedWorker snapshots in sidebar workers do not c
   );
 });
 
-test('regression #4: filter-independent botSelf snapshot preserves thinking/failed under archived sidebar view', () => {
+test('regression #4: filter-independent bakaSelf snapshot preserves thinking/failed under archived sidebar view', () => {
   const roots = [
     { rootId: 'local', connected: true },
     { rootId: 'remote-a', connected: true },
   ];
-  // Under an Archived sidebar filter, local/remote botStates still supply the filter-independent
-  // botSelf snapshot from active_or_unread even when the sidebar list only displays archived rows.
-  const botStates = new Map([
+  // Under an Archived sidebar filter, local/remote bakaStates still supply the filter-independent
+  // bakaSelf snapshot from active_or_unread even when the sidebar list only displays archived rows.
+  const bakaStates = new Map([
     [
       'local',
       {
@@ -370,14 +378,14 @@ test('regression #4: filter-independent botSelf snapshot preserves thinking/fail
 
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'idle' }),
+      localBakaSession: session({ activity: 'idle' }),
       localWorkers: [],
-      localBotUnread: false,
+      localBakaUnread: false,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -385,8 +393,8 @@ test('regression #4: filter-independent botSelf snapshot preserves thinking/fail
     'thinking',
   );
 
-  // Remote Bot fails while user is browsing Archived conversations.
-  botStates.set('remote-a', {
+  // Remote Baka fails while user is browsing Archived conversations.
+  bakaStates.set('remote-a', {
     unread: false,
     openChoiceCount: 0,
     session: session({ activity: 'idle', lastRunTerminal: 'failed', hasUnread: true }),
@@ -395,14 +403,14 @@ test('regression #4: filter-independent botSelf snapshot preserves thinking/fail
   });
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'idle' }),
+      localBakaSession: session({ activity: 'idle' }),
       localWorkers: [],
-      localBotUnread: false,
+      localBakaUnread: false,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -417,7 +425,7 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
     { rootId: 'remote-a', connected: true },
     { rootId: 'remote-offline', connected: false },
   ];
-  const botStates = new Map([
+  const bakaStates = new Map([
     [
       'local',
       {
@@ -453,14 +461,14 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   // Disconnected remote failure is ignored; connected remote thinking beats local has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
-      localBotUnread: true,
+      localBakaUnread: true,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -471,14 +479,14 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   // Filtering to local root ignores remote-a thinking and shows local has-news
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
-      localBotUnread: true,
+      localBakaUnread: true,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: 'local',
         excludeUnreadRootId: null,
       },
@@ -489,14 +497,14 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   // Excluding unread for active local root drops has-news to idle
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
-      localBotUnread: true,
+      localBakaUnread: true,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: 'local',
         excludeUnreadRootId: 'local',
       },
@@ -505,7 +513,7 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   );
 
   // Connected remote failure propagates with highest precedence
-  botStates.set('remote-a', {
+  bakaStates.set('remote-a', {
     unread: true,
     openChoiceCount: 1,
     session: session({ lastRunTerminal: 'failed', hasUnread: true }),
@@ -514,14 +522,14 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   });
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session({ activity: 'working' }),
+      localBakaSession: session({ activity: 'working' }),
       localWorkers: [],
-      localBotUnread: false,
+      localBakaUnread: false,
       localOpenChoiceCount: 0,
       fleet: {
         localRootId: 'local',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: 'remote-a',
       },
@@ -530,27 +538,27 @@ test('deriveBakaAvatarState aggregates multi-computer fleet roots respecting con
   );
 });
 
-test('R2 regression #1: Bot Chat hidden partial assistant tail anchors read acknowledgement to visible failure row', () => {
+test('R2 regression #1: Baka Chat hidden partial assistant tail anchors read acknowledgement to visible failure row', () => {
   const entries = [
     { kind: 'row', key: 'row:user-1', turnKey: 'turn-1' },
     { kind: 'row', key: 'row:failure-1', turnKey: 'turn-1' },
   ];
-  // Partial assistant reply produced before failure is hidden by Bot Chat; anchor lands on the same turn's failure row.
+  // Partial assistant reply produced before failure is hidden by Baka Chat; anchor lands on the same turn's failure row.
   assert.equal(
-    resolveBotHiddenTailAnchorKey({ role: 'assistant', turnId: 'turn-1' }, entries),
+    resolveBakaHiddenTailAnchorKey({ role: 'assistant', turnId: 'turn-1' }, entries),
     'row:failure-1',
   );
   // When the hidden turn has no visible entry of its own, falls back to the last visible display entry.
   assert.equal(
-    resolveBotHiddenTailAnchorKey(
-      { role: 'user', origin: { kind: 'bot_worker' }, turnId: 'turn-2' },
+    resolveBakaHiddenTailAnchorKey(
+      { role: 'user', origin: { kind: 'baka_worker' }, turnId: 'turn-2' },
       entries,
     ),
     'row:failure-1',
   );
-  // Visible human/session rows are not hidden by Bot Chat and must use their own row entry.
+  // Visible human/session rows are not hidden by Baka Chat and must use their own row entry.
   assert.equal(
-    resolveBotHiddenTailAnchorKey(
+    resolveBakaHiddenTailAnchorKey(
       { role: 'user', origin: { kind: 'session' }, turnId: 'turn-1' },
       entries,
     ),
@@ -566,7 +574,7 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
   ];
 
   // Remote root transient worker failure receipt triggers failed in multi-computer view.
-  const botStates = new Map([
+  const bakaStates = new Map([
     [
       'host-a',
       {
@@ -604,14 +612,14 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
 
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: null,
       fleet: {
         localRootId: 'host-a',
         activeRootId: 'host-a',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -620,7 +628,7 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
   );
 
   // Web mode (localRootId === null): current mounted host's localReceipts are preserved instead of dropped.
-  botStates.set('host-b', {
+  bakaStates.set('host-b', {
     unread: false,
     openChoiceCount: 0,
     session: session(),
@@ -630,14 +638,14 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
   });
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: new Map([['w-web', 'failed']]),
       fleet: {
         localRootId: null,
         activeRootId: 'host-a',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: null,
         excludeUnreadRootId: null,
       },
@@ -647,14 +655,14 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
   // Filtering Web sidebar to host-b excludes host-a's mounted localReceipts.
   assert.equal(
     deriveBakaAvatarState({
-      localBotSession: session(),
+      localBakaSession: session(),
       localWorkers: [],
       localReceipts: new Map([['w-web', 'failed']]),
       fleet: {
         localRootId: null,
         activeRootId: 'host-a',
         roots,
-        botStates,
+        bakaStates,
         computerFilter: 'host-b',
         excludeUnreadRootId: null,
       },
@@ -663,12 +671,12 @@ test('R2 regression #2: Web (localRootId=null) and remote roots surface transien
   );
 });
 
-test('R2 regression #3: Terminal mode enables standalone botSelfCatalog despite passing a local fleet', () => {
+test('R2 regression #3: Terminal mode enables standalone bakaSelfCatalog despite passing a local fleet', () => {
   // Terminal: no ownTitleBar activeOrUnread, fleet present with localRootId === host.rootId (excluded from rootCatalog).
   assert.equal(
-    needsStandaloneBotSelfCatalog({
+    needsStandaloneBakaSelfCatalog({
       hasAppActiveOrUnread: false,
-      hasBotSession: true,
+      hasBakaSession: true,
       hasFleet: true,
       fleetLocalRootId: 'local-root',
       hostRootId: 'local-root',
@@ -677,31 +685,31 @@ test('R2 regression #3: Terminal mode enables standalone botSelfCatalog despite 
   );
   // Desktop with ownTitleBar: already covered by app-wide activeOrUnread.
   assert.equal(
-    needsStandaloneBotSelfCatalog({
+    needsStandaloneBakaSelfCatalog({
       hasAppActiveOrUnread: true,
-      hasBotSession: true,
+      hasBakaSession: true,
       hasFleet: true,
       fleetLocalRootId: 'local-root',
       hostRootId: 'local-root',
     }),
     false,
   );
-  // Web fleet: localRootId is null so rootCatalog covers every root via watchBotSelf.
+  // Web fleet: localRootId is null so rootCatalog covers every root via watchBakaSelf.
   assert.equal(
-    needsStandaloneBotSelfCatalog({
+    needsStandaloneBakaSelfCatalog({
       hasAppActiveOrUnread: false,
-      hasBotSession: true,
+      hasBakaSession: true,
       hasFleet: true,
       fleetLocalRootId: null,
       hostRootId: 'remote-root',
     }),
     false,
   );
-  // Standalone non-fleet surface: enabled once botSession is known.
+  // Standalone non-fleet surface: enabled once bakaSession is known.
   assert.equal(
-    needsStandaloneBotSelfCatalog({
+    needsStandaloneBakaSelfCatalog({
       hasAppActiveOrUnread: false,
-      hasBotSession: true,
+      hasBakaSession: true,
       hasFleet: false,
       fleetLocalRootId: null,
       hostRootId: 'local-root',
@@ -709,9 +717,9 @@ test('R2 regression #3: Terminal mode enables standalone botSelfCatalog despite 
     true,
   );
   assert.equal(
-    needsStandaloneBotSelfCatalog({
+    needsStandaloneBakaSelfCatalog({
       hasAppActiveOrUnread: false,
-      hasBotSession: false,
+      hasBakaSession: false,
       hasFleet: false,
       fleetLocalRootId: null,
       hostRootId: 'local-root',

@@ -19,7 +19,7 @@
 
 use super::*;
 use futures_util::FutureExt;
-use maka_agent_facts::execution::ToolMode;
+use maka_agent_facts::execution::{ThinkingLevel, ToolMode};
 use maka_agent_facts::input::{RecommendedSkill, RecommendedTool, TurnRecommendations};
 use maka_capabilities::call::{Attachments, Scope};
 use maka_host_runtime::application::NativeServices;
@@ -33,6 +33,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
 };
+
+pub(super) mod effort;
 
 const IMPORT: &str = "decisions_api";
 
@@ -614,6 +616,59 @@ pub(super) struct RecommendationContext<'a> {
     pub tool_discovery: bool,
     pub deferred_tools: Vec<&'a maka_tools::ToolDefinition>,
     pub available_skills: Option<&'a skills::AvailableSkillInventory>,
+    pub surface: effort::EffortSurface,
+    pub protocol: &'a maka_agent_facts::model::request::ProviderKind,
+    pub ephemeral_effort: bool,
+    pub anchor_thinking_level: Option<ThinkingLevel>,
+    pub supported_thinking_levels: &'a [ThinkingLevel],
+    pub origin: Option<&'a maka_agent_facts::message::MessageOrigin>,
+}
+
+pub(super) struct NotificationEffortRequest {
+    pub recipient: String,
+    pub identity: String,
+    pub model: crate::model::AcceptedModel,
+    pub origin: maka_agent_facts::message::MessageOrigin,
+    pub message: MessageInput,
+}
+
+#[derive(Clone)]
+pub(super) struct ClassifiedNotificationEffort {
+    pub level: ThinkingLevel,
+    pub model: crate::model::AcceptedModel,
+}
+
+pub(super) enum EffortPass<'a> {
+    None,
+    Collect {
+        language: Language,
+        requests: &'a mut Vec<NotificationEffortRequest>,
+    },
+    Apply(&'a BTreeMap<(String, String), ClassifiedNotificationEffort>),
+}
+
+impl EffortPass<'_> {
+    pub(super) fn reborrow(&mut self) -> EffortPass<'_> {
+        match self {
+            Self::None => EffortPass::None,
+            Self::Collect { language, requests } => EffortPass::Collect {
+                language: *language,
+                requests,
+            },
+            Self::Apply(efforts) => EffortPass::Apply(efforts),
+        }
+    }
+
+    pub(super) fn applied(
+        &self,
+        recipient: &str,
+        identity: &str,
+    ) -> Option<&ClassifiedNotificationEffort> {
+        match self {
+            Self::Apply(efforts) => efforts.get(&(recipient.to_owned(), identity.to_owned())),
+            Self::None | Self::Collect { .. } => None,
+        }
+    }
 }
 
 impl Owner {
@@ -853,13 +908,165 @@ impl Owner {
             .ok()?
             .policy
             .decisions;
-        if !policy.recommend_tools && !policy.recommend_skills {
+        if !policy.recommend_tools && !policy.recommend_skills && !policy.dynamic_effort {
             return None;
         }
         if !client.is_ready(&self.workers, parent).await {
             return None;
         }
         Some(policy)
+    }
+
+    async fn evaluate_dynamic_effort(
+        &self,
+        client: &Client,
+        input: &effort::EffortRoutingInput<'_>,
+        parent: &Scope,
+    ) -> Option<ThinkingLevel> {
+        let evaluation = effort::build_effort_evaluation(input)?;
+        let child = parent.with_child_cancellation().ok()?;
+        let _cancel_on_drop = child.cancellation.drop_guard_ref();
+        let evaluate = async {
+            let result = client.evaluate(&self.workers, &child, evaluation).await?;
+            let tier = effort::decide_effort_tier(&result.answers)?;
+            effort::resolve_thinking_level(tier, input.anchor, input.supported_levels)
+        };
+        tokio::select! {
+            biased;
+            _ = parent.cancellation.cancelled() => {
+                child.cancellation.cancel();
+                None
+            }
+            _ = self.stop.cancelled() => {
+                child.cancellation.cancel();
+                None
+            }
+            _ = tokio::time::sleep(effort::EFFORT_DECISION_TIMEOUT) => {
+                child.cancellation.cancel();
+                tracing::debug!("Dynamic effort evaluation timed out; falling back to anchor");
+                None
+            }
+            level = evaluate => level,
+        }
+    }
+
+    pub(super) async fn dynamic_effort_language(&self) -> Option<Language> {
+        self.decisions.as_ref()?;
+        let snapshot = self.configuration.runtime_policy().await.ok()?;
+        snapshot
+            .policy
+            .decisions
+            .dynamic_effort
+            .then(|| self.resolve_language(&snapshot))
+    }
+
+    pub(super) fn model_supports_dynamic_effort(model: &crate::model::AcceptedModel) -> bool {
+        model.ephemeral_effort
+            && maka_model::reasoning::supports_ephemeral_effort(&model.route.protocol)
+            && model.thinking_level != Some(ThinkingLevel::Off)
+            && effort::has_multiple_active_levels(model.declared_thinking_levels())
+    }
+
+    async fn evaluate_notification_effort(
+        &self,
+        session_id: &str,
+        model: &crate::model::AcceptedModel,
+        origin: &maka_agent_facts::message::MessageOrigin,
+        message: &MessageInput,
+    ) -> Option<ThinkingLevel> {
+        let client = self.decisions.as_ref()?;
+        if !model.ephemeral_effort
+            || !maka_model::reasoning::supports_ephemeral_effort(&model.route.protocol)
+        {
+            return None;
+        }
+        let policy = self.configuration.runtime_policy().await.ok()?;
+        if !policy.policy.decisions.dynamic_effort {
+            return None;
+        }
+        let supported_levels = model.declared_thinking_levels();
+        let surface = if self.baka.is(session_id) {
+            effort::EffortSurface::BakaWake
+        } else {
+            effort::EffortSurface::Background
+        };
+        let routing_input = effort::EffortRoutingInput {
+            surface,
+            protocol: &model.route.protocol,
+            ephemeral_effort: model.ephemeral_effort,
+            anchor: model.thinking_level,
+            supported_levels,
+            origin: Some(origin),
+            message,
+        };
+        let evaluation = effort::build_effort_evaluation(&routing_input)?;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                self.stop.child_token(),
+            )
+            .ok()?;
+        let owned = maka_capabilities::call::Owned::new(scope);
+        let scope = owned.scope();
+        let evaluate = async {
+            if !client.is_ready(&self.workers, &scope).await {
+                return None;
+            }
+            let result = client.evaluate(&self.workers, &scope, evaluation).await?;
+            let tier = effort::decide_effort_tier(&result.answers)?;
+            effort::resolve_thinking_level(
+                tier,
+                routing_input.anchor,
+                routing_input.supported_levels,
+            )
+        };
+        let (level, settled) = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => (None, false),
+            _ = tokio::time::sleep(effort::EFFORT_DECISION_TIMEOUT) => {
+                tracing::debug!("Notification dynamic effort evaluation timed out");
+                (None, false)
+            }
+            level = evaluate => (level, true),
+        };
+        self.settle_decision_scope(owned, settled).await;
+        level
+    }
+
+    /// Classifies notification effort strictly outside `producer_gate` and `goals.gate`.
+    pub(super) async fn classify_notification_efforts(
+        &self,
+        requests: Vec<NotificationEffortRequest>,
+    ) -> BTreeMap<(String, String), ClassifiedNotificationEffort> {
+        let mut results = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for request in requests {
+            if self.stop.is_cancelled() {
+                break;
+            }
+            let key = (request.recipient, request.identity);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(level) = self
+                .evaluate_notification_effort(
+                    &key.0,
+                    &request.model,
+                    &request.origin,
+                    &request.message,
+                )
+                .await
+            {
+                results.insert(
+                    key,
+                    ClassifiedNotificationEffort {
+                        level,
+                        model: request.model,
+                    },
+                );
+            }
+        }
+        results
     }
 
     pub(super) async fn prepare_turn_recommendations(
@@ -876,143 +1083,182 @@ impl Owner {
             && ctx.tool_discovery
             && ctx.tool_mode == ToolMode::CodeMode;
         let want_skills = decisions_policy.recommend_skills && ctx.available_skills.is_some();
-        if !want_tools && !want_skills {
+        let want_effort = decisions_policy.dynamic_effort && ctx.ephemeral_effort;
+        if !want_tools && !want_skills && !want_effort {
             return;
         }
         let Some(input_text) = turn_input_text(message) else {
             return;
         };
 
-        let mut deferred_tool_defs: BTreeMap<&str, &maka_tools::ToolDefinition> = BTreeMap::new();
-        let mut tool_candidates = Vec::new();
-        if want_tools {
-            for def in &ctx.deferred_tools {
-                deferred_tool_defs.insert(def.name.as_str(), *def);
-                let (group_key, group_label) = tool_group(&def.name);
-                tool_candidates.push(ToolCandidate {
-                    name: def.name.clone(),
-                    summary: first_line_summary(&def.description),
-                    group_key,
-                    group_label,
-                });
-            }
-        }
-
-        let mut skill_candidates = Vec::new();
-        if want_skills && let Some(inventory) = ctx.available_skills {
-            let invoked = skills::invoked_skill_references(message);
-            for entry in &inventory.skills {
-                if invoked.contains(&entry.reference) {
-                    continue;
-                }
-                let group_key = format!("skill:{}:{}", entry.scope, entry.source);
-                let group_label = format!("{} skills ({})", entry.scope, entry.source);
-                skill_candidates.push(SkillCandidate {
-                    reference: entry.reference.clone(),
-                    name: entry.name.clone(),
-                    description: entry.description.clone(),
-                    revision: inventory.revision.clone(),
-                    load_tool: Some(inventory.load_tool.clone()),
-                    group_key,
-                    group_label,
-                });
-            }
-        }
-
-        let tool_groups = group_tools(tool_candidates);
-        let skill_groups = group_skills(skill_candidates);
-        let Some(stage1_eval) = build_stage1_evaluation(&input_text, &tool_groups, &skill_groups)
-        else {
-            return;
+        let effort_input = effort::EffortRoutingInput {
+            surface: ctx.surface,
+            protocol: ctx.protocol,
+            ephemeral_effort: ctx.ephemeral_effort,
+            anchor: ctx.anchor_thinking_level,
+            supported_levels: ctx.supported_thinking_levels,
+            origin: ctx.origin,
+            message,
         };
-        let Some(stage1_result) = client.evaluate(&self.workers, parent, stage1_eval).await else {
-            return;
+        let effort_fut = async {
+            if want_effort {
+                self.evaluate_dynamic_effort(client, &effort_input, parent)
+                    .await
+            } else {
+                None
+            }
         };
-        let stage1 = process_stage1(&tool_groups, &skill_groups, &stage1_result.answers);
 
-        let stage2_tools: Vec<ToolCandidate> = stage1
-            .refine_tool_groups
-            .iter()
-            .flat_map(|&idx| tool_groups[idx].items.iter().cloned())
-            .collect();
-        let stage2_skills: Vec<SkillCandidate> = stage1
-            .refine_skill_groups
-            .iter()
-            .flat_map(|&idx| skill_groups[idx].items.iter().cloned())
-            .collect();
-
-        let stage2_result =
-            match build_stage2_evaluation(&input_text, &stage2_tools, &stage2_skills) {
-                Some(eval) => match client.evaluate(&self.workers, parent, eval).await {
-                    Some(result) => Some(result),
-                    None => return,
-                },
-                None => None,
-            };
-
-        let (selected_tools, selected_skills) = finalize_selection(
-            stage1.direct_tools,
-            stage1.direct_skills,
-            &stage2_tools,
-            &stage2_skills,
-            stage2_result.as_ref().map(|r| &r.answers),
-        );
-
-        let mut recommended_tools = Vec::new();
-        let mut included_tool_names = BTreeSet::new();
-        if want_tools {
-            for tool in selected_tools {
-                if let Some(def) = deferred_tool_defs.get(tool.name.as_str())
-                    && included_tool_names.insert(tool.name.clone())
-                {
-                    recommended_tools.push(RecommendedTool {
-                        name: tool.name,
-                        declaration: maka_tools::CodeCells::render_tool_declaration(
-                            def,
-                            ctx.code_language,
-                        ),
+        let recommendations_fut = async {
+            if !want_tools && !want_skills {
+                return (Vec::new(), Vec::new(), None);
+            }
+            let mut deferred_tool_defs: BTreeMap<&str, &maka_tools::ToolDefinition> =
+                BTreeMap::new();
+            let mut tool_candidates = Vec::new();
+            if want_tools {
+                for def in &ctx.deferred_tools {
+                    deferred_tool_defs.insert(def.name.as_str(), *def);
+                    let (group_key, group_label) = tool_group(&def.name);
+                    tool_candidates.push(ToolCandidate {
+                        name: def.name.clone(),
+                        summary: first_line_summary(&def.description),
+                        group_key,
+                        group_label,
                     });
                 }
             }
-        }
 
-        let skill_load_tool_declaration = if ctx.tool_mode == ToolMode::CodeMode
-            && ctx.tool_discovery
-            && !selected_skills.is_empty()
-        {
-            selected_skills.iter().find_map(|skill| {
-                let load_tool = skill.load_tool.as_deref()?;
-                if included_tool_names.contains(load_tool) {
-                    return None;
+            let mut skill_candidates = Vec::new();
+            if want_skills && let Some(inventory) = ctx.available_skills {
+                let invoked = skills::invoked_skill_references(message);
+                for entry in &inventory.skills {
+                    if invoked.contains(&entry.reference) {
+                        continue;
+                    }
+                    let group_key = format!("skill:{}:{}", entry.scope, entry.source);
+                    let group_label = format!("{} skills ({})", entry.scope, entry.source);
+                    skill_candidates.push(SkillCandidate {
+                        reference: entry.reference.clone(),
+                        name: entry.name.clone(),
+                        description: entry.description.clone(),
+                        revision: inventory.revision.clone(),
+                        load_tool: Some(inventory.load_tool.clone()),
+                        group_key,
+                        group_label,
+                    });
                 }
-                let def = ctx
-                    .deferred_tools
-                    .iter()
-                    .find(|def| def.name == load_tool)?;
-                Some(maka_tools::CodeCells::render_tool_declaration(
-                    def,
-                    ctx.code_language,
-                ))
-            })
-        } else {
-            None
+            }
+
+            let tool_groups = group_tools(tool_candidates);
+            let skill_groups = group_skills(skill_candidates);
+            let Some(stage1_eval) =
+                build_stage1_evaluation(&input_text, &tool_groups, &skill_groups)
+            else {
+                return (Vec::new(), Vec::new(), None);
+            };
+            let Some(stage1_result) = client.evaluate(&self.workers, parent, stage1_eval).await
+            else {
+                return (Vec::new(), Vec::new(), None);
+            };
+            let stage1 = process_stage1(&tool_groups, &skill_groups, &stage1_result.answers);
+
+            let stage2_tools: Vec<ToolCandidate> = stage1
+                .refine_tool_groups
+                .iter()
+                .flat_map(|&idx| tool_groups[idx].items.iter().cloned())
+                .collect();
+            let stage2_skills: Vec<SkillCandidate> = stage1
+                .refine_skill_groups
+                .iter()
+                .flat_map(|&idx| skill_groups[idx].items.iter().cloned())
+                .collect();
+
+            let stage2_result =
+                match build_stage2_evaluation(&input_text, &stage2_tools, &stage2_skills) {
+                    Some(eval) => match client.evaluate(&self.workers, parent, eval).await {
+                        Some(result) => Some(result),
+                        None => return (Vec::new(), Vec::new(), None),
+                    },
+                    None => None,
+                };
+
+            let (selected_tools, selected_skills) = finalize_selection(
+                stage1.direct_tools,
+                stage1.direct_skills,
+                &stage2_tools,
+                &stage2_skills,
+                stage2_result.as_ref().map(|r| &r.answers),
+            );
+
+            let mut recommended_tools = Vec::new();
+            let mut included_tool_names = BTreeSet::new();
+            if want_tools {
+                for tool in selected_tools {
+                    if let Some(def) = deferred_tool_defs.get(tool.name.as_str())
+                        && included_tool_names.insert(tool.name.clone())
+                    {
+                        recommended_tools.push(RecommendedTool {
+                            name: tool.name,
+                            declaration: maka_tools::CodeCells::render_tool_declaration(
+                                def,
+                                ctx.code_language,
+                            ),
+                        });
+                    }
+                }
+            }
+
+            let skill_load_tool_declaration = if ctx.tool_mode == ToolMode::CodeMode
+                && ctx.tool_discovery
+                && !selected_skills.is_empty()
+            {
+                selected_skills.iter().find_map(|skill| {
+                    let load_tool = skill.load_tool.as_deref()?;
+                    if included_tool_names.contains(load_tool) {
+                        return None;
+                    }
+                    let def = ctx
+                        .deferred_tools
+                        .iter()
+                        .find(|def| def.name == load_tool)?;
+                    Some(maka_tools::CodeCells::render_tool_declaration(
+                        def,
+                        ctx.code_language,
+                    ))
+                })
+            } else {
+                None
+            };
+
+            let recommended_skills = selected_skills
+                .into_iter()
+                .map(|skill| RecommendedSkill {
+                    reference: skill.reference,
+                    name: skill.name,
+                    description: skill.description,
+                    revision: skill.revision,
+                    load_tool: skill.load_tool,
+                })
+                .collect::<Vec<_>>();
+
+            (
+                recommended_tools,
+                recommended_skills,
+                skill_load_tool_declaration,
+            )
         };
 
-        let recommended_skills = selected_skills
-            .into_iter()
-            .map(|skill| RecommendedSkill {
-                reference: skill.reference,
-                name: skill.name,
-                description: skill.description,
-                revision: skill.revision,
-                load_tool: skill.load_tool,
-            })
-            .collect::<Vec<_>>();
+        // Run effort classification in a separate parallel request from tool/skill
+        // predicates to avoid cross-head attention contamination and hide latency.
+        let (thinking_level, (recommended_tools, recommended_skills, skill_load_tool_declaration)) =
+            tokio::join!(effort_fut, recommendations_fut);
 
         let recommendations = TurnRecommendations {
             tools: recommended_tools,
             skills: recommended_skills,
             skill_load_tool_declaration,
+            thinking_level,
         };
         if !recommendations.is_empty() {
             message.turn_recommendations = Some(recommendations);

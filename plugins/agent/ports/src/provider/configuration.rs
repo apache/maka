@@ -110,6 +110,8 @@ pub struct Model {
         skip_serializing_if = "maka_agent_facts::configuration::MediaTransportCapabilities::is_default"
     )]
     pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral_effort: bool,
 }
 
 impl Model {

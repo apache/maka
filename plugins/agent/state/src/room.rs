@@ -1298,7 +1298,9 @@ impl Query for WatchMembers {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
         Ok(c.prepare_cached(
-            "SELECT member_session FROM agent_room_members WHERE owner=? AND session=?",
+            "SELECT member_session FROM agent_room_members
+             WHERE owner=? AND session=?
+               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)",
         )?
         .query_map(params![owner, self.1], |row| row.get(0))?
         .collect::<Result<_, _>>()?)
@@ -1340,6 +1342,7 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
     let mut stmt = c.prepare_cached(
         "SELECT m.member_session,
                 COALESCE(NULLIF(TRIM(m.display_name), ''), json_extract(s.configuration, '$.title'), s.id),
+                s.id IS NOT NULL,
                 COALESCE(s.archived, 0),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1 AND w.blocked=1),
@@ -1355,6 +1358,7 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
          LEFT JOIN session_control s ON s.id=m.member_session
            AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          WHERE m.owner=?1 AND m.session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=m.member_session AND d.remove_session=1)
          ORDER BY m.member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |r| {
@@ -1367,15 +1371,17 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
             r.get::<_, i64>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
-            r.get::<_, String>(8)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     for row in rows {
-        let (id, title, archived, live, blocked, pending, seq, stopped, terminal) = row?;
+        let (id, title, exists, archived, live, blocked, pending, seq, stopped, terminal) = row?;
         mix_bytes(&mut hash, id.as_bytes());
         if let Some(t) = title {
             mix_bytes(&mut hash, t.as_bytes());
         }
+        mix_u64(&mut hash, exists as u64);
         mix_u64(&mut hash, archived as u64);
         mix_u64(&mut hash, live as u64);
         mix_u64(&mut hash, blocked as u64);
@@ -1829,7 +1835,7 @@ impl Query for Page {
     }
 }
 
-fn collect_message_sessions(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
+pub(crate) fn collect_message_sessions(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
     if let RoomAuthor::Session { execution } = &msg.author {
         ids.insert(execution.session_id.clone());
     }
@@ -2085,7 +2091,10 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
     let mut ordered_ids = Vec::new();
     let mut roster_meta = HashMap::new();
     let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
+        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members
+         WHERE owner=? AND session=?
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+         ORDER BY added_at ASC, member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |row| {
         Ok((

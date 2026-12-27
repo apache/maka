@@ -203,6 +203,7 @@ export interface RequestContext {
     request: Extract<HostRequest, { operation: 'completeState' }> & { value: T },
   ): Promise<T>;
   invoke(request: Extract<HostRequest, { operation: 'emit' }>): Promise<null>;
+  invoke(request: Extract<HostRequest, { operation: 'waitCancelled' }>): Promise<null>;
   invoke(request: Extract<HostRequest, { operation: 'mutate' }>): Promise<OperationReply>;
   invoke(
     request: Extract<HostRequest, { operation: 'subscribe' }>,

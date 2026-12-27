@@ -37,14 +37,45 @@ pub struct Request<'a> {
     pub reasoning: ReasoningMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptCacheBreakpoint {
+    Explicit,
+}
+
+impl PromptCacheBreakpoint {
+    pub fn from_value(value: &Value) -> Result<Self> {
+        match value
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.get("mode"))
+            .and_then(Value::as_str)
+        {
+            Some("explicit") => Ok(Self::Explicit),
+            _ => Err(Error::Invalid(
+                "Responses promptCacheBreakpoint must be {\"mode\":\"explicit\"}".into(),
+            )),
+        }
+    }
+
+    fn encode(self) -> Value {
+        match self {
+            Self::Explicit => json!({"mode": "explicit"}),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Input {
     CodexCompaction(Value),
+    ConfigurationUpdate {
+        reasoning_effort: String,
+    },
     System(String),
     User(Vec<Content>),
     AssistantText {
         text: String,
         replay: Option<Replay>,
+        cache_breakpoint: Option<PromptCacheBreakpoint>,
     },
     Reasoning(Reasoning),
     ToolCall {
@@ -58,6 +89,7 @@ pub enum Input {
         id: String,
         custom: bool,
         output: ToolOutput,
+        cache_breakpoint: Option<PromptCacheBreakpoint>,
     },
     HostedItems(Vec<Value>),
     ProviderResult {
@@ -67,12 +99,27 @@ pub enum Input {
 }
 #[derive(Debug, Clone)]
 pub enum Content {
-    Text(String),
-    Image { url: String, detail: String },
-    Audio { url: String },
-    AudioFile { file_id: String },
-    VideoReference { file_id: String },
-    File { data: String, filename: String },
+    Text {
+        text: String,
+        cache_breakpoint: Option<PromptCacheBreakpoint>,
+    },
+    Image {
+        url: String,
+        detail: String,
+    },
+    Audio {
+        url: String,
+    },
+    AudioFile {
+        file_id: String,
+    },
+    VideoReference {
+        file_id: String,
+    },
+    File {
+        data: String,
+        filename: String,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct Reasoning {
@@ -116,7 +163,16 @@ pub enum SearchKind {
 impl Content {
     fn encode(&self) -> Value {
         match self {
-            Self::Text(text) => json!({"type":"input_text", "text":text}),
+            Self::Text {
+                text,
+                cache_breakpoint,
+            } => {
+                let mut part = json!({"type":"input_text", "text":text});
+                if let Some(breakpoint) = cache_breakpoint {
+                    part["prompt_cache_breakpoint"] = breakpoint.encode();
+                }
+                part
+            }
             Self::Image { url, detail } => {
                 json!({"type":"input_image", "image_url":url, "detail":detail})
             }
@@ -221,16 +277,45 @@ fn encode_items(input: &[Input], reasoning: ReasoningMode, options: &Value) -> R
     for item in input {
         match item {
             Input::CodexCompaction(item) => items.push(item.clone()),
+            Input::ConfigurationUpdate { reasoning_effort } => {
+                if reasoning_effort.is_empty() {
+                    return Err(Error::Invalid(
+                        "Responses configuration_update reasoning effort must not be empty".into(),
+                    ));
+                }
+                items.push(json!({
+                    "type": "configuration_update",
+                    "reasoning": { "effort": reasoning_effort },
+                }));
+            }
             Input::System(text) => items.push(json!({
                 "role": if reasoning.is_plaintext() { "system" } else { "developer" },
                 "content": text,
             })),
             Input::User(content) => items.push(json!({"role":"user", "content":content.iter().map(Content::encode).collect::<Vec<_>>()})),
-            Input::AssistantText { text, replay } => {
+            Input::AssistantText {
+                text,
+                replay,
+                cache_breakpoint,
+            } => {
                 items.push(if reasoning == ReasoningMode::Encrypted && let Some(replay) = replay {
-                    replay.text(text, "message", None)?
+                    let mut item = replay.text(text, "message", None)?;
+                    if let Some(breakpoint) = cache_breakpoint
+                        && let Some(index) = replay.last_breakpoint_part_index()
+                        && let Some(part) = item
+                            .get_mut("content")
+                            .and_then(Value::as_array_mut)
+                            .and_then(|parts| parts.get_mut(index))
+                    {
+                        part["prompt_cache_breakpoint"] = breakpoint.encode();
+                    }
+                    item
                 } else {
-                    json!({"role":"assistant", "content":[{"type":"output_text", "text":text}]})
+                    let mut part = json!({"type":"output_text", "text":text});
+                    if let Some(breakpoint) = cache_breakpoint {
+                        part["prompt_cache_breakpoint"] = breakpoint.encode();
+                    }
+                    json!({"role":"assistant", "content":[part]})
                 });
             }
             Input::Reasoning(part) => match reasoning {
@@ -278,7 +363,22 @@ fn encode_items(input: &[Input], reasoning: ReasoningMode, options: &Value) -> R
                     item
                 });
             }
-            Input::ToolOutput { id, custom, output } => items.push(json!({"type": if *custom && reasoning == ReasoningMode::Encrypted { "custom_tool_call_output" } else { "function_call_output" }, "call_id":id, "output":output.encode()})),
+            Input::ToolOutput {
+                id,
+                custom,
+                output,
+                cache_breakpoint,
+            } => {
+                let mut item = json!({
+                    "type": if *custom && reasoning == ReasoningMode::Encrypted { "custom_tool_call_output" } else { "function_call_output" },
+                    "call_id": id,
+                    "output": output.encode(),
+                });
+                if let Some(breakpoint) = cache_breakpoint {
+                    item["prompt_cache_breakpoint"] = breakpoint.encode();
+                }
+                items.push(item);
+            }
             Input::HostedItems(accepted) => {
                 if options["store"] == false || reasoning.is_plaintext() {
                     items.extend(accepted.iter().cloned());
@@ -331,13 +431,19 @@ impl Request<'_> {
             }
         }
         let mut reasoning = serde_json::Map::new();
-        for (source, target) in [
-            ("reasoningEffort", "effort"),
-            ("reasoningSummary", "summary"),
-        ] {
-            if let Some(value) = options.get(source) {
-                reasoning.insert(target.into(), value.clone());
-            }
+        if let Some(effort) = options
+            .get("reasoningEffort")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                options
+                    .get("reasoning_effort")
+                    .filter(|value| !value.is_null())
+            })
+        {
+            reasoning.insert("effort".into(), effort.clone());
+        }
+        if let Some(summary) = options.get("reasoningSummary") {
+            reasoning.insert("summary".into(), summary.clone());
         }
         if !reasoning.is_empty() {
             object.insert("reasoning".into(), Value::Object(reasoning));
@@ -389,5 +495,191 @@ impl Request<'_> {
             );
         }
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_configuration_update_and_explicit_cache_breakpoints() {
+        let input = vec![
+            Input::System("Base instructions".into()),
+            Input::User(vec![Content::Text {
+                text: "Stable prefix".into(),
+                cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+            }]),
+            Input::AssistantText {
+                text: "Ack".into(),
+                replay: None,
+                cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+            },
+            Input::ToolOutput {
+                id: "call_1".into(),
+                custom: false,
+                output: ToolOutput::Text("ok".into()),
+                cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+            },
+            Input::ConfigurationUpdate {
+                reasoning_effort: "low".into(),
+            },
+        ];
+        let options = json!({
+            "openai": {
+                "reasoningEffort": "high",
+                "promptCacheKey": "sess-1"
+            }
+        });
+        let body = Request {
+            model: "gpt-6.1-sol",
+            input: &input,
+            tools: &[],
+            tool_choice: ToolChoice::Auto,
+            options: &options,
+            max_output_tokens: None,
+            reasoning: ReasoningMode::Encrypted,
+        }
+        .encode()
+        .expect("encode request");
+
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["prompt_cache_key"], "sess-1");
+        let items = body["input"].as_array().expect("input array");
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            items[1]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(
+            items[2]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(
+            items[3]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(
+            items[4],
+            json!({"type": "configuration_update", "reasoning": {"effort": "low"}})
+        );
+    }
+
+    #[test]
+    fn rejects_empty_configuration_update_and_invalid_cache_breakpoint() {
+        let err = encode_input(
+            &[Input::ConfigurationUpdate {
+                reasoning_effort: String::new(),
+            }],
+            ReasoningMode::Encrypted,
+            &json!({}),
+        )
+        .expect_err("empty effort must fail");
+        assert!(matches!(err, Error::Invalid(_)));
+
+        assert!(PromptCacheBreakpoint::from_value(&json!({"mode": "explicit"})).is_ok());
+        assert!(PromptCacheBreakpoint::from_value(&json!({"mode": "auto"})).is_err());
+        assert!(PromptCacheBreakpoint::from_value(&json!({"type": "ephemeral"})).is_err());
+    }
+
+    #[test]
+    fn attaches_cache_breakpoint_to_replayed_assistant_text_without_mutating_encrypted_parts() {
+        let output_and_encrypted = super::super::replay::capture(&json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "output_text", "annotations": [], "text": "Hello"},
+                {"type": "encrypted_content", "encrypted_content": "cipher-blob"}
+            ]
+        }))
+        .expect("capture replay with encrypted content");
+        let encrypted_only = super::super::replay::capture(&json!({
+            "type": "message",
+            "id": "msg_2",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {"type": "encrypted_content", "encrypted_content": "cipher-only"}
+            ]
+        }))
+        .expect("capture encrypted-only replay");
+
+        let items = encode_input(
+            &[
+                Input::AssistantText {
+                    text: "Hello".into(),
+                    replay: Some(output_and_encrypted),
+                    cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+                },
+                Input::AssistantText {
+                    text: String::new(),
+                    replay: Some(encrypted_only),
+                    cache_breakpoint: Some(PromptCacheBreakpoint::Explicit),
+                },
+            ],
+            ReasoningMode::Encrypted,
+            &json!({}),
+        )
+        .expect("encode replayed assistant messages with breakpoints");
+
+        assert_eq!(
+            items[0]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(
+            items[0]["content"][1],
+            json!({"type": "encrypted_content", "encrypted_content": "cipher-blob"})
+        );
+        assert!(items[0].get("prompt_cache_breakpoint").is_none());
+
+        assert!(items[1].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(
+            items[1]["content"][0],
+            json!({"type": "encrypted_content", "encrypted_content": "cipher-only"})
+        );
+    }
+
+    #[test]
+    fn encodes_envelope_reasoning_effort_aliases_and_skips_null() {
+        let input = [Input::User(vec![Content::Text {
+            text: "hi".into(),
+            cache_breakpoint: None,
+        }])];
+        let encode = |options: &Value, reasoning: ReasoningMode| {
+            Request {
+                model: "gpt-6.1-sol",
+                input: &input,
+                tools: &[],
+                tool_choice: ToolChoice::Auto,
+                options,
+                max_output_tokens: None,
+                reasoning,
+            }
+            .encode()
+            .expect("encode request")
+        };
+
+        for (namespace, mode) in [
+            ("openai", ReasoningMode::Encrypted),
+            ("openResponses", ReasoningMode::PlaintextContent),
+        ] {
+            let snake_only = json!({ namespace: { "reasoning_effort": "high" } });
+            assert_eq!(encode(&snake_only, mode)["reasoning"]["effort"], "high");
+
+            let null_camel = json!({
+                namespace: { "reasoningEffort": null, "reasoning_effort": "medium" }
+            });
+            assert_eq!(encode(&null_camel, mode)["reasoning"]["effort"], "medium");
+
+            let camel_wins = json!({
+                namespace: { "reasoningEffort": "high", "reasoning_effort": "low" }
+            });
+            assert_eq!(encode(&camel_wins, mode)["reasoning"]["effort"], "high");
+
+            let null_only = json!({ namespace: { "reasoningEffort": null } });
+            assert!(encode(&null_only, mode).get("reasoning").is_none());
+        }
     }
 }

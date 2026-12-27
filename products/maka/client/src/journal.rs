@@ -531,6 +531,17 @@ impl Journal {
             // Retire unsettled legacy subagent preset RPCs removed in the Agent Roles upgrade.
             sqlx::query("UPDATE operations SET abandoned = 1 WHERE abandoned = 0 AND (receipt IS NULL OR json_extract(receipt,'$.outcome.kind') IN ('unresolved','unknown') OR json_extract(receipt,'$.cleanup.kind') != 'confirmed') AND json_extract(context,'$.endpoint')='agent' AND json_extract(context,'$.method') IN ('createPreset','updatePreset','deletePreset')")
                 .execute(&mut *transaction).await.map_err(error)?;
+            let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(error)?;
+            if user_version < DESKTOP_JOURNAL_SCHEMA_VERSION {
+                migrate_bot_to_baka(&mut transaction).await?;
+                sqlx::query("PRAGMA user_version = 1")
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(error)?;
+            }
             transaction
                 .commit()
                 .await
@@ -912,4 +923,367 @@ pub(crate) fn uploaded_attachment(operation: &Operation) -> Result<Option<DraftA
         return Err("attachment upload receipt differs from the original file".into());
     }
     Ok(Some(attachment))
+}
+
+fn rename_legacy_agent_method(method: &str) -> Option<&'static str> {
+    match method {
+        "openBot" => Some("openBaka"),
+        "markBotRead" => Some("markBakaRead"),
+        "respondBotChoice" => Some("respondBakaChoice"),
+        "dismissBotChoice" => Some("dismissBakaChoice"),
+        "botOutbox" => Some("bakaOutbox"),
+        "watchBotOutbox" => Some("watchBakaOutbox"),
+        _ => None,
+    }
+}
+
+fn rewrite_legacy_bot_quote_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("bot/")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("baka/{rest}"))
+    } else {
+        None
+    }
+}
+
+fn transform_quote_json(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            if let Some(Value::String(id)) = map.get("sourceMessageId")
+                && let Some(next) = rewrite_legacy_bot_quote_id(id)
+            {
+                map.insert("sourceMessageId".to_owned(), Value::String(next));
+                changed = true;
+            }
+            if let Some(transcript) = map.get_mut("transcript") {
+                changed |= transform_quote_json(transcript);
+            }
+            if let Some(items) = map.get_mut("items") {
+                changed |= transform_quote_json(items);
+            }
+            if let Some(quotes) = map.get_mut("quotes") {
+                changed |= transform_quote_json(quotes);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= transform_quote_json(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn transform_client_structured_payload(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            if map.get("kind").and_then(Value::as_str) == Some("bot_choice_auto_expire") {
+                map.insert(
+                    "kind".to_owned(),
+                    Value::String("baka_choice_auto_expire".to_owned()),
+                );
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("bot_worker")
+                && map.contains_key("sessionId")
+            {
+                map.insert("kind".to_owned(), Value::String("baka_worker".to_owned()));
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("unavailable")
+                && map.get("reason").and_then(Value::as_str) == Some("bot")
+            {
+                map.insert("reason".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("dismissedBy").and_then(Value::as_str) == Some("bot") {
+                map.insert("dismissedBy".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("pauseSource").and_then(Value::as_str) == Some("bot") {
+                map.insert("pauseSource".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if let Some(Value::String(id)) = map.get("sourceMessageId")
+                && let Some(next) = rewrite_legacy_bot_quote_id(id)
+            {
+                map.insert("sourceMessageId".to_owned(), Value::String(next));
+                changed = true;
+            }
+            for (old_k, new_k) in [
+                ("isBot", "isBaka"),
+                ("botChoiceAutoExpire", "bakaChoiceAutoExpire"),
+                ("botOutboxSequence", "bakaOutboxSequence"),
+                ("botOpenChoicesDigest", "bakaOpenChoicesDigest"),
+            ] {
+                if let Some(v) = map.remove(old_k) {
+                    map.entry(new_k.to_owned()).or_insert(v);
+                    changed = true;
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "text" | "body" | "markdown" | "prompt" | "summary" | "diagnostic"
+                ) {
+                    continue;
+                }
+                changed |= transform_client_structured_payload(v);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= transform_client_structured_payload(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+const DESKTOP_JOURNAL_SCHEMA_VERSION: i64 = 1;
+
+async fn migrate_bot_to_baka(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    // One-time v0 -> v1 upgrade, gated by PRAGMA user_version inside the schema transaction.
+    // operations.reference holds the immutable RecoveryRef shared with Host application_operations
+    // and is intentionally preserved verbatim so in-flight receipt recovery never hits EventConflict.
+    let mut after_op_rowid = 0i64;
+    loop {
+        let op_rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT rowid, id, context, receipt FROM operations
+             WHERE rowid > ?
+               AND (instr(context, 'Bot') > 0 OR instr(context, 'bot') > 0
+                    OR (receipt IS NOT NULL AND (instr(receipt, 'Bot') > 0 OR instr(receipt, 'bot') > 0)))
+             ORDER BY rowid LIMIT 500",
+        )
+        .bind(after_op_rowid)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(error)?;
+        if op_rows.is_empty() {
+            break;
+        }
+        for (rowid, id, ctx_raw, rec_raw) in op_rows {
+            after_op_rowid = rowid;
+            let mut changed = false;
+
+            let mut ctx_val: Value = serde_json::from_str(&ctx_raw).map_err(error)?;
+            if ctx_val.get("endpoint").and_then(Value::as_str) == Some("agent")
+                && let Some(old_m) = ctx_val.get("method").and_then(Value::as_str)
+                && let Some(new_m) = rename_legacy_agent_method(old_m)
+            {
+                ctx_val["method"] = Value::String(new_m.to_owned());
+                changed = true;
+            }
+            if let Some(corr) = ctx_val.get_mut("correlation") {
+                changed |= transform_client_structured_payload(corr);
+            }
+
+            let next_rec = match rec_raw {
+                Some(raw) => {
+                    let mut val: Value = serde_json::from_str(&raw).map_err(error)?;
+                    if let Some(result_val) = val.pointer_mut("/outcome/result/value") {
+                        changed |= transform_client_structured_payload(result_val);
+                    }
+                    Some(serde_json::to_string(&val).map_err(error)?)
+                }
+                None => None,
+            };
+
+            if changed {
+                let next_ctx = serde_json::to_string(&ctx_val).map_err(error)?;
+                sqlx::query("UPDATE operations SET context = ?, receipt = ? WHERE id = ?")
+                    .bind(next_ctx)
+                    .bind(next_rec)
+                    .bind(id)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(error)?;
+            }
+        }
+    }
+
+    let mut after_draft_rowid = 0i64;
+    loop {
+        let draft_rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT rowid, owner, quotes, forwarded FROM drafts
+             WHERE rowid > ?
+               AND (instr(quotes, 'bot/') > 0
+                    OR (forwarded IS NOT NULL AND instr(forwarded, 'bot/') > 0))
+             ORDER BY rowid LIMIT 500",
+        )
+        .bind(after_draft_rowid)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(error)?;
+        if draft_rows.is_empty() {
+            break;
+        }
+        for (rowid, owner, quotes_raw, forwarded_raw) in draft_rows {
+            after_draft_rowid = rowid;
+            let mut changed = false;
+            let mut quotes_val: Value = serde_json::from_str(&quotes_raw).map_err(error)?;
+            changed |= transform_quote_json(&mut quotes_val);
+
+            let next_forwarded = match forwarded_raw {
+                Some(raw) => {
+                    let mut val: Value = serde_json::from_str(&raw).map_err(error)?;
+                    changed |= transform_quote_json(&mut val);
+                    Some(serde_json::to_string(&val).map_err(error)?)
+                }
+                None => None,
+            };
+
+            if changed {
+                let next_quotes = serde_json::to_string(&quotes_val).map_err(error)?;
+                sqlx::query("UPDATE drafts SET quotes = ?, forwarded = ? WHERE owner = ?")
+                    .bind(next_quotes)
+                    .bind(next_forwarded)
+                    .bind(owner)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(error)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod v115_journal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn desktop_journal_migrates_operations_and_draft_quotes_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.sqlite");
+
+        let initial = Journal::open(&path).await.unwrap();
+        let op_id = Uuid::new_v4();
+        let dep_id = Uuid::new_v4();
+        let context = json!({
+            "id": op_id,
+            "host": { "stateDomain": "root-1", "deployment": dep_id, "revision": 1 },
+            "endpoint": "agent",
+            "method": "respondBotChoice",
+            "sessionId": "s-baka",
+            "correlation": { "sourceMessageId": "bot/42", "text": "keep bot/42 in user prose" },
+            "draft": null,
+            "upload": null
+        });
+        let reference = json!({
+            "source": { "stateDomain": "root-1", "deployment": dep_id, "revision": 1 },
+            "namespace": [],
+            "export": "agent",
+            "method": "respondBotChoice",
+            "operation": op_id,
+            "fingerprint": format!("sha256-{}", "a".repeat(64)),
+            "contract": { "name": "maka.agent.Agent", "version": 1, "transport": "remote", "digest": format!("sha256-{}", "b".repeat(64)) },
+            "recovery": "journal_v1"
+        });
+        let receipt = json!({
+            "kind": "recorded",
+            "outcome": {
+                "kind": "returned",
+                "result": {
+                    "kind": "success",
+                    "value": { "isBot": true, "dismissedBy": "bot", "text": "bot prose untouched" }
+                }
+            },
+            "cleanup": { "kind": "confirmed" }
+        });
+        sqlx::query("INSERT INTO operations(id, domain, deployment, context, reference, receipt, abandoned) VALUES (?, ?, ?, ?, ?, ?, 0)")
+            .bind(op_id.to_string())
+            .bind("root-1")
+            .bind(dep_id.to_string())
+            .bind(context.to_string())
+            .bind(reference.to_string())
+            .bind(receipt.to_string())
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+
+        let quotes =
+            json!([{ "sourceMessageId": "bot/9", "text": "bot/9 quoted body" }]).to_string();
+        let forwarded =
+            json!({ "sourceMessageId": "bot/12", "text": "forwarded bot/12 text" }).to_string();
+        sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, quotes, forwarded) VALUES ('owner-1', 1, 'bot/9 draft text', 0, '[]', '[]', ?, ?)")
+            .bind(quotes)
+            .bind(forwarded)
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        // Simulate a pre-cutover v0 journal DB before reopening.
+        sqlx::query("PRAGMA user_version = 0")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        drop(initial);
+
+        let migrated = Journal::open(&path).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&migrated.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, DESKTOP_JOURNAL_SCHEMA_VERSION);
+        let (ctx_s, ref_s, rec_s): (String, String, String) =
+            sqlx::query_as("SELECT context, reference, receipt FROM operations WHERE id = ?")
+                .bind(op_id.to_string())
+                .fetch_one(&migrated.pool)
+                .await
+                .unwrap();
+        let ctx_v: Value = serde_json::from_str(&ctx_s).unwrap();
+        let ref_v: Value = serde_json::from_str(&ref_s).unwrap();
+        let rec_v: Value = serde_json::from_str(&rec_s).unwrap();
+        assert_eq!(ctx_v["method"], "respondBakaChoice");
+        assert_eq!(ctx_v["correlation"]["sourceMessageId"], "baka/42");
+        assert_eq!(ctx_v["correlation"]["text"], "keep bot/42 in user prose");
+        // RecoveryRef identity evidence stays immutable so Host recovery matches contract_digest & fingerprint.
+        assert_eq!(ref_v, reference);
+        assert_eq!(rec_v["outcome"]["result"]["value"]["isBaka"], true);
+        assert_eq!(rec_v["outcome"]["result"]["value"]["dismissedBy"], "baka");
+        assert_eq!(
+            rec_v["outcome"]["result"]["value"]["text"],
+            "bot prose untouched"
+        );
+
+        let (text_s, quotes_s, fwd_s): (String, String, String) =
+            sqlx::query_as("SELECT text, quotes, forwarded FROM drafts WHERE owner = 'owner-1'")
+                .fetch_one(&migrated.pool)
+                .await
+                .unwrap();
+        assert_eq!(text_s, "bot/9 draft text");
+        let qv: Value = serde_json::from_str(&quotes_s).unwrap();
+        let fv: Value = serde_json::from_str(&fwd_s).unwrap();
+        assert_eq!(qv[0]["sourceMessageId"], "baka/9");
+        assert_eq!(qv[0]["text"], "bot/9 quoted body");
+        assert_eq!(fv["sourceMessageId"], "baka/12");
+        assert_eq!(fv["text"], "forwarded bot/12 text");
+
+        // Post-upgrade rows written at v1 must never be re-scanned or mutated on later opens.
+        let post_quotes = json!([{ "sourceMessageId": "bot/99", "text": "post-v1" }]).to_string();
+        sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, quotes, forwarded) VALUES ('owner-post', 1, 'ok', 0, '[]', '[]', ?, NULL)")
+            .bind(&post_quotes)
+            .execute(&migrated.pool)
+            .await
+            .unwrap();
+        drop(migrated);
+
+        let reopened = Journal::open(&path).await.unwrap();
+        let kept_quotes: String =
+            sqlx::query_scalar("SELECT quotes FROM drafts WHERE owner = 'owner-post'")
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept_quotes, post_quotes, "v1 migration must run once only");
+    }
 }
