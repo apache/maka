@@ -5190,5 +5190,6 @@
   "Via {name}": "經由 {name}",
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "這將立即撤銷該裝置的直連配對與伺服器存取權限。如需重新連線，請重新配對或發送邀請。",
   "Running · Same-network QR, web console, and computer invitations": "執行中 · 支援同網路掃碼、瀏覽器存取與邀請其他電腦",
-  "Stopped · Turn on to accept connections on your local network": "已停止 · 開啟後可接受同一網路內的裝置連線"
+  "Stopped · Turn on to accept connections on your local network": "已停止 · 開啟後可接受同一網路內的裝置連線",
+  "Remote Access is connecting…": "遠端連線正在連線中…"
 }

@@ -93,6 +93,41 @@ test('computeAccessSummary distinguishes off, lan, public, and error states', ()
   });
   assert.equal(builtinFail.kind, 'error');
   assert.equal(builtinFail.errorDetail, 'Address already in use');
+
+  // Pending manual public relay registration with built-in server disabled must stay
+  // in a connecting state rather than falling back to off (where the primary CTA
+  // would turn on the separate built-in server).
+  assert.equal(
+    computeAccessSummary({
+      directoryRole: 'none',
+      paths: [{ source: 'manualPublic', status: 'starting', error: null }],
+      pairingPaths: [],
+      builtinStatus: { config: { enabled: false }, state: 'stopped', error: null },
+    }).kind,
+    'starting',
+  );
+
+  // Built-in server enabled before it finishes starting reports starting until running.
+  assert.equal(
+    computeAccessSummary({
+      directoryRole: 'builtin',
+      paths: [],
+      pairingPaths: [],
+      builtinStatus: { config: { enabled: true }, state: 'stopped', error: null },
+    }).kind,
+    'starting',
+  );
+
+  // Running built-in server stays usable over LAN while a public relay is still starting.
+  assert.equal(
+    computeAccessSummary({
+      directoryRole: 'builtin',
+      paths: [{ source: 'manualPublic', status: 'starting', error: null }],
+      pairingPaths: [],
+      builtinStatus: { config: { enabled: true }, state: 'running', error: null },
+    }).kind,
+    'lan',
+  );
 });
 
 test('resolveQrChannels prefers public relay when both channels exist and falls back cleanly', () => {

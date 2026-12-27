@@ -5190,5 +5190,6 @@
   "Via {name}": "Via {name}",
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.",
   "Running · Same-network QR, web console, and computer invitations": "Running · Same-network QR, web console, and computer invitations",
-  "Stopped · Turn on to accept connections on your local network": "Stopped · Turn on to accept connections on your local network"
+  "Stopped · Turn on to accept connections on your local network": "Stopped · Turn on to accept connections on your local network",
+  "Remote Access is connecting…": "Remote Access is connecting…"
 }

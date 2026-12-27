@@ -20,7 +20,7 @@
 export type RemoteAccessSubpage = 'root' | 'connect-computer' | 'advanced';
 export type ConnectComputerTab = 'join' | 'invite';
 export type QrChannel = 'public' | 'local';
-export type AccessSummaryKind = 'off' | 'lan' | 'public' | 'error';
+export type AccessSummaryKind = 'off' | 'starting' | 'lan' | 'public' | 'error';
 export type UnifiedDeviceKind = 'phone' | 'computer';
 export type UnifiedDeviceChannel = 'direct' | 'lan' | 'server';
 export type RemoteErrorKind =
@@ -233,6 +233,7 @@ export function computeAccessSummary(status: StatusSummaryInput): AccessSummary 
   const hasLocalConnected = paths.some(
     (p) => p.source === 'localDirect' && p.status === 'connected',
   );
+  const hasStartingPath = paths.some((p) => p.status === 'starting');
   const firstPathError = paths.find((p) => p.status === 'error' && p.error)?.error ?? null;
 
   if (directoryRole === 'invalidMembership') {
@@ -278,15 +279,20 @@ export function computeAccessSummary(status: StatusSummaryInput): AccessSummary 
     };
   }
 
-  if (
-    isBuiltinRunning ||
-    (directoryRole === 'builtin' && builtinStatus.config.enabled) ||
-    hasLocalConnected ||
-    pairingPaths.length > 0
-  ) {
+  if (isBuiltinRunning || hasLocalConnected || pairingPaths.length > 0) {
     return {
       kind: 'lan',
       isBuiltinRunning,
+      isJoinedExternal: false,
+      isPublicConnected: false,
+      errorDetail: null,
+    };
+  }
+
+  if ((directoryRole === 'builtin' && builtinStatus.config.enabled) || hasStartingPath) {
+    return {
+      kind: 'starting',
+      isBuiltinRunning: false,
       isJoinedExternal: false,
       isPublicConnected: false,
       errorDetail: null,

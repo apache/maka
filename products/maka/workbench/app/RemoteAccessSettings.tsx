@@ -568,6 +568,8 @@ function EnabledRootContent({ owner }: Props) {
       case 'public':
       case 'lan':
         return C.success;
+      case 'starting':
+        return C.warning;
       default:
         return C.muted;
     }
@@ -579,6 +581,9 @@ function EnabledRootContent({ owner }: Props) {
     }
     if (summary().kind === 'error') {
       return tr('Remote Access error');
+    }
+    if (summary().kind === 'starting') {
+      return tr('Remote Access is connecting…');
     }
     if (summary().isJoinedExternal) {
       return tr('Remote Access is on · Connected via server');
@@ -690,9 +695,11 @@ function EnabledRootContent({ owner }: Props) {
                 line={false}
                 label={tr('No other devices connected yet')}
                 description={
-                  owner.qrOpen()
-                    ? tr('Scan the QR code above to connect your phone or browser.')
-                    : tr('Show the QR code above to connect your phone or browser.')
+                  channels().available.length > 0
+                    ? owner.qrOpen()
+                      ? tr('Scan the QR code above to connect your phone or browser.')
+                      : tr('Show the QR code above to connect your phone or browser.')
+                    : undefined
                 }
                 tone="muted"
               />
