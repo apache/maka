@@ -17,6 +17,58 @@
  * under the License.
  */
 
+import type { ThinkingLevel } from '../../../../../packages/plugin-sdk/src/generated/runtime';
+import { routeKey, selectionForChoice } from '../../../workbench/app/modelSelectionCore.ts';
+import type { AgentBackendPreference } from '../bridge';
+import type { ModelChoice } from './modelMenu';
+import type { RoleBackend } from './settings/roles';
+
+export function resolveModelSelection(
+  backend: AgentBackendPreference | null,
+  choices: readonly ModelChoice[],
+  localRootId?: string,
+) {
+  if (!backend) return;
+  // A role can name the local root explicitly; the catalog leaves it unset.
+  const target =
+    backend.kind === 'executor' && localRootId && backend.selection.hostRootId === localRootId
+      ? { ...backend, selection: { ...backend.selection, hostRootId: null } }
+      : backend;
+  const key = routeKey(target);
+  const direct = choices.find((choice) => routeKey(choice.selection) === key);
+  if (direct) return { choice: direct, backend };
+  for (const choice of choices) {
+    if (!choice.aliases?.length) continue;
+    const canonical = selectionForChoice(target, choice);
+    if (canonical) return { choice, backend: canonical };
+  }
+}
+
+export function roleBackendThinking(backend: RoleBackend | null): ThinkingLevel | null {
+  if (!backend) return null;
+  if (backend.kind === 'model') return backend.thinkingLevel ?? null;
+  return (backend.selection.settings.thinkingLevel as ThinkingLevel | null | undefined) ?? null;
+}
+
+export function withRoleBackendThinking(
+  backend: RoleBackend,
+  level: ThinkingLevel | null,
+): RoleBackend {
+  if (backend.kind === 'model') {
+    return { ...backend, thinkingLevel: level };
+  }
+  return {
+    kind: 'executor',
+    selection: {
+      ...backend.selection,
+      settings: {
+        ...backend.selection.settings,
+        thinkingLevel: level,
+      },
+    },
+  };
+}
+
 export type ModelSelectionResult = 'changed' | 'unchanged' | 'failed';
 
 // Waiters need readiness, while the initiating control needs to know whether to tick.

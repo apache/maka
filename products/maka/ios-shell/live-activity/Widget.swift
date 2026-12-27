@@ -25,12 +25,22 @@ import WidgetKit
 struct MakaLiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MakaActivity.self) { context in
-            if isVisible(context) {
-                ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
-                             historicalWaiting: historicalWaiting(context))
-                    .activityBackgroundTint(ActivityPhase.surface)
-                    .widgetURL(URL(string: "maka://activity"))
+            Group {
+                if isVisible(context) {
+                    ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
+                                 historicalWaiting: historicalWaiting(context))
+                } else {
+                    HStack(spacing: 12) {
+                        MakaSignature(phase: ActivityPhase(context.state))
+                        Text("Status expired").font(.subheadline)
+                    }
+                    .foregroundStyle(.white.opacity(0.72))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
             }
+            .activityBackgroundTint(ActivityPhase.surface)
+            .widgetURL(URL(string: "maka://activity"))
         } dynamicIsland: { context in
             let visible = isVisible(context)
             return DynamicIsland {

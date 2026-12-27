@@ -19,25 +19,23 @@
 
 import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
-import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
+import { questionAnswer, type QuestionAnswer, type QuestionValues } from '../questionAnswer';
 import { hapticSelection } from '../state/preferences';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
-import { Icon } from './Icon';
-import { GroupDivider } from './InsetGroup';
-
 import { Button } from './Button';
-
-type QuestionAnswer = Extract<InteractionAnswer, { kind: 'question' }>;
+import { Icon } from './Icon';
+import { GroupDivider, GroupRow } from './InsetGroup';
 
 export function questionDraft() {
-  const answers = signal<Record<number, string>>({});
+  const answers = signal<QuestionValues>({});
   const composing = signal<ReadonlySet<number>>(new Set());
   return {
     answers,
-    canSubmit: () => composing().size === 0,
+    answer: (count: number) => questionAnswer(count, answers(), composing()),
+    isComposing: (index: number) => composing().has(index),
     endComposition: () => composing.set(new Set()),
     setComposing(index: number, active: boolean) {
       composing.update((previous) => {
@@ -47,15 +45,8 @@ export function questionDraft() {
         return next;
       });
     },
-    set(index: number, value: string) {
+    set(index: number, value: string | null) {
       answers.update((previous) => ({ ...previous, [index]: value }));
-    },
-    answer(count: number): QuestionAnswer {
-      const values = answers();
-      return {
-        kind: 'question',
-        answers: Array.from({ length: count }, (_, index) => values[index]?.trim() || null),
-      };
     },
   };
 }
@@ -67,7 +58,14 @@ export function QuestionFields(props: {
   draft: ReturnType<typeof questionDraft>;
   surface?: 'grouped';
 }) {
+  cleanup(props.draft.endComposition);
   const grouped = () => props.surface === 'grouped';
+  const disabled = (index: number) => props.busy || props.draft.isComposing(index);
+  const choose = (index: number, value: string | null) => {
+    if (disabled(index) || props.draft.answers()[index] === value) return;
+    props.draft.set(index, value);
+    hapticSelection();
+  };
   return (
     <View style={{ paddingHorizontal: grouped() ? spacing.pageX : 0, gap: 12 }}>
       <Each of={props.questions} key={(_, index) => index}>
@@ -106,12 +104,8 @@ export function QuestionFields(props: {
                       accessibilityLabel={option().label}
                       accessibilityHint={option().description}
                       selected={props.draft.answers()[index()] === option().label}
-                      disabled={props.busy}
-                      onPress={() => {
-                        if (props.busy || props.draft.answers()[index()] === option().label) return;
-                        props.draft.set(index(), option().label);
-                        hapticSelection();
-                      }}
+                      disabled={disabled(index())}
+                      onPress={() => choose(index(), option().label)}
                       class="active:bg-row-pressed disabled:opacity-45"
                       style={{
                         flexDirection: 'row',
@@ -169,10 +163,47 @@ export function QuestionFields(props: {
                 }}
               />
             </View>
+            <GroupDivider inset={spacing.pageX} />
+            <GroupRow
+              title={tr('Skip')}
+              tone="primary"
+              accessibilityLabel={tr('Skip') + ' · ' + question().question}
+              disabled={disabled(index())}
+              selected={props.draft.answers()[index()] === null}
+              trailing={
+                <If when={props.draft.answers()[index()] === null}>
+                  <Icon name="check" color={token('glass-accent')} size={18} />
+                </If>
+              }
+              onPress={() => choose(index(), null)}
+            />
           </View>
         )}
       </Each>
     </View>
+  );
+}
+
+export function QuestionSubmit(props: {
+  draft: ReturnType<typeof questionDraft>;
+  count: number;
+  busy: boolean;
+  compact?: boolean;
+  submit: (answer: QuestionAnswer) => void;
+}) {
+  const answer = () => (props.busy ? null : props.draft.answer(props.count));
+  return (
+    <ActionButton
+      title={tr('Submit Answer')}
+      variant="glassPrimary"
+      compact={props.compact}
+      minHeight={props.compact ? spacing.rowMinHeight : spacing.buttonMinHeight}
+      disabled={!answer()}
+      onPress={() => {
+        const payload = answer();
+        if (payload) props.submit(payload);
+      }}
+    />
   );
 }
 
@@ -184,15 +215,13 @@ export function QuestionForm(props: {
   busy: boolean;
   submit: (answer: QuestionAnswer) => void;
 }) {
-  const draft = props.draft;
-  cleanup(draft.endComposition);
   return (
     <View style={{ gap: 12 }}>
       <QuestionFields
         headingRef={props.headingRef}
         questions={props.questions}
         busy={props.busy}
-        draft={draft}
+        draft={props.draft}
       />
       <View
         style={
@@ -201,14 +230,11 @@ export function QuestionForm(props: {
             : undefined
         }
       >
-        <ActionButton
-          title={tr('Submit Answer')}
-          variant="glassPrimary"
-          disabled={props.busy || !draft.canSubmit()}
-          onPress={() => {
-            if (!props.busy && draft.canSubmit())
-              props.submit(draft.answer(props.questions.length));
-          }}
+        <QuestionSubmit
+          draft={props.draft}
+          count={props.questions.length}
+          busy={props.busy}
+          submit={props.submit}
         />
       </View>
     </View>

@@ -74,8 +74,8 @@ pub struct RuntimePolicy {
     pub remote_model_sharing: RemoteModelSharingPolicy,
     #[serde(default, skip_serializing_if = "DictationPolicy::is_default")]
     pub dictation: DictationPolicy,
-    #[serde(default, skip_serializing_if = "BotChoiceAutoExpire::is_default")]
-    pub bot_choice_auto_expire: BotChoiceAutoExpire,
+    #[serde(default, skip_serializing_if = "BakaChoiceAutoExpire::is_default")]
+    pub baka_choice_auto_expire: BakaChoiceAutoExpire,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +131,7 @@ impl Default for RuntimePolicy {
             storage_lifecycle: StorageLifecyclePolicy::default(),
             remote_model_sharing: RemoteModelSharingPolicy::default(),
             dictation: DictationPolicy::default(),
-            bot_choice_auto_expire: BotChoiceAutoExpire::default(),
+            baka_choice_auto_expire: BakaChoiceAutoExpire::default(),
         }
     }
 }
@@ -165,7 +165,7 @@ pub enum RuntimePolicyMutation {
     SetStorageLifecycle { value: StorageLifecyclePolicy },
     SetRemoteModelSharing { value: RemoteModelSharingPolicy },
     SetDictation { value: DictationPolicy },
-    SetBotChoiceAutoExpire { value: BotChoiceAutoExpire },
+    SetBakaChoiceAutoExpire { value: BakaChoiceAutoExpire },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

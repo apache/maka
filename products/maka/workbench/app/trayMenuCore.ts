@@ -26,7 +26,7 @@ export const ALL_TRAY_SYSTEM_ACTIONS = [
   'open-maka',
   'new-conversation',
   'quick-launcher',
-  'maka-bot',
+  'maka-baka',
   'settings',
   'customize-menu',
   'check-updates',
@@ -307,6 +307,34 @@ function normalizeTrayClickMode(raw: unknown, os: string): TrayClickMode {
     : defaultTrayClickMode(os);
 }
 
+const LEGACY_TRAY_TOOL_KEYS: Readonly<Record<string, string>> = {
+  'quick-chat-ui/tool/bot': 'quick-chat-ui/tool/baka',
+  'conversations-ui/quickConversations/bot': 'quick-chat-ui/tool/baka',
+  'maka.quick-chat/bot': 'maka.quick-chat/baka',
+};
+
+function migrateLegacyTrayMenuItems(raw: unknown): { items: unknown; migrated: boolean } {
+  if (!Array.isArray(raw)) return { items: raw, migrated: false };
+  let migrated = false;
+  const next = raw.map((candidate) => {
+    if (!candidate || typeof candidate !== 'object') return candidate;
+    const record = candidate as Record<string, unknown>;
+    if (record.kind === 'system' && record.id === 'maka-bot') {
+      migrated = true;
+      return { ...record, id: 'maka-baka' };
+    }
+    if (record.kind === 'tool' && typeof record.key === 'string') {
+      const mapped = LEGACY_TRAY_TOOL_KEYS[record.key.trim()];
+      if (mapped) {
+        migrated = true;
+        return { ...record, key: mapped };
+      }
+    }
+    return candidate;
+  });
+  return { items: migrated ? next : raw, migrated };
+}
+
 export function normalizeTrayMenuItems(raw: unknown): TrayMenuEntry[] {
   if (!Array.isArray(raw)) return defaultTrayMenuItems();
   const seenSystem = new Set<TraySystemActionId>();
@@ -531,7 +559,7 @@ function isSystemActionAvailable(id: TraySystemActionId, context: TrayMenuBuildC
     case 'restart':
       return Boolean(context.canRestart);
     case 'new-conversation':
-    case 'maka-bot':
+    case 'maka-baka':
     case 'settings':
     case 'customize-menu':
       return context.appReady;
@@ -788,13 +816,20 @@ export function createTrayMenuStore(options: {
           if (!parsed || typeof parsed !== 'object') return;
           const record = parsed as Record<string, unknown>;
           const current = configCell.get();
+          const legacyItems =
+            'items' in record
+              ? migrateLegacyTrayMenuItems(record.items)
+              : { items: undefined, migrated: false };
           const loaded: TrayMenuConfig = {
             version: TRAY_MENU_CONFIG_VERSION,
             clickMode: normalizeTrayClickMode(record.clickMode, os),
-            items: 'items' in record ? normalizeTrayMenuItems(record.items) : current.items,
+            items: 'items' in record ? normalizeTrayMenuItems(legacyItems.items) : current.items,
           };
           if (!sameTrayMenuConfig(current, loaded)) {
             setConfig(loaded);
+          }
+          if (legacyItems.migrated) {
+            persist();
           }
         })
         .catch((reason) => {
