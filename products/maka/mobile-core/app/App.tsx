@@ -509,7 +509,7 @@ function MainTabShell() {
       }
       let main: ScopedSession | undefined;
       const branch = item.session.branch;
-      if (branch?.side) {
+      if (branch?.side && !link?.sourceRoot) {
         try {
           main = await observeSession(rootId, branch.sessionId, hostName);
         } catch (cause) {
