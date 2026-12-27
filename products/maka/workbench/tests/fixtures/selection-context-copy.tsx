@@ -39,7 +39,7 @@ import { MessageRow } from '../../app/MessageRow';
 import { MessageQuotes } from '../../app/MessageQuotes';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
-import { BotReply } from '../../app/BotReply';
+import { BakaReply } from '../../app/BakaReply';
 import { SideNotes } from '../../app/SideQuestionCard';
 import { isRunningQuote } from '../../app/sideQuestionAnchors';
 import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
@@ -49,15 +49,15 @@ import { hasOpenModalSurface } from '../../app/ModalDialog';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
-  exportMessageFromBotMessage,
+  exportMessageFromBakaMessage,
   exportMessageFromRoomMessage,
   type ExportMessage,
 } from '../../app/messageExport';
 import {
-  botSelectionId,
+  bakaSelectionId,
   countSelectedExportables,
   historySelectionId,
-  isBotMessageExportable,
+  isBakaMessageExportable,
   isHistoryRowExportable,
   isRoomMessageExportable,
   selectOrderedExportables,
@@ -80,7 +80,7 @@ const ROOM_PLAIN_TEXT =
   'Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty';
 const ROOM_AGENT_TEXT =
   'Agent **bold** mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune';
-const BOT_TEXT = 'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango';
+const BAKA_TEXT = 'Baka apple banana cherry date elderberry fig grape honeydew kiwi lemon mango';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
@@ -144,7 +144,7 @@ mount(() => {
         ['User first second', 'user'],
         ['Room one two three', 'room_human'],
         ['Agent', 'room_agent'],
-        ['Bot apple banana', 'bot'],
+        ['Baka apple banana', 'baka'],
       ];
       const ordered = markers
         .map(([needle, tag]) => ({ idx: content.indexOf(needle), tag }))
@@ -163,8 +163,8 @@ mount(() => {
         ? 'assistant'
         : content.includes('Room one two three')
           ? 'room'
-          : content.includes('Bot apple banana')
-            ? 'bot'
+          : content.includes('Baka apple banana')
+            ? 'baka'
             : 'other';
       exportState.set(`text:${format}:${firstBodyLine}`);
       return { saved: true, path: `/tmp/out.${format}`, mode: format };
@@ -178,14 +178,14 @@ mount(() => {
           ['User first second', 'user'],
           ['Room one two three', 'room_human'],
           ['mercury venus earth', 'room_agent'],
-          ['Bot apple banana', 'bot'],
+          ['Baka apple banana', 'baka'],
         ];
         const ordered = markers
           .map(([needle, tag]) => ({ idx: html.indexOf(needle), tag }))
           .filter((entry) => entry.idx >= 0)
           .sort((a, b) => a.idx - b.idx)
           .map((entry) => entry.tag);
-        const truncated = html.includes('Bot apple banana');
+        const truncated = html.includes('Baka apple banana');
         exportState.set(`batch:image:${mode}:${ordered.join(',')}:truncated=${truncated}`);
         return mode === 'copy'
           ? { copied: true, mode: 'png', truncated }
@@ -195,10 +195,10 @@ mount(() => {
         ? 'assistant'
         : html.includes('Room one two three')
           ? 'room'
-          : html.includes('Bot apple banana')
-            ? 'bot'
+          : html.includes('Baka apple banana')
+            ? 'baka'
             : 'other';
-      const truncated = target === 'bot';
+      const truncated = target === 'baka';
       exportState.set(`image:${mode}:${target}:truncated=${truncated}`);
       return mode === 'copy'
         ? { copied: true, mode: 'png', truncated }
@@ -274,42 +274,42 @@ mount(() => {
     pinned: false,
   });
 
-  const botMessages = [
+  const bakaMessages = [
     {
       sequence: 1,
       messageId: 'b1',
       index: 0,
       at: 1000,
       turnId: 't1',
-      text: BOT_TEXT,
+      text: BAKA_TEXT,
     },
   ];
 
   const activeSession = signal('s1');
-  const botShowSideNotes = signal(false);
-  const botActiveTurn = signal(false);
+  const bakaShowSideNotes = signal(false);
+  const bakaActiveTurn = signal(false);
   const assistantSideEnabled = signal(false);
   const rejectAssistantAsk = signal(false);
-  const botScrollTick = signal(0);
-  const botActionState = signal('idle');
-  const botOpenedSide = signal('none');
-  const botDraftQuotes = signal<QuoteRef[]>([]);
-  const botSideQuestions = [
+  const bakaScrollTick = signal(0);
+  const bakaActionState = signal('idle');
+  const bakaOpenedSide = signal('none');
+  const bakaDraftQuotes = signal<QuoteRef[]>([]);
+  const bakaSideQuestions = [
     {
       id: 'side-matched',
-      title: 'Matched Bot side',
+      title: 'Matched Baka side',
       activity: 'idle' as const,
       hasUnread: false,
     },
     {
       id: 'side-unmatched',
-      title: 'Whole Bot side',
+      title: 'Whole Baka side',
       activity: 'idle' as const,
       hasUnread: false,
     },
     {
       id: 'side-unread',
-      title: 'Unread Bot side',
+      title: 'Unread Baka side',
       activity: 'idle' as const,
       hasUnread: true,
     },
@@ -338,7 +338,7 @@ mount(() => {
       throw new Error('unexpected agent query: ' + method);
     },
     mutation: async (method: string) => {
-      if (method === 'openBot') {
+      if (method === 'openBaka') {
         return {
           reply: {
             receipt: {
@@ -347,7 +347,7 @@ mount(() => {
                 kind: 'returned',
                 result: {
                   kind: 'success',
-                  value: { kind: 'opened', sessionId: 'bot-session' },
+                  value: { kind: 'opened', sessionId: 'baka-session' },
                 },
               },
             },
@@ -539,21 +539,21 @@ mount(() => {
   type FixtureEntry =
     | { kind: 'row'; id: string; row: ReturnType<typeof assistantRow> | ReturnType<typeof userRow> }
     | { kind: 'room'; id: string; message: AgentRoomMessage }
-    | { kind: 'bot'; id: string; message: (typeof botMessages)[number] };
+    | { kind: 'baka'; id: string; message: (typeof bakaMessages)[number] };
   const orderedEntries = (): FixtureEntry[] => [
     { kind: 'row', id: historySelectionId('a1'), row: assistantRow() },
     { kind: 'row', id: historySelectionId('u1'), row: userRow() },
     { kind: 'room', id: 'r1', message: roomHumanMsg() },
     { kind: 'room', id: 'r2', message: roomAgentMsg() },
     { kind: 'room', id: 'r3', message: roomDeletedMsg() },
-    { kind: 'bot', id: botSelectionId(1), message: botMessages[0]! },
+    { kind: 'baka', id: bakaSelectionId(1), message: bakaMessages[0]! },
   ];
   const isEntryExportable = (entry: FixtureEntry) =>
     entry.kind === 'row'
       ? isHistoryRowExportable(entry.row, { allowAssistant: true })
       : entry.kind === 'room'
         ? isRoomMessageExportable(entry.message)
-        : isBotMessageExportable(entry.message);
+        : isBakaMessageExportable(entry.message);
 
   const roomCallbacks = {
     sessionId: 'room1',
@@ -678,7 +678,7 @@ mount(() => {
               }),
             );
           } else {
-            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Baka' }));
+            resolved.push(exportMessageFromBakaMessage(entry.message, { bakaLabel: 'Baka' }));
           }
         }
         return resolved;
@@ -696,26 +696,26 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
-        <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
+        <Text>{`baka-side:${bakaActionState()}|opened=${bakaOpenedSide()}|active=${bakaActiveTurn()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
           <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
           <Button
-            accessibilityLabel="Toggle bot side notes"
-            onPress={() => botShowSideNotes.set(!botShowSideNotes())}
+            accessibilityLabel="Toggle baka side notes"
+            onPress={() => bakaShowSideNotes.set(!bakaShowSideNotes())}
           >
-            <Text>Bot notes</Text>
+            <Text>Baka notes</Text>
           </Button>
           <Button
-            accessibilityLabel="Toggle bot active turn"
-            onPress={() => botActiveTurn.set(!botActiveTurn())}
+            accessibilityLabel="Toggle baka active turn"
+            onPress={() => bakaActiveTurn.set(!bakaActiveTurn())}
           >
-            <Text>Bot active</Text>
+            <Text>Baka active</Text>
           </Button>
           <Button
-            accessibilityLabel="Bump bot scroll tick"
-            onPress={() => botScrollTick.set(botScrollTick() + 1)}
+            accessibilityLabel="Bump baka scroll tick"
+            onPress={() => bakaScrollTick.set(bakaScrollTick() + 1)}
           >
-            <Text>Bot scroll</Text>
+            <Text>Baka scroll</Text>
           </Button>
           <Button
             accessibilityLabel="Toggle assistant side"
@@ -857,13 +857,13 @@ mount(() => {
             commentMessage={() => true}
             askSelection={(_row, passage) => {
               if (rejectAssistantAsk()) return false;
-              botActionState.set(`assistant-ask:${passage.trim()}`);
+              bakaActionState.set(`assistant-ask:${passage.trim()}`);
               return true;
             }}
             canAskSelection={() =>
               assistantSideEnabled() &&
-              !botDraftQuotes().some((q) =>
-                isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
+              !bakaDraftQuotes().some((q) =>
+                isRunningQuote(q, 's1', [], bakaActiveTurn() ? 't1' : null),
               )
             }
             multiSelect={batchExport.selection}
@@ -883,12 +883,12 @@ mount(() => {
                 side={{
                   canAsk: () =>
                     assistantSideEnabled() &&
-                    !botDraftQuotes().some((q) =>
-                      isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
+                    !bakaDraftQuotes().some((q) =>
+                      isRunningQuote(q, 's1', [], bakaActiveTurn() ? 't1' : null),
                     ),
                   ask: (_row, passage) => {
                     if (rejectAssistantAsk()) return false;
-                    botActionState.set(`assistant-ask:${passage?.trim() || 'whole'}`);
+                    bakaActionState.set(`assistant-ask:${passage?.trim() || 'whole'}`);
                     return true;
                   },
                 }}
@@ -924,20 +924,20 @@ mount(() => {
             message={roomDeletedMsg}
             multiSelect={batchExport.selection}
           />
-          <BotReply
-            messages={() => botMessages}
+          <BakaReply
+            messages={() => bakaMessages}
             userScroll={() => {}}
             openLink={async () => {}}
             quote={(message, text) => {
-              botActionState.set(`quote:${text.trim()}`);
-              botDraftQuotes.set([
+              bakaActionState.set(`quote:${text.trim()}`);
+              bakaDraftQuotes.set([
                 {
                   text,
-                  sourceMessageId: `bot/${message.sequence}`,
+                  sourceMessageId: `baka/${message.sequence}`,
                   sourceTurnId: message.turnId,
                   source: {
                     sessionId: 's1',
-                    sessionName: 'Bot',
+                    sessionName: 'Baka',
                     capturedAt: 1000,
                     truncated: false,
                   },
@@ -946,13 +946,13 @@ mount(() => {
               return true;
             }}
             comment={(_message, text) => {
-              botActionState.set(`comment:${text.trim()}`);
+              bakaActionState.set(`comment:${text.trim()}`);
               return true;
             }}
             askBeside={
-              !botActiveTurn()
+              !bakaActiveTurn()
                 ? (_message, text) => {
-                    botActionState.set(`ask:${text?.trim() || 'whole'}`);
+                    bakaActionState.set(`ask:${text?.trim() || 'whole'}`);
                     return true;
                   }
                 : undefined
@@ -960,38 +960,38 @@ mount(() => {
             sideMarks={() => [
               {
                 id: 'side-matched',
-                title: 'Matched Bot side',
+                title: 'Matched Baka side',
                 quotes: ['elderberry'],
-                open: botOpenedSide() === 'side-matched',
+                open: bakaOpenedSide() === 'side-matched',
               },
               {
                 id: 'side-unread',
-                title: 'Unread Bot side',
+                title: 'Unread Baka side',
                 quotes: ['elderberry'],
-                open: botOpenedSide() === 'side-unread',
+                open: bakaOpenedSide() === 'side-unread',
               },
             ]}
-            openSide={(id) => botOpenedSide.set(id)}
+            openSide={(id) => bakaOpenedSide.set(id)}
             replyNotes={(marked) => (
               <SideNotes
                 questions={() =>
-                  botShowSideNotes()
-                    ? botSideQuestions.filter((item) => !marked().has(item.id) || item.hasUnread)
+                  bakaShowSideNotes()
+                    ? bakaSideQuestions.filter((item) => !marked().has(item.id) || item.hasUnread)
                     : []
                 }
-                shown={() => (botOpenedSide() === 'none' ? null : botOpenedSide())}
-                open={(id) => botOpenedSide.set(id)}
+                shown={() => (bakaOpenedSide() === 'none' ? null : bakaOpenedSide())}
+                open={(id) => bakaOpenedSide.set(id)}
               />
             )}
-            scrollTick={botScrollTick}
+            scrollTick={bakaScrollTick}
             multiSelect={batchExport.selection}
           />
           <DraftQuotes
             owner={{
-              quotes: botDraftQuotes,
+              quotes: bakaDraftQuotes,
               editable: () => true,
               removeQuote: (index) =>
-                botDraftQuotes.set(botDraftQuotes().filter((_, i) => i !== index)),
+                bakaDraftQuotes.set(bakaDraftQuotes().filter((_, i) => i !== index)),
               setQuoteNote: () => true,
             }}
             focusEditor={() => primaryInput?.focus()}
@@ -1004,7 +1004,7 @@ mount(() => {
             title={() => 'Fixture Thread'}
             destinations={{
               projects: () => [],
-              botSession: () => null,
+              bakaSession: () => null,
               target: (id) => destinations.find((target) => target.sessionId === id) ?? null,
               create: createDestination,
               open: () => {

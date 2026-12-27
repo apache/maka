@@ -41,7 +41,7 @@ function traySystemLabel(id: TraySystemActionId): string {
       return tr('New conversation');
     case 'quick-launcher':
       return tr('Quick launcher');
-    case 'maka-bot':
+    case 'maka-baka':
       return tr('Baka');
     case 'settings':
       return `${tr('Settings')}…`;
@@ -135,9 +135,9 @@ export function nativeDesktop() {
           current.toggleLauncher();
           return;
         }
-        case 'maka-bot':
+        case 'maka-baka':
           main.focus();
-          actions?.openMakaBot();
+          actions?.openMakaBaka();
           return;
         case 'settings':
           main.focus();

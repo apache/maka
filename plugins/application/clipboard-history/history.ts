@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { QuickBotDraftInput } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import type { QuickBakaDraftInput } from '../../../packages/plugin-sdk/src/workbench-views.js';
 
 /** How many entries the history may keep, the second the default. */
 export const LIMITS = [20, 50, 100, 200] as const;
@@ -360,13 +360,13 @@ function decodeBase64(input: string): Uint8Array | null {
 }
 
 /** Lightweight hot-path predicate for UI menu availability without base64 decoding. */
-export function canSendEntryToBot(entry: HistoryEntry): boolean {
+export function canSendEntryToBaka(entry: HistoryEntry): boolean {
   if (entry.paths.length > 0) return true;
   if (entry.format === TEXT_FORMAT) return entry.data.trim().length > 0;
   return Object.hasOwn(BINARY_MIME_FORMATS, entry.format) && entry.data.length > 0;
 }
 
-export function botPayloadForEntry(entry: HistoryEntry): QuickBotDraftInput | null {
+export function bakaPayloadForEntry(entry: HistoryEntry): QuickBakaDraftInput | null {
   if (entry.paths.length > 0) {
     return { kind: 'files', paths: [...entry.paths] };
   }

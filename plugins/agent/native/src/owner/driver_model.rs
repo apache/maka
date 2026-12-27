@@ -50,12 +50,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(super) mod auxiliary;
 mod codex_switch;
 mod compacted;
-mod history_source;
+pub(crate) mod history_source;
 mod imported;
 mod materialize;
 mod original;
-mod recovered;
-mod replay;
+pub(crate) mod recovered;
+pub(crate) mod replay;
 mod replay_admission;
 mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
@@ -200,6 +200,7 @@ pub(super) struct DriverModel {
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
     pub video_view_enabled: bool,
+    pub include_user_message_ids: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -224,6 +225,7 @@ struct ReplayedTail {
     cells: Vec<FrozenCellKnowledge>,
     compaction_request: Option<ToolKey>,
     last_emitted_attempt: Option<ModelAttemptId>,
+    has_steering: bool,
 }
 struct RestoredPromptPrefix {
     builder: preparation::PromptBuilder,
@@ -282,6 +284,47 @@ fn render_system_text(system: Option<&str>, view: &RunView) -> String {
     rendered
 }
 
+fn select_step_effort(
+    requested: Option<maka_agent_facts::execution::ThinkingLevel>,
+    ephemeral_effort: bool,
+    (provider_kind, model_options): (
+        &maka_agent_facts::model::request::ProviderKind,
+        &serde_json::Value,
+    ),
+    accepted_thinking_level: Option<maka_agent_facts::execution::ThinkingLevel>,
+    supported_levels: &[maka_agent_facts::execution::ThinkingLevel],
+    eligible_for_turn: impl FnOnce() -> bool,
+    build_signals: impl FnOnce() -> super::decisions::effort::StepEscalationSignals,
+) -> Option<(
+    maka_agent_facts::execution::ThinkingLevel,
+    maka_model::prompt::Message,
+)> {
+    if !ephemeral_effort {
+        return None;
+    }
+    let requested = requested?;
+    let anchor = maka_model::reasoning::anchor_thinking_level(provider_kind, model_options)
+        .or(accepted_thinking_level);
+    if anchor == Some(maka_agent_facts::execution::ThinkingLevel::Off) {
+        return None;
+    }
+    if !super::decisions::effort::has_multiple_active_levels(supported_levels) {
+        return None;
+    }
+    if !eligible_for_turn() {
+        return None;
+    }
+    let level = super::decisions::effort::resolve_step_effort(
+        requested,
+        anchor,
+        supported_levels,
+        build_signals(),
+    )?;
+    let directive =
+        maka_model::reasoning::ephemeral_effort_directive(provider_kind, model_options, level)?;
+    Some((level, directive))
+}
+
 fn native_compaction(
     options: &CompactionOptions,
     model: &maka_agent_engine::PreparedModel,
@@ -321,63 +364,63 @@ pub(super) struct PreparedContinuation {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenInput {
-    continuing: Option<AcceptedModel>,
-    accepted: AcceptedModel,
-    adapter: SourceRevision,
-    item_acceptance: bool,
-    route_identity: String,
-    operation: ModelOperation,
-    language: maka_agent_facts::language::Language,
-    prompt: ContentRef,
+pub(crate) struct FrozenInput {
+    pub(crate) continuing: Option<AcceptedModel>,
+    pub(crate) accepted: AcceptedModel,
+    pub(crate) adapter: SourceRevision,
+    pub(crate) item_acceptance: bool,
+    pub(crate) route_identity: String,
+    pub(crate) operation: ModelOperation,
+    pub(crate) language: maka_agent_facts::language::Language,
+    pub(crate) prompt: ContentRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prompt_chunks: Vec<ContentRef>,
+    pub(crate) prompt_chunks: Vec<ContentRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prompt_media: Vec<ContentRef>,
-    layout: preparation::FrozenPromptLayout,
+    pub(crate) prompt_media: Vec<ContentRef>,
+    pub(crate) layout: preparation::FrozenPromptLayout,
     covered_prefix: Option<CoveredPrefix>,
-    normalization: Option<maka_model::ProviderKind>,
-    wire: FrozenWire,
-    notifications: Vec<FrozenNotification>,
-    recovered_cells: Vec<FrozenCellKnowledge>,
+    pub(crate) normalization: Option<maka_model::ProviderKind>,
+    pub(crate) wire: FrozenWire,
+    pub(crate) notifications: Vec<FrozenNotification>,
+    pub(crate) recovered_cells: Vec<FrozenCellKnowledge>,
     #[serde(skip)]
-    instructions: Option<String>,
+    pub(crate) instructions: Option<String>,
     #[serde(skip)]
-    system: Option<SystemPrompt>,
-    tool_choice: ToolChoiceMode,
+    pub(crate) system: Option<SystemPrompt>,
+    pub(crate) tool_choice: ToolChoiceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    instructions_text: Option<ContentRef>,
+    pub(crate) instructions_text: Option<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    system_text: Option<FrozenSystem>,
+    pub(crate) system_text: Option<FrozenSystem>,
 }
 
 /// Each Step repeats the same system text; storing it as content keeps one copy.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenSystem {
-    text: ContentRef,
-    policy_revision: u64,
+pub(crate) struct FrozenSystem {
+    pub(crate) text: ContentRef,
+    pub(crate) policy_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sources: Vec<SourceRevision>,
+    pub(crate) sources: Vec<SourceRevision>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenNotification {
-    cell: maka_agent_facts::cells::CellId,
-    id: FactId,
-    through: u64,
-    content: ContentRef,
-    dependencies: Vec<ContentRef>,
+pub(crate) struct FrozenNotification {
+    pub(crate) cell: maka_agent_facts::cells::CellId,
+    pub(crate) id: FactId,
+    pub(crate) through: u64,
+    pub(crate) content: ContentRef,
+    pub(crate) dependencies: Vec<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    knowledge: Option<FrozenCellKnowledge>,
+    pub(crate) knowledge: Option<FrozenCellKnowledge>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenCellKnowledge {
-    cell: maka_agent_facts::cells::CellId,
-    through: u64,
-    children: std::collections::BTreeMap<uuid::Uuid, maka_agent_facts::cells::CellChild>,
+pub(crate) struct FrozenCellKnowledge {
+    pub(crate) cell: maka_agent_facts::cells::CellId,
+    pub(crate) through: u64,
+    pub(crate) children: std::collections::BTreeMap<uuid::Uuid, maka_agent_facts::cells::CellChild>,
 }
 impl FrozenCellKnowledge {
     fn capture(view: &RunView, cell: maka_agent_facts::cells::CellId) -> Result<Self, RunError> {
@@ -554,10 +597,10 @@ fn shared_text(text: &str, blobs: &mut Vec<ContentBlob>) -> Result<ContentRef, R
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenWire {
-    format: maka_model::prompt::WireFormat,
-    codec: String,
-    identity: String,
+pub(crate) struct FrozenWire {
+    pub(crate) format: maka_model::prompt::WireFormat,
+    pub(crate) codec: String,
+    pub(crate) identity: String,
 }
 impl FrozenWire {
     fn capture(prompt: &maka_model::prompt::Prompt) -> Result<Self, RunError> {
@@ -940,6 +983,7 @@ impl DriverModel {
                     cells: recovered_cells,
                     compaction_request,
                     last_emitted_attempt,
+                    has_steering: prior_steering,
                 },
         } = self
             .project_step_input(
@@ -953,142 +997,158 @@ impl DriverModel {
             )
             .await?;
         let reader = &reader;
-        let (steering_refs, steering_contents, steering_evidence, steering, notification_sources) =
-            box_future(|| async {
-                let mut steering_refs = Vec::new();
-                let mut steering_contents = Vec::new();
-                let mut steering_evidence = Vec::new();
-                for entry in cut.as_ref().into_iter().flat_map(|cut| &cut.entries) {
-                    let request = &entry.request;
-                    if request.spec.workspace != view.spec.workspace
-                        || request.spec.permission_basis != view.spec.permission_basis
-                    {
-                        return Err(RunError::InvalidInput(
-                            "steering workspace basis changed".into(),
-                        ));
-                    }
-                    let source_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.source.clone(),
-                        )
-                        .await?;
-                    let input_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.spec.input.clone(),
-                        )
-                        .await?;
-                    let resource_bytes = queue
-                        .content(
-                            view.spec.session_id.clone(),
-                            request.id.clone(),
-                            request.resources.clone(),
-                        )
-                        .await?;
-                    let source: maka_agent_facts::message::RootSourceMessage =
-                        serde_json::from_slice(&source_bytes).map_err(RunError::Json)?;
-                    source
-                        .validate()
-                        .map_err(|error| RunError::InvalidInput(error.into()))?;
-                    let steering_input: RunInput =
-                        serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
-                    let RunInput::Message { content, .. } = &steering_input else {
-                        return Err(RunError::InvalidInput(
-                            "steering is not message input".into(),
-                        ));
-                    };
-                    if content != &source.message.content {
-                        return Err(RunError::InvalidInput(
-                            "steering input and original source differ".into(),
-                        ));
-                    }
-                    let resources: Value =
-                        serde_json::from_slice(&resource_bytes).map_err(RunError::Json)?;
-                    if resources["attachments"]
-                        != serde_json::to_value(&content.attachments).map_err(RunError::Json)?
-                    {
-                        return Err(RunError::InvalidInput(
-                            "steering immutable resources differ from input".into(),
-                        ));
-                    }
-                    messages
-                        .append(
-                            preparation::project_input(
-                                &self.state.artifacts(),
-                                &maka_agent_state::artifacts::SessionScope {
-                                    owner: view.spec.owner.clone(),
-                                    session: view.spec.session_id.clone(),
-                                },
-                                content,
-                                view.spec.language,
-                                self.media_projection(model.input_modalities()),
-                                true,
-                                source.message.origin.as_ref(),
-                                &self.resources,
-                                &self.cancellation,
-                            )
-                            .await?,
-                        )
-                        .await?;
-                    merge_skill(&mut system, content)?;
-                    steering_evidence
-                        .push(json!({"input": steering_input, "resources": resources}));
-                    steering_refs.push(request.source.clone());
-                    steering_contents.push(ContentBlob::new(source_bytes));
+        let (
+            steering_refs,
+            steering_contents,
+            steering_evidence,
+            steering,
+            steering_thinking_level,
+            notification_sources,
+        ) = box_future(|| async {
+            let mut steering_refs = Vec::new();
+            let mut steering_contents = Vec::new();
+            let mut steering_evidence = Vec::new();
+            let mut steering_efforts = maka_agent_facts::message::ThinkingLevelBatch::default();
+            for entry in cut.as_ref().into_iter().flat_map(|cut| &cut.entries) {
+                let request = &entry.request;
+                if request.spec.workspace != view.spec.workspace
+                    || request.spec.permission_basis != view.spec.permission_basis
+                {
+                    return Err(RunError::InvalidInput(
+                        "steering workspace basis changed".into(),
+                    ));
                 }
-                let steering = cut
-                    .as_ref()
-                    .filter(|cut| !cut.entries.is_empty())
-                    .map(|cut| maka_agent_state::queue::Consume {
-                        session: view.spec.session_id.clone(),
-                        expected_revision: cut.revision,
-                        requests: cut
-                            .entries
-                            .iter()
-                            .map(|entry| entry.request.id.clone())
-                            .collect(),
-                    });
-                let notification_through = view.revision;
-                let mut notification_sources = Vec::with_capacity(notifications.len());
-                let mut seen_knowledge_cells = std::collections::BTreeSet::new();
-                for notice in &notifications {
-                    // Project each cell's child graph once per step cut instead of repeating up to 256 KiB per notice.
-                    let knowledge = seen_knowledge_cells
-                        .insert(notice.cell)
-                        .then(|| FrozenCellKnowledge::capture(view, notice.cell))
-                        .transpose()?;
-                    let dependencies = self
-                        .append_notification(
-                            reader,
-                            view,
-                            notification_through,
-                            notice,
-                            knowledge.as_ref(),
-                            model.input_modalities(),
-                            &mut messages,
-                        )
-                        .await?;
-                    notification_sources.push(FrozenNotification {
-                        cell: notice.cell,
-                        id: notice.id,
-                        through: notification_through,
-                        content: notice.content.clone(),
-                        dependencies,
-                        knowledge,
-                    });
+                let source_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.source.clone(),
+                    )
+                    .await?;
+                let input_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.spec.input.clone(),
+                    )
+                    .await?;
+                let resource_bytes = queue
+                    .content(
+                        view.spec.session_id.clone(),
+                        request.id.clone(),
+                        request.resources.clone(),
+                    )
+                    .await?;
+                let source: maka_agent_facts::message::RootSourceMessage =
+                    serde_json::from_slice(&source_bytes).map_err(RunError::Json)?;
+                source
+                    .validate()
+                    .map_err(|error| RunError::InvalidInput(error.into()))?;
+                let steering_input: RunInput =
+                    serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
+                let RunInput::Message { content, .. } = &steering_input else {
+                    return Err(RunError::InvalidInput(
+                        "steering is not message input".into(),
+                    ));
+                };
+                if content != &source.message.content {
+                    return Err(RunError::InvalidInput(
+                        "steering input and original source differ".into(),
+                    ));
                 }
-                Ok::<_, RunError>((
-                    steering_refs,
-                    steering_contents,
-                    steering_evidence,
-                    steering,
-                    notification_sources,
-                ))
-            })
-            .await?;
+                let resources: Value =
+                    serde_json::from_slice(&resource_bytes).map_err(RunError::Json)?;
+                if resources["attachments"]
+                    != serde_json::to_value(&content.attachments).map_err(RunError::Json)?
+                {
+                    return Err(RunError::InvalidInput(
+                        "steering immutable resources differ from input".into(),
+                    ));
+                }
+                messages
+                    .append(
+                        preparation::project_input(
+                            &self.state.artifacts(),
+                            &maka_agent_state::artifacts::SessionScope {
+                                owner: view.spec.owner.clone(),
+                                session: view.spec.session_id.clone(),
+                            },
+                            content,
+                            view.spec.language,
+                            self.media_projection(model.input_modalities()),
+                            true,
+                            source.message.origin.as_ref(),
+                            (self.include_user_message_ids && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
+                            &self.resources,
+                            &self.cancellation,
+                        )
+                        .await?,
+                    )
+                    .await?;
+                steering_efforts.push(
+                    content
+                        .turn_recommendations
+                        .as_ref()
+                        .and_then(|rec| rec.thinking_level),
+                );
+                merge_skill(&mut system, content)?;
+                steering_evidence.push(json!({"input": steering_input, "resources": resources}));
+                steering_refs.push(request.source.clone());
+                steering_contents.push(ContentBlob::new(source_bytes));
+            }
+            let steering_thinking_level = steering_efforts.finish();
+            let steering = cut
+                .as_ref()
+                .filter(|cut| !cut.entries.is_empty())
+                .map(|cut| maka_agent_state::queue::Consume {
+                    session: view.spec.session_id.clone(),
+                    expected_revision: cut.revision,
+                    requests: cut
+                        .entries
+                        .iter()
+                        .map(|entry| entry.request.id.clone())
+                        .collect(),
+                });
+            let notification_through = view.revision;
+            let mut notification_sources = Vec::with_capacity(notifications.len());
+            let mut seen_knowledge_cells = std::collections::BTreeSet::new();
+            for notice in &notifications {
+                // Project each cell's child graph once per step cut instead of repeating up to 256 KiB per notice.
+                let knowledge = seen_knowledge_cells
+                    .insert(notice.cell)
+                    .then(|| FrozenCellKnowledge::capture(view, notice.cell))
+                    .transpose()?;
+                let dependencies = self
+                    .append_notification(
+                        reader,
+                        view,
+                        notification_through,
+                        notice,
+                        knowledge.as_ref(),
+                        model.input_modalities(),
+                        &mut messages,
+                    )
+                    .await?;
+                notification_sources.push(FrozenNotification {
+                    cell: notice.cell,
+                    id: notice.id,
+                    through: notification_through,
+                    content: notice.content.clone(),
+                    dependencies,
+                    knowledge,
+                });
+            }
+            Ok::<_, RunError>((
+                steering_refs,
+                steering_contents,
+                steering_evidence,
+                steering,
+                steering_thinking_level,
+                notification_sources,
+            ))
+        })
+        .await?;
         if matches!(mode, Preparation::ResumeFromHistory) {
             if let Some(reason) = view
                 .retry_pending
@@ -1132,22 +1192,22 @@ impl DriverModel {
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
-        let bot_open_choices_digest = if !summary
+        let baka_open_choices_digest = if !summary
             && !matches!(mode, Preparation::ToolContinuation { .. })
             && !manual_continuation_admission
-            && driver.owner.settings.bot
-            && driver.owner.bot.is(&view.spec.session_id)
+            && driver.owner.settings.baka
+            && driver.owner.baka.is(&view.spec.session_id)
         {
             box_future(|| async {
                 let open_choices = driver
                     .owner
-                    .open_bot_choices(&view.spec.session_id)
+                    .open_baka_choices(&view.spec.session_id)
                     .await
                     .map_err(RunError::InvalidInput)?;
                 if open_choices.is_empty() {
                     Ok::<_, RunError>(None)
                 } else {
-                    let note = super::bot::format_open_choices_transient_note(&open_choices);
+                    let note = super::baka::format_open_choices_transient_note(&open_choices);
                     let digest = maka_agent_engine::digest(&note)?;
                     messages
                         .append(maka_model::prompt::Message::user(note))
@@ -1159,6 +1219,53 @@ impl DriverModel {
         } else {
             None
         };
+        let step_effort =
+            if !summary && !manual_continuation_admission && source.accepted.ephemeral_effort {
+                let fresh_steering = !steering_refs.is_empty();
+                let requested = if fresh_steering {
+                    steering_thinking_level
+                } else if !prior_steering && let RunInput::Message { content, .. } = input.as_ref()
+                {
+                    content
+                        .turn_recommendations
+                        .as_ref()
+                        .and_then(|rec| rec.thinking_level)
+                } else {
+                    None
+                };
+                if let Some((level, directive)) = select_step_effort(
+                    requested,
+                    source.accepted.ephemeral_effort,
+                    (&model.provider.kind, &model.options),
+                    source.accepted.thinking_level,
+                    source.accepted.declared_thinking_levels(),
+                    || fresh_steering || !view.attempts.keys().any(|id| view.model_steered(*id)),
+                    || super::decisions::effort::StepEscalationSignals {
+                        fresh_steering,
+                        prior_steps: view.steps.len(),
+                        has_tool_failure: !fresh_steering
+                            && view.tools.values().any(|tool| {
+                                tool.prohibited_before_host.is_some()
+                                    || tool.approval_refusal.is_some()
+                                    || tool
+                                        .accepted
+                                        .as_ref()
+                                        .is_some_and(|a| a.outcome != AcceptedResult::Succeeded)
+                            }),
+                        has_attempt_failure: !fresh_steering
+                            && view.attempts.values().any(|attempt| {
+                                attempt.has_provider_failure_evidence() || attempt.retry.is_some()
+                            }),
+                    },
+                ) {
+                    messages.append(directive).await?;
+                    Some(level)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let purpose = if summary {
             ModelPurpose::Summary
         } else {
@@ -1341,7 +1448,8 @@ impl DriverModel {
                     mode,
                     Preparation::Initial | Preparation::ToolContinuation { .. }
                 ) {
-                    let ephemeral_tail_messages = usize::from(bot_open_choices_digest.is_some());
+                    let ephemeral_tail_messages = usize::from(baka_open_choices_digest.is_some())
+                        + usize::from(step_effort.is_some());
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
@@ -1568,8 +1676,11 @@ impl DriverModel {
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
             });
-            if let Some(digest) = &bot_open_choices_digest {
-                projection_value["botOpenChoicesDigest"] = json!(digest);
+            if let Some(digest) = &baka_open_choices_digest {
+                projection_value["bakaOpenChoicesDigest"] = json!(digest);
+            }
+            if let Some(level) = step_effort {
+                projection_value["stepEffort"] = json!(level);
             }
             let projection = ContentBlob::json(&projection_value)?;
             let mut request_context = model.context.clone();
@@ -3159,6 +3270,7 @@ impl DriverModel {
                                 self.media_projection(modalities),
                                 steering,
                                 None,
+                                None,
                                 &self.resources,
                                 &self.cancellation,
                             )
@@ -3189,6 +3301,9 @@ impl DriverModel {
                                     self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
+                                    (self.include_user_message_ids
+                                        && source.message.origin.is_none())
+                                    .then_some(source.message.message_id.as_str()),
                                     &self.resources,
                                     &self.cancellation,
                                 )

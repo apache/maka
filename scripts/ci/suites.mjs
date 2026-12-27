@@ -159,7 +159,7 @@ export const suites = {
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'plugins/shared/userMessagePreview.ts',
           'products/maka/workbench/app/agentLoader.ts',
-          'products/maka/workbench/app/botChoicesCore.ts',
+          'products/maka/workbench/app/bakaChoicesCore.ts',
           'products/maka/workbench/app/composerCommands.ts',
           'products/maka/workbench/app/history.ts',
           'products/maka/workbench/app/messageExportSelectionCore.ts',

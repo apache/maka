@@ -117,7 +117,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const AgentSide = (props: { input: ConversationSessionInput }) => {
     const side = createConversationUi(context, host, window, {
       browsing: views.browsing,
-      botSession: views.botSession,
+      bakaSession: views.bakaSession,
     });
     sides.set([...sides(), side]);
     cleanup(() => sides.set(sides().filter((pane) => pane !== side)));
@@ -274,7 +274,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       'sessions',
       'find',
       'new',
-      'bot',
+      'baka',
       'workspace',
       'models',
       'settings',
