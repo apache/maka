@@ -86,3 +86,18 @@ fn session_inspector_counts_changed_files_per_path() {
     )
     .unwrap();
 }
+
+#[test]
+fn review_notes_follow_their_worktree_in_changes_and_diff_tabs() {
+    let mut app = start_fixture();
+    app.wait_for("text:2 files").unwrap();
+    app.press("label:Review workspace changes").unwrap();
+    app.wait_for("text:linked annotation").unwrap();
+    assert!(!app.screen().shows("main annotation"));
+    app.press("text:Review main").unwrap();
+    app.wait_for("text:main, tabs: 1").unwrap();
+    app.press("text:Review linked").unwrap();
+    app.wait_for("text:linked, tabs: 2").unwrap();
+    app.press("text:Review main").unwrap();
+    app.wait_for("text:main, tabs: 2").unwrap();
+}
