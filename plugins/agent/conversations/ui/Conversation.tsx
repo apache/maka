@@ -311,7 +311,9 @@ import {
 import {
   botTurnActivity,
   botTurnEnding,
+  botTurnStartTimestamps,
   reportedWorker,
+  rowStartTimestamp,
   botChatHidesRow,
   resolveBotHiddenTailAnchorKey,
   createBotTranscript,
@@ -2127,6 +2129,11 @@ export function Conversation(props: ConversationProps) {
     }
     return [];
   });
+  // Dedicated memo so switching to Trajectory does not overwrite Bot Chat's previous
+  // quietSummary keys and collapse expanded quiet groups on return.
+  const botChatDisplay = computed<DisplayEntry[]>((previous) =>
+    botView() !== 'ordinary' ? chatEntries(projection(), true, previous) : [],
+  );
   const otherDisplay = computed<DisplayEntry[]>(() => {
     if (reading() === 'trajectory') {
       const searchKeys = trajectorySearchKeys();
@@ -2137,7 +2144,7 @@ export function Conversation(props: ConversationProps) {
         searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
-    return botView() !== 'ordinary' ? chatEntries(projection(), true) : [];
+    return botChatDisplay();
   });
   const ordinaryChat = () => reading() === 'chat' && botView() === 'ordinary';
   // A model can take minutes to say its first word, or wait to retry. Until the
@@ -2186,18 +2193,29 @@ export function Conversation(props: ConversationProps) {
       return false;
     });
   });
-  function chatEntries(section: ProcessProjection, botChat: boolean): DisplayEntry[] {
+  function chatEntries(
+    section: ProcessProjection,
+    botChat: boolean,
+    previousEntries?: readonly DisplayEntry[],
+  ): DisplayEntry[] {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
     const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
     const botActivity = botChat ? botTurnActivity(section.rowsById.values()) : undefined;
+    const botTurnStarts = botChat ? botTurnStartTimestamps(section.rowsById.values()) : undefined;
+    const turnStartTimestamp = (turnId: string, turn: TurnPresentation): number | null => {
+      const started = typeof turn.timing?.startedAt === 'number' ? turn.timing.startedAt : null;
+      const rowStart = botTurnStarts?.get(turnId) ?? null;
+      if (started !== null && rowStart !== null) return Math.min(started, rowStart);
+      return started ?? rowStart;
+    };
     const unanswered = (turnId: string, sent: boolean) => {
       const turn = section.turns.get(turnId);
       return (
         turn &&
         !hiddenRoomTurns.has(turnId) &&
-        bot.outboxStatus() === 'ready' &&
+        bot.coversBefore(turnStartTimestamp(turnId, turn)) &&
         botTurnEnding({
           finished: !turn.active && turnId !== runTurn(),
           outcome: turnOutcome(turn),
@@ -2355,6 +2373,15 @@ export function Conversation(props: ConversationProps) {
             slice.turnKey === runningTurn &&
             (slice.hasSummary || slice.bodyEntries.some((item) => item.kind === 'work')),
         );
+      let previousQuietGroupKeys: Set<string> | undefined;
+      if (previousEntries) {
+        for (const entry of previousEntries) {
+          if (entry.kind === 'quietSummary') {
+            previousQuietGroupKeys ??= new Set();
+            previousQuietGroupKeys.add(entry.key);
+          }
+        }
+      }
       const grouped = groupBotChatTurns<DisplayEntry, DisplayEntry>({
         turns: slices as BotQuietTurnSlice<DisplayEntry, DisplayEntry>[],
         trailingWorkingPlaceholder: atWork() && !headed,
@@ -2364,6 +2391,7 @@ export function Conversation(props: ConversationProps) {
           return turn ? turnExpanded(turn) : false;
         },
         isSubTurnExpanded: (turnKey) => turnState(turnKey).expanded() === true,
+        previousQuietGroupKeys,
       });
 
       for (const item of grouped) {
@@ -3555,12 +3583,6 @@ export function Conversation(props: ConversationProps) {
   };
   const chatHistoryView = (): HistoryListView =>
     platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
-  const rowStartTimestamp = (row: Pick<Row, 'timestamp' | 'timing'>): number | null => {
-    const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
-    const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
-    if (ts !== null && started !== null) return Math.min(ts, started);
-    return ts ?? started;
-  };
   const syncBotOutboxCoverage = () => {
     if (botView() !== 'bot') return;
     let oldest: number | null = null;
@@ -3727,8 +3749,10 @@ export function Conversation(props: ConversationProps) {
           entriesByKey,
           projectedTurns,
         });
-        for (const key of quietGroupStates.keys()) {
-          if (!entriesByKey.has(key)) quietGroupStates.delete(key);
+        if (reading() === 'chat') {
+          for (const key of quietGroupStates.keys()) {
+            if (!entriesByKey.has(key)) quietGroupStates.delete(key);
+          }
         }
       });
       for (const [key, state] of turnStates) {

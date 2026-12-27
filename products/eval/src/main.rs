@@ -24,6 +24,7 @@ use clap::{Parser, Subcommand};
 
 mod atif;
 mod batch;
+mod discovery;
 mod guest;
 mod harbor;
 
@@ -42,6 +43,8 @@ enum Command {
     Run(Box<HarborRunCliOptions>),
     /// Run a concurrent matrix of Harbor tasks and subjects with resume/reporting.
     Batch(Box<batch::BatchCliOptions>),
+    /// Run the proactive-discovery evaluation against an isolated local Host.
+    Discovery(Box<discovery::DiscoveryCliOptions>),
     /// Container-side entry executed inside Harbor Docker environments.
     #[command(hide = true)]
     GuestRun {
@@ -59,6 +62,11 @@ fn main() {
     let result = match cli.command {
         Command::Run(opts) => run_command(*opts),
         Command::Batch(opts) => batch::run_batch(*opts),
+        Command::Discovery(opts) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))
+            .and_then(|rt| rt.block_on(discovery::run(*opts))),
         Command::GuestRun {
             request_file,
             result_file,

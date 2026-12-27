@@ -3466,116 +3466,147 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const hovered = signal(false);
                 const focusedWithin = signal(false);
                 const menuOpen = signal(false);
-                const menuItems = () => {
-                  if (isRemote()) {
-                    const remoteEntry = entry()!;
-                    const canGroupRemote =
-                      platform.idiom !== 'terminal' &&
-                      canActRemote() &&
-                      remoteEntry.session.kind === 'agent' &&
-                      !remoteEntry.session.archived &&
-                      !nestedRows().has(key());
-                    const remoteCurrentGroupId =
-                      remoteEntry.session.groupId ??
-                      (props.fleet?.localRootId === null &&
-                      remoteEntry.ref.rootId === props.fleet.activeRootId()
-                        ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
-                        : null);
-                    return (
-                      <SessionMenuItems
-                        session={sessionActionTarget(remoteEntry.session)}
-                        select={(action) => openRemoteSessionAction(remoteEntry, action)}
-                        onMarkRead={
-                          props.fleet?.markReadTargets &&
-                          canActRemote() &&
-                          remoteEntry.session.hasUnread &&
-                          !remoteEntry.session.archived &&
-                          remoteEntry.session.tailMessageId
-                            ? () =>
-                                void props.fleet?.markReadTargets?.([
-                                  {
-                                    kind: 'session',
-                                    rootId: remoteEntry.ref.rootId,
-                                    sessionId: remoteEntry.ref.sessionId,
-                                  },
-                                ])
-                            : undefined
-                        }
-                        markReadDisabled={isMarkingRead()}
-                        onMoveToGroup={
-                          canGroupRemote
-                            ? () =>
-                                groupDialog.set({
-                                  kind: 'move',
-                                  targetRootId: remoteEntry.ref.rootId,
-                                  sessionId: remoteEntry.ref.sessionId,
-                                  currentGroupId: remoteCurrentGroupId,
-                                })
-                            : undefined
-                        }
-                        onRemoveFromGroup={
-                          canGroupRemote && Boolean(remoteCurrentGroupId)
-                            ? () => runEntryGroupAssignment(remoteEntry, null, null, false)
-                            : undefined
-                        }
-                        groupActionDisabled={groupBusy()}
-                      />
-                    );
-                  }
-                  const current = localSession()!;
-                  const target = {
-                    session: sessionActionTarget(current),
-                    origin: props.selected(),
-                  };
+                const remoteGroupId = () => {
+                  const remoteEntry = entry();
+                  if (!remoteEntry || remoteEntry.isLocal) return null;
                   return (
-                    <SessionMenuItems
-                      session={target.session}
-                      childrenAvailable
-                      besideAvailable={Boolean(
-                        props.canOpenBeside?.() &&
-                          target.session.id !== props.selected() &&
-                          !props.beside?.().includes(target.session.id),
-                      )}
-                      onMarkRead={
-                        props.markSessionsRead &&
-                        current.hasUnread &&
-                        !current.archived &&
-                        current.tailMessageId
-                          ? () => props.markSessionsRead?.([current])
-                          : undefined
-                      }
-                      markReadDisabled={props.connectionLost() || isMarkingRead()}
-                      onMoveToGroup={
-                        platform.idiom !== 'terminal' &&
-                        !current.archived &&
-                        !nestedRows().has(key())
-                          ? () =>
-                              groupDialog.set({
-                                kind: 'move',
-                                targetRootId:
-                                  entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
-                                sessionId: current.id,
-                                currentGroupId: current.groupId ?? null,
-                              })
-                          : undefined
-                      }
-                      onRemoveFromGroup={
-                        platform.idiom !== 'terminal' &&
-                        !current.archived &&
-                        !nestedRows().has(key()) &&
-                        Boolean(current.groupId)
-                          ? () => {
-                              const currentEntry = entry();
-                              if (currentEntry)
-                                runEntryGroupAssignment(currentEntry, null, null, false);
-                            }
-                          : undefined
-                      }
-                      groupActionDisabled={props.connectionLost() || groupBusy()}
-                      select={(action) => showActions({ ...target, action })}
-                    />
+                    remoteEntry.session.groupId ??
+                    (props.fleet?.localRootId === null &&
+                    remoteEntry.ref.rootId === props.fleet.activeRootId()
+                      ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
+                      : null)
                   );
                 };
+                const canMarkRowRead = () => {
+                  if (isRemote()) {
+                    const remoteEntry = entry();
+                    return Boolean(
+                      remoteEntry &&
+                        props.fleet?.markReadTargets &&
+                        canActRemote() &&
+                        remoteEntry.session.hasUnread &&
+                        !remoteEntry.session.archived &&
+                        remoteEntry.session.tailMessageId,
+                    );
+                  }
+                  const current = localSession();
+                  return Boolean(
+                    current &&
+                      props.markSessionsRead &&
+                      current.hasUnread &&
+                      !current.archived &&
+                      current.tailMessageId,
+                  );
+                };
+                const markRowRead = () => {
+                  if (isRemote()) {
+                    const remoteEntry = entry();
+                    if (!remoteEntry) return;
+                    void props.fleet?.markReadTargets?.([
+                      {
+                        kind: 'session',
+                        rootId: remoteEntry.ref.rootId,
+                        sessionId: remoteEntry.ref.sessionId,
+                      },
+                    ]);
+                    return;
+                  }
+                  const current = localSession();
+                  if (current) props.markSessionsRead?.([current]);
+                };
+                const canMoveRowToGroup = () => {
+                  if (isRemote()) {
+                    const remoteEntry = entry();
+                    return Boolean(
+                      remoteEntry &&
+                        platform.idiom !== 'terminal' &&
+                        canActRemote() &&
+                        remoteEntry.session.kind === 'agent' &&
+                        !remoteEntry.session.archived &&
+                        !nestedRows().has(key()),
+                    );
+                  }
+                  const current = localSession();
+                  return Boolean(
+                    current &&
+                      platform.idiom !== 'terminal' &&
+                      !current.archived &&
+                      !nestedRows().has(key()),
+                  );
+                };
+                const moveRowToGroup = () => {
+                  if (isRemote()) {
+                    const remoteEntry = entry();
+                    if (!remoteEntry) return;
+                    groupDialog.set({
+                      kind: 'move',
+                      targetRootId: remoteEntry.ref.rootId,
+                      sessionId: remoteEntry.ref.sessionId,
+                      currentGroupId: remoteGroupId(),
+                    });
+                    return;
+                  }
+                  const current = localSession();
+                  if (!current) return;
+                  groupDialog.set({
+                    kind: 'move',
+                    targetRootId: entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
+                    sessionId: current.id,
+                    currentGroupId: current.groupId ?? null,
+                  });
+                };
+                const canRemoveRowFromGroup = () => {
+                  if (isRemote()) return canMoveRowToGroup() && Boolean(remoteGroupId());
+                  const current = localSession();
+                  return Boolean(current && canMoveRowToGroup() && current.groupId);
+                };
+                const removeRowFromGroup = () => {
+                  const currentEntry = entry();
+                  if (currentEntry) runEntryGroupAssignment(currentEntry, null, null, false);
+                };
+                const selectMenuAction = (action: SessionMenuAction) => {
+                  if (isRemote()) {
+                    const remoteEntry = entry();
+                    if (remoteEntry) openRemoteSessionAction(remoteEntry, action);
+                    return;
+                  }
+                  const current = localSession();
+                  if (!current) return;
+                  showActions({
+                    session: sessionActionTarget(current),
+                    origin: props.selected(),
+                    action,
+                  });
+                };
+                // Keep <SessionMenuItems> mounted across catalog updates so open
+                // Menu / ContextMenu items never lose their NodeIds mid-click.
+                const menuItems = () => (
+                  <SessionMenuItems
+                    session={(() => {
+                      const current = session();
+                      return current ? sessionActionTarget(current) : undefined;
+                    })()}
+                    childrenAvailable={!isRemote()}
+                    besideAvailable={
+                      !isRemote() &&
+                      Boolean(
+                        props.canOpenBeside?.() &&
+                          key() !== props.selected() &&
+                          !props.beside?.().includes(key()),
+                      )
+                    }
+                    onMarkRead={canMarkRowRead() ? markRowRead : undefined}
+                    markReadDisabled={
+                      isRemote() ? isMarkingRead() : props.connectionLost() || isMarkingRead()
+                    }
+                    onMoveToGroup={canMoveRowToGroup() ? moveRowToGroup : undefined}
+                    onRemoveFromGroup={canRemoveRowFromGroup() ? removeRowFromGroup : undefined}
+                    groupActionDisabled={
+                      isRemote() ? groupBusy() : props.connectionLost() || groupBusy()
+                    }
+                    select={selectMenuAction}
+                  />
+                );
                 // Title of the conversation that created this one, including when the
                 // immediate parent is an unpinned intermediate session outside the current page.
                 const creatorTitle = () => {
