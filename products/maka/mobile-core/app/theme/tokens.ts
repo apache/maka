@@ -17,8 +17,10 @@
  * under the License.
  */
 
-import { host, setTheme, signal } from 'nsh';
+import { fontScale, host, platform, setTheme, signal } from 'nsh';
 import { themeColors } from './colors';
+
+export const largePhoneText = () => platform.idiom === 'phone' && fontScale() >= 2;
 
 type DisplaySettings = {
   reduceTransparency: boolean;

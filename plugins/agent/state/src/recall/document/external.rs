@@ -198,8 +198,28 @@ impl Body {
         let [kind, string, value, parts] = fields(raw, ["kind", "text", "value", "parts"])?;
         let kind = required(kind)?;
         let start = self.begin();
+        let raw_is_manage_memory = |raw_val: &RawValue| -> bool {
+            let s = raw_val.get();
+            s.starts_with('{')
+                && s.contains("\"maxPinned\"")
+                && serde_json::from_str::<serde_json::Value>(s)
+                    .is_ok_and(|parsed| super::is_manage_memory_json(&parsed))
+        };
         if equals(kind, "text")? {
-            self.string(required(string)?)?;
+            let text: String = serde_json::from_str(required(string)?.get())?;
+            let sanitized = if let Some(output) = output
+                && let Ok([format, output_val]) = fields(output, ["format", "value"])
+                && format.is_some_and(|f| equals(f, "json").unwrap_or(false))
+                && let Some(output_val) = output_val
+                && output_val.get().contains("\"facts\"")
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(output_val.get())
+                && let Some(stripped) = super::sanitize_recall_text_with_facts_json(&text, &parsed)
+            {
+                stripped
+            } else {
+                super::sanitize_tool_result_text(&text)
+            };
+            self.bytes.extend_from_slice(sanitized.as_bytes());
         } else if equals(kind, "json")? {
             let value = required(value)?;
             let mut unwrapped = false;
@@ -223,7 +243,7 @@ impl Body {
                     }
                 }
             }
-            if !unwrapped {
+            if !unwrapped && !raw_is_manage_memory(value) {
                 self.json(value, start)?;
             }
         } else if equals(kind, "from_output")? {
@@ -231,9 +251,13 @@ impl Body {
             let format = required(format)?;
             let value = required(value)?;
             if equals(format, "json")? {
-                self.json(value, start)?;
+                if !raw_is_manage_memory(value) {
+                    self.json(value, start)?;
+                }
             } else if equals(format, "text")? {
-                self.string(value)?;
+                let text: String = serde_json::from_str(value.get())?;
+                let sanitized = super::sanitize_tool_result_text(&text);
+                self.bytes.extend_from_slice(sanitized.as_bytes());
             } else if equals(format, "cell")? {
                 let [observation, state] = fields(value, ["observation", "state"])?;
                 let obs: maka_agent_facts::cells::CellObservation = match observation {
@@ -263,23 +287,26 @@ impl Body {
                 let [outcome] = fields(required(receipt)?, ["outcome"])?;
                 let [result] = fields(required(outcome)?, ["result"])?;
                 let [inner] = fields(required(result)?, ["value"])?;
-                self.json(required(inner)?, start)?;
+                let inner = required(inner)?;
+                if !raw_is_manage_memory(inner) {
+                    self.json(inner, start)?;
+                }
             } else {
                 return Err(invalid(
                     "shared projection requires a returned JSON, text, or cell value",
                 ));
             }
         } else if equals(kind, "content")? {
-            let mut first = true;
+            let mut collected = String::new();
             values(required(parts)?, |part| {
                 let [kind, string] = fields(part, ["kind", "text"])?;
                 let kind = required(kind)?;
                 if equals(kind, "text")? {
-                    if !first {
-                        self.bytes.push(b'\n');
+                    let piece: String = serde_json::from_str(required(string)?.get())?;
+                    if !collected.is_empty() {
+                        collected.push('\n');
                     }
-                    first = false;
-                    self.string(required(string)?)?;
+                    collected.push_str(&piece);
                 } else if !equals(kind, "artifact")?
                     && !equals(kind, "audio")?
                     && !equals(kind, "video")?
@@ -288,6 +315,8 @@ impl Body {
                 }
                 Ok(())
             })?;
+            let sanitized = super::sanitize_tool_result_text(&collected);
+            self.bytes.extend_from_slice(sanitized.as_bytes());
         } else if equals(kind, "failure")? {
             self.bytes.extend_from_slice(
                 maka_agent_facts::tool_output::DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE.as_bytes(),
@@ -323,14 +352,17 @@ pub(in crate::recall) fn prepared(
             "original External descriptor identity/schema mismatch",
         ));
     }
+    let tool_name: String = serde_json::from_str(required(name)?.get())?;
     let mut body = Body::default();
     let start = body.begin();
-    body.string(required(name)?)?;
+    body.bytes.extend_from_slice(tool_name.as_bytes());
     body.end(Field::ToolName, start);
-    let start = body.begin();
-    body.bytes
-        .extend_from_slice(required(input)?.get().as_bytes());
-    body.end(Field::Arguments, start);
+    if !super::is_manage_memory_tool_name(&tool_name) {
+        let start = body.begin();
+        body.bytes
+            .extend_from_slice(required(input)?.get().as_bytes());
+        body.end(Field::Arguments, start);
+    }
     body.finish(message)
 }
 pub(in crate::recall) fn returned(

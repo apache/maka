@@ -65,6 +65,10 @@ jobs:
       update_public_key: ${{ steps.updater-key.outputs.public_key }}
       v8_linux_arm64_key: ${{ steps.v8.outputs.key }}
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
+      v8_darwin_arm64_key: ${{ steps.v8.outputs.darwin_key }}
+      v8_darwin_arm64_pinned: ${{ steps.v8.outputs.darwin_pinned }}
+      v8_win32_x64_key: ${{ steps.v8.outputs.win32_key }}
+      v8_win32_x64_pinned: ${{ steps.v8.outputs.win32_pinned }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,12 +159,20 @@ jobs:
           '
 
       - id: v8
-        name: Check Linux ARM64 V8 prebuilt pin
+        name: Check cross-built V8 prebuilt pins
         run: |
           key=$(node scripts/rust/build-v8.mjs --cache-key --target aarch64-unknown-linux-gnu)
           pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-unknown-linux-gnu)
+          darwin_key=$(node scripts/rust/build-v8.mjs --cache-key --target aarch64-apple-darwin)
+          darwin_pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-apple-darwin)
+          win32_key=$(node scripts/rust/build-v8.mjs --cache-key --target x86_64-pc-windows-msvc)
+          win32_pinned=$(node scripts/rust/build-v8.mjs --pinned --target x86_64-pc-windows-msvc)
           echo "key=${key}" >> "$GITHUB_OUTPUT"
           echo "pinned=${pinned}" >> "$GITHUB_OUTPUT"
+          echo "darwin_key=${darwin_key}" >> "$GITHUB_OUTPUT"
+          echo "darwin_pinned=${darwin_pinned}" >> "$GITHUB_OUTPUT"
+          echo "win32_key=${win32_key}" >> "$GITHUB_OUTPUT"
+          echo "win32_pinned=${win32_pinned}" >> "$GITHUB_OUTPUT"
 
   artifacts:
     needs: [prepare]
@@ -173,6 +185,10 @@ jobs:
       update_public_key: ${{ needs.prepare.outputs.update_public_key }}
       v8_linux_arm64_key: ${{ needs.prepare.outputs.v8_linux_arm64_key }}
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
+      v8_darwin_arm64_key: ${{ needs.prepare.outputs.v8_darwin_arm64_key }}
+      v8_darwin_arm64_pinned: ${{ needs.prepare.outputs.v8_darwin_arm64_pinned }}
+      v8_win32_x64_key: ${{ needs.prepare.outputs.v8_win32_x64_key }}
+      v8_win32_x64_pinned: ${{ needs.prepare.outputs.v8_win32_x64_pinned }}
 
   # GitHub Actions triggers a separate environment approval for every sequential
   # job referencing a protected environment. Keep all release-environment side
@@ -232,6 +248,23 @@ jobs:
           pattern: release-pkg-*
           path: dist
           merge-multiple: true
+
+      - name: Verify cross-compiled macOS and Windows release artifacts are present
+        if: inputs.publish_release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for name in \
+            "Maka-${VERSION}-macos-arm64.dmg" \
+            "Maka-${VERSION}-macos-arm64.tar.gz" \
+            "Maka-${VERSION}-windows-x64.zip" \
+            "Maka-${VERSION}-windows-x64-setup.exe" \
+            "THIRD_PARTY_NOTICES-win32-x64.txt"; do
+            if [[ ! -s "dist/${name}" ]]; then
+              echo "::error::Expected release artifact dist/${name} is missing or empty"
+              exit 1
+            fi
+          done
 
       - name: Sign and notarize macOS release artifacts (if configured)
         if: inputs.publish_release
@@ -307,6 +340,62 @@ jobs:
             fi
             rm -rf "$signing"
             exit "$result"
+          fi
+
+      - name: Sign Android release APK
+        if: inputs.publish_release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unsigned_name="Maka-${VERSION}-android-arm64-unsigned.apk"
+          unsigned_apk="dist/${unsigned_name}"
+          signed_name="Maka-${VERSION}-android-arm64.apk"
+          signed_apk="dist/${signed_name}"
+          if [[ ! -f "$unsigned_apk" ]]; then
+            echo "::error::Expected unsigned release Android APK at $unsigned_apk"
+            exit 1
+          fi
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" && -z "$ANDROID_KEYSTORE_PASSWORD" && -z "$ANDROID_KEY_ALIAS" && -z "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "::notice::Android signing secrets not configured in release environment; publishing unsigned Android APK (${unsigned_name}) for self-signing."
+            exit 0
+          fi
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEYSTORE_PASSWORD" || -z "$ANDROID_KEY_ALIAS" || -z "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "::error::Android signing requires all four secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+          if [[ ! -x "$sdk_root/build-tools/35.0.1/apksigner" ]]; then
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null)
+            "$sdkmanager" --sdk_root="$sdk_root" "build-tools;35.0.1"
+          fi
+          export ANDROID_HOME="$sdk_root"
+          export ANDROID_BUILD_TOOLS_DIR="$sdk_root/build-tools/35.0.1"
+          umask 077
+          signing=$(mktemp -d "$RUNNER_TEMP/maka-android-signing.XXXXXX")
+          echo "MAKA_ANDROID_SIGNING_DIR=$signing" >> "$GITHUB_ENV"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$signing/release.keystore"
+          umask 022
+          ANDROID_KEYSTORE_PATH="$signing/release.keystore" \
+            node scripts/rust/package-android.mjs \
+              --sign-apk "$unsigned_apk" \
+              --out-name "$signed_name" \
+              --out dist-android-signed
+          (cd dist-android-signed && shasum -a 256 -c "${signed_name}.sha256")
+          mv "dist-android-signed/${signed_name}" "$signed_apk"
+          rm -f "$unsigned_apk"
+          rm -rf dist-android-signed
+
+      - name: Remove Android signing material
+        if: always()
+        run: |
+          if [[ -n "${MAKA_ANDROID_SIGNING_DIR:-}" ]]; then
+            rm -rf "$MAKA_ANDROID_SIGNING_DIR"
           fi
 
       - name: Install pinned npm for OIDC Trusted Publishing

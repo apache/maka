@@ -257,16 +257,19 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     let reader = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
-    assert!(!initial.enabled);
+    assert!(initial.enabled);
+    let default_epoch = initial.epoch;
     drop(initial);
 
     let policy = |enabled, agent_read_enabled| MemoryPolicy {
         enabled,
         agent_read_enabled,
     };
+    // Persisting the default enabled state must not spuriously bump memory_epoch.
     writer.set_memory(0, policy(true, true)).await.unwrap();
     let initial = reader.memory_authority().await.unwrap();
     assert!(initial.enabled);
+    assert_eq!(initial.epoch, default_epoch);
     let initial_epoch = initial.epoch;
     let mut disable = Box::pin(writer.set_memory(1, policy(true, false)));
     assert!(
@@ -315,6 +318,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 
@@ -322,6 +326,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         recommend_tools: false,
         recommend_skills: false,
         computer_risk: true,
+        dynamic_effort: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -364,12 +369,40 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
 
     let db = database(&owner);
     db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.dynamicEffort') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 19", [])
+        .unwrap();
+    drop(db);
+    let upgraded_effort = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded_effort
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            dynamic_effort: false,
+            ..updated
+        }
+    );
+    upgraded_effort.close().await.unwrap();
+
+    let db = database(&owner);
+    db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
-        .unwrap();
+    db.execute(
+        "DELETE FROM _sqlx_migrations WHERE version IN (9, 15, 19)",
+        [],
+    )
+    .unwrap();
     drop(db);
 
     let migrated = ConfigurationStore::for_root(owner).await.unwrap();
@@ -379,6 +412,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     );
 }
@@ -694,8 +728,8 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
 }
 
 #[tokio::test]
-async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
-    use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+async fn baka_choice_auto_expire_policy_defaults_commits_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 
     let temp = tempfile::tempdir().unwrap();
     let owner = root(temp.path());
@@ -703,17 +737,17 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
 
     let initial = store.runtime_policy().await.unwrap();
     assert_eq!(
-        initial.policy.bot_choice_auto_expire,
-        BotChoiceAutoExpire::Off
+        initial.policy.baka_choice_auto_expire,
+        BakaChoiceAutoExpire::Off
     );
 
     for (rev, value) in [
-        (0, BotChoiceAutoExpire::After24h),
-        (1, BotChoiceAutoExpire::After3d),
-        (2, BotChoiceAutoExpire::After7d),
+        (0, BakaChoiceAutoExpire::After24h),
+        (1, BakaChoiceAutoExpire::After3d),
+        (2, BakaChoiceAutoExpire::After7d),
     ] {
         assert_eq!(
-            store.set_bot_choice_auto_expire(rev, value).await.unwrap(),
+            store.set_baka_choice_auto_expire(rev, value).await.unwrap(),
             RuntimePolicyMutationResult::Committed { revision: rev + 1 }
         );
         assert_eq!(
@@ -722,7 +756,7 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
                 .await
                 .unwrap()
                 .policy
-                .bot_choice_auto_expire,
+                .baka_choice_auto_expire,
             value
         );
     }
@@ -735,12 +769,12 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
             .await
             .unwrap()
             .policy
-            .bot_choice_auto_expire,
-        BotChoiceAutoExpire::After7d
+            .baka_choice_auto_expire,
+        BakaChoiceAutoExpire::After7d
     );
     assert_eq!(
         reopened
-            .set_bot_choice_auto_expire(3, BotChoiceAutoExpire::Off)
+            .set_baka_choice_auto_expire(3, BakaChoiceAutoExpire::Off)
             .await
             .unwrap(),
         RuntimePolicyMutationResult::Committed { revision: 4 }
@@ -756,7 +790,7 @@ async fn bot_choice_auto_expire_policy_defaults_commits_and_omits_default_in_sto
         )
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert!(doc["policy"].get("botChoiceAutoExpire").is_none());
+    assert!(doc["policy"].get("bakaChoiceAutoExpire").is_none());
 }
 
 #[tokio::test]

@@ -1316,15 +1316,18 @@ type FileDraftNote = {
 function sourceLineEndings(previous: string, edited: string): string {
   if (!previous.includes('\r')) return edited;
   const endings = previous.match(/\r\n|[\r\n]/g)!;
-  const before = previous.split(/\r\n|[\r\n]/);
+  if (!endings.includes('\n') && !endings.includes('\r')) return edited.replaceAll('\n', '\r\n');
   const after = edited.split('\n');
+  const delta = after.length - 1 - endings.length;
   let tail = 0;
-  while (
-    tail < Math.min(before.length, after.length) &&
-    before[before.length - 1 - tail] === after[after.length - 1 - tail]
-  )
-    tail++;
-  const delta = after.length - before.length;
+  if (delta !== 0) {
+    const before = previous.split(/\r\n|[\r\n]/);
+    while (
+      tail < Math.min(before.length, after.length) &&
+      before[before.length - 1 - tail] === after[after.length - 1 - tail]
+    )
+      tail++;
+  }
   const changedEnd = after.length - tail;
   return after
     .map((line, i) => {
@@ -1553,7 +1556,9 @@ function SourceEditorView(props: {
     );
   }
 
-  const originalText = computed(() => props.view().rows.originalText());
+  const originalText = computed(() => model.buffer()?.original ?? props.view().rows.originalText());
+  const editorValue = (text: string) => text.replace(/\r\n?/g, '\n');
+  const originalValue = computed(() => editorValue(originalText()));
   const fullText = () => model.buffer()?.text ?? originalText();
   const activeSelection = computed(() => {
     if (preview()) return null;
@@ -2180,9 +2185,14 @@ function SourceEditorView(props: {
                   });
                 }}
                 readOnly={model.readOnly}
-                value={fullText().replace(/\r\n?/g, '\n')}
+                value={editorValue(fullText())}
                 onChange={({ value }) => {
-                  if (!model.readOnly) model.edit(sourceLineEndings(fullText(), value));
+                  if (model.readOnly) return;
+                  model.edit(
+                    value === originalValue()
+                      ? originalText()
+                      : sourceLineEndings(fullText(), value),
+                  );
                 }}
                 onBlur={() => {
                   if (!model.readOnly) void model.save();

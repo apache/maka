@@ -37,7 +37,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
-  botText?: string;
+  bakaText?: string;
   goalObjective?: string;
 }
 
@@ -144,7 +144,7 @@ export function groupHistoryTurns(
         role: 'assistant',
         key,
         first: row.first,
-        botText: text,
+        bakaText: text,
         activityKey: key,
         activity: [],
         groups: [],

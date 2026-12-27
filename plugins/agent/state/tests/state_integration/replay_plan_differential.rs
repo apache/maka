@@ -579,6 +579,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
         },
         native: None,
         summary_origin: None,
+        memory_projection: None,
     })
     .unwrap();
     store

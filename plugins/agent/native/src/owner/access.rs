@@ -228,12 +228,12 @@ impl RunAccess {
             .data_writer_for_work(self.custody.as_ref(), &self.execution.session_id)
             .map_err(|error| error.to_string())
     }
-    /// Bot sessions are restricted to Maka resource URIs for Read/VideoView
+    /// Baka sessions are restricted to Maka resource URIs for Read/VideoView
     /// (never local workspace disk paths).
     pub(crate) fn resources_only(&self) -> bool {
         self.owner
             .upgrade()
-            .is_some_and(|owner| owner.settings.bot && owner.bot.is(&self.execution.session_id))
+            .is_some_and(|owner| owner.settings.baka && owner.baka.is(&self.execution.session_id))
     }
     pub(crate) fn state_root(&self) -> Result<std::path::PathBuf, ToolError> {
         let root = self
@@ -530,15 +530,15 @@ impl RunAccess {
             .host_capabilities
             .intersect(self.spec.host_capabilities);
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());
-        // These controls are granted by the registered Bot's identity.
+        // These controls are granted by the registered Baka's identity.
         if let Some(tools) = &mut current.tools
-            && owner.settings.bot
-            && owner.bot.is(&self.execution.session_id)
+            && owner.settings.baka
+            && owner.baka.is(&self.execution.session_id)
         {
             tools.extend([
-                bot::SEND_USER.to_owned(),
-                bot::DISMISS_CHOICE.to_owned(),
-                bot::SLEEP.to_owned(),
+                baka::SEND_USER.to_owned(),
+                baka::DISMISS_CHOICE.to_owned(),
+                baka::SLEEP.to_owned(),
             ]);
         }
         current.permissions.request_permissions &= self
@@ -561,15 +561,6 @@ impl RunAccess {
             .await
             .map(|(current, _)| current)
     }
-    async fn current_configuration(&self) -> Result<ResolvedConfiguration, ToolError> {
-        let owner = self.owner().map_err(ToolError::Failed)?;
-        let session = owner
-            .session(&self.execution.session_id)
-            .await
-            .map_err(ToolError::Failed)?;
-        self.apply_session_configuration(&owner, session)
-    }
-
     pub(super) fn select_live_tools(
         catalog: &maka_tools::ToolCatalog,
         configuration: &ResolvedConfiguration,

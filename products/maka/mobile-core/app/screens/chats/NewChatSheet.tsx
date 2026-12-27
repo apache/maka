@@ -32,7 +32,7 @@ import {
   type InputRef,
   type Signal,
 } from 'nsh';
-import { Input, MenuButton, Sheet, type MenuButtonItem } from 'nsh/base';
+import { Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import { hasAgentEndpoint, MutationRejected, type AgentWorkspaceSelection } from '../../bridge';
 import { tr } from '../../locale';
@@ -59,7 +59,8 @@ import { settingsRpc } from '../../state/settings/rpc';
 import { SettingChoice } from '../settings/SettingsForm';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, StatusDot } from '../../ui';
-import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { confirmDiscard } from '../../ui/SheetHeader';
+import { ConversationSheet } from './ChatSheet';
 
 interface WorkspaceOption {
   id: string;
@@ -77,7 +78,6 @@ export function NewChatSheet(props: {
   onClose: () => void;
   onCreated: (session: ScopedSession) => void;
 }) {
-  const layout = sheetInsets();
   const targetRootId = signal('');
   let initialRootId = '';
   const modeIndex = signal(0);
@@ -280,7 +280,6 @@ export function NewChatSheet(props: {
     modeIndex() !== 0 ||
     selectedRoleSlug() !== '' ||
     (!!selectedWorkspaceId() && selectedWorkspaceId() !== workspaces()[0]?.id);
-  const canDismiss = () => !creating() && !createdRoom() && !dirty();
   let discardPending = false;
   const close = async () => {
     if (creating() || discardPending) return;
@@ -397,69 +396,30 @@ export function NewChatSheet(props: {
   };
 
   return (
-    <Sheet
+    <ConversationSheet
       open={props.open}
-      accessibilityLabel={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
-      detents={['large']}
-      closeOnSwipe={canDismiss()}
-      closeOnEscape={canDismiss()}
-      closeOnBackdropPress={canDismiss()}
+      title={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
+      formAction={{ title: tr('Cancel'), onPress: close }}
+      busy={creating()}
+      preventDismiss={dirty() || !!createdRoom()}
       onCancel={() => {
-        if (props.open && dirty()) void close();
+        if (props.open && !createdRoom() && dirty()) void close();
       }}
-      onOpenChange={({ open }) => {
-        if (!open && canDismiss()) reset();
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{
-        ...layout.extraGutters(),
-        ...layout.keyboardBounds(),
-        backgroundColor: token('grouped-bg'),
-        borderTopLeftRadius: 20,
-        borderTopRightRadius: 20,
-        borderCurve: 'continuous',
-        paddingTop: 4,
-      }}
+      onClose={reset}
     >
-      <SheetHeader
-        title={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
-        action={tr('Cancel')}
-        onPress={() => void close()}
-        disabled={creating()}
-      />
-
       <Scroll
         testID="new-chat-form"
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        contentStyle={{ paddingTop: 8 }}
+        keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
-        {/* Target Computer */}
-        <If when={savedHosts().length > 1}>
-          <InsetGroup elevated header={tr('Target computer')}>
-            <MenuButton
-              accessibilityLabel={tr('Target computer')}
-              title={tr('Target computer')}
-              items={hostMenuItems()}
-              disabled={creating() || !!createdRoom()}
-              onSelect={({ id }) => {
-                if (!eligible(id)) return;
-                changeRoot(id);
-              }}
-            >
-              <GroupRow
-                leading={
-                  <StatusDot kind={eligible(targetRootId()) ? 'online' : 'offline'} size={8} />
-                }
-                title={selectedHostName()}
-                chevron
-              />
-            </MenuButton>
-          </InsetGroup>
-        </If>
-
-        {/* Chat vs Room Segmented Control */}
-        <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 18 }}>
+        <View
+          style={{
+            paddingHorizontal: spacing.pageX,
+            marginBottom: spacing.sectionGap,
+          }}
+        >
           <If
             when={platform.os === 'ios'}
             else={
@@ -518,7 +478,29 @@ export function NewChatSheet(props: {
           </If>
         </View>
 
-        {/* Workspace / Project Picker */}
+        <If when={savedHosts().length > 1}>
+          <InsetGroup elevated header={tr('Target computer')}>
+            <MenuButton
+              accessibilityLabel={tr('Target computer')}
+              title={tr('Target computer')}
+              items={hostMenuItems()}
+              disabled={creating() || !!createdRoom()}
+              onSelect={({ id }) => {
+                if (!eligible(id)) return;
+                changeRoot(id);
+              }}
+            >
+              <GroupRow
+                leading={
+                  <StatusDot kind={eligible(targetRootId()) ? 'online' : 'offline'} size={8} />
+                }
+                title={selectedHostName()}
+                chevron
+              />
+            </MenuButton>
+          </InsetGroup>
+        </If>
+
         <InsetGroup elevated header={tr('Workspace')}>
           <If
             when={workspaces().length > 0}
@@ -677,32 +659,44 @@ export function NewChatSheet(props: {
               onPress={() => void handleCreate()}
             />
           </If>
-          <ActionButton
-            variant="glassPrimary"
-            minHeight={46}
-            title={
-              createdRoom() && !creating()
-                ? tr('Open Conversation')
-                : savedHosts().length > 1 && !creating()
-                  ? modeIndex() === 1
-                    ? tr('Create Room on {name}', { name: selectedHostName() })
-                    : tr('Start Chat on {name}', { name: selectedHostName() })
-                  : creating()
-                    ? tr('Creating…')
-                    : modeIndex() === 1
-                      ? tr('Create Room')
-                      : tr('Start Chat')
-            }
-            disabled={creating() || (!createdRoom() && !canCreate())}
-            onPress={() => {
-              if (creating()) return;
-              const room = createdRoom();
-              if (room) finish(room);
-              else void handleCreate();
-            }}
-          />
         </View>
       </Scroll>
-    </Sheet>
+      <View
+        style={{
+          flexShrink: 0,
+          paddingHorizontal: spacing.pageX,
+          paddingTop: 8,
+          paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)',
+        }}
+      >
+        <ActionButton
+          variant="glassPrimary"
+          accessibilityLabel={
+            savedHosts().length > 1 && !creating() && !createdRoom()
+              ? modeIndex() === 1
+                ? tr('Create Room on {name}', { name: selectedHostName() })
+                : tr('Start Chat on {name}', { name: selectedHostName() })
+              : undefined
+          }
+          minHeight={spacing.rowMinHeight}
+          title={
+            createdRoom() && !creating()
+              ? tr('Open Conversation')
+              : creating()
+                ? tr('Creating…')
+                : modeIndex() === 1
+                  ? tr('Create Room')
+                  : tr('Start Chat')
+          }
+          disabled={creating() || (!createdRoom() && !canCreate())}
+          onPress={() => {
+            if (creating()) return;
+            const room = createdRoom();
+            if (room) finish(room);
+            else void handleCreate();
+          }}
+        />
+      </View>
+    </ConversationSheet>
   );
 }

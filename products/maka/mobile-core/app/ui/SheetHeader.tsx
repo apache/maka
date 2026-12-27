@@ -48,6 +48,8 @@ export function sheetInsets() {
 export function SheetHeader(props: {
   title: string;
   action: string;
+  actionTestID?: string;
+  leadingAction?: boolean;
   onPress: () => void;
   disabled?: boolean;
   onLoadMore?: () => void;
@@ -55,14 +57,17 @@ export function SheetHeader(props: {
   return (
     <View
       style={{
-        flexDirection: 'row',
+        flexDirection: props.leadingAction ? 'row-reverse' : 'row',
         alignItems: 'center',
         paddingHorizontal: spacing.pageX,
         paddingVertical: 6,
         flexShrink: 0,
-        gap: 8,
+        gap: props.leadingAction ? 4 : 8,
       }}
     >
+      <If when={props.leadingAction}>
+        <View style={{ width: '28%' }} />
+      </If>
       <Text
         role="header"
         accessibilityActions={
@@ -71,19 +76,28 @@ export function SheetHeader(props: {
         onAccessibilityAction={({ actionName }) => {
           if (actionName === 'nextPage') props.onLoadMore?.();
         }}
-        style={{ ...type.headline, color: token('foreground'), flex: 1, minWidth: 0 }}
+        style={{
+          ...type.headline,
+          color: token('foreground'),
+          flex: 1,
+          minWidth: 0,
+          textAlign: props.leadingAction ? 'center' : undefined,
+        }}
       >
         {props.title}
       </Text>
-      <ActionButton
-        title={props.action}
-        variant="glassQuiet"
-        compact
-        pill
-        minHeight={spacing.rowMinHeight}
-        onPress={props.onPress}
-        disabled={props.disabled}
-      />
+      <View style={{ width: props.leadingAction ? '28%' : undefined, alignItems: 'flex-start' }}>
+        <ActionButton
+          testID={props.actionTestID}
+          title={props.action}
+          variant={props.leadingAction ? 'quiet' : 'glassQuiet'}
+          compact
+          pill
+          minHeight={spacing.rowMinHeight}
+          onPress={props.onPress}
+          disabled={props.disabled}
+        />
+      </View>
     </View>
   );
 }

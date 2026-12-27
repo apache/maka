@@ -172,7 +172,8 @@ export function InboxScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={tr('Pending')}
-      headerLargeTitle
+      headerLargeTitle={platform.os !== 'ios'}
+      hidesBottomBarWhenPushed
       headerTransparent
       headerBackgroundOnScroll
       headerShadowVisible={false}
