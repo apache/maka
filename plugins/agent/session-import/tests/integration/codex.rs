@@ -351,8 +351,10 @@ async fn read_exact(
 #[tokio::test]
 async fn codex_titles_a_chat_with_what_the_user_typed() {
     let message = |role: &str, text: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":text}]}});
-    // Codex puts its own instructions and the environment in front of the first question.
+    // The prompt of another chat, the instructions of Codex and Maka and the environment come
+    // before the first question.
     let added = [
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_1","name":"create_thread","output":"Review the patch"}}),
         message("developer", "<permissions instructions>\nRead-only"),
         message(
             "user",
@@ -361,6 +363,10 @@ async fn codex_titles_a_chat_with_what_the_user_typed() {
         message(
             "user",
             "<environment_context>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+        message(
+            "user",
+            "<maka_system_instructions>\nBe brief\n</maka_system_instructions>",
         ),
     ];
     let question = "Look for a match";
@@ -371,11 +377,11 @@ async fn codex_titles_a_chat_with_what_the_user_typed() {
     for event in events {
         let mut rows = vec![meta()];
         rows.extend(added.clone());
-        rows.extend([message("user", question), event]);
+        rows.extend([message("user", "What the model gets"), event]);
         let raw = lines(rows);
         let (exact, sink) = read_exact(&raw, "source").await.unwrap();
         assert_eq!(exact.title, question);
-        assert_eq!(sink.messages.len(), 4, "what Codex added stays in the chat");
+        assert_eq!(sink.messages.len(), 6, "everything stays in the chat");
         assert_eq!(read(&raw, "source").await.unwrap().title, question);
     }
 

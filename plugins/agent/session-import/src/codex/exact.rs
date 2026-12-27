@@ -230,6 +230,8 @@ pub async fn read(
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
     let mut first_input: Option<(TurnKey, String)> = None;
+    // The prompt of another chat names this one only if the user wrote nothing in it.
+    let mut first_context: Option<String> = None;
     let mut readable = false;
     while let Some(raw) = rows.next().await {
         let mut messages = Vec::new();
@@ -307,6 +309,7 @@ pub async fn read(
                                     && let ExactPart::Input { content, .. } = part
                                     && !content.text.trim().is_empty()
                                     && !added(&content.text)
+                                    && !crate::synthetic::instructions(&content.text)
                                 {
                                     first_input = Some((
                                         turn.clone(),
@@ -417,14 +420,11 @@ pub async fn read(
                             for part in
                                 delegated_output_parts(views, output, cwd.as_deref()).await?
                             {
-                                if first_input.is_none()
+                                if first_context.is_none()
                                     && let ExactPart::Input { content, .. } = &part
                                     && !content.text.trim().is_empty()
                                 {
-                                    first_input = Some((
-                                        turn.clone(),
-                                        crate::transcript::title(&content.text),
-                                    ));
+                                    first_context = Some(crate::transcript::title(&content.text));
                                 }
                                 parts.push((HistoricalRole::Context, part));
                             }
@@ -524,6 +524,7 @@ pub async fn read(
         cwd,
         title: title
             .or(first_input.map(|(_, text)| text))
+            .or(first_context)
             .unwrap_or_else(|| expected.into()),
         fingerprint,
     })
