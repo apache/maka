@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   lifecycle,
+  network,
   platform,
   screenReaderEnabled,
   Scroll,
@@ -42,8 +43,18 @@ import {
   interactionTitle,
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
-import { tr } from '../../locale';
-import { hostListStatus, savedHosts } from '../../state/hostPool';
+import { formatCount, tr } from '../../locale';
+import { hasAgentEndpoint } from '../../bridge';
+import { BannerNotice } from '../../ui/BannerNotice';
+import {
+  activeHostInfo,
+  connectSavedHost,
+  hostConnectionProgress,
+  hostStatusText,
+  manualHostConnection,
+  openAddComputerFlow,
+  savedHosts,
+} from '../../state/hostPool';
 import {
   allInboxItems,
   hostInboxSync,
@@ -67,6 +78,9 @@ import {
 import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 
+const isQuestion = ({ summary }: InboxItem) =>
+  summary.kind === 'question' || summary.kind === 'form';
+
 type CategoryFilter = 'all' | 'approvals' | 'questions';
 
 export function InboxScreen(props: {
@@ -79,13 +93,22 @@ export function InboxScreen(props: {
     hapticSelection(category(), id);
     category.set(id as CategoryFilter);
   };
-  const listStatus = computed(() => hostListStatus(savedHosts()));
+  const allAvailable = computed(
+    () =>
+      network().online &&
+      savedHosts().length > 0 &&
+      savedHosts().every(
+        ({ rootId }) =>
+          hasAgentEndpoint(activeHostInfo(rootId)) && hostInboxSync(rootId).kind !== 'failed',
+      ),
+  );
   const allCaughtUp = () =>
-    (listStatus() === 'empty' || listStatus() === 'connected') &&
-    savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
-  const anyHostUnhealthy = () =>
-    (savedHosts().length > 0 && listStatus() !== 'connected') ||
-    savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'failed');
+    allAvailable() && savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
+  const canRespond = (item: InboxItem) =>
+    lifecycle() === 'active' &&
+    network().online &&
+    activeHostInfo(item.rootId)?.generation === item.generation &&
+    hostInboxSync(item.rootId).kind === 'idle';
   const pullRefreshing = signal(false);
   const pullKeepCaughtUp = signal(false);
   const handleRefresh = () => {
@@ -100,10 +123,12 @@ export function InboxScreen(props: {
   const initialLoading = () =>
     allInboxItems().length === 0 &&
     !pullRefreshing() &&
-    (listStatus() === 'connecting' ||
-      savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'syncing'));
+    network().online &&
+    savedHosts().some(
+      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
+    );
   const showCaughtUp = () =>
-    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
+    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && allAvailable());
 
   type Receipt = { item: InboxItem; index: number; accepted: boolean };
   const feedback = approvalFeedback<Receipt>();
@@ -116,25 +141,26 @@ export function InboxScreen(props: {
   });
   const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
-    if (index < 0 || feedback.outcome()?.item.key === item.key) return;
+    if (!canRespond(item) || index < 0 || feedback.outcome()?.item.key === item.key) return;
     const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) deferred.set({ item, index, accepted });
   };
 
-  const visibleItems = (previous = feedback.outcome()) => {
-    const list = [...allInboxItems()];
+  const filteredItems = (previous: Receipt | null) => {
+    const list = previous ? [...allInboxItems()] : allInboxItems();
     if (previous && !list.some(({ key }) => previous.item.key === key))
       list.splice(Math.max(0, previous.index), 0, previous.item);
     if (category() === 'questions') {
-      return list.filter((i) => i.summary.kind === 'question');
+      return list.filter(isQuestion);
     }
     if (category() === 'approvals') {
-      return list.filter((i) => i.summary.kind !== 'question');
+      return list.filter((item) => !isQuestion(item));
     }
     return list;
   };
 
+  const visibleItems = computed(() => filteredItems(feedback.outcome()));
   let filters: ViewRef | undefined;
   const headings = new Map<string, ViewRef>();
   let previousReceipt: Receipt | null = null;
@@ -149,7 +175,7 @@ export function InboxScreen(props: {
       !screenReaderEnabled()
     )
       return;
-    const rows = untracked(() => visibleItems(dismissed));
+    const rows = untracked(() => filteredItems(dismissed));
     const index = rows.findIndex(({ key }) => key === dismissed.item.key);
     if (index < 0) return;
     const next = rows[index + 1] ?? rows[index - 1];
@@ -157,16 +183,16 @@ export function InboxScreen(props: {
     if (target) setAccessibilityFocus(target);
   });
 
-  const categoryItems = (): ScopePillItem[] => {
+  const categoryItems = computed<ScopePillItem[]>(() => {
     const all = allInboxItems();
-    const qCount = all.filter((i) => i.summary.kind === 'question').length;
+    const qCount = all.filter(isQuestion).length;
     const aCount = all.length - qCount;
     return [
       { id: 'all', label: tr('All'), count: all.length },
       { id: 'approvals', label: tr('Approvals'), count: aCount },
       { id: 'questions', label: tr('Questions'), count: qCount },
     ];
-  };
+  });
 
   return (
     <NavPage
@@ -174,8 +200,6 @@ export function InboxScreen(props: {
       title={tr('Pending')}
       headerLargeTitle={platform.os !== 'ios'}
       hidesBottomBarWhenPushed
-      headerTransparent
-      headerBackgroundOnScroll
       headerShadowVisible={false}
       header={<ScreenHeader title={tr('Pending')} large />}
     >
@@ -203,21 +227,45 @@ export function InboxScreen(props: {
             <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 12 }}>
               <SegmentedControl
                 ref={(node) => (filters = node)}
-                items={categoryItems().map((item) => ({ title: item.label }))}
+                items={categoryItems().map((item) => ({
+                  title: item.count ? item.label + ' ' + formatCount(item.count) : item.label,
+                }))}
                 selectedIndex={categoryItems().findIndex((item) => item.id === category())}
                 onChange={({ index }) => selectCategory(categoryItems()[index].id)}
               />
             </View>
           </If>
-          <HostListNotices
-            hosts={savedHosts()}
-            sync={hostInboxSync}
-            syncErrorTitle={tr('Could not sync Pending')}
-            onRetry={(rootId) => refreshHostInbox(rootId, true)}
-            showSyncProgress={
-              !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
-            }
-          />
+          <If when={!savedHosts().length}>
+            <EmptyState
+              icon="laptop"
+              title={tr('Connect your computer to chat and track tasks.')}
+              actionTitle={tr('Add Computer')}
+              onAction={openAddComputerFlow}
+            />
+          </If>
+          <If when={network().online} else={<BannerNotice title={tr('Offline')} />}>
+            <Each of={savedHosts()} key={(host) => host.rootId}>
+              {(host) => (
+                <If when={!activeHostInfo(host().rootId) && !manualHostConnection(host().rootId)}>
+                  <BannerNotice
+                    source={host().hostName}
+                    title={hostStatusText(host().rootId)}
+                    actionLabel={hostConnectionProgress(host().rootId) ? undefined : tr('Connect')}
+                    onAction={() => void connectSavedHost(host().rootId)}
+                  />
+                </If>
+              )}
+            </Each>
+            <HostListNotices
+              hosts={savedHosts()}
+              sync={hostInboxSync}
+              syncErrorTitle={tr('Could not sync Pending')}
+              onRetry={(rootId) => refreshHostInbox(rootId, true)}
+              showSyncProgress={
+                !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
+              }
+            />
+          </If>
           <If
             when={visibleItems().length > 0}
             else={
@@ -225,25 +273,27 @@ export function InboxScreen(props: {
                 when={initialLoading()}
                 else={
                   <If
-                    when={showCaughtUp()}
+                    when={allInboxItems().length > 0}
                     else={
-                      <If when={listStatus() === 'offline'}>
+                      <If when={showCaughtUp()}>
                         <View style={{ flex: 1, justifyContent: 'center' }}>
                           <EmptyState
-                            icon="laptop"
-                            tint="muted"
-                            title={
-                              savedHosts().length === 1
-                                ? tr('{name} is offline', { name: savedHosts()[0].hostName })
-                                : tr('Computer is offline')
-                            }
+                            icon="checkCircle"
+                            tint="success"
+                            title={tr('All caught up')}
                           />
                         </View>
                       </If>
                     }
                   >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
-                      <EmptyState icon="checkCircle" tint="success" title={tr('All caught up')} />
+                      <EmptyState
+                        icon="search"
+                        tint="muted"
+                        title={tr('No matches')}
+                        actionTitle={tr('All') + ' · ' + formatCount(allInboxItems().length)}
+                        onAction={() => selectCategory('all')}
+                      />
                     </View>
                   </If>
                 }
@@ -252,7 +302,7 @@ export function InboxScreen(props: {
               </If>
             }
           >
-            <InsetGroup header={tr('Waiting for your response')}>
+            <InsetGroup>
               <Each of={visibleItems()} key={(item) => item.key}>
                 {(item, index) => {
                   const key = item().key;
@@ -264,10 +314,7 @@ export function InboxScreen(props: {
                   const allowSession = () => controls().session;
                   const deny = () => controls().deny;
                   const source = () =>
-                    [
-                      savedHosts().length > 1 ? item().hostName : '',
-                      item().workspaceName || item().sessionTitle,
-                    ]
+                    [item().hostName, item().sessionTitle, item().workspaceName]
                       .filter(Boolean)
                       .join(' · ');
                   return (
@@ -276,10 +323,10 @@ export function InboxScreen(props: {
                       focusOutcome={props.active}
                       badge={interactionBadge(item().summary.kind)}
                       sourceLine={source()}
-                      title={interactionTitle(item().record?.request, item().sessionTitle)}
+                      title={interactionTitle(item().record?.request, tr('Review on Desktop'))}
                       detail={[detail().command, detail().permissions].filter(Boolean).join('\n')}
                       monospaceDetail={!detail().permissions}
-                      busy={isInboxItemBusy(item().key)}
+                      busy={!canRespond(item()) || isInboxItemBusy(item().key)}
                       allowLabel={allow()?.label}
                       accepted={
                         feedback.outcome()?.item.key === item().key
