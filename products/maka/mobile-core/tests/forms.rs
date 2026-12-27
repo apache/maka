@@ -82,9 +82,11 @@ fn creation_actions_follow_live_form_state() {
     let mut app = Headless::start(config).unwrap();
     app.wait_for("text:Connect your computer to chat and track tasks.")
         .unwrap();
-    app.wait_for("role:button[Paste pairing link or connect manually]")
-        .unwrap();
-    app.press("role:button[Join Maka Server]").unwrap();
+    let manual = "role:button[Paste link or connect manually]";
+    app.wait_for(manual).unwrap();
+    app.press(manual).unwrap();
+    app.press("role:button[Advanced connection]").unwrap();
+    app.press("role:button[Join Maka Server manually]").unwrap();
     let help = "Add a project on this computer to get started.";
     app.wait_for(help).unwrap();
     assert!(!app.screen().texts().join(" ").contains("Default workspace"));
@@ -100,7 +102,8 @@ fn creation_actions_follow_live_form_state() {
     app.set_environment("Large", |env| env.font_scale = 1.0)
         .unwrap();
     app.press("role:button[Cancel]").unwrap();
-    app.press("role:button[Scan QR code on computer]").unwrap();
+    app.press("role:button[Scan QR code to connect computer]")
+        .unwrap();
     app.wait_for("text:What should the agent accomplish?")
         .unwrap();
     app.wait_for_gone("Last synced · Read-only", std::time::Duration::from_secs(3))
