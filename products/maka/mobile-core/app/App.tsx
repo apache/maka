@@ -745,6 +745,7 @@ function MainTabShell() {
       if (
         server?.generation !== link.generation ||
         server.sync === 'accessDenied' ||
+        server.sync === 'unavailable' ||
         homeNav.routes() !== launchRoutes ||
         isPairingModalOpen() ||
         runningOpen()
