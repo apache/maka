@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { reduceMotion, signal, Text, token, View } from 'nsh';
+import { keyboardFrame, reduceMotion, signal, Text, token, View } from 'nsh';
 import { Dialog, Input, MenuButton } from 'nsh/base';
 import type { QuoteRef } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
@@ -57,7 +57,10 @@ export function QuoteNoteEditor(props: {
         minHeight: 0,
         backgroundColor: token('grouped-bg'),
         paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
-        paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)',
+        paddingBottom:
+          keyboardFrame().height > 0
+            ? 'calc(env(keyboard-inset-height) + 12px)'
+            : 'calc(env(safe-area-inset-bottom) + 12px)',
         paddingHorizontal: spacing.pageX,
         gap: 12,
       }}
