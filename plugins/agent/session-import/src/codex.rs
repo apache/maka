@@ -286,10 +286,21 @@ impl Converter {
                         namespace,
                         input,
                     } => Some(self.call(line.number, call_id, name, namespace, input)?),
+                    // `notify()` reuses its `exec` call id and is not the call's result.
+                    Response::CustomOutput {
+                        call_id,
+                        output: serde_json::Value::String(text),
+                        id,
+                        name: Some(name),
+                    } if name == "exec" && self.calls.contains_key(&call_id) => {
+                        source_id = id;
+                        Some(Content::Note { text })
+                    }
                     Response::CustomOutput {
                         call_id,
                         output,
                         id,
+                        ..
                     }
                     | Response::FunctionOutput {
                         call_id: Some(call_id),
