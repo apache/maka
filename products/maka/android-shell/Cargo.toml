@@ -34,6 +34,7 @@ nsh-core.workspace = true
 nsh-engine = { workspace = true, features = ["crypto", "js-core"] }
 nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["camera", "share", "speech"] }
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 

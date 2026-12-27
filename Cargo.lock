@@ -7100,6 +7100,7 @@ dependencies = [
  "nsh-extra",
  "nsh-platform-android",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]

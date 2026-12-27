@@ -137,7 +137,7 @@ impl WorkspaceExport {
     }
 
     pub fn share(&self) -> Later<()> {
-        Later::new(attachment_platform().share_staged(self.file.clone()))
+        Later::new(attachment_platform().share_workspace_export(self.file.clone()))
     }
 }
 
