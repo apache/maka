@@ -27,11 +27,13 @@ import {
 } from '../app/botTranscriptCore.ts';
 import {
   HistoryRows,
+  activityMessage,
   historyFollowPosition,
   historyFollowTail,
   roomOnlyTurns,
   roomTurnNeedsBackfill,
   chatTurnVisibility,
+  senderSession,
   userAuthored,
 } from '../app/history.ts';
 import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
@@ -151,6 +153,26 @@ test('bot chat follow tail preserves host-origin anchor and closedStarts never s
   });
   // Without a loaded tail, follow starts from the beginning rather than skipping ahead.
   assert.deepEqual(historyFollowPosition(undefined, [], [25]), { kind: 'start' });
+});
+
+test('discovery openings are chat activity, not human input or reports from another session', () => {
+  const human = row('m1', 'Check releases', 1, { role: 'user', turnId: 't1' });
+  const opening = row('m2', 'Scheduled instructions', 2, {
+    role: 'user',
+    turnId: 't2',
+    origin: { kind: 'discovery', taskId: 'task-1', title: 'Check releases' },
+  });
+  const report = { kind: 'discovery_report', sessionId: 'worker-1' };
+
+  assert.equal(activityMessage(human.origin), false);
+  assert.equal(userAuthored(human), true);
+  assert.equal(activityMessage(opening.origin), true);
+  assert.equal(userAuthored(opening), false);
+  assert.equal(senderSession(opening.origin), null);
+  assert.equal(activityMessage(report), true);
+  assert.equal(senderSession(report), 'worker-1');
+  assert.equal(historyFollowTail([human, opening], 'chat'), human);
+  assert.equal(historyFollowTail([human, opening], 'conversation'), opening);
 });
 
 test('roomOnlyTurns identifies turns initiated solely by a Room while preserving direct and mixed turns', () => {

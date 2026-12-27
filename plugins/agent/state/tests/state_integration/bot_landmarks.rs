@@ -17,24 +17,33 @@
  * under the License.
  */
 
+use crate::recall_corpus::{Turn, blob, step_spec};
 use maka_agent_facts::{
+    accounting::Outcome,
+    composition::CompositionSurface,
     durable::{
-        BackendSpec, Budget, Fact, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, Terminal,
-        Trigger, UnixMillis,
+        BackendSpec, Budget, Fact, ModelAttemptId, RunId, RunOrigin, RunOwner, RunSpec,
+        SCHEMA_VERSION, StepId, Terminal, Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding},
+    history::HistoryRowAddress,
     input::{DeliveredMessage, MessageInput, RunInput},
     language::Language,
     message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+    model::ModelUsage,
 };
 use maka_agent_state::{
-    Admission, Change, ContentBlob, DriverDomain, Store,
-    session_history::{SessionHistory, source_tree::SourceTree},
+    Admission, Change, ContentBlob, DriverClaim, DriverDomain, Head, Store,
+    session_history::{
+        SessionHistory,
+        source_tree::{RunRows, SourceTree, TranscriptFilter},
+    },
 };
 use maka_event_log::{
     RootStore,
     root::{RootNamespaces, RootOwner},
 };
+use maka_plugin_core::operation::OperationCleanup;
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -105,14 +114,15 @@ impl BotLandmarkFixture {
         )
     }
 
-    async fn append_turn(
+    async fn admit_turn(
         &self,
         session: &str,
         turn_id: &str,
         prompt: &str,
         origin: Option<MessageOrigin>,
+        disposition: MessageDisposition,
         at_ms: u64,
-    ) {
+    ) -> (RunId, Head, DriverClaim) {
         let input_text = MessageInput::from(prompt.to_string());
         let msg = RootSourceMessage {
             message: DeliveredMessage {
@@ -123,7 +133,7 @@ impl BotLandmarkFixture {
             },
             unprepared_content: input_text,
             submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::Steering,
+            disposition,
             submitted_intent: None,
             from_channel: false,
         };
@@ -199,6 +209,27 @@ impl BotLandmarkFixture {
             .unwrap()
             .head;
         let claim = self.store.claim(run).await.unwrap();
+        (run, head, claim)
+    }
+
+    async fn append_turn(
+        &self,
+        session: &str,
+        turn_id: &str,
+        prompt: &str,
+        origin: Option<MessageOrigin>,
+        at_ms: u64,
+    ) {
+        let (_, head, claim) = self
+            .admit_turn(
+                session,
+                turn_id,
+                prompt,
+                origin,
+                MessageDisposition::Steering,
+                at_ms,
+            )
+            .await;
         self.store
             .append(
                 &claim,
@@ -214,6 +245,173 @@ impl BotLandmarkFixture {
             )
             .await
             .unwrap();
+    }
+
+    async fn append_silent_model_turn(
+        &self,
+        session: &str,
+        turn_id: &str,
+        prompt: &str,
+        origin: Option<MessageOrigin>,
+        at_ms: u64,
+    ) -> RunId {
+        let (run, head, claim) = self
+            .admit_turn(
+                session,
+                turn_id,
+                prompt,
+                origin,
+                MessageDisposition::TurnStarted,
+                at_ms,
+            )
+            .await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let surface = blob(&CompositionSurface {
+            system_prompt: None,
+            tools: vec![],
+            sources: vec![],
+        });
+        let request = blob(&step_spec(
+            step,
+            surface.reference().clone(),
+            self.empty.reference().clone(),
+        ));
+        let mut turn = Turn::new(at_ms);
+        turn.push(Fact::StepPrepared {
+            step,
+            request: request.reference().clone(),
+            adjudications: vec![],
+        });
+        turn.push(Fact::ModelAttemptPrepared { attempt, step });
+        turn.push(Fact::ModelAttemptAdmitted {
+            attempt,
+            upstream: json!({}),
+        });
+        turn.push(Fact::ModelClosed {
+            attempt,
+            outcome: Outcome::Success,
+            diagnostic: None,
+            usage: ModelUsage::default(),
+            protocol: json!({}),
+        });
+        turn.push(Fact::ModelCleanupObserved {
+            attempt,
+            cleanup: OperationCleanup::Confirmed,
+        });
+        turn.push(Fact::RunTerminated {
+            terminal: Terminal::Completed,
+            diagnostic: None,
+        });
+        self.store
+            .append(&claim, head, turn.changes, vec![surface, request])
+            .await
+            .unwrap();
+        run
+    }
+}
+
+#[tokio::test]
+async fn discovery_openings_fold_as_activity_without_becoming_human_input_or_worker_reports() {
+    let fx = BotLandmarkFixture::open().await;
+    let session = "s_discovery";
+    fx.create_session(session, 1_000).await;
+    let opening = MessageOrigin::Discovery {
+        task_id: "task-1".into(),
+        title: "Check releases".into(),
+    };
+    let report = MessageOrigin::DiscoveryReport {
+        session_id: "worker-1".into(),
+    };
+    let discovery = fx
+        .append_silent_model_turn(
+            session,
+            "opening",
+            "Scheduled instructions",
+            Some(opening.clone()),
+            2_000,
+        )
+        .await;
+    let worker = fx
+        .append_silent_model_turn(session, "report", "Findings", Some(report.clone()), 3_000)
+        .await;
+    let human = fx
+        .append_silent_model_turn(session, "human", "Check releases", None, 4_000)
+        .await;
+
+    let history = fx.history(session);
+    let tree = SourceTree::live(&history, &history.capture().await.unwrap())
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let ordinary = tree.landmarks(64, &[], stop.clone()).await.unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0].turn_id.as_deref(), Some("human"));
+    assert_eq!(ordinary[0].label, "Check releases");
+    let all = tree
+        .landmarks(64, &["opening", "report"], stop)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].origin, Some(opening));
+    assert_eq!(all[1].origin, Some(report));
+    assert!(all[0].label.is_empty() && all[1].label.is_empty());
+    assert_eq!(all[2].position, ordinary[0].position);
+
+    let source = tree.source_for_path(&[], None).await.unwrap();
+    for (run, turn, landmark, reported_worker) in [
+        (discovery, "opening", &all[0], None),
+        (worker, "report", &all[1], Some("worker-1")),
+    ] {
+        let work = source
+            .completed_work(run, turn, true, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.messages, 1);
+        assert_eq!(work.reported_worker.as_deref(), reported_worker);
+        let group = work.group.expect("activity anchors the folded summary");
+        assert_eq!(
+            group.first_message_order,
+            Some((group.first_sequence, group.first_ordinal))
+        );
+        assert_eq!(
+            landmark.position,
+            HistoryRowAddress::Live {
+                sequence: group.first_sequence,
+                fact: group.first_fact,
+                item_index: group.first_ordinal,
+            }
+        );
+    }
+    assert!(
+        source
+            .completed_work(human, "human", true, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for (run, landmark, visible) in [
+        (discovery, &all[0], false),
+        (worker, &all[1], false),
+        (human, &all[2], true),
+    ] {
+        let folded = RunRows::Folded {
+            run,
+            attempt: source.final_attempt(run).await.unwrap(),
+            anchor_step: None,
+        };
+        let rows = tree
+            .transcript_positions(None, false, false, 64, Some(folded), TranscriptFilter::Chat)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().any(|row| row.address == landmark.position),
+            visible,
+            "{:?}",
+            landmark.turn_id
+        );
     }
 }
 
