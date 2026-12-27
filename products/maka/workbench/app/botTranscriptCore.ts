@@ -429,6 +429,9 @@ export function createBotTranscriptCore(
     }
   };
 
+  const rangeCoveredBefore = (timestamp: number | null): boolean =>
+    nextBefore === null || (timestamp !== null && earliestAt !== null && earliestAt < timestamp);
+
   const loadOlderPage = async (): Promise<boolean> => {
     await whenInitialSynced;
     if (!alive || !tailPagingSupported || nextBefore === null) return false;
@@ -439,8 +442,13 @@ export function createBotTranscriptCore(
         const page = await host.query('agent', 'botOutbox', { before: beforeCursor, sessionId });
         if (!alive || !page.isBot) return false;
         const nextOlder = page.nextBefore ?? null;
-        nextBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
-        if (page.messages.length === 0) return false;
+        const updatedBefore = nextOlder !== null && nextOlder < beforeCursor ? nextOlder : null;
+        const cursorCleared = nextBefore !== null && updatedBefore === null;
+        nextBefore = updatedBefore;
+        if (page.messages.length === 0) {
+          if (cursorCleared) changed();
+          return false;
+        }
         const merged = mergeMessages(byTurn, latest, page.messages);
         byTurn = merged.turns;
         latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
@@ -451,8 +459,10 @@ export function createBotTranscriptCore(
         return true;
       } catch (reason) {
         if (isTailPagingUnsupportedError(reason)) {
+          const hadBefore = nextBefore !== null;
           tailPagingSupported = false;
           nextBefore = null;
+          if (hadBefore) changed();
         }
         return false;
       }
@@ -491,11 +501,11 @@ export function createBotTranscriptCore(
   ): Promise<void> => {
     const active = () => alive && (options?.isActive ? options.isActive() : true);
     if (!active()) return;
-    if (initialSynced && (nextBefore === null || (earliestAt !== null && earliestAt < timestamp))) {
+    if (initialSynced && rangeCoveredBefore(timestamp)) {
       return;
     }
     await whenInitialSynced;
-    while (active() && nextBefore !== null && (earliestAt === null || earliestAt >= timestamp)) {
+    while (active() && !rangeCoveredBefore(timestamp)) {
       const loaded = await loadOlderPage();
       if (!loaded) break;
     }
@@ -661,6 +671,8 @@ export function createBotTranscriptCore(
     turns: () => byTurn,
     latest: () => latest,
     hasMoreBefore: () => nextBefore !== null,
+    coversBefore: (timestamp: number | null): boolean =>
+      outboxStatus === 'ready' && rangeCoveredBefore(timestamp),
     loadOlder: loadOlderPage,
     ensureTurnLoaded,
     ensureCoveredBefore,
@@ -798,6 +810,28 @@ export function resolveBotHiddenTailAnchorKey(
 }
 
 type BotActivity = 'awake' | 'slept';
+
+export function rowStartTimestamp(row: Pick<Row, 'timestamp' | 'timing'>): number | null {
+  const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
+  const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
+  if (ts !== null && started !== null) return Math.min(ts, started);
+  return ts ?? started;
+}
+
+export function botTurnStartTimestamps(
+  rows: Iterable<Pick<Row, 'position' | 'turnId' | 'importedTurn' | 'timestamp' | 'timing'>>,
+): Map<string, number> {
+  const starts = new Map<string, number>();
+  for (const row of rows) {
+    const key = historyTurnKey(row);
+    if (key === undefined) continue;
+    const start = rowStartTimestamp(row);
+    if (start === null) continue;
+    const previous = starts.get(key);
+    if (previous === undefined || start < previous) starts.set(key, start);
+  }
+  return starts;
+}
 
 export function botTurnActivity(
   rows: Iterable<Pick<Row, 'position' | 'turnId' | 'role' | 'tool' | 'work' | 'foldedWork'>>,
