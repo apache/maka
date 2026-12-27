@@ -68,6 +68,8 @@ pub const NOT_ALLOWED: &str = "(this window draws itself and tells nothing to Ac
 struct Seen {
     text: String,
     frame: CGRect,
+    /// The letters have few pixels: about every second line of such print is misread.
+    small: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -286,6 +288,7 @@ fn drawn(window: &Node, first: usize, reading: &Reading) -> Vec<Node> {
             .map(|frame| Seen {
                 text: String::new(),
                 frame: *frame,
+                small: false,
             });
         let mut seen: Vec<Seen> = reading
             .texts
@@ -351,6 +354,7 @@ fn drawn(window: &Node, first: usize, reading: &Reading) -> Vec<Node> {
                 Node {
                     value: Some(Value::Text(seen.text)),
                     end,
+                    drawn: Some(if seen.small { SMALL } else { NOTE }),
                     ..node("AXStaticText", seen.frame, parent)
                 }
             });
@@ -405,12 +409,58 @@ pub struct Row {
     middle: f64,
     /// The lower edge of the part cuts the line, or may.
     cut: bool,
+    small: bool,
 }
 
 impl Row {
     pub fn is_cut(&self) -> bool {
         self.cut
     }
+}
+
+/// The name of the widest part when it shows the item of this row of a list already: it has the
+/// name of the row as its heading. A press on the row can lead back to the start of what is open,
+/// and it can close it.
+pub fn shown_already(nodes: &[Node], index: usize) -> Option<String> {
+    /// How far below the top of the window a heading stands at most, in points.
+    const HEADING: f64 = 70.0;
+    let node = &nodes[index];
+    let panes: Vec<usize> = (0..nodes.len()).filter(|&at| nodes[at].is(PANE)).collect();
+    let wide = |at: usize| nodes[at].frame.size.width;
+    let &main = panes
+        .iter()
+        .max_by(|a, b| wide(**a).total_cmp(&wide(**b)))?;
+    let row_pane = node
+        .parent
+        .filter(|&parent| node.is("AXStaticText") && panes.contains(&parent) && parent < main)?;
+    let name = node.value_text()?;
+    let name = name.trim();
+    // Two rows of one name are two items, as results of a search are.
+    let only = (row_pane..nodes[row_pane].end)
+        .filter(|&at| {
+            nodes[at]
+                .value_text()
+                .is_some_and(|text| text.trim() == name)
+        })
+        .count()
+        == 1;
+    let heads = |text: &str| {
+        text.trim().strip_prefix(name).is_some_and(|rest| {
+            let rest = rest.trim();
+            rest.is_empty()
+                || rest.starts_with(['(', '（'])
+                    && rest.ends_with([')', '）'])
+                    && rest.chars().any(|c| c.is_ascii_digit())
+                    && !rest.chars().any(char::is_alphabetic)
+        })
+    };
+    let shown = only
+        && !name.is_empty()
+        && (main..nodes[main].end)
+            .filter(|&at| nodes[at].is("AXStaticText"))
+            .filter(|&at| nodes[at].frame.origin.y < nodes[0].frame.origin.y + HEADING)
+            .any(|at| nodes[at].value_text().is_some_and(|text| heads(&text)));
+    shown.then(|| nodes[main].title.clone())
 }
 
 /// The lines that the part of a window shows, from the top.
@@ -442,12 +492,18 @@ pub fn rows(nodes: &[Node], pane: usize) -> Vec<Row> {
             Some(row) => {
                 row.text = format!("{} {text}", row.text);
                 row.cut |= cut;
+                row.small |= is_small(node);
                 own.pop();
                 own.push(false);
             }
             None => {
                 reach = middle + node.frame.size.height / 2.0;
-                rows.push(Row { text, middle, cut });
+                rows.push(Row {
+                    text,
+                    middle,
+                    cut,
+                    small: is_small(node),
+                });
                 own.push(at_right(nodes, index));
             }
         }
@@ -457,7 +513,10 @@ pub fn rows(nodes: &[Node], pane: usize) -> Vec<Row> {
         .zip(own)
         .filter_map(|(row, own)| own.then_some(row))
     {
-        row.text.push_str(" (at the right)");
+        row.text.push_str(crate::runner::AT_THE_RIGHT);
+    }
+    for row in rows.iter_mut().filter(|row| row.small) {
+        row.text.push_str(crate::runner::SMALL_PRINT);
     }
     rows
 }
@@ -636,6 +695,19 @@ unsafe impl Encode for Picture<'_> {
 }
 
 /// The texts of a picture that covers `frame`.
+/// The height of a line of print, in pixels, up to which it is often misread: six points on a
+/// display with two pixels to the point. Vision's own certainty does not tell: it is as high for
+/// lines that it misread.
+const SMALL_PIXELS: f64 = 12.5;
+
+/// The note of a node that was read from small print.
+const SMALL: &str = "small print";
+
+/// Whether the text of a node was read from small print, such as that in a picture of a message.
+pub fn is_small(node: &Node) -> bool {
+    node.drawn == Some(SMALL)
+}
+
 fn recognise(image: &CGImage, frame: CGRect) -> Option<Vec<Seen>> {
     const SURE: f32 = 0.3;
     let preferred = NSLocale::preferredLanguages();
@@ -700,6 +772,7 @@ fn recognise(image: &CGImage, frame: CGRect) -> Option<Vec<Seen>> {
                     origin: place,
                     size,
                 },
+                small: part.size.height * CGImage::height(Some(image)) as f64 <= SMALL_PIXELS,
             });
             // A larger text is read more surely than a small one that was read as sure.
             certain.push(f64::from(sure) * 1000.0 + size.height);
@@ -903,6 +976,7 @@ mod tests {
         Seen {
             text: text.into(),
             frame: rect(x, y, 14.0 * text.chars().count() as f64, 16.0),
+            small: false,
         }
     }
 
@@ -914,6 +988,51 @@ mod tests {
             end: 1,
             ..Node::default()
         }
+    }
+
+    #[test]
+    fn a_chat_that_is_open_is_told_by_its_heading_and_small_print_is_marked() {
+        let shown = |heading: &str, second: &str| {
+            let reading = Reading {
+                panes: vec![(100.0, 160.0), (160.0, 400.0), (400.0, 1000.0)],
+                texts: vec![
+                    seen("Core", 200.0, 120.0),
+                    seen(second, 200.0, 190.0),
+                    seen(heading, 420.0, 66.0),
+                    Seen {
+                        small: true,
+                        ..seen("Core", 420.0, 300.0)
+                    },
+                ],
+                icons: Vec::new(),
+            };
+            let mut nodes = vec![window()];
+            nodes.extend(drawn(&window(), 1, &reading));
+            nodes
+        };
+        let row = |nodes: &[Node]| {
+            (0..nodes.len())
+                .find(|&at| nodes[at].value_text().as_deref() == Some("Core"))
+                .unwrap()
+        };
+        for (heading, second, open) in [
+            ("Core", "Li", true),
+            ("Core （31）", "Li", true),
+            ("Core (ops)", "Li", false),
+            ("Li", "Li", false),
+            ("Core", "Core", false),
+        ] {
+            let nodes = shown(heading, second);
+            assert_eq!(
+                shown_already(&nodes, row(&nodes)).is_some(),
+                open,
+                "{heading} {second}"
+            );
+        }
+        let nodes = shown("Core", "Li");
+        let main = (0..nodes.len()).rfind(|&at| nodes[at].is(PANE)).unwrap();
+        let texts: Vec<String> = rows(&nodes, main).into_iter().map(|row| row.text).collect();
+        assert_eq!(texts, ["Core", "Core (small print, may be misread)"]);
     }
 
     #[test]
@@ -994,6 +1113,7 @@ mod tests {
             text: text.into(),
             middle,
             cut: false,
+            small: false,
         };
         let first = [
             row("Official accounts", 20.0),

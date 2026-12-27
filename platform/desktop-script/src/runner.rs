@@ -64,6 +64,23 @@ pub struct Runner {
     ruled_out: Option<String>,
 }
 
+/// What a read adds to a line of a drawn window that stands at the right side.
+pub const AT_THE_RIGHT: &str = " (at the right)";
+/// What a read adds to a line that is too small to be read surely.
+pub const SMALL_PRINT: &str = " (small print, may be misread)";
+
+/// An answer in the words of the person, without the marks that reads carry for the model.
+fn for_the_person(answer: &str) -> String {
+    let answer = answer.replace(AT_THE_RIGHT, "");
+    let chinese = answer
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    match chinese {
+        true => answer.replace(SMALL_PRINT, "（字太小，可能认错）"),
+        false => answer,
+    }
+}
+
 impl Runner {
     pub fn new() -> Self {
         Self::default()
@@ -141,7 +158,7 @@ impl Runner {
                 return self.fail(line, reason, String::new());
             }
             let answer = match self.fill(text) {
-                Ok(answer) => answer,
+                Ok(answer) => for_the_person(&answer),
                 Err(reason) => return self.fail(line, reason, String::new()),
             };
             desktop.settle();

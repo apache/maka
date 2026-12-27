@@ -455,6 +455,13 @@ pub struct MacDesktop {
     opened: Option<(Element, String)>,
     /// The values that the lines of this goal have read from the screen.
     reads: Vec<String>,
+    /// The texts that lines of this goal typed.
+    typed: Vec<String>,
+    /// The paths that lines of all goals typed and that no one gave them: a panel shows the last
+    /// one to the next goal.
+    made_up_paths: Vec<String>,
+    /// Whether the last read took a field of one line.
+    read_field: bool,
     /// How many lines of this goal were refused a value that the goal does not give.
     not_given: u32,
     /// The apps that `prepare` started for the goal in hand, until `context` has waited for them.
@@ -474,6 +481,16 @@ pub struct MacDesktop {
     reached: Option<Vec<String>>,
     /// The last line was a key with Shift that moves through a text: it was to select a part of it.
     selected_by_keys: bool,
+}
+
+/// Whether this Mac has nothing at a path. A place that may not be looked into counts as there.
+fn is_missing(path: &str) -> bool {
+    let whole = path.strip_prefix("~/").map_or_else(
+        || PathBuf::from(path),
+        |rest| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+    );
+    std::fs::symlink_metadata(whole)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether text typed at the keyboard would only choose a row: the keyboard is in a list, which
@@ -614,6 +631,9 @@ impl MacDesktop {
             goal: None,
             opened: None,
             reads: Vec::new(),
+            typed: Vec::new(),
+            made_up_paths: Vec::new(),
+            read_field: false,
             not_given: 0,
             starting: Vec::new(),
             allowed: Vec::new(),
@@ -1635,9 +1655,18 @@ impl MacDesktop {
                 }
                 Found::Nothing if late => {
                     let role = selector.role.as_deref().unwrap_or("element");
+                    let empty = selector.name.starts_with("part ")
+                        && snapshot.nodes.iter().any(|node| node.is(picture::PANE));
                     return Err(self.stop_near(
                         &snapshot,
-                        format!("no {role} named {:?} appeared in 3 seconds", selector.name),
+                        if empty {
+                            format!(
+                                "{:?} shows nothing now: what was open there is closed. Click the row of what the goal names in the list beside it once, which opens it again",
+                                selector.name
+                            )
+                        } else {
+                            format!("no {role} named {:?} appeared in 3 seconds", selector.name)
+                        },
                     ));
                 }
                 _ => {}
@@ -2049,8 +2078,14 @@ impl MacDesktop {
             };
             let at = Instant::now();
             let posted = self.input.posted;
+            let shown = picture::shown_already(&snapshot.nodes, index);
             match self.press(&snapshot, index, &permit) {
                 Ok(()) => {
+                    if shown.is_some_and(|part| self.press_closed(&part)) {
+                        // The row stands where it was. A failure leaves the part empty, which
+                        // the next line tells.
+                        self.press(&snapshot, index, &permit).ok();
+                    }
                     if snapshot.nodes[index].takes_text()
                         && row_to_select(&snapshot, index).is_none()
                     {
@@ -2120,6 +2155,20 @@ impl MacDesktop {
                 }
             }
         }
+    }
+
+    /// Whether a press on the row of what was open has emptied the part that showed it. A chat
+    /// app takes such a press as closing the chat.
+    fn press_closed(&mut self, part: &str) -> bool {
+        // Longer than the time within which two presses are a double click, with the copy.
+        std::thread::sleep(Duration::from_millis(400));
+        self.snapshot(false, COPY)
+            .ok()
+            .flatten()
+            .is_some_and(|now| {
+                now.nodes.iter().any(|node| node.is(picture::PANE))
+                    && !now.nodes.iter().any(|node| node.title == part)
+            })
     }
 
     /// A press on an option in the menu of a page's popup takes effect about 350 ms later, when
@@ -5390,6 +5439,11 @@ impl MacDesktop {
     /// The value of an element, or one line of it.
     fn read(&mut self, selector: &Selector, line: Option<Line>) -> Result<Outcome, Stop> {
         let value = self.read_whole(selector)?;
+        if self.read_field && self.is_own_text(value.trim()) {
+            return Err(Stop::new(format!(
+                "the field shows {value:?} because a line of a script typed that there: it is no finding, and nothing was read. If the goal asks for it to be written, it is written: go on without reading it. If the goal asks what it is, find where the app itself shows it"
+            )));
+        }
         let Some(line) = line else {
             return Ok(Outcome::Value(value));
         };
@@ -5399,6 +5453,37 @@ impl MacDesktop {
                 "the text has {} lines, and {line} is not among them",
                 value.lines().count()
             ))),
+        }
+    }
+
+    /// Whether a field shows this because a line typed it.
+    fn is_own_text(&self, value: &str) -> bool {
+        self.typed.iter().any(|text| text == value)
+            || guard::as_path(value).is_some_and(|path| {
+                self.made_up_paths.iter().any(|typed| typed == path)
+                    && !self.gives(path)
+                    && is_missing(path)
+            })
+    }
+
+    fn gives(&self, text: &str) -> bool {
+        self.goal
+            .as_deref()
+            .is_some_and(|goal| guard::given(goal, text, &self.reads))
+    }
+
+    fn note_typed(&mut self, text: &str) {
+        const KEPT: usize = 40;
+        let text = text.trim();
+        if !text.is_empty() {
+            self.typed.push(text.to_owned());
+        }
+        if let Some(path) = guard::as_path(text).filter(|path| !self.gives(path)) {
+            self.made_up_paths.retain(|typed| typed != path);
+            self.made_up_paths.push(path.to_owned());
+            if self.made_up_paths.len() > KEPT {
+                self.made_up_paths.remove(0);
+            }
         }
     }
 
@@ -5412,6 +5497,8 @@ impl MacDesktop {
                 ));
             }
             let value = tree::read_value(&snapshot.nodes, index);
+            self.read_field =
+                snapshot.nodes[index].is("AXTextField") || snapshot.nodes[index].is("AXComboBox");
             self.read_cells = if snapshot.nodes[index].is("AXRow") {
                 select::row_cells(&snapshot.nodes, index)
             } else {
@@ -5836,7 +5923,29 @@ impl Desktop for MacDesktop {
         if let Outcome::Value(value) = &outcome {
             self.reads.push(value.clone());
         }
+        if let (Command::Type { text, .. }, Outcome::Done) = (command, &outcome) {
+            self.note_typed(text);
+        }
         outcome
+    }
+
+    fn untrue_path(&mut self, answer: &str) -> Option<String> {
+        if guard::says_missing(answer) {
+            return None;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        self.made_up_paths
+            .iter()
+            .rev()
+            .find(|path| {
+                let whole = path
+                    .strip_prefix('~')
+                    .map_or_else(|| (*path).clone(), |rest| format!("{home}{rest}"));
+                (answer.contains(path.as_str()) || answer.contains(&whole))
+                    && !self.gives(path)
+                    && is_missing(path)
+            })
+            .cloned()
     }
 
     fn held(&mut self) -> Option<Duration> {
@@ -6273,6 +6382,7 @@ impl Desktop for MacDesktop {
         self.shown_at.replace(None);
         self.met = None;
         self.reads.clear();
+        self.typed.clear();
         self.not_given = 0;
         self.in_vain = false;
         self.pressed = None;

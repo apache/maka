@@ -1514,6 +1514,37 @@ pub fn given(goal: &str, text: &str, reads: &[String]) -> bool {
     Source::new(goal).gives(text) || reads.iter().any(|read| same(read, text))
 }
 
+/// The path that a text is, when it is one of at least two parts, without a slash at its end.
+pub fn as_path(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let rooted = text.starts_with("~/") || text.starts_with('/');
+    let path = text.trim_end_matches('/');
+    (rooted
+        && !text.contains('\n')
+        && path.matches('/').count() >= 1 + usize::from(!text.starts_with('~')))
+    .then_some(path)
+}
+
+/// Whether an answer says of what it names that it is not there.
+pub fn says_missing(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    [
+        "不存在",
+        "找不到",
+        "没有找到",
+        "没找到",
+        "does not exist",
+        "doesn't exist",
+        "doesn’t exist",
+        "not found",
+        "no such",
+        "could not find",
+        "couldn't find",
+    ]
+    .iter()
+    .any(|word| answer.contains(word))
+}
+
 /// Whether the person's words say this text as a name: words with a letter in them, not a
 /// number or a date, and long enough to be no chance hit.
 pub fn names(goal: &str, text: &str) -> bool {
@@ -2615,6 +2646,17 @@ mod tests {
             assert!(!only_opens(goal, &wechat), "{goal}");
         }
         assert!(only_opens("打开系统设置", &["System Settings", "系统设置"]));
+    }
+
+    #[test]
+    fn a_path_is_told_from_a_command_and_an_answer_may_say_that_it_is_missing() {
+        assert!(says_missing("~/Movies/recordings 不存在"));
+        assert!(!says_missing("文件在 ~/Movies/recordings"));
+        assert_eq!(as_path("~/Movies/\n"), Some("~/Movies"));
+        assert_eq!(as_path("/usr/local"), Some("/usr/local"));
+        for text in ["/help", "~/", "a/b", "Movies", "/usr/local\nls"] {
+            assert_eq!(as_path(text), None, "{text}");
+        }
     }
 
     #[test]

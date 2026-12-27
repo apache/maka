@@ -786,7 +786,18 @@ impl<'a> Driver<'a> {
             }
             _ => None,
         };
+        let untrue = match &command {
+            Some(Command::Say { text } | Command::Stop { reason: text }) => {
+                let answer = self.runner.with_reads(text);
+                self.desktop.untrue_path(answer.as_ref().unwrap_or(text))
+            }
+            _ => None,
+        };
         let told = match (whole, part) {
+            _ if untrue.is_some() => Some(format!(
+                "there is nothing at {:?} on this Mac: a line typed that path, and no app showed it. Nothing was said. Find the place where the app itself tells it, such as its command that shows the file in Finder and then the window that opens, or the file's information. If it is not to be found, say what you do know, and that the place is not known, without that path",
+                untrue.unwrap_or_default()
+            )),
             _ if counted.is_some() => {
                 self.count_told = true;
                 let (n, lines) = counted.unwrap_or_default();

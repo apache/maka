@@ -243,6 +243,12 @@ pub trait Desktop {
         None
     }
 
+    /// A path that this answer gives, that only a line of a script has ever written, and where
+    /// this computer has nothing: no one but the model told of it.
+    fn untrue_path(&mut self, _answer: &str) -> Option<String> {
+        None
+    }
+
     /// The window as it is now, when the last command pressed a control, or typed into one whose
     /// value cannot be read, and nothing showed an effect once the app had its time: no element
     /// came, went or changed. `None` when an effect was seen, and when the last command was of

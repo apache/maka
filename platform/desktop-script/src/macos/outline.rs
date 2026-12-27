@@ -1393,7 +1393,10 @@ impl Writer<'_> {
             }
         }
         if super::picture::at_right(self.nodes, index) {
-            rest.push_str(" (at the right)");
+            rest.push_str(crate::runner::AT_THE_RIGHT);
+        }
+        if super::picture::is_small(node) {
+            rest.push_str(crate::runner::SMALL_PRINT);
         }
         if let Some(id) = self.shown_id(index, name) {
             rest.push_str(&format!(" id={id}"));
