@@ -105,14 +105,22 @@ test('Baka publications follow the last live segment once, without moving reply 
 
 test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {
   const notice = row('notice', '1', 'user');
-  notice.text =
-    'SessionRead(...)\n\n<worker_result>\nAll checks passed\n</worker_result>\n\n<worker_artifacts>\nmaka://session/private\n</worker_artifacts>';
+  const path = 'maka://session/child/attachments/shot';
+  notice.text = `SessionRead(...)
+
+<worker_result>
+See [report](${path})
+</worker_result>
+
+<worker_artifacts>
+- shot (image/png, 10 bytes): ${path}
+</worker_artifacts>`;
   assert.equal(workerReceipt(notice), undefined);
   Object.assign(notice.first, {
     origin: { kind: 'session_completion', sessionId: 'child', messageId: 'm' },
   });
-  assert.deepEqual(workerReceipt(notice), { sessionId: 'child', excerpt: 'All checks passed' });
-  notice.text += '\n\n<failure_reason>\nDisconnected\n</failure_reason>';
+  assert.deepEqual(workerReceipt(notice), { sessionId: 'child', excerpt: 'See report' });
+  notice.text += `\n\n<failure_reason>\nDisconnected\n${path}\n</failure_reason>`;
   assert.equal(workerReceipt(notice)?.excerpt, 'Disconnected');
   notice.text = 'SessionRead(...)';
   assert.equal(workerReceipt(notice)?.excerpt, undefined);
