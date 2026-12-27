@@ -193,6 +193,41 @@ export class ApiError extends Error {
   }
 }
 
+export class NetworkError extends Error {
+  readonly cause: unknown;
+
+  constructor(message: string, cause: unknown) {
+    super(message);
+    this.name = 'NetworkError';
+    this.cause = cause;
+  }
+}
+
+async function fetchServer(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (cause) {
+    if (cause instanceof Error && cause.name === 'AbortError') throw cause;
+    throw new NetworkError(
+      cause instanceof Error && cause.message ? cause.message : 'Network request failed.',
+      cause,
+    );
+  }
+}
+
+async function readJson<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch (cause) {
+    if (cause instanceof SyntaxError) throw cause;
+    if (cause instanceof Error && cause.name === 'AbortError') throw cause;
+    throw new NetworkError(
+      cause instanceof Error && cause.message ? cause.message : 'Network request failed.',
+      cause,
+    );
+  }
+}
+
 export class MakaServerApi {
   readonly token: string;
 
@@ -206,7 +241,7 @@ export class MakaServerApi {
     if (init.body && !headers.has('content-type')) {
       headers.set('content-type', 'application/json');
     }
-    const res = await fetch(path, { ...init, headers });
+    const res = await fetchServer(path, { ...init, headers });
     if (!res.ok) {
       let message = `HTTP ${res.status}`;
       let actualRevision: number | undefined;
@@ -220,7 +255,7 @@ export class MakaServerApi {
       throw new ApiError(res.status, message, actualRevision);
     }
     if (res.status === 204) return undefined as T;
-    return (await res.json()) as T;
+    return await readJson<T>(res);
   }
 
   whoami(): Promise<WhoAmI> {
@@ -389,7 +424,7 @@ export class MakaServerApi {
           path = `/api/v1/mirror/sessions/${encodeURIComponent(req.rootId)}/${encodeURIComponent(req.sessionId)}${params.size ? `?${params.toString()}` : ''}`;
           break;
       }
-      const res = await fetch(path, {
+      const res = await fetchServer(path, {
         headers: { authorization: `Bearer ${this.token}` },
       });
       if (res.status === 409) return { kind: 'changed' };
@@ -404,7 +439,7 @@ export class MakaServerApi {
         }
         throw new ApiError(res.status, message);
       }
-      return { kind: 'ready', value: await res.json() };
+      return { kind: 'ready', value: await readJson(res) };
     };
   }
 }
@@ -415,7 +450,7 @@ export async function joinDeviceWithInvite(input: {
   displayName: string;
   proof: string;
 }): Promise<{ deviceToken: string; directory: DirectorySnapshot }> {
-  const res = await fetch('/api/v1/devices/join', {
+  const res = await fetchServer('/api/v1/devices/join', {
     method: 'POST',
     headers: {
       authorization: `Bearer ${input.inviteToken}`,
@@ -437,5 +472,5 @@ export async function joinDeviceWithInvite(input: {
     }
     throw new ApiError(res.status, message);
   }
-  return (await res.json()) as { deviceToken: string; directory: DirectorySnapshot };
+  return await readJson<{ deviceToken: string; directory: DirectorySnapshot }>(res);
 }

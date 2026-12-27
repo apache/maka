@@ -607,27 +607,50 @@ class WebHostRuntime {
     const api = this.api;
     if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
     const host = this.directory()?.hosts.find((h) => h.rootId === rootId);
-    const promise = MakaWebRpcClient.connect(api, rootId, {
+    let client: MakaWebRpcClient | null = null;
+    let invalidated = false;
+    let promise!: Promise<MakaWebRpcClient>;
+    const releasePool = () => {
+      if (this.rpcPool.get(rootId) === promise) this.rpcPool.delete(rootId);
+    };
+    const invalidate = () => {
+      if (epoch !== this.authRevision()) return;
+      if (client === null) {
+        invalidated = true;
+        releasePool();
+        return;
+      }
+      if (this.liveClients.get(rootId) !== client) return;
+      this.liveClients.delete(rootId);
+      releasePool();
+    };
+    promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
       onDisconnect: (error) => {
-        if (epoch !== this.authRevision()) return;
-        this.liveClients.delete(rootId);
-        this.rpcPool.delete(rootId);
-        this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
+        invalidate();
+        if (epoch === this.authRevision()) {
+          this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
+        }
       },
+      onInvalidate: () => invalidate(),
     })
-      .then((client) => {
+      .then((liveClient) => {
+        client = liveClient;
         if (epoch !== this.authRevision()) {
-          client.close();
+          liveClient.close();
           throw new HostOfflineError('disconnected', 'Signed out while connecting.');
         }
-        this.liveClients.set(rootId, client);
-        this.rpcPool.delete(rootId);
+        if (invalidated) {
+          liveClient.close();
+          throw new HostOfflineError('disconnected', 'Connection to computer closed.');
+        }
+        this.liveClients.set(rootId, liveClient);
+        releasePool();
         this.admissionCounter.set(rootId, (this.admissionCounter.get(rootId) ?? 0) + 1);
-        return client;
+        return liveClient;
       })
       .catch((err) => {
-        if (epoch === this.authRevision()) this.rpcPool.delete(rootId);
+        if (epoch === this.authRevision()) releasePool();
         throw err;
       });
     this.rpcPool.set(rootId, promise);

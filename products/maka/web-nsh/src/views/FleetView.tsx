@@ -34,6 +34,7 @@ import {
 import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
 import {
   ApiError,
+  NetworkError,
   type IssuedInvite,
   type ServerDeviceEntry,
   type ServerHostEntry,
@@ -187,7 +188,8 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             <ServerUpdates
               send={(request) => api.serverUpdate(request)}
               classify={(cause, request) => {
-                if (cause instanceof TypeError) return 'disconnected';
+                if (cause instanceof TypeError || cause instanceof NetworkError)
+                  return 'disconnected';
                 if (cause instanceof ApiError) {
                   if ([404, 405].includes(cause.status)) return 'unsupported';
                   if (request.kind === 'status' && [502, 503, 504].includes(cause.status))
@@ -403,6 +405,7 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             send={(request) => webHostRuntime.hostUpdate(target(), request)}
             disconnected={(cause) =>
               cause instanceof TypeError ||
+              cause instanceof NetworkError ||
               (cause instanceof HostOfflineError && cause.code !== 'host_revoked')
             }
             close={() => updateTarget.set(null)}

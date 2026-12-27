@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { createText, errorText, isObservationCancelled, UiError } from './text';
+import { createText, errorText, UiError } from './text';
+import { isRetryableStreamFailure, RetryTimer, StreamRetry } from './connectionRetry.ts';
 import { batch, cleanup, computed, platform, signal } from 'nsh';
 import { mergeMountedCatalogHead, updateMountedCatalogStatus } from './catalogStatus';
 import type { Host } from './host';
@@ -79,6 +80,7 @@ type CatalogRead = {
   scope: BrowserScope;
   filter: BrowserFilter;
   stream: Subscription | null;
+  retryTimer: RetryTimer;
   // Local read intent: the last published row and one requested next page.
   extent: string | null;
   extend: boolean;
@@ -144,10 +146,12 @@ export function createBrowsing(
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
   let groupWatchToken: object | null = null;
+  const groupWatchTimer = new RetryTimer();
   let groupStream: GroupSubscription | null = null;
   const groupedConsumers = new Set<symbol>();
   const groupedSessionsActive = () => groupedConsumers.size > 0;
   let groupedStreamToken: object | null = null;
+  const groupedStreamTimer = new RetryTimer();
   let groupedStream: Subscription | null = null;
   const checkedMissingProjects = new Set<string>();
   let pendingProjectSync = false;
@@ -192,18 +196,21 @@ export function createBrowsing(
   const close = (read: CatalogRead | null) => {
     if (!read) return;
     read.ready();
+    read.retryTimer.cancel();
     const stream = read.stream;
     read.stream = null;
     if (stream) void stream.close().catch(() => {});
   };
   const closeGroupWatch = () => {
     groupWatchToken = null;
+    groupWatchTimer.cancel();
     const stream = groupStream;
     groupStream = null;
     if (stream) void stream.close().catch(() => {});
   };
   const closeGroupedStream = () => {
     groupedStreamToken = null;
+    groupedStreamTimer.cancel();
     const stream = groupedStream;
     groupedStream = null;
     if (stream) void stream.close().catch(() => {});
@@ -236,90 +243,88 @@ export function createBrowsing(
     groupedStreamToken = token;
     const ownsGrouped = () => alive && groupedStreamToken === token;
     groupedSessionsError.set('');
-    void (async () => {
-      for (let reconnects = 0; ownsGrouped(); ) {
-        let opened: Subscription | null = null;
-        try {
-          // rootsOnly=false ensures explicitly grouped child conversations remain
-          // visible in Group mode without relaxing ordinary Project/Time root rules.
-          opened = await host.subscribe('agent', 'catalog', {
-            kind: 'agent',
-            filter: 'all',
-            rootsOnly: false,
-            scope: { kind: 'grouped' },
-            position: { kind: 'start' },
-          });
-          if (!ownsGrouped()) {
-            await opened.close();
-            return;
-          }
-          groupedStream = opened;
-          let lastRevision: string | null = null;
-          for (;;) {
-            const next = await opened.next();
-            if (!ownsGrouped()) return;
-            if (next === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1)
-                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-                break;
-              }
-              throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            }
-            reconnects = 0;
-            if (lastRevision === next.revision) continue;
-            let tail = next;
-            const rows = new Map(next.sessions.map((session) => [session.id, session]));
-            if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
-            const seenCursors = new Set<string>();
-            while (tail.after && !seenCursors.has(tail.after)) {
-              seenCursors.add(tail.after);
-              if (tail === next) groupedCatalog.publishHead(tail);
-              else groupedCatalog.publishStatus(tail);
-              const pageNext: SessionPage = await host.query('agent', 'list', {
-                kind: 'agent',
-                filter: 'all',
-                rootsOnly: false,
-                scope: { kind: 'grouped' },
-                position: { kind: 'after', cursor: tail.after },
-              });
-              if (!ownsGrouped()) return;
-              if (pageNext.sessions.length === 0 || pageNext.after === tail.after) break;
-              let added = 0;
-              for (const session of pageNext.sessions) {
-                if (!rows.has(session.id)) added += 1;
-                rows.set(session.id, session);
-              }
-              if (added === 0) break;
-              tail = pageNext;
-            }
-            lastRevision = next.revision;
-            batch(() => {
-              groupedCatalog.replace(rows, next.sessions.length);
-              groupedSessionsError.set('');
-            });
-          }
-        } catch (reason) {
+    const retryPolicy = new StreamRetry();
+    const connect = async () => {
+      if (!ownsGrouped()) return;
+      retryPolicy.beginAttempt();
+      let opened: Subscription | null = null;
+      let retry = true;
+      try {
+        // rootsOnly=false ensures explicitly grouped child conversations remain
+        // visible in Group mode without relaxing ordinary Project/Time root rules.
+        opened = await host.subscribe('agent', 'catalog', {
+          kind: 'agent',
+          filter: 'all',
+          rootsOnly: false,
+          scope: { kind: 'grouped' },
+          position: { kind: 'start' },
+        });
+        if (!ownsGrouped()) {
+          await opened.close();
+          return;
+        }
+        groupedStream = opened;
+        retryPolicy.opened();
+        let lastRevision: string | null = null;
+        while (ownsGrouped()) {
+          const next = await opened.next();
           if (!ownsGrouped()) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
-            reconnects += 1;
-            if (reconnects > 1)
-              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+          if (next === null) {
+            if (!retryPolicy.cleanEnd())
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            break;
+          }
+          if (lastRevision === next.revision) {
+            retryPolicy.progress();
             continue;
           }
-          groupedSessionsError.set(
-            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
-          );
-          return;
-        } finally {
-          if (opened) {
-            if (groupedStream === opened) groupedStream = null;
-            void opened.close().catch(() => {});
+          let tail = next;
+          const rows = new Map(next.sessions.map((session) => [session.id, session]));
+          if (tail.after && groupedSessions().length === 0) groupedCatalog.replace(new Map(rows));
+          const seenCursors = new Set<string>();
+          while (tail.after && !seenCursors.has(tail.after)) {
+            seenCursors.add(tail.after);
+            if (tail === next) groupedCatalog.publishHead(tail);
+            else groupedCatalog.publishStatus(tail);
+            const pageNext: SessionPage = await host.query('agent', 'list', {
+              kind: 'agent',
+              filter: 'all',
+              rootsOnly: false,
+              scope: { kind: 'grouped' },
+              position: { kind: 'after', cursor: tail.after },
+            });
+            if (!ownsGrouped()) return;
+            if (pageNext.sessions.length === 0 || pageNext.after === tail.after) break;
+            let added = 0;
+            for (const session of pageNext.sessions) {
+              if (!rows.has(session.id)) added += 1;
+              rows.set(session.id, session);
+            }
+            if (added === 0) break;
+            tail = pageNext;
           }
+          lastRevision = next.revision;
+          batch(() => {
+            groupedCatalog.replace(rows, next.sessions.length);
+            groupedSessionsError.set('');
+          });
+          retryPolicy.progress();
+        }
+      } catch (reason) {
+        if (!ownsGrouped()) return;
+        retry = isRetryableStreamFailure(reason);
+        groupedSessionsError.set(
+          errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+        );
+      } finally {
+        if (opened && groupedStream === opened) groupedStream = null;
+        if (opened) await opened.close().catch(() => {});
+        if (retry && ownsGrouped()) {
+          groupedStreamTimer.schedule(retryPolicy.nextDelay(), () => void connect());
         }
       }
-    })();
+    };
+    void connect();
   };
 
   const watchSessionGroups = () => {
@@ -327,60 +332,59 @@ export function createBrowsing(
     closeGroupWatch();
     const token = {};
     groupWatchToken = token;
+    const ownsWatch = () => alive && groupWatchToken === token;
     groupWatchError.set('');
-    void (async () => {
-      for (let reconnects = 0; alive && groupWatchToken === token; ) {
-        let opened: GroupSubscription | null = null;
-        try {
-          opened = await host.subscribe('agent', 'watchSessionGroups', {});
-          if (!alive || groupWatchToken !== token) {
-            await opened.close();
-            return;
-          }
-          groupStream = opened;
-          let lastRevision: string | null = null;
-          for (;;) {
-            const next = await opened.next();
-            if (!alive || groupWatchToken !== token) return;
-            if (next === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1)
-                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-                break;
-              }
+    const retryPolicy = new StreamRetry();
+    const connect = async () => {
+      if (!ownsWatch()) return;
+      retryPolicy.beginAttempt();
+      let opened: GroupSubscription | null = null;
+      let retry = true;
+      try {
+        opened = await host.subscribe('agent', 'watchSessionGroups', {});
+        if (!ownsWatch()) {
+          await opened.close();
+          return;
+        }
+        groupStream = opened;
+        retryPolicy.opened();
+        let lastRevision: string | null = null;
+        while (ownsWatch()) {
+          const next = await opened.next();
+          if (!ownsWatch()) return;
+          if (next === null) {
+            if (!retryPolicy.cleanEnd())
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            }
-            reconnects = 0;
-            if (lastRevision === next.revision) continue;
-            lastRevision = next.revision;
-            batch(() => {
-              sessionGroups.set(next.groups);
-              sessionGroupsLoaded.set(true);
-              groupWatchError.set('');
-            });
-            syncGroupedSessionsStream();
+            break;
           }
-        } catch (reason) {
-          if (!alive || groupWatchToken !== token) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
-            reconnects += 1;
-            if (reconnects > 1)
-              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+          if (lastRevision === next.revision) {
+            retryPolicy.progress();
             continue;
           }
-          groupWatchError.set(
-            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
-          );
-          return;
-        } finally {
-          if (opened) {
-            if (groupStream === opened) groupStream = null;
-            void opened.close().catch(() => {});
-          }
+          lastRevision = next.revision;
+          batch(() => {
+            sessionGroups.set(next.groups);
+            sessionGroupsLoaded.set(true);
+            groupWatchError.set('');
+          });
+          syncGroupedSessionsStream();
+          retryPolicy.progress();
+        }
+      } catch (reason) {
+        if (!ownsWatch()) return;
+        retry = isRetryableStreamFailure(reason);
+        groupWatchError.set(
+          errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+        );
+      } finally {
+        if (opened && groupStream === opened) groupStream = null;
+        if (opened) await opened.close().catch(() => {});
+        if (retry && ownsWatch()) {
+          groupWatchTimer.schedule(retryPolicy.nextDelay(), () => void connect());
         }
       }
-    })();
+    };
+    void connect();
   };
 
   const restart = (clear: boolean): Promise<void> => {
@@ -395,6 +399,7 @@ export function createBrowsing(
       scope: scope(),
       filter: filter(),
       stream: null,
+      retryTimer: new RetryTimer(),
       extent,
       extend,
       ready,
@@ -412,131 +417,119 @@ export function createBrowsing(
         needsYouCount.set(0);
       }
     });
-    void (async () => {
-      for (let reconnects = 0; owns(read); ) {
-        let opened: Subscription | null = null;
-        try {
-          opened = await host.subscribe('agent', 'catalog', {
-            kind,
-            filter: read.filter,
-            rootsOnly: rootsOnly(read),
-            scope: read.scope,
-            position: { kind: 'start' },
-          });
-          if (!owns(read)) {
-            await opened.close();
-            return;
-          }
-          read.stream = opened;
-          if (reconnects > 0) void loadProjects(true);
-          for (;;) {
-            const next = await opened.next();
-            if (!owns(read)) return;
-            if (next === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                headRevision = null;
-                page = null;
-                continuation = null;
-                if (reconnects > 1)
-                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
-                break;
-              }
-              throw new UiError('Conversation updates ended. Refresh to reconnect.');
-            }
-            reconnects = 0;
-            if (headRevision === next.revision) continue;
-            // Reassemble the currently mounted range before replacing the snapshot.
-            continuation = next;
-            if (sessions().length) loading.set(false);
-            let tail = next;
-            const rows = new Map(next.sessions.map((session) => [session.id, session]));
-            const through = read.extent;
-            let boundary = through;
-            let publishedHead = false;
-            const publishHead = () => {
-              catalog.publishHead(next);
-              needsYouCount.set(next.needsYouCount);
-              publishedHead = true;
-            };
-            if (boundary && !rows.has(boundary) && tail.after) {
-              publishHead();
-              const located = await list(read, { kind: 'at', cursor: boundary });
-              if (!owns(read)) return;
-              catalog.publishStatus(located);
-              // At returns the current successor window, or the last window if
-              // the old boundary was removed at the end. Do not parse its ID.
-              if (!located.sessions.some((session) => session.id === boundary))
-                boundary = located.sessions.at(-1)?.id ?? null;
-            }
-            const seenCursors = new Set<string>();
-            for (;;) {
-              const reached = boundary === null || rows.has(boundary);
-              const extended =
-                through === null
-                  ? tail !== next
-                  : boundary !== through ||
-                    (rows.has(through) && tail.sessions.at(-1)?.id !== through);
-              if (
-                (reached && (!read.extend || extended)) ||
-                !tail.after ||
-                seenCursors.has(tail.after)
-              )
-                break;
-              seenCursors.add(tail.after);
-              if (!publishedHead && tail === next) {
-                publishHead();
-              } else if (tail !== next) {
-                catalog.publishStatus(tail);
-              }
-              tail = await after(read, tail);
-              if (!owns(read)) return;
-              let added = 0;
-              for (const session of tail.sessions) {
-                if (!rows.has(session.id)) added += 1;
-                rows.set(session.id, session);
-              }
-              if (added === 0) break;
-            }
-            headRevision = next.revision;
-            page = tail;
-            continuation = null;
-            read.extend = false;
-            const snapshot = batch(() => {
-              catalog.replace(rows, next.sessions.length);
-              const snapshot = sessions();
-              read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
-              hasMore.set(tail.after !== null);
-              needsYouCount.set(next.needsYouCount);
-              loading.set(false);
-              error.set('');
-              return snapshot;
-            });
-            syncMissingProjects(snapshot);
-            read.ready();
-          }
-        } catch (reason) {
+    let needsProjects = false;
+    const retryPolicy = new StreamRetry();
+    const connect = async () => {
+      if (!owns(read)) return;
+      retryPolicy.beginAttempt();
+      let opened: Subscription | null = null;
+      let retry = true;
+      try {
+        opened = await host.subscribe('agent', 'catalog', {
+          kind,
+          filter: read.filter,
+          rootsOnly: rootsOnly(read),
+          scope: read.scope,
+          position: { kind: 'start' },
+        });
+        if (!owns(read)) {
+          await opened.close();
+          return;
+        }
+        read.stream = opened;
+        retryPolicy.opened();
+        if (needsProjects) {
+          needsProjects = false;
+          void loadProjects(true);
+        }
+        for (;;) {
+          const next = await opened.next();
           if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
-            reconnects += 1;
+          if (next === null) {
+            if (!retryPolicy.cleanEnd())
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
             headRevision = null;
             page = null;
             continuation = null;
-            if (reconnects > 1)
-              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            break;
+          }
+          if (headRevision === next.revision) {
+            retryPolicy.progress();
             continue;
           }
-          throw reason;
-        } finally {
-          if (opened && read.stream === opened) {
-            read.stream = null;
-            await opened.close().catch(() => {});
+          // Reassemble the currently mounted range before replacing the snapshot.
+          continuation = next;
+          if (sessions().length) loading.set(false);
+          let tail = next;
+          const rows = new Map(next.sessions.map((session) => [session.id, session]));
+          const through = read.extent;
+          let boundary = through;
+          let publishedHead = false;
+          const publishHead = () => {
+            catalog.publishHead(next);
+            needsYouCount.set(next.needsYouCount);
+            publishedHead = true;
+          };
+          if (boundary && !rows.has(boundary) && tail.after) {
+            publishHead();
+            const located = await list(read, { kind: 'at', cursor: boundary });
+            if (!owns(read)) return;
+            catalog.publishStatus(located);
+            // At returns the current successor window, or the last window if
+            // the old boundary was removed at the end. Do not parse its ID.
+            if (!located.sessions.some((session) => session.id === boundary))
+              boundary = located.sessions.at(-1)?.id ?? null;
           }
+          const seenCursors = new Set<string>();
+          for (;;) {
+            const reached = boundary === null || rows.has(boundary);
+            const extended =
+              through === null
+                ? tail !== next
+                : boundary !== through ||
+                  (rows.has(through) && tail.sessions.at(-1)?.id !== through);
+            if (
+              (reached && (!read.extend || extended)) ||
+              !tail.after ||
+              seenCursors.has(tail.after)
+            )
+              break;
+            seenCursors.add(tail.after);
+            if (!publishedHead && tail === next) {
+              publishHead();
+            } else if (tail !== next) {
+              catalog.publishStatus(tail);
+            }
+            tail = await after(read, tail);
+            if (!owns(read)) return;
+            let added = 0;
+            for (const session of tail.sessions) {
+              if (!rows.has(session.id)) added += 1;
+              rows.set(session.id, session);
+            }
+            if (added === 0) break;
+          }
+          headRevision = next.revision;
+          page = tail;
+          continuation = null;
+          read.extend = false;
+          const snapshot = batch(() => {
+            catalog.replace(rows, next.sessions.length);
+            const snapshot = sessions();
+            read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
+            hasMore.set(tail.after !== null);
+            needsYouCount.set(next.needsYouCount);
+            loading.set(false);
+            error.set('');
+            return snapshot;
+          });
+          retryPolicy.progress();
+          syncMissingProjects(snapshot);
+          read.ready();
         }
-      }
-    })()
-      .catch((reason) => {
+      } catch (reason) {
         if (!owns(read)) return;
+        retry = isRetryableStreamFailure(reason);
         headRevision = null;
         page = null;
         continuation = null;
@@ -546,8 +539,21 @@ export function createBrowsing(
           );
           loading.set(false);
         });
-      })
-      .finally(() => close(read));
+      } finally {
+        if (opened && read.stream === opened) {
+          read.stream = null;
+          await opened.close().catch(() => {});
+        }
+        if (owns(read)) {
+          read.ready();
+          if (retry) {
+            needsProjects = true;
+            read.retryTimer.schedule(retryPolicy.nextDelay(), () => void connect());
+          }
+        }
+      }
+    };
+    void connect();
     return firstPage;
   };
 
