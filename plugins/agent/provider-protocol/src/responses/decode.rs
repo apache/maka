@@ -1248,10 +1248,11 @@ impl Decoder {
                 {
                     None => incomplete,
                     Some("max_output_tokens") => true,
-                    Some(_) => {
-                        return Err(Self::invalid(
-                            "Responses ended with an unsupported incomplete reason",
-                        ));
+                    Some(reason) => {
+                        return Err(Error::Withheld {
+                            reason: reason.to_owned(),
+                            replay_safe: self.replay_safe,
+                        });
                     }
                 };
                 // Terminal output may repeat already-finalized items or contain
@@ -1730,7 +1731,7 @@ mod tests {
                     |usage| observed = Some(usage.clone()),
                 )
                 .unwrap_err();
-            assert!(matches!(error, Error::Invalid(_)));
+            assert!(matches!(error, Error::Withheld { reason, .. } if reason == "content_filter"));
             assert_eq!(
                 observed.map(|u| (u.input, u.output)),
                 usage.is_object().then_some((None, Some(12)))

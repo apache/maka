@@ -153,6 +153,11 @@ pub enum Error {
         replay_safe: bool,
         retained_output_safe: bool,
     },
+    /// The provider ended the response for a reason other than its output limit.
+    Withheld {
+        reason: String,
+        replay_safe: bool,
+    },
     Provider {
         error: Box<crate::output::ProviderError>,
         headers: BTreeMap<String, String>,
@@ -166,6 +171,9 @@ impl std::fmt::Display for Error {
         match self {
             Self::Invalid(message) => f.write_str(message),
             Self::Truncated { message, .. } => f.write_str(message),
+            Self::Withheld { reason, .. } => {
+                write!(f, "Responses ended with the incomplete reason {reason}")
+            }
             Self::Provider { error, .. } => write!(
                 f,
                 "Responses provider failed: {}",
