@@ -739,9 +739,44 @@ enum ReconstructedEntry {
     Inspected(InspectedMessage),
 }
 
+/// Matches live prompt assembly (`catalog.contains("SendUser")`), including default Code Mode
+/// where `SendUser` is nestable and omitted from top-level `surface.tools`.
+async fn request_includes_send_user(
+    data: &data::DataSource,
+    target_run: RunId,
+    spec: &RequestSpec,
+    tool_selection: &ContentRef,
+    surface: &CompositionSurface,
+) -> bool {
+    if let Some(reference) = &spec.tool_contracts
+        && let Ok(contracts) =
+            data::content::<BTreeMap<String, String>>(data, target_run, reference).await
+    {
+        return contracts.contains_key("SendUser");
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolSelectionEntry {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolSelectionNames {
+        definitions: Vec<ToolSelectionEntry>,
+    }
+    if let Ok(selection) =
+        data::content::<ToolSelectionNames>(data, target_run, tool_selection).await
+    {
+        return selection
+            .definitions
+            .iter()
+            .any(|tool| tool.name == "SendUser");
+    }
+    surface.tools.iter().any(|tool| tool.name == "SendUser")
+}
+
 #[derive(Clone, Copy)]
 struct ReconstructConfig {
     exclude_memory_tools: bool,
+    include_user_message_ids: bool,
     media_projection: MediaProjection,
     target_origin: Option<ReplayOrigin>,
 }
@@ -803,10 +838,19 @@ async fn reconstruct_messages_offline(
         .view(target_run)
         .await
         .map_err(|error| error.to_string())?;
+    let include_user_message_ids = request_includes_send_user(
+        data,
+        target_run,
+        spec,
+        &target_view.spec.tool_selection,
+        surface,
+    )
+    .await;
     let exclude_memory_tools = !is_baka_memory_session
         || target_view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded;
     let config = ReconstructConfig {
         exclude_memory_tools,
+        include_user_message_ids,
         media_projection,
         target_origin,
     };
@@ -848,6 +892,7 @@ async fn reconstruct_messages_offline(
             frozen,
             &mut target_state.steering,
             &mut target_state.notifications,
+            include_user_message_ids,
             media_projection,
             resources,
             cancellation,
@@ -1390,6 +1435,7 @@ fn reconstruct_history_source<'a>(
                                 config.media_projection,
                                 false,
                                 None,
+                                None,
                                 resources,
                                 cancellation,
                             )
@@ -1408,6 +1454,9 @@ fn reconstruct_history_source<'a>(
                                     config.media_projection,
                                     false,
                                     src.message.origin.as_ref(),
+                                    (config.include_user_message_ids
+                                        && src.message.origin.is_none())
+                                    .then_some(src.message.message_id.as_str()),
                                     resources,
                                     cancellation,
                                 )
@@ -1441,6 +1490,7 @@ fn reconstruct_history_source<'a>(
                     start_after_revision: covered_rev,
                     up_to_revision,
                     exclude_memory_tools: config.exclude_memory_tools,
+                    include_user_message_ids: config.include_user_message_ids,
                     media_projection: config.media_projection,
                     failure_note,
                 },
@@ -1517,6 +1567,7 @@ async fn reconstruct_imported_snapshot(
                             maka_agent_facts::language::Language::EN,
                             media_projection,
                             false,
+                            None,
                             None,
                             resources,
                             cancellation,

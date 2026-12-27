@@ -25,8 +25,18 @@ import {
   createBotTranscriptCore,
   describeBotReplyMessages,
   groupBotReplyMessages,
+  parseBotMessageSequence,
+  replyToBotMessage,
   shouldAcknowledgeBotReply,
+  summarizeBotReplyExcerpt,
+  summarizeTextExcerpt,
 } from '../app/botTranscriptCore.ts';
+import {
+  appendDistinctDraftQuotes,
+  restoredDraftQuotes,
+  setDraftReplyQuote,
+  upsertDraftQuote,
+} from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
   bakaUserMessagePreviewLines,
   hasHardLineOverflow,
@@ -796,4 +806,154 @@ test('native onTextLayout overflow helper handles proportional CJK, wide Latin, 
     normalizeUserMessagePreviewText('See [release notes](https://example.com/a/very/long/url)'),
     'See release notes',
   );
+});
+
+test('replyToBotMessage summarizes code/attachments/choices and setDraftReplyQuote replaces only the reply target', () => {
+  assert.equal(parseBotMessageSequence('bot/42'), 42);
+  assert.equal(parseBotMessageSequence('bot/0'), null);
+  assert.equal(parseBotMessageSequence('msg-42'), null);
+
+  const codeMsg = {
+    sequence: 4,
+    messageId: 'm4',
+    index: 0,
+    text: '```ts\nconst ok = true;\nconsole.log(ok);\n```',
+    at: 1000,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(codeMsg), 'ts: const ok = true;');
+
+  const attMsg = {
+    sequence: 5,
+    messageId: 'm5',
+    index: 0,
+    text: '',
+    attachments: [
+      { id: 'a1', name: 'report.pdf', mimeType: 'application/pdf', bytes: 10, kind: 'file' },
+    ],
+    at: 1001,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(attMsg), '[report.pdf]');
+
+  const choiceMsg = {
+    sequence: 6,
+    messageId: 'm6',
+    index: 0,
+    text: '',
+    choices: {
+      id: 'c1',
+      prompt: '确认发布到生产环境吗？',
+      mode: 'single',
+      options: [],
+      allowOther: false,
+    },
+    at: 1002,
+    turnId: 't-1',
+  };
+  assert.equal(summarizeBotReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
+
+  const reply1 = replyToBotMessage(codeMsg, 'bot-session', 'Baka', 2000, '检查运行环境');
+  assert.ok(reply1);
+  assert.equal(reply1.isReply, true);
+  assert.equal(reply1.sourceMessageId, 'bot/4');
+  assert.equal(reply1.label, 'Baka · 检查运行环境');
+
+  const ordinaryQuote = { text: 'ordinary passage', label: 'Doc', note: 'keep this note' };
+  const afterFirst = setDraftReplyQuote([ordinaryQuote], reply1, []);
+  assert.ok(afterFirst);
+  assert.equal(afterFirst.quotes.length, 2);
+  assert.equal(afterFirst.quotes[0].sourceMessageId, 'bot/4');
+  assert.equal(afterFirst.quotes[1].note, 'keep this note');
+
+  // Switching reply target replaces only the reply entry and keeps ordinary quotes intact.
+  const reply2 = replyToBotMessage(choiceMsg, 'bot-session', 'Baka', 2001);
+  assert.ok(reply2);
+  const afterSecond = setDraftReplyQuote(afterFirst.quotes, reply2, []);
+  assert.ok(afterSecond);
+  assert.equal(afterSecond.quotes.length, 2);
+  assert.equal(afterSecond.quotes[0].sourceMessageId, 'bot/6');
+  assert.equal(afterSecond.quotes[1].text, 'ordinary passage');
+
+  // Draft recovery must preserve the single-isReply invariant: active reply B stays sole reply.
+  const recovered = restoredDraftQuotes(afterSecond.quotes, [reply1, ordinaryQuote]);
+  assert.equal(recovered.filter((q) => q.isReply).length, 1);
+  assert.equal(recovered[0].sourceMessageId, 'bot/6');
+  assert.equal(recovered.length, 2);
+
+  // Restoring a reply into a draft with no active reply places it at index 0.
+  const restoredIntoPlain = restoredDraftQuotes([ordinaryQuote], [reply1]);
+  assert.equal(restoredIntoPlain.length, 2);
+  assert.equal(restoredIntoPlain[0].isReply, true);
+  assert.equal(restoredIntoPlain[0].sourceMessageId, 'bot/4');
+
+  // appendDistinctDraftQuotes and upsertDraftQuote also enforce a single reply target.
+  const appended = appendDistinctDraftQuotes(afterSecond.quotes, [reply1], []);
+  assert.ok(appended);
+  assert.equal(appended.filter((q) => q.isReply).length, 1);
+  assert.equal(appended[0].sourceMessageId, 'bot/4');
+
+  const upserted = upsertDraftQuote(afterSecond.quotes, reply1, []);
+  assert.ok(upserted);
+  assert.equal(upserted.quotes.filter((q) => q.isReply).length, 1);
+  assert.equal(upserted.quotes[0].sourceMessageId, 'bot/4');
+
+  // Two messages with identical first lines retain distinguishing body text + distinct IDs.
+  const sameHeadA = {
+    sequence: 10,
+    messageId: 'm10',
+    index: 0,
+    text: '## Summary\nFirst build succeeded on Windows.',
+    at: 3000,
+    turnId: 't-same',
+  };
+  const sameHeadB = {
+    sequence: 11,
+    messageId: 'm11',
+    index: 0,
+    text: '## Summary\nSecond build failed on macOS.',
+    at: 3001,
+    turnId: 't-same',
+  };
+  const rA = replyToBotMessage(sameHeadA, 'bot-session', 'Baka', 3002);
+  const rB = replyToBotMessage(sameHeadB, 'bot-session', 'Baka', 3003);
+  assert.ok(rA && rB);
+  assert.notEqual(rA.sourceMessageId, rB.sourceMessageId);
+  assert.notEqual(rA.text, rB.text);
+  assert.ok(rA.text.includes('Windows'));
+  assert.ok(rB.text.includes('macOS'));
+
+  // Truncating at REPLY_CONTEXT_MAX_CHARS (400) must never split a UTF-16 surrogate pair
+  // (e.g. 🙂 spanning indices 398 and 399), keeping the quote valid UTF-16 / UTF-8.
+  const prefix = `Build report\n${'a'.repeat(398 - 'Build report\n'.length)}`;
+  assert.equal(prefix.length, 398);
+  const emojiAtBoundary = {
+    sequence: 12,
+    messageId: 'm12',
+    index: 0,
+    text: `${prefix}🙂 tail`,
+    at: 3004,
+    turnId: 't-emoji',
+  };
+  const replyEmoji = replyToBotMessage(emojiAtBoundary, 'bot-session', 'Baka', 3005);
+  assert.ok(replyEmoji);
+  assert.equal(replyEmoji.source?.truncated, true);
+  assert.equal(replyEmoji.text.isWellFormed(), true);
+  assert.equal(replyEmoji.text, `${prefix}…`);
+
+  // One position earlier fits the complete emoji before the ellipsis.
+  const emojiBeforeBoundary = {
+    ...emojiAtBoundary,
+    sequence: 13,
+    text: `${prefix.slice(0, 397)}🙂 tail`,
+  };
+  const replyEmojiFits = replyToBotMessage(emojiBeforeBoundary, 'bot-session', 'Baka', 3006);
+  assert.ok(replyEmojiFits);
+  assert.equal(replyEmojiFits.text.isWellFormed(), true);
+  assert.equal(replyEmojiFits.text, `${prefix.slice(0, 397)}🙂…`);
+
+  // Excerpt truncation must also preserve complete UTF-16 characters.
+  const excerptWithEmoji = summarizeTextExcerpt(`${'x'.repeat(10)}🙂tail`, 12);
+  assert.equal(excerptWithEmoji.isWellFormed(), true);
+  assert.equal(excerptWithEmoji, `${'x'.repeat(10)}…`);
 });

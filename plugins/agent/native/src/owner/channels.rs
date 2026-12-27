@@ -8334,6 +8334,7 @@ mod tests {
                             at: 1_000,
                             turn_id: Some("other-turn".into()),
                             worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .expect("bot message 1"),
                     ),
@@ -8353,6 +8354,7 @@ mod tests {
                             at: 1_001,
                             turn_id: Some(later_turn_id),
                             worker_session_id: None,
+                            reply_to_message_id: None,
                         })
                         .expect("bot message 2"),
                     ),
@@ -9022,6 +9024,7 @@ mod tests {
                         at,
                         turn_id: Some(format!("turn-{seq}")),
                         worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),
@@ -9208,6 +9211,7 @@ mod tests {
                         at: old_at,
                         turn_id: Some("turn-1".into()),
                         worker_session_id: None,
+                        reply_to_message_id: None,
                     })
                     .unwrap(),
                 ),

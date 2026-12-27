@@ -5197,5 +5197,8 @@
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "このデバイスの直接ペアリングとサーバーアクセスの両方が即座に取り消されます。再接続するには、もう一度ペアリングまたは招待を行ってください。",
   "Running · Same-network QR, web console, and computer invitations": "稼働中 · 同一ネットワークのQR、Webコンソール、PC招待に対応",
   "Stopped · Turn on to accept connections on your local network": "停止中 · オンにすると同一ネットワークからの接続を受け入れます",
-  "Remote Access is connecting…": "リモートアクセスに接続中…"
+  "Remote Access is connecting…": "リモートアクセスに接続中…",
+  "Original message": "元のメッセージ",
+  "Original message is unavailable": "元のメッセージを表示できません",
+  "Return to previous position": "元の位置に戻る"
 }

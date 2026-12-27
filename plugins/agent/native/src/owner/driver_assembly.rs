@@ -527,6 +527,7 @@ impl Owner {
                         replay_cache: Default::default(),
                         handoffs: self.prompt_handoffs.clone(),
                         video_view_enabled: catalog.contains(super::video_view::NAME),
+                        include_user_message_ids: catalog.contains(super::bot::SEND_USER),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -623,7 +624,8 @@ impl Owner {
                             (None, None) => None,
                         };
                         let state_root = self.store.owned_root()?.canonical_path().to_path_buf();
-                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
+                        let include_user_message_ids = catalog.contains(super::bot::SEND_USER);
+                        driver::NativeBackend::Executor(Arc::new(driver_executor::DriverExecutor { state: state.clone(), backend, access: access.clone(), inputs: Arc::new(inputs), instructions, isolate_excluded_conversation, include_user_message_ids, cancellation: work_cancellation.clone(), root_observation: cancellation.child_token(), cleanup: cleanup.clone(), workers: workers.clone(), retained: Arc::default(), state_root, prepared_private: Default::default(), candidate_capture: Default::default(), publication: Default::default() }))
                     }
                     _ => return Err(RunError::InvalidInput("Run has no unique current backend".into())),
                 };

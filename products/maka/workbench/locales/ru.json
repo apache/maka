@@ -5197,5 +5197,8 @@
   "This revokes both direct pairing and server access for this device immediately. To reconnect, pair or invite it again.": "Это немедленно отзовёт и прямое сопряжение, и доступ к серверу для этого устройства. Чтобы подключить его снова, повторите сопряжение или отправьте приглашение.",
   "Running · Same-network QR, web console, and computer invitations": "Запущен · QR в одной сети, веб-консоль и приглашения компьютеров",
   "Stopped · Turn on to accept connections on your local network": "Остановлен · Включите, чтобы принимать подключения в локальной сети",
-  "Remote Access is connecting…": "Подключение удалённого доступа…"
+  "Remote Access is connecting…": "Подключение удалённого доступа…",
+  "Original message": "Исходное сообщение",
+  "Original message is unavailable": "Исходное сообщение недоступно",
+  "Return to previous position": "Вернуться к предыдущей позиции"
 }

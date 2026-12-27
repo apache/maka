@@ -253,6 +253,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
             label,
             truncated,
             note: None,
+            is_reply: quote.is_reply,
             source_message_id: None,
             source_turn_id: None,
             source_session_id: None,

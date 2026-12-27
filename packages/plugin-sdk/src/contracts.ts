@@ -3120,6 +3120,11 @@ export const contracts: {
                       'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
@@ -21266,6 +21271,9 @@ export const contracts: {
                       },
                     ],
                   },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -33954,6 +33962,9 @@ export const contracts: {
                       },
                     ],
                   },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -37362,6 +37373,11 @@ export const contracts: {
                   workerSessionId: {
                     description:
                       'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
                     type: ['string', 'null'],
                   },
                 },
@@ -43622,6 +43638,11 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
                   },
                 },
                 additionalProperties: false,
@@ -59536,6 +59557,11 @@ export const contracts: {
                       },
                     ],
                   },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -74856,6 +74882,11 @@ export const contracts: {
                   workerSessionId: {
                     description:
                       'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Bot session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
                     type: ['string', 'null'],
                   },
                 },

@@ -200,6 +200,7 @@ pub(super) struct DriverModel {
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
     pub video_view_enabled: bool,
+    pub include_user_message_ids: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -1077,6 +1078,8 @@ impl DriverModel {
                             self.media_projection(model.input_modalities()),
                             true,
                             source.message.origin.as_ref(),
+                            (self.include_user_message_ids && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
                             &self.resources,
                             &self.cancellation,
                         )
@@ -3267,6 +3270,7 @@ impl DriverModel {
                                 self.media_projection(modalities),
                                 steering,
                                 None,
+                                None,
                                 &self.resources,
                                 &self.cancellation,
                             )
@@ -3297,6 +3301,9 @@ impl DriverModel {
                                     self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
+                                    (self.include_user_message_ids
+                                        && source.message.origin.is_none())
+                                    .then_some(source.message.message_id.as_str()),
                                     &self.resources,
                                     &self.cancellation,
                                 )
