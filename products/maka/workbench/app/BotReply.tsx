@@ -510,16 +510,16 @@ export function BotReply(props: {
                 position: 'relative',
                 width: '100%',
                 gap: props.metrics ? 0 : useBakaHeader() ? 0 : 8,
-                paddingBottom: useBakaHeader() ? 20 : 0,
                 borderRadius: radius(8),
                 paddingHorizontal: isSequenceHighlighted() ? 6 : 0,
                 marginHorizontal: isSequenceHighlighted() ? -6 : 0,
-                paddingVertical: isSequenceHighlighted() ? 4 : 0,
+                paddingTop: isSequenceHighlighted() ? 4 : 0,
+                paddingBottom: (useBakaHeader() ? 20 : 0) + (isSequenceHighlighted() ? 4 : 0),
                 marginVertical: isSequenceHighlighted() ? -4 : 0,
                 backgroundColor: isSequenceHighlighted() ? layered(C.sheet, 'selected') : undefined,
               }}
             >
-              <View style={{ gap: useBakaHeader() ? 6 : 12 }}>
+              <View style={{ gap: useBakaHeader() ? 6 : 8 }}>
                 <If when={Boolean(message().replyToMessageId && replyTarget())}>
                   {() => {
                     const targetId = () => message().replyToMessageId!;
@@ -587,7 +587,7 @@ export function BotReply(props: {
                     );
                   }}
                 </If>
-                <View style={{ gap: 16 }}>
+                <View style={{ gap: useBakaHeader() ? 6 : 12 }}>
                   <If when={!!message().discovery}>
                     <Text style={{ ...captionTextStyle, color: C.muted }}>
                       {tr('Proactive discovery')}
@@ -1009,8 +1009,10 @@ export function BotReply(props: {
                         useBakaHeader()
                           ? {
                               position: 'absolute',
-                              left: hasText() || canReply() ? compactCopyInset : 0,
-                              bottom: 0,
+                              left:
+                                (hasText() || canReply() ? compactCopyInset : 0) +
+                                (isSequenceHighlighted() ? 6 : 0),
+                              bottom: isSequenceHighlighted() ? 4 : 0,
                               height: 20,
                               flexDirection: 'row',
                               alignItems: 'center',
