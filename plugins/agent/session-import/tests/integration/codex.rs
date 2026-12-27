@@ -349,6 +349,38 @@ async fn read_exact(
 }
 
 #[tokio::test]
+async fn codex_titles_a_chat_with_what_the_user_typed() {
+    let message = |role: &str, text: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":text}]}});
+    // Codex puts its own instructions and the environment in front of the first question.
+    let added = [
+        message("developer", "<permissions instructions>\nRead-only"),
+        message(
+            "user",
+            "<environment_context>\n  <shell>bash</shell>\n</environment_context>",
+        ),
+    ];
+    let question = "Look for a match";
+    let events = [
+        json!({"type":"event_msg","payload":{"type":"user_message","message":question}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":question}]}}}),
+    ];
+    for event in events {
+        let mut rows = vec![meta()];
+        rows.extend(added.clone());
+        rows.extend([message("user", question), event]);
+        let raw = lines(rows);
+        let (exact, sink) = read_exact(&raw, "source").await.unwrap();
+        assert_eq!(exact.title, question);
+        assert_eq!(sink.messages.len(), 3, "what Codex added stays in the chat");
+        assert_eq!(read(&raw, "source").await.unwrap().title, question);
+    }
+
+    // Without the event the first message in the user's name has to do, but never an instruction.
+    let raw = lines(vec![meta(), added[0].clone(), message("user", question)]);
+    assert_eq!(read_exact(&raw, "source").await.unwrap().0.title, question);
+}
+
+#[tokio::test]
 async fn codex_reads_zstd_rollouts_and_skips_modern_non_conversation_response_items() {
     let part1 = lines(vec![
         meta(),
