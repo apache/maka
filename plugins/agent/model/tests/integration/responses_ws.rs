@@ -216,6 +216,15 @@ async fn responses_ws_error_frames_preserve_top_level_status_and_retry_headers()
             "status": 401,
             "error": {"message": "Unauthorized"}
         }),
+        json!({
+            "type": "error",
+            "status": 429,
+            "error": {
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "resets_at": 1_800_000_000
+            }
+        }),
     ];
 
     let server = tokio::spawn(async move {
@@ -259,6 +268,15 @@ async fn responses_ws_error_frames_preserve_top_level_status_and_retry_headers()
     assert!(matches!(
         err_401,
         ModelError::Http { status: 401, message: Some(ref msg) } if msg == "Unauthorized"
+    ));
+
+    // A used-up ChatGPT plan has the time of its reset in the error itself.
+    let used_up = drain_error(&executor, ws_request(&base_url, "d"), &conversation).await;
+    assert!(matches!(
+        used_up,
+        ModelError::Provider(ref failure)
+            if failure.reason() == ProviderFailureReason::RateLimit
+                && failure.retry_at_unix_ms() == Some(1_800_000_000_000)
     ));
 
     server.await.unwrap();

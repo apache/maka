@@ -77,10 +77,18 @@ impl Evidence {
         {
             return ModelError::Adapter("invalid model HTTP failure status".into());
         }
-        let retry_at_unix_ms = retry_at_unix_ms.or(self.retry_at_unix_ms);
         let records = [Some(&error.data), error.data.get("error")];
         let identifiers = overflow::identifiers(&error);
         let has = |values: &[&str]| identifiers.iter().any(|id| values.contains(&id.as_str()));
+        // A ChatGPT plan that is used up. The error has the time of the reset in seconds.
+        let used_up_plan = has(&["usage_limit_reached"]);
+        let plan_reset = records
+            .iter()
+            .flatten()
+            .filter(|_| used_up_plan)
+            .find_map(|record| record.get("resets_at")?.as_u64())
+            .map(|seconds| seconds.saturating_mul(1_000));
+        let retry_at_unix_ms = retry_at_unix_ms.or(self.retry_at_unix_ms).or(plan_reset);
         if overflow::explicit(&error, &identifiers) {
             return ModelError::ContextOverflow {
                 observed_output: self.observed,
@@ -103,6 +111,13 @@ impl Evidence {
             "insufficient_balance",
             "freeusagelimiterror",
             "exceeded_current_quota_error",
+            "usage_not_included",
+            // https://developers.openai.com/api/docs/guides/error-codes
+            "credit_balance_exhausted",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
         ]) || zai_codes.iter().any(|code| {
             matches!(
                 *code,
@@ -146,7 +161,7 @@ impl Evidence {
         }
         let reason = if permanent {
             None
-        } else if positive_quota {
+        } else if positive_quota || (used_up_plan && retry_at_unix_ms.is_none()) {
             Some(ProviderFailureReason::QuotaExhausted)
         } else if has(&["resource-exhausted"]) {
             Some(ProviderFailureReason::ProviderUnavailable)

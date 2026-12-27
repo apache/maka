@@ -393,6 +393,38 @@ async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause_and_usage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_up_budget_is_not_taken_for_a_rate_limit() {
+    let cases = [
+        ("rate_limit_exceeded", "RateLimit"),
+        ("credit_balance_exhausted", "QuotaExhausted"),
+        ("organization_spend_limit_exceeded", "QuotaExhausted"),
+        ("project_spend_limit_exceeded", "QuotaExhausted"),
+        ("api_key_spend_limit_exceeded", "QuotaExhausted"),
+        ("organization_usage_limit_exceeded", "QuotaExhausted"),
+        // ChatGPT plans: one without Codex, and a used-up one that doesn't say when it resets.
+        ("usage_not_included", "QuotaExhausted"),
+        ("usage_limit_reached", "QuotaExhausted"),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (code, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            let error = json!({"error":{"code":code,"message":"stop"}});
+            response(&mut socket, 429, &error.to_string()).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        assert_eq!(
+            step.unwrap_err(),
+            format!("provider failed ({expected}): stop"),
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_retreat_is_exact_once_and_shared_only_with_executor_clones() {
     use maka_mock_ai::{HttpErrorSpec, MockAiBuilder, TurnPlan};
 
