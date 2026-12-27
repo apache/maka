@@ -346,6 +346,7 @@ pub fn picture_button(nodes: &[Node], index: usize) -> Option<usize> {
         name: String::new(),
         index: None,
         within: None,
+        at: None,
     };
     super::select::read_targets(nodes, &selector)
         .iter()

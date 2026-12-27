@@ -211,6 +211,18 @@ pub trait Desktop {
     /// the choice of a window, takes it now.
     fn settle(&mut self) {}
 
+    /// Pictures that go with what the model is told next, as JPEG files: of the window when it
+    /// draws itself and tells nothing, or of each screen that the last line read of it. With
+    /// them goes whether the window shows the same as when they were last asked for.
+    fn pictures(&mut self) -> (Vec<Vec<u8>>, bool) {
+        (Vec::new(), false)
+    }
+
+    /// Whether only a picture shows what the last lines did.
+    fn only_a_picture_shows(&mut self) -> bool {
+        false
+    }
+
     /// What a model should know before it writes the first line for `goal`: the apps that are
     /// open, and an outline of the window the goal most likely concerns. Cheap enough to call
     /// before every model request.

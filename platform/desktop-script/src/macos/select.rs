@@ -230,6 +230,7 @@ pub fn place_in_kind(nodes: &[Node], index: usize) -> Option<usize> {
         name: String::new(),
         index: None,
         within: None,
+        at: None,
     };
     targets(nodes, &selector, Purpose::Click)
         .iter()
@@ -1071,6 +1072,7 @@ mod tests {
                 name: name.into(),
                 index,
                 within,
+                at: None,
             },
             purpose,
         )
@@ -1187,6 +1189,7 @@ mod tests {
                 name: name.into(),
                 index: None,
                 within: None,
+                at: None,
             },
             Purpose::Read,
         ) {
@@ -1268,7 +1271,8 @@ mod tests {
                     role: Some("text".into()),
                     name: "外观".into(),
                     index: None,
-                    within: None
+                    within: None,
+                    at: None,
                 }
             ),
             [6]
@@ -1458,6 +1462,7 @@ mod tests {
             name: name.into(),
             index: None,
             within: None,
+            at: None,
         };
         assert_eq!(
             find(&nodes, &button("Next"), Purpose::Click),
@@ -1553,6 +1558,7 @@ mod tests {
             name: name.into(),
             index: None,
             within: None,
+            at: None,
         };
         assert_eq!(
             find(&page, &text("Delete"), Purpose::Click),

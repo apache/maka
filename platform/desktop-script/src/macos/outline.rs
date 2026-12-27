@@ -1756,6 +1756,7 @@ mod tests {
             name: String::new(),
             index: Some(place),
             within: None,
+            at: None,
         };
         assert!(matches!(
             crate::macos::select::find(&nodes, &line(4), crate::macos::select::Purpose::Click),

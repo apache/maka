@@ -134,9 +134,11 @@ pub trait ComputerAccess: NativeCallAccess {
     ) -> BoxFuture<'a, Result<Option<f64>, ToolError>>;
     /// One streamed reply from the Session's model at its least thinking level, accounted to
     /// this call's original operation. `attempt` tells the replies of one call apart.
+    /// `pictures` are JPEG files for the last message; a model without image input gets none.
     fn sample<'a>(
         &'a self,
         input: maka_agent_api::contract::SampleInput,
+        pictures: Vec<Vec<u8>>,
         attempt: std::num::NonZeroU32,
         text: Arc<dyn Fn(&str) + std::marker::Send + Sync>,
         context: &'a Context,

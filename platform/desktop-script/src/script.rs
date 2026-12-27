@@ -62,6 +62,10 @@ pub struct Selector {
     /// A text of the part of the window that holds the element: `field "Qty" in "Folders"`.
     #[serde(default)]
     pub within: Option<String>,
+    /// The place in the last picture of the window, in thousandths of its width and height:
+    /// `at 192,250 "Name"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +295,52 @@ fn tokens(line: &str) -> Result<Vec<Token>, ParseError> {
 }
 
 /// Reads `[role] ["name"] [#n] [in "part"]` from the front of `rest` and returns what follows it.
+/// `192,250`, and what models write for it: `192, 250` and `(192,250)`.
+fn spot(rest: &[Token]) -> Result<((u16, u16), &[Token]), ParseError> {
+    let words = rest
+        .iter()
+        .take(2)
+        .map_while(|token| match token {
+            Token::Word(word) => Some(word.as_str()),
+            Token::Quoted(_) => None,
+        })
+        .collect::<Vec<_>>();
+    (1..=words.len())
+        .find_map(|used| {
+            let text = words[..used].join(" ");
+            let mut numbers = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+                .map(str::parse::<u16>);
+            let place = (numbers.next()?.ok()?, numbers.next()?.ok()?);
+            (numbers.next().is_none() && place.0 <= 1000 && place.1 <= 1000)
+                .then_some((place, &rest[used..]))
+        })
+        .ok_or_else(|| {
+            ParseError(
+                "at takes a place in the picture, from 0,0 at its top left to 1000,1000, and then what stands there in quotes: at X,Y \"Name\"".into(),
+            )
+        })
+}
+
 fn selector(rest: &[Token]) -> Result<(Selector, &[Token]), ParseError> {
+    if let [Token::Word(word), tail @ ..] = rest
+        && word.eq_ignore_ascii_case("at")
+    {
+        let (at, tail) = spot(tail)?;
+        let (name, tail) = match tail {
+            [Token::Quoted(name), tail @ ..] => (name.clone(), tail),
+            _ => (String::new(), tail),
+        };
+        let place = Selector {
+            role: None,
+            name,
+            index: None,
+            within: None,
+            at: Some(at),
+        };
+        return Ok((place, tail));
+    }
     let (role, rest) = match rest {
         [Token::Word(role), ..] if !role.starts_with('#') => {
             (Some(role.to_lowercase()), &rest[1..])
@@ -358,6 +407,7 @@ fn selector(rest: &[Token]) -> Result<(Selector, &[Token]), ParseError> {
             name,
             index,
             within,
+            at: None,
         },
         rest,
     ))
@@ -447,6 +497,7 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                     name: String::new(),
                     index: None,
                     within: None,
+                    at: None,
                 }),
                 text: text.clone(),
             },
@@ -523,6 +574,10 @@ pub fn parse_line(line: &str) -> Result<Option<Command>, ParseError> {
                     (None, tail)
                 }
                 [Token::Quoted(_), ..] | [Token::Word(_), Token::Quoted(_), ..] => {
+                    let (target, rest) = selector(rest)?;
+                    (Some(target), rest)
+                }
+                [Token::Word(word), ..] if word.eq_ignore_ascii_case("at") => {
                     let (target, rest) = selector(rest)?;
                     (Some(target), rest)
                 }
@@ -749,6 +804,7 @@ mod tests {
             name: name.into(),
             index: None,
             within: None,
+            at: None,
         }
     }
 
@@ -775,6 +831,7 @@ mod tests {
                         name: "7".into(),
                         index: Some(2),
                         within: None,
+                        at: None,
                     },
                 },
             ),
@@ -793,6 +850,7 @@ mod tests {
                         name: "Name".into(),
                         index: None,
                         within: None,
+                        at: None,
                     }),
                     text: "Ada \"L\"".into(),
                 },
@@ -805,6 +863,7 @@ mod tests {
                         name: "Enable".into(),
                         index: None,
                         within: Some("Sync".into()),
+                        at: None,
                     },
                 },
             ),
@@ -816,6 +875,7 @@ mod tests {
                         name: "Qty".into(),
                         index: None,
                         within: Some("Folders".into()),
+                        at: None,
                     }),
                     text: "52".into(),
                 },
@@ -828,6 +888,7 @@ mod tests {
                         name: String::new(),
                         index: Some(2),
                         within: Some("Sync".into()),
+                        at: None,
                     },
                 },
             ),
@@ -1003,6 +1064,7 @@ mod tests {
                         name: String::new(),
                         index: None,
                         within: None,
+                        at: None,
                     }),
                     direction: Direction::Down,
                     amount: 3,

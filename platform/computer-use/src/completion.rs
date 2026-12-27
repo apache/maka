@@ -31,6 +31,8 @@ pub enum Turn {
 pub struct Prompt {
     pub system: String,
     pub turns: Vec<Turn>,
+    /// JPEG files that belong to the last turn.
+    pub pictures: Vec<Vec<u8>>,
     /// Counts the replies of one call from one.
     pub round: NonZeroU32,
     pub max_tokens: NonZeroU32,

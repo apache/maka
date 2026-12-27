@@ -19,10 +19,11 @@
 
 //! Reads a window that tells Accessibility nothing: an app that draws its own interface, such as
 //! a chat app, shows a person a full window and gives a program an empty one. The window's picture
-//! is taken alone, also while other windows cover it, and macOS recognises the texts in it on
-//! this Mac. The picture is kept nowhere and goes nowhere.
+//! is taken alone, also while other windows cover it. The model of the goal is shown the
+//! picture. Where macOS recognises the texts in it on this Mac, lines can also name them;
+//! `BAKADIVE_READER` set to `model` leaves that out. The picture is kept nowhere.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hasher};
 use std::ptr::NonNull;
@@ -35,6 +36,7 @@ use objc2_core_graphics::{CGDataProvider, CGImage};
 use objc2_foundation::{NSArray, NSDictionary, NSLocale, NSString};
 
 use super::tree::{Node, Snapshot, Value, clean};
+use crate::sight::{self, Pixels};
 
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
@@ -49,10 +51,12 @@ pub const PANE: &str = "AXDrawnPane";
 
 /// What the model is told of a window that was read from its picture.
 pub const NOTE: &str = "(this window draws itself: its texts were read from a picture, so a letter may be wrong, and only what is in view is here. \
-                        To tell what a list, an article or a chat has, never copy it from here, for more of it is out of view: \
-                        read part \"part 3 from the left\" down 5 reads that part over five screens and gives all of it as {1}. Do not scroll and look for that. Then say \"{1}\" in the same reply, or, when the goal asks for something in it, look: you see {1} and answer from it. \
+                        When this message has a picture, it is that window: where the two differ the picture is right, and what you see in it counts as read, so answer from it with say in your own words, without a read line. After a click that brings what you need, look comes right after it: you get the next picture. \
+                        click \"Text\" presses that place, also a mark as click image \"icon 2\"; click at X,Y \"Name\" presses a place that has no text here, in thousandths of the picture's width and height. \
+                        To tell what a list, an article or a chat has, more of it is out of view: \
+                        read part \"part 3 from the left\" down 5 reads that part over five screens and gives all of it as {1}. Do not scroll and look for that. Then look: you see {1} and answer from it; or say \"{1}\" in the same reply when the goal wants all of the text as it is. \
                         When you read some of what the goal asks for, end with say and name what you could not find: stop is only for when you read nothing of it. \
-                        click \"Text\" presses that place, also a picture as click image \"icon 2\". It names no fields: a chat that a click just opened has the keyboard, so type \"words\" comes right after it and \\n sends; \
+                        It names no fields: a chat that a click just opened has the keyboard, so type \"words\" comes right after it and \\n sends; \
                         for another field, click the text in it before you type. In a chat, what is marked (at the right) is what the person wrote)";
 /// The name of the place where most windows with a chat have the field for a message. An empty
 /// field shows no text to press.
@@ -85,7 +89,20 @@ struct Reading {
 #[derive(Default)]
 pub struct Eyes {
     last: RefCell<Option<(u32, CGRect, u64, Reading)>>,
+    /// The window that draws itself, when the last copy was of one.
+    window: Cell<Option<(u32, CGRect)>>,
+    /// That window as the model was last shown it.
+    shown: RefCell<Option<(u32, Pixels)>>,
+    /// Pictures of the screens that the last line went through.
+    screens: RefCell<Vec<Vec<u8>>>,
 }
+
+/// What the model is told of such a window when only the model reads its picture.
+const LOOK_AT_IT: &str = "(this window draws itself and tells nothing to Accessibility: you see it in the picture of this message, as it is now. No line can name what is in it. \
+                          Give the place in the picture, in thousandths of its width and height from the top left, and what stands there: \
+                          click at X,Y \"Name\" presses it, scroll at X,Y down 3 scrolls that part. Measure X and Y in the picture each time. A chat that a click just opened has the keyboard, so type \"words\" comes right after it and \\n sends; for another field, click at it before you type. \
+                          What you see in the picture counts as read: answer from it with say, in your own words, and with no read line. After a click that brings what you need, look comes right after it: you get the next picture. \
+                          To tell what a list, an article or a chat has, more of it is out of view: read at X,Y down 5 goes through five screens of that part and you get a picture of each)";
 
 /// Whether a window of some size says next to nothing about what fills it.
 pub fn is_hollow(nodes: &[Node]) -> bool {
@@ -143,6 +160,29 @@ impl Eyes {
             return;
         }
         let frame = snapshot.nodes[0].frame;
+        self.window.set(Some((window, frame)));
+        if !system_reads() {
+            let first = snapshot.nodes.len();
+            let state = autoreleasepool(|_| Some(print(&pixels_of(&*capture(window)?)?)));
+            let node = Node {
+                role: PANE.into(),
+                title: "picture".into(),
+                id: state.map(|state| state.to_string()).unwrap_or_default(),
+                enabled: true,
+                on_screen: true,
+                clip: frame,
+                frame,
+                parent: Some(0),
+                end: first + 1,
+                drawn: Some(LOOK_AT_IT),
+                ..Node::default()
+            };
+            snapshot.elements.push(snapshot.elements[0].clone());
+            snapshot.nodes.push(node);
+            snapshot.nodes[0].end = first + 1;
+            snapshot.nodes[0].drawn = Some(LOOK_AT_IT);
+            return;
+        }
         let Some(reading) = autoreleasepool(|_| self.look(window, frame)) else {
             return;
         };
@@ -163,10 +203,100 @@ impl Eyes {
         add(snapshot, &Reading { texts, ..reading });
     }
 
+    /// Forgets the window: the next copy may be of one that tells what it shows.
+    pub fn leave(&self) {
+        self.window.set(None);
+    }
+
+    /// The pictures that go with what the model is told next, and whether the window shows the
+    /// same as when the model saw it last.
+    pub fn pictures(&self) -> (Vec<Vec<u8>>, bool) {
+        /// One pixel of so many may differ: a clock or a count that goes on is no effect.
+        const FEW: usize = 400;
+        let screens = self.screens.take();
+        let Some((window, _)) = self.window.get() else {
+            return (Vec::new(), false);
+        };
+        autoreleasepool(|_| {
+            let image = still(window)?;
+            let now = pixels_of(&image)?;
+            let same = self.shown.borrow().as_ref().is_some_and(|(of, was)| {
+                *of == window && now.changed(was) * FEW < now.width * now.height
+            });
+            self.shown.replace(Some((window, now)));
+            if screens.is_empty() {
+                Some((vec![jpeg(&image)?], same))
+            } else {
+                Some((screens, false))
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// Whether the window is one that only a picture shows.
+    pub fn is_only_seen(&self) -> bool {
+        !system_reads() && self.window.get().is_some()
+    }
+
+    /// Keeps a picture of the window as it is now, for `pictures`.
+    pub fn keep_screen(&self) -> bool {
+        self.window.get().is_some_and(|(window, _)| {
+            autoreleasepool(|_| {
+                let picture = still(window).and_then(|image| jpeg(&image));
+                picture.is_some_and(|picture| {
+                    let mut screens = self.screens.borrow_mut();
+                    let new = screens.last() != Some(&picture);
+                    if new {
+                        screens.push(picture);
+                    }
+                    new
+                })
+            })
+        })
+    }
+
+    /// Adds what stands at a place of the picture to a copy of its window, under the name that
+    /// the line gives it, and returns where in the copy it is.
+    pub fn spot(&self, snapshot: &mut Snapshot, at: (u16, u16), name: &str) -> Option<usize> {
+        let (window, frame) = self.window.get()?;
+        let pixels = autoreleasepool(|_| pixels_of(&*capture(window)?))?;
+        let scale = pixels.width as f64 / frame.size.width;
+        let share = |at: u16, of: usize| f64::from(at) / 1000.0 * of as f64;
+        let place = (share(at.0, pixels.width), share(at.1, pixels.height));
+        let blocks = pixels.blocks(pixels.whole(), scale);
+        let (x, y) = sight::snap(&blocks, place, name, scale).map_or(place, |block| block.middle());
+        const HALF: f64 = 6.0;
+        let index = snapshot.nodes.len();
+        snapshot.nodes.push(Node {
+            role: "AXStaticText".into(),
+            value: Some(Value::Text(name.to_owned())),
+            enabled: true,
+            on_screen: true,
+            clip: frame,
+            frame: CGRect {
+                origin: CGPoint {
+                    x: frame.origin.x + x / scale - HALF,
+                    y: frame.origin.y + y / scale - HALF,
+                },
+                size: CGSize {
+                    width: 2.0 * HALF,
+                    height: 2.0 * HALF,
+                },
+            },
+            parent: Some(0),
+            end: index + 1,
+            drawn: Some(NOTE),
+            ..Node::default()
+        });
+        snapshot.elements.push(snapshot.elements[0].clone());
+        snapshot.nodes[0].end = index + 1;
+        Some(index)
+    }
+
     fn look(&self, window: u32, frame: CGRect) -> Option<Reading> {
         let image = capture(window)?;
-        let pixels = Pixels::of(&image)?;
-        let print = pixels.print();
+        let pixels = pixels_of(&image)?;
+        let print = print(&pixels);
         if let Some((.., reading)) = self
             .last
             .borrow()
@@ -867,45 +997,97 @@ fn blank() -> Option<CFRetained<CGImage>> {
     CGBitmapContextCreateImage(Some(&context))
 }
 
-/// The bytes of a picture with four bytes to a pixel.
-struct Pixels {
-    bytes: Vec<u8>,
-    width: usize,
-    height: usize,
-    row: usize,
+fn pixels_of(image: &CGImage) -> Option<Pixels> {
+    let image = Some(image);
+    let (width, height, row) = (
+        CGImage::width(image),
+        CGImage::height(image),
+        CGImage::bytes_per_row(image),
+    );
+    let bytes = CGDataProvider::data(CGImage::data_provider(image).as_deref())?.to_vec();
+    (CGImage::bits_per_pixel(image) == 32 && width > 0 && bytes.len() >= row * height).then_some(
+        Pixels {
+            bytes,
+            width,
+            height,
+            row,
+        },
+    )
+}
+
+fn print(pixels: &Pixels) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&pixels.bytes);
+    hasher.finish()
+}
+
+/// Whether macOS reads the texts of a picture too. The model sees the picture in any case.
+pub fn system_reads() -> bool {
+    !std::env::var("BAKADIVE_READER").is_ok_and(|reader| reader == "model")
+}
+
+/// The window once it shows the same twice, or after a moment: a model is not shown the middle
+/// of an animation.
+fn still(window: u32) -> Option<CFRetained<CGImage>> {
+    const LOOKS: usize = 8;
+    let state = |image: &CGImage| pixels_of(image).map(|pixels| print(&pixels));
+    let mut image = capture(window)?;
+    let mut was = state(&image)?;
+    for _ in 0..LOOKS {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        image = capture(window)?;
+        let now = state(&image)?;
+        if now == was {
+            break;
+        }
+        was = now;
+    }
+    Some(image)
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageDestinationCreateWithData(
+        data: *mut c_void,
+        kind: *const c_void,
+        count: usize,
+        options: *const c_void,
+    ) -> *mut c_void;
+    fn CGImageDestinationAddImage(to: *mut c_void, image: *const CGImage, options: *const c_void);
+    fn CGImageDestinationFinalize(to: *mut c_void) -> bool;
+}
+
+/// The picture as a JPEG file, no side longer than a model makes use of.
+fn jpeg(image: &CGImage) -> Option<Vec<u8>> {
+    use objc2_core_foundation::{CFMutableData, CFString};
+    use objc2_foundation::NSNumber;
+    const LONGEST: i32 = 2048;
+    let limit: Retained<NSDictionary<NSString, NSNumber>> = NSDictionary::from_slices(
+        &[&*NSString::from_str("kCGImageDestinationImageMaxPixelSize")],
+        &[&*NSNumber::new_i32(LONGEST)],
+    );
+    let data = CFMutableData::new(None, 0)?;
+    let kind = CFString::from_static_str("public.jpeg");
+    // SAFETY: ImageIO's documented calls with live objects of their types; the destination is
+    // released once, here.
+    unsafe {
+        let to = CGImageDestinationCreateWithData(
+            CFRetained::as_ptr(&data).as_ptr().cast(),
+            CFRetained::as_ptr(&kind).as_ptr().cast(),
+            1,
+            std::ptr::null(),
+        );
+        let to = NonNull::new(to)?;
+        let to = CFRetained::from_raw(to.cast::<objc2_core_foundation::CFType>());
+        let raw: *mut c_void = CFRetained::as_ptr(&to).as_ptr().cast();
+        CGImageDestinationAddImage(raw, image, Retained::as_ptr(&limit).cast());
+        CGImageDestinationFinalize(raw).then(|| data.to_vec())
+    }
 }
 
 impl Pixels {
-    fn of(image: &CGImage) -> Option<Self> {
-        let image = Some(image);
-        let (width, height, row) = (
-            CGImage::width(image),
-            CGImage::height(image),
-            CGImage::bytes_per_row(image),
-        );
-        let bytes = CGDataProvider::data(CGImage::data_provider(image).as_deref())?.to_vec();
-        (CGImage::bits_per_pixel(image) == 32 && width > 0 && bytes.len() >= row * height)
-            .then_some(Self {
-                bytes,
-                width,
-                height,
-                row,
-            })
-    }
-
-    fn print(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        hasher.write(&self.bytes);
-        hasher.finish()
-    }
-
-    fn at(&self, x: usize, y: usize) -> [u8; 3] {
-        let at = y * self.row + x * 4;
-        [self.bytes[at], self.bytes[at + 1], self.bytes[at + 2]]
-    }
-
     /// Where the ground changes from one column to the next in most lines below `top`.
-    fn edges(&self, top: usize) -> Vec<usize> {
+    pub(super) fn edges(&self, top: usize) -> Vec<usize> {
         const LINES: usize = 160;
         const MOST_LINES: f64 = 0.7;
         const APART: usize = 16;
@@ -927,7 +1109,12 @@ impl Pixels {
     }
 
     /// The marks on the ground of a narrow part, one under the other: left, top, width, height.
-    fn marks(&self, left: usize, right: usize, top: usize) -> Vec<(usize, usize, usize, usize)> {
+    pub(super) fn marks(
+        &self,
+        left: usize,
+        right: usize,
+        top: usize,
+    ) -> Vec<(usize, usize, usize, usize)> {
         /// Lines of ground that part two marks.
         const GAP: usize = 8;
         if right <= left {

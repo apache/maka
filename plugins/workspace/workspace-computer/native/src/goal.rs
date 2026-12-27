@@ -61,7 +61,14 @@ impl Completion for Model {
             let output = self
                 .call
                 .authority
-                .sample(input, prompt.round, text, &self.context, cancel)
+                .sample(
+                    input,
+                    prompt.pictures,
+                    prompt.round,
+                    text,
+                    &self.context,
+                    cancel,
+                )
                 .await?;
             Ok(output.finish_reason)
         })

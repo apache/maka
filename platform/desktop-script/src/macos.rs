@@ -1230,6 +1230,7 @@ impl MacDesktop {
             Ok(mut snapshot) => {
                 if let Some(now) = &mut snapshot {
                     self.name_made_buttons(now);
+                    self.eyes.leave();
                     if picture::is_hollow(&now.nodes)
                         && let Some(window) = input::window_number(&now.elements[0])
                     {
@@ -1442,6 +1443,31 @@ impl MacDesktop {
         self.locate_among(selector, purpose, None)
     }
 
+    /// What stands at a place of the picture that the model was shown.
+    fn locate_at(
+        &mut self,
+        at: (u16, u16),
+        name: &str,
+        purpose: Purpose,
+    ) -> Result<(Arc<Snapshot>, usize), Stop> {
+        if name.trim().is_empty() && purpose == Purpose::Click {
+            return Err(Stop::new(
+                "say what stands there after the place: click at 192,250 \"Name\"",
+            ));
+        }
+        let snapshot = self
+            .snapshot(false, COPY)?
+            .ok_or_else(|| Stop::new("there is no window to press in"))?;
+        let mut copy = Snapshot::clone(&snapshot);
+        match self.eyes.spot(&mut copy, at, name) {
+            Some(index) => Ok((Arc::new(copy), index)),
+            None => Err(self.stop_near(
+                &snapshot,
+                "this window tells its elements: a line names them, and gives no place".into(),
+            )),
+        }
+    }
+
     /// As `locate`. Of several elements that fit, `can` keeps those that the command can act on:
     /// when one is left, it is the one that the line means.
     fn locate_among(
@@ -1451,6 +1477,9 @@ impl MacDesktop {
         can: Option<&dyn Fn(&Snapshot, usize) -> bool>,
     ) -> Result<(Arc<Snapshot>, usize), Stop> {
         self.catch_up();
+        if let Some(at) = selector.at {
+            return self.locate_at(at, &selector.name, purpose);
+        }
         let guessed = !selector.name.is_empty()
             && self
                 .shown
@@ -2495,6 +2524,7 @@ impl MacDesktop {
                         name: String::new(),
                         index: None,
                         within: None,
+                        at: None,
                     },
                     text,
                     gate,
@@ -2560,7 +2590,7 @@ impl MacDesktop {
         }
         .map(|now| {
             secret = picture::asks_for_secret(&now.nodes);
-            picture::shows_end(&now.nodes, text)
+            (picture::shows_end(&now.nodes, text), now)
         });
         let drawn = shown.is_some();
         if secret {
@@ -2607,16 +2637,20 @@ impl MacDesktop {
             event: Some(self.input.posted),
             ..Pending::new(Kind::Typing, at)
         });
-        if let Some(shown) = shown {
+        if let Some((shown, before)) = shown {
             self.catch_up();
+            let took = |now: &Snapshot| {
+                if picture::system_reads() {
+                    picture::shows_end(&now.nodes, text) > shown
+                } else {
+                    !now.shows_what(&before)
+                }
+            };
             // A sent message leaves the field and stands among the others a moment later.
             let limit = Duration::from_millis(1500);
             loop {
                 let now = self.snapshot(false, COPY)?;
-                if now
-                    .as_ref()
-                    .is_none_or(|now| picture::shows_end(&now.nodes, text) > shown)
-                {
+                if now.as_ref().is_none_or(|now| took(now)) {
                     break;
                 }
                 if at.elapsed() >= limit {
@@ -5326,6 +5360,41 @@ impl MacDesktop {
 
     /// Reads a part of a self-drawn window screen by screen, down to its end or for `screens`
     /// screens. Other windows tell all of a list at once, so there it is a plain read.
+    /// Goes through the screens of a part and keeps a picture of each for the model.
+    fn gather_pictures(
+        &mut self,
+        target: Option<&Selector>,
+        screens: u32,
+        gate: &mut Gate,
+    ) -> Result<Outcome, Stop> {
+        /// More pictures than this make a reply slow.
+        const MOST: u32 = 6;
+        /// The share of a window that one step passes: what stays in view shows how they join.
+        const SHARE: f64 = 0.6;
+        let height = self
+            .snapshot(false, COPY)?
+            .map_or(0.0, |now| now.nodes[0].frame.size.height);
+        let by = ((height * SHARE) as i32 / STEP).max(1) as u32;
+        let mut taken = 0;
+        for screen in 0..screens.min(MOST) {
+            if screen > 0 {
+                match self.scroll(target, Direction::Down, by, gate)? {
+                    Outcome::Done => {}
+                    other => return Ok(other),
+                }
+                self.snapshot(false, COPY)?;
+            }
+            // The same picture again: the part has come to its end.
+            if !self.eyes.keep_screen() {
+                break;
+            }
+            taken += 1;
+        }
+        Ok(Outcome::Outline(format!(
+            "(the {taken} pictures of this message show the window while that part went down screen by screen, the first one first; what two of them show is one thing. It stands at the last one now. Answer from them all)"
+        )))
+    }
+
     fn gather(
         &mut self,
         target: Option<&Selector>,
@@ -5360,6 +5429,9 @@ impl MacDesktop {
         }
         while index != 0 && !snapshot.nodes[index].is(picture::PANE) {
             index = snapshot.nodes[index].parent.unwrap_or(0);
+        }
+        if !picture::system_reads() {
+            return self.gather_pictures(target, screens, gate);
         }
         let middle = center(&snapshot.nodes[index].frame).x;
         let step = ((snapshot.nodes[index].frame.size.height * SHARE) as i32 / STEP).max(1) as u32;
@@ -5927,6 +5999,18 @@ impl Desktop for MacDesktop {
             self.note_typed(text);
         }
         outcome
+    }
+
+    fn pictures(&mut self) -> (Vec<Vec<u8>>, bool) {
+        // The window in front may be another one than the last line saw.
+        if self.target.is_some() {
+            drop(self.snapshot(false, COPY));
+        }
+        self.eyes.pictures()
+    }
+
+    fn only_a_picture_shows(&mut self) -> bool {
+        self.eyes.is_only_seen()
     }
 
     fn untrue_path(&mut self, answer: &str) -> Option<String> {

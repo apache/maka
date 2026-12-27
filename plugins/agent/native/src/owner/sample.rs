@@ -18,11 +18,12 @@
  */
 
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use maka_agent_api::contract::{SampleInput, SampleOutput, SampleRole, SampleThinking};
 use maka_agent_engine::ModelSource;
 use maka_capabilities::call::Scope;
 use maka_event_log::applications::operations::OperationDispatchScope;
-use maka_model::prompt::{AssistantPart, Message};
+use maka_model::prompt::{AssistantPart, ContentPart, FileData, Message};
 use maka_plugin_core::operation::RecoveryRef;
 
 /// Fixed namespace scope for stateless `agent.sample` calls without a `sessionId`,
@@ -183,6 +184,7 @@ impl Owner {
     pub async fn sample(
         self: &Arc<Self>,
         input: SampleInput,
+        pictures: Vec<Vec<u8>>,
         scope: &Scope,
         operation: &RecoveryRef,
         dispatch: OperationDispatchScope,
@@ -312,6 +314,16 @@ impl Owner {
                             provider_options: None,
                         }),
                     }
+                }
+                if prepared.provider.input_modalities.image
+                    && let Some(Message::User { content, .. }) = prompt.last_mut()
+                {
+                    let pictures = pictures.iter().map(|picture| ContentPart::File {
+                        data: FileData::Data(BASE64.encode(picture)),
+                        media_type: "image/jpeg".into(),
+                        provider_options: None,
+                    });
+                    content.splice(0..0, pictures);
                 }
                 let max_output_tokens = match (
                     input.max_tokens.map(|n| u64::from(n.get())),

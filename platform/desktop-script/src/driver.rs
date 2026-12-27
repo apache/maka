@@ -40,6 +40,23 @@ const BUSY_PAUSES: [Duration; 3] = [
 ];
 
 const MAX_ROUNDS: usize = 10;
+/// Whether a line is to change what its window shows.
+fn shows_in_a_picture(line: &str) -> bool {
+    matches!(
+        parse_line(line).ok().flatten(),
+        Some(
+            Command::Click { .. }
+                | Command::Type { .. }
+                | Command::Key { .. }
+                | Command::Menu { .. }
+        )
+    )
+}
+
+/// What the model is told when its lines changed next to nothing in the picture.
+const NO_EFFECT: &str = "The picture shows the window as it was before your lines: what you pressed did nothing, or it is not what you took it for. Do not press the same place again: another place or another way, or stop.";
+/// Why an answer waits that was written before the picture of what the lines did.
+const UNSEEN_PICTURE: &str = "only a picture shows what your lines did, and this answer was written before it. This is the window now. When it shows that the goal is done, write the say line; when it does not, go on from what it shows, and do not do again what is done";
 /// Stands in the model's view for a text that names the person or the machine.
 const HIDDEN: &str = "(hidden)";
 
@@ -435,7 +452,9 @@ impl<'a> Driver<'a> {
         let mut messages = vec![Message {
             role: Role::System,
             content: prompt::system(),
+            pictures: Vec::new(),
         }];
+        let mut pictures_go = model.takes_pictures();
         let personal = self.desktop.personal();
         let mut reported = 0;
         let mut cut_off = None;
@@ -450,13 +469,45 @@ impl<'a> Driver<'a> {
             let content = personal
                 .iter()
                 .fold(content, |content, text| content.replace(text, HIDDEN));
+            // Only the newest pictures show the window as it is.
+            for message in &mut messages {
+                message.pictures.clear();
+            }
+            let (pictures, same) = if pictures_go {
+                self.desktop.pictures()
+            } else {
+                (Vec::new(), false)
+            };
+            let acted = self.lines[reported..]
+                .iter()
+                .any(|line| shows_in_a_picture(&line.text));
             messages.push(Message {
                 role: Role::User,
-                content,
+                content: match same && acted {
+                    true => format!("{content}\n\n{NO_EFFECT}"),
+                    false => content,
+                },
+                pictures,
             });
             reported = self.lines.len();
             self.runner.resume();
-            cut_off = match self.ask_when_free(model, &messages, round) {
+            let mut asked = self.ask_when_free(model, &messages, round);
+            if let (
+                Err(ModelError::Status {
+                    code: 400..=422, ..
+                }),
+                Some(last),
+            ) = (&asked, messages.last_mut())
+                && !last.pictures.is_empty()
+            {
+                pictures_go = false;
+                last.pictures.clear();
+                self.rounds.pop();
+                self.warnings
+                    .push("the model takes no pictures; asked again without them".into());
+                asked = self.ask_when_free(model, &messages, round);
+            }
+            cut_off = match asked {
                 Ok(()) => None,
                 Err(ModelError::TooLong) => Some("Your reply was too long and was cut off."),
                 // The lines that ran stay as they are; the model is told of them, as after a line
@@ -485,6 +536,7 @@ impl<'a> Driver<'a> {
                 messages.push(Message {
                     role: Role::Assistant,
                     content: written.join("\n"),
+                    pictures: Vec::new(),
                 });
             }
         }
@@ -892,6 +944,13 @@ impl<'a> Driver<'a> {
                         let head = outline.lines().next().unwrap_or_default();
                         !was_there(head) && !self.objected.iter().any(|told| told == head)
                     });
+                    let acted = self
+                        .lines
+                        .iter()
+                        .any(|line| line.round == round && shows_in_a_picture(&line.text));
+                    if dialog.is_none() && acted && self.desktop.only_a_picture_shows() {
+                        held_back = Some((UNSEEN_PICTURE.to_owned(), String::new()));
+                    }
                     if let Some(outline) = dialog {
                         self.objected
                             .extend(outline.lines().next().map(str::to_owned));

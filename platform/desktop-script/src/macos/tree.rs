@@ -224,6 +224,7 @@ pub fn inner_text(nodes: &[Node], index: usize, separator: &str) -> String {
     texts.join(separator)
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub nodes: Vec<Node>,
     pub elements: Vec<Element>,
@@ -280,6 +281,7 @@ impl Snapshot {
                 && a.title == b.title
                 && a.description == b.description
                 && a.value == b.value
+                && (a.drawn.is_none() || a.id == b.id)
         };
         self.nodes.len() == other.nodes.len()
             && self

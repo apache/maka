@@ -191,6 +191,10 @@ impl Iterator for Reply {
 }
 
 impl Model for Replies<'_> {
+    fn takes_pictures(&self) -> bool {
+        true
+    }
+
     fn stream(&self, messages: &[Message]) -> Pieces {
         self.job.show.think();
         let round = self.round.get() + 1;
@@ -207,6 +211,10 @@ impl Model for Replies<'_> {
         let prompt = Prompt {
             system,
             turns,
+            pictures: messages
+                .last()
+                .map(|last| last.pictures.clone())
+                .unwrap_or_default(),
             round: NonZeroU32::new(round).expect("rounds count from one"),
             max_tokens: NonZeroU32::new(MAX_TOKENS).expect("a reply has room"),
         };
@@ -232,12 +240,20 @@ impl Model for Replies<'_> {
         // at the answer or at a failed line, and the provider reports the usage only at the end.
         let cancel = self.job.cancel.clone();
         let model = self.job.model.clone();
+        let with_pictures = !prompt.pictures.is_empty();
         self.job.replies.spawn_on(
             async move {
                 let _ = sender.send(match model.complete(prompt, text, &cancel).await {
                     Ok(ModelFinishReason::Length) => Some(Err(ModelError::TooLong)),
                     Ok(_) => None,
-                    Err(error) => Some(Err(model_error(error.to_string()))),
+                    Err(error) => Some(Err(match model_error(error.to_string()) {
+                        // A model can be taken for one that takes pictures and refuse them: the
+                        // script engine then asks again without.
+                        ModelError::Reply(body) if with_pictures => {
+                            ModelError::Status { code: 400, body }
+                        }
+                        error => error,
+                    })),
                 });
             },
             &self.job.runtime,
@@ -348,6 +364,18 @@ impl Desktop for Halting<'_> {
     }
     fn unseen(&mut self) -> Option<String> {
         self.desktop.unseen()
+    }
+    fn untrue_path(&mut self, answer: &str) -> Option<String> {
+        self.desktop.untrue_path(answer)
+    }
+    fn pictures(&mut self) -> (Vec<Vec<u8>>, bool) {
+        if (self.halted)() {
+            return Default::default();
+        }
+        self.desktop.pictures()
+    }
+    fn only_a_picture_shows(&mut self) -> bool {
+        self.desktop.only_a_picture_shows()
     }
     fn settle(&mut self) {
         if !(self.halted)() {

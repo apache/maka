@@ -38,6 +38,9 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// JPEG files that belong to the text. A model that takes no pictures gets none.
+    #[serde(skip)]
+    pub pictures: Vec<Vec<u8>>,
 }
 
 /// Some text of the reply and the moment it arrived, which can be earlier than the moment the
@@ -57,6 +60,11 @@ pub trait Model {
 
     /// Says that `stream` comes soon, for a model that has something to get ready meanwhile.
     fn warm(&self) {}
+
+    /// Whether messages may hold pictures.
+    fn takes_pictures(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]

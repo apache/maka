@@ -628,6 +628,7 @@ impl ComputerAccess for BoundCall {
     fn sample<'a>(
         &'a self,
         input: maka_agent_api::contract::SampleInput,
+        pictures: Vec<Vec<u8>>,
         attempt: std::num::NonZeroU32,
         text: Arc<dyn Fn(&str) + std::marker::Send + Sync>,
         context: &'a Context,
@@ -667,6 +668,7 @@ impl ComputerAccess for BoundCall {
             };
             let sample = owner.sample(
                 input,
+                pictures,
                 &scope,
                 original,
                 dispatch,

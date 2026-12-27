@@ -109,6 +109,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             name: node.name().trim().to_owned(),
             index: None,
             within: None,
+            at: None,
         };
         if usable(&selector.name) && finds(nodes, &selector, member) {
             return Ok(selector);
@@ -131,6 +132,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
                 name: words,
                 index: None,
                 within: None,
+                at: None,
             };
             if finds(nodes, &selector, member) {
                 return Ok(selector);
@@ -148,6 +150,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             name: id.to_owned(),
             index: None,
             within: None,
+            at: None,
         };
         if finds(nodes, &selector, member) {
             return Ok(selector);
@@ -164,6 +167,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             name: String::new(),
             index: None,
             within: None,
+            at: None,
         };
         if finds(nodes, &selector, member) {
             return Ok(selector);

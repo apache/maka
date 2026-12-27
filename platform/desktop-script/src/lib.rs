@@ -34,3 +34,4 @@ pub mod presence;
 pub mod prompt;
 pub mod runner;
 pub mod script;
+pub mod sight;
