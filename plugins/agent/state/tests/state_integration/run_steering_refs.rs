@@ -495,6 +495,30 @@ async fn run_steering_refs_returns_all_external_steering_batches_in_fact_order()
         3,
         "expected opening message plus both ExternalSteeringEvent::Admitted messages in recall positions, got {positions:?}"
     );
+
+    // Capturing a session snapshot and building its Recall navigation index must succeed
+    // over the newly indexed ExternalSteeringEvent::Admitted positions (regression for
+    // `source position has no Recall document rule` in checkpoint publishing).
+    let history = maka_agent_state::session_history::SessionHistory::new(
+        fx._root.data_writer().unwrap(),
+        spec.owner.clone(),
+        session.into(),
+    );
+    let history_cut = history.capture().await.unwrap();
+    let snapshot = history
+        .capture_snapshot(
+            maka_agent_state::session_history::snapshot::CaptureRequest {
+                id: maka_agent_facts::history_snapshot::SnapshotId::new(),
+                cut: history_cut,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    snapshot
+        .ensure_navigation(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("snapshot navigation must succeed for ExternalSteeringEvent::Admitted positions");
 }
 
 #[tokio::test]
