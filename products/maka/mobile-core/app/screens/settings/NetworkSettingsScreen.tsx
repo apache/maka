@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal } from 'nsh';
+import { cleanup, effect, signal, untracked } from 'nsh';
 import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
@@ -49,12 +49,14 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     port.set(value.proxy.port ? String(value.proxy.port) : '');
     bypass.set(value.proxy.bypassList.join('\n'));
   };
-  const reload = () =>
-    void work.run(async () => {
-      const value = await rpc.query('settings', 'network', {});
-      if (work.canWrite()) accept(value);
-    });
-  reload();
+  const load = async () => {
+    const value = await rpc.query('settings', 'network', {});
+    if (work.canWrite()) accept(value);
+  };
+  const reload = () => void work.run(load);
+  effect(() => {
+    if ((props.active?.() ?? true) && !untracked(draft)) untracked(reload);
+  });
   const proxy = () => draft()!;
   const edit = (changes: Partial<NetworkProxy>) => draft.set({ ...proxy(), ...changes });
   const dirty = () =>
@@ -95,8 +97,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
         basis.set(null);
         draft.set(null);
         try {
-          const value = await rpc.query('settings', 'network', {});
-          if (work.canWrite()) accept(value);
+          await load();
         } catch (cause) {
           throw new LocalizedSettingsError('Could not read or update settings.', { cause });
         }
