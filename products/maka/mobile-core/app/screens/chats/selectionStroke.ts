@@ -18,31 +18,21 @@
  */
 
 import type { ScrollRef, ViewRef } from 'nsh';
-import { strokeModel, type Finger, type Frame } from './selectionStrokeModel.ts';
+import {
+  frameStep,
+  strokeModel,
+  type Finger,
+  type Frame,
+  type Insets,
+} from './selectionStrokeModel.ts';
+
 type Row = { key?: string; view: Pick<ViewRef, 'measure'>; index?: number };
 
 export type StrokeViewport = {
-  ref: Pick<ScrollRef, 'measure' | 'scrollTo'>;
-  offset: () => number;
-  insets: () => { top: number; bottom: number };
+  ref: Pick<ScrollRef, 'scrollTo'>;
+  measure: () => Promise<{ top: number; bottom: number; offset: number } | undefined>;
+  insets: () => Insets;
 };
-
-// Plain Scrolls mount the entire catalog. Slide a viewport-sized window with the finger.
-export function nearbyRows(start: number, radius: number, row: (index: number) => Row | undefined) {
-  return (center = start) => {
-    const rows: Row[] = [];
-    function add(index: number) {
-      const item = row(index);
-      if (item) rows.push({ ...item, index });
-    }
-    add(center);
-    for (let i = 1; i <= radius; i++) {
-      add(center - i);
-      add(center + i);
-    }
-    return rows;
-  };
-}
 
 export function selectionStroke(start: Finger[], width: number) {
   const model = strokeModel(start, width);
@@ -70,10 +60,44 @@ export function selectionStroke(start: Finger[], width: number) {
   };
 }
 
+// Plain Scrolls mount the entire catalog. Slide a viewport-sized window with the finger.
+export function nearbyRows(start: number, radius: number, row: (index: number) => Row | undefined) {
+  return (center = start) => {
+    const rows: Row[] = [];
+    function add(index: number) {
+      const item = row(index);
+      if (item) rows.push({ ...item, index });
+    }
+    add(center);
+    for (let i = 1; i <= radius; i++) {
+      add(center - i);
+      add(center + i);
+    }
+    return rows;
+  };
+}
+
+export function scrollViewport(
+  ref: Pick<ScrollRef, 'scrollTo' | 'measure'>,
+  offset: () => number,
+  insets: StrokeViewport['insets'],
+): StrokeViewport {
+  return {
+    ref,
+    insets,
+    async measure() {
+      const box = await ref.measure();
+      if (!box) return;
+      const top = box.pagePosition.y;
+      return { top, bottom: top + box.bounds.size.height, offset: offset() };
+    },
+  };
+}
+
 // Only a stroke that starts a new selection owns its cancellation.
 export type StrokeSelection = (keys: string[]) => void | (() => void);
 
-export function scrollingStroke(
+export function scrollingSelectionStroke(
   start: Finger[],
   width: number,
   viewport: StrokeViewport,
@@ -84,13 +108,14 @@ export function scrollingStroke(
   const candidate = strokeModel(start, width);
   if (!candidate) return;
   const model = candidate;
-  model.initialize(viewport.offset());
   const { origin } = model;
-  let discard: (() => void) | void;
   let tick: number | undefined;
+  let lastFrame: number | undefined;
   let measuring = false;
+  let stale = false;
   let frames: Frame[] = [];
-  let measuredAt = model.offset;
+  let discard: (() => void) | undefined;
+  let measuredAt = 0;
   let measuredTop: number;
   let measuredBottom: number;
   let top: number;
@@ -99,6 +124,7 @@ export function scrollingStroke(
   function stop() {
     if (tick !== undefined) cancelAnimationFrame(tick);
     tick = undefined;
+    lastFrame = undefined;
   }
 
   function finish() {
@@ -113,57 +139,70 @@ export function scrollingStroke(
     undo?.();
   }
 
-  function step() {
-    if (model.finger === undefined) return 0;
-    return model.step(top, bottom, viewport.insets());
+  function advance(time: number) {
+    tick = undefined;
+    const speed = model.speed(top, bottom, viewport.insets());
+    if (model.next(speed, enabled()) === 'stop') return stop();
+    if (lastFrame === undefined) {
+      lastFrame = time;
+      tick = requestAnimationFrame(advance);
+      return;
+    }
+    const dy = frameStep(speed, time - lastFrame);
+    lastFrame = time;
+    // Native clamping produces no offset change and therefore no next frame.
+    viewport.ref.scrollTo({ y: model.offset + dy, animated: false });
   }
 
   function apply() {
     if (model.cancelled || measuring || !frames.length || !model.hasRange) return;
     if (!enabled()) return stop();
-    const { keys, entering } = model.select(frames, top, bottom, viewport.insets());
+    const insets = viewport.insets();
+    const { keys, entering } = model.select(frames, top, bottom, insets);
     if (keys.length) {
       const undo = select(keys);
       if (undo) discard = undo;
-      if (!enabled()) return stop();
-      if (entering) return void measure();
+      if (measuring || model.cancelled) return;
+      if ((entering || undo) && enabled()) return void measure();
     }
-    const dy = step();
-    if (!dy || model.cancelled || model.next(dy, enabled()) === 'stop') return stop();
-    if (tick !== undefined) return;
-    // Only an actual scroll schedules the next step. Native clamping ends the loop.
-    tick = requestAnimationFrame(() => {
-      tick = undefined;
-      const dy = step();
-      if (dy && !model.cancelled && !measuring && enabled())
-        viewport.ref.scrollTo({ y: model.offset + dy, animated: false });
-    });
+    if (model.next(model.speed(top, bottom, insets), enabled()) === 'stop') return stop();
+    if (tick === undefined) tick = requestAnimationFrame(advance);
   }
 
   async function measure(): Promise<void> {
-    if (model.cancelled || measuring) return;
+    if (model.cancelled) return;
+    if (measuring) {
+      stale = true;
+      return;
+    }
     measuring = true;
-    const y = viewport.offset();
-    const focus = (model.finger ?? origin) + y;
+    stale = false;
+    if (tick !== undefined) cancelAnimationFrame(tick);
+    tick = undefined;
+    const focus = (model.finger ?? origin) + model.offset;
     const distance = (row: Frame) => Math.max(row.top - focus, focus - row.bottom);
     const center = frames.length
       ? frames.reduce((a, b) => (distance(a) <= distance(b) ? a : b)).index
       : undefined;
     const [box, measured] = await Promise.all([
-      viewport.ref.measure(),
+      viewport.measure(),
       Promise.all(
         rows(center).map(async ({ key, view, index }) => {
           const frame = await view.measure();
           if (!frame) return;
-          const top = frame.pagePosition.y + y;
-          return { key, index, top, bottom: top + frame.bounds.size.height };
+          return {
+            key,
+            index,
+            top: frame.pagePosition.y,
+            bottom: frame.pagePosition.y + frame.bounds.size.height,
+          };
         }),
       ),
     ]);
     measuring = false;
     if (model.cancelled) return;
+    if (stale) return measure();
     if (!box) return cancel();
-    if (y !== viewport.offset()) return measure();
     const initial = !frames.length;
     frames = measured.filter((frame) => !!frame);
     if (
@@ -171,33 +210,46 @@ export function scrollingStroke(
       (initial &&
         (frames.length < 2 ||
           !frames.some(
-            (row) => row.key !== undefined && row.top <= origin + y && row.bottom >= origin + y,
+            (row) => row.key !== undefined && row.top <= origin && row.bottom >= origin,
           )))
     )
       return cancel();
-    top = box.pagePosition.y;
-    bottom = top + box.bounds.size.height;
-    model.measured(y);
-    measuredAt = y;
-    measuredTop = Math.min(...frames.map((row) => row.top));
-    measuredBottom = Math.max(...frames.map((row) => row.bottom));
+    top = box.top;
+    bottom = box.bottom;
+    measuredAt = box.offset;
+    measuredTop = Infinity;
+    measuredBottom = -Infinity;
+    for (const frame of frames) {
+      frame.top += measuredAt;
+      frame.bottom += measuredAt;
+      measuredTop = Math.min(measuredTop, frame.top);
+      measuredBottom = Math.max(measuredBottom, frame.bottom);
+    }
+    if (initial) model.initialize(measuredAt);
+    else model.scroll(measuredAt);
     apply();
   }
 
   void measure();
   return {
     cancel,
+    finish,
     get cancelled() {
       return model.cancelled;
     },
-    finish,
-    scroll() {
-      if (model.cancelled || model.finger === undefined || !model.scroll(viewport.offset())) return;
-      const y = model.offset + model.finger;
+    layout: () => void measure(),
+    scroll(y: number) {
+      if (model.cancelled) return;
+      if (measuring) {
+        stale = true;
+        return;
+      }
+      if (!model.scroll(y)) return;
+      const focus = y + model.finger!;
       if (
-        y < measuredTop ||
-        y >= measuredBottom ||
-        Math.abs(model.offset - measuredAt) >= Math.min(44, (bottom - top) / 4)
+        focus < measuredTop ||
+        focus >= measuredBottom ||
+        Math.abs(y - measuredAt) >= Math.min(44, (bottom - top) / 4)
       )
         void measure();
       else apply();
@@ -206,8 +258,8 @@ export function scrollingStroke(
       if (model.cancelled) return;
       const result = model.move(points);
       if (result === 'cancel') return cancel();
-      if (result !== 'move') stop();
-      else apply();
+      if (result !== 'move') return stop();
+      apply();
     },
   };
 }

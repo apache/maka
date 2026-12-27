@@ -21,8 +21,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileQuote } from '../app/draftQuotes.ts';
 import { selectFiles } from '../app/state/fileQuotes.ts';
-import { scrollingStroke } from '../app/screens/chats/selectionStroke.ts';
-import { strokeModel, type Frame } from '../app/screens/chats/selectionStrokeModel.ts';
+import { scrollingSelectionStroke, scrollViewport } from '../app/screens/chats/selectionStroke.ts';
+import {
+  catalogInsets,
+  frameStep,
+  scrollOffset,
+  strokeModel,
+  type Frame,
+} from '../app/screens/chats/selectionStrokeModel.ts';
 
 const pair = (y: number, x = 100) =>
   [1, 2].map((identifier) => ({
@@ -51,14 +57,14 @@ test('edge sweep accumulates visible rows once, skips unavailable entries, and r
   assert.deepEqual(model.select(catalog, 40, 340, inset).keys, ['11', '12', '13']);
   const selected = ['11', '12', '13'];
   for (let i = 0; i < 36; i++) {
-    const dy = model.step(40, 340, inset);
+    const dy = frameStep(model.speed(40, 340, inset), 1000 / 60);
     assert.ok(dy > 0);
     assert.equal(model.scroll(model.offset + dy), true);
     selected.push(...model.select(catalog, 40, 340, inset).keys);
   }
   assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20', '21']);
   assert.equal(model.move(pair(75)), 'move');
-  assert.ok(model.step(40, 340, inset) < 0);
+  assert.ok(model.speed(40, 340, inset) < 0);
   assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
   model.cancel();
   assert.equal(model.scroll(model.offset - 12), false);
@@ -68,13 +74,16 @@ test('edge sweep accumulates visible rows once, skips unavailable entries, and r
 test('center movement stops, an edge reverses, and losing a finger cancels', () => {
   const model = sweep();
   assert.equal(model.move(pair(78)), 'move');
-  assert.ok(model.step(40, 340, inset) < 0);
-  assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+  assert.ok(model.speed(40, 340, inset) < 0);
+  assert.equal(
+    model.scroll(model.offset + frameStep(model.speed(40, 340, inset), 1000 / 60)),
+    true,
+  );
   assert.equal(model.move(pair(210)), 'move');
-  assert.equal(model.step(40, 340, inset), 0);
-  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.equal(model.speed(40, 340, inset), 0);
+  assert.equal(model.next(model.speed(40, 340, inset), true), 'stop');
   assert.equal(model.move(pair(78)), 'move');
-  assert.notEqual(model.step(40, 340, inset), 0);
+  assert.notEqual(model.speed(40, 340, inset), 0);
   assert.equal(model.move(pair(78).slice(1)), 'cancel');
   assert.equal(model.move(pair(300)), 'cancel');
   assert.equal(model.scroll(model.offset + 12), false);
@@ -84,7 +93,7 @@ test('termination before measured frames cannot select or advance', () => {
   const model = sweep();
   assert.equal(model.move(pair(78)), 'move');
   model.cancel();
-  assert.equal(model.next(model.step(40, 340, inset), true), 'stop');
+  assert.equal(model.next(model.speed(40, 340, inset), true), 'stop');
   assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
   assert.equal(model.scroll(model.offset - 12), false);
 });
@@ -95,10 +104,10 @@ test('dragging beyond the dock only covers visible rows and the quota can stop f
   const selected = model.select(catalog, 40, 340, inset).keys;
   assert.deepEqual(selected, ['11', '12', '13']);
   assert.equal(selected.length, 3);
-  const dy = model.step(40, 340, inset);
-  assert.ok(dy > 0);
-  assert.equal(model.next(dy, selected.length < 3), 'stop');
-  assert.equal(model.next(dy, true), 'scroll');
+  const speed = model.speed(40, 340, inset);
+  assert.ok(speed > 0);
+  assert.equal(model.next(speed, selected.length < 3), 'stop');
+  assert.equal(model.next(speed, true), 'scroll');
 });
 
 test('recycled frames continue the sweep until the native offset clamps', () => {
@@ -109,8 +118,11 @@ test('recycled frames continue the sweep until the native offset clamps', () => 
     const start = Math.floor(model.offset / 50);
     const frames = Array.from({ length: 8 }, (_, index) => row(start + index));
     selected.push(...model.select(frames, 40, 340, inset).keys);
-    assert.ok(model.step(40, 340, inset) > 0);
-    assert.equal(model.scroll(model.offset + model.step(40, 340, inset)), true);
+    assert.ok(model.speed(40, 340, inset) > 0);
+    assert.equal(
+      model.scroll(model.offset + frameStep(model.speed(40, 340, inset), 1000 / 60)),
+      true,
+    );
   }
   assert.deepEqual(selected, ['11', '12', '13', '15', '16', '17', '18', '19', '20']);
   assert.equal(model.scroll(model.offset), false);
@@ -146,6 +158,46 @@ test('one finger, edge gestures, horizontal movement, pinch and third touches do
   }
 });
 
+test('an edge hold travels equally far at 60 and 120 Hz and never catches up an entire stall', () => {
+  const model = sweep();
+  model.move(pair(310));
+  const speed = model.speed(40, 340, inset);
+  const travel = (hz: number) => hz * frameStep(speed, 1000 / hz);
+  assert.equal(travel(60), 720);
+  assert.equal(travel(120), travel(60));
+  assert.equal(frameStep(speed, 500), travel(60) / 30);
+  model.move(pair(70));
+  assert.equal(frameStep(model.speed(40, 340, inset), 1000 / 120), -6);
+});
+
+test('a stroke before the first scroll event uses the measured content position and live occlusion', () => {
+  const offset = scrollOffset(20, { bounds: { origin: { y: 800 } }, pagePosition: { y: 940 } });
+  assert.equal(offset, -120);
+  const model = strokeModel(pair(250), 360)!;
+  model.move(pair(490));
+  model.initialize(offset);
+  const rows = [
+    { key: 'start', top: 100, bottom: 160 },
+    { key: 'next', top: 160, bottom: 220 },
+    { key: 'under bar', top: 300, bottom: 360 },
+  ];
+  const occluded = catalogInsets({ top: 112, bottom: 100 }, 48, 16);
+  assert.deepEqual(model.select(rows, 20, 520, occluded).keys, ['start', 'next']);
+  model.move(pair(402));
+  assert.ok(model.speed(20, 520, occluded) > 0);
+  const expanded = catalogInsets({ top: 42, bottom: 20 }, 48, 16);
+  assert.equal(model.speed(20, 520, expanded), 0);
+  const dock = catalogInsets({ top: 42, bottom: 20 }, 48, 120);
+  assert.ok(model.speed(20, 520, dock) > 0);
+  assert.deepEqual(model.select(rows, 20, 520, expanded).keys, ['under bar']);
+  model.move(pair(150));
+  assert.ok(model.speed(20, 520, occluded) < 0);
+  assert.deepEqual(
+    model.select([{ key: 'behind title', top: -20, bottom: 60 }], 20, 520, occluded).keys,
+    [],
+  );
+});
+
 const view = (y: number, height: number) => ({
   measure: async () => ({
     pagePosition: { x: 0, y },
@@ -157,14 +209,14 @@ test('a sweep checks rows while dragging; cancellation discards only a selection
   for (const mode of ['start', 'extend', 'cancel', 'cancel-extend']) {
     const previous = mode.endsWith('extend') ? ['earlier'] : [];
     const selected = [...previous];
-    const stroke = scrollingStroke(
+    const stroke = scrollingSelectionStroke(
       pair(100),
       360,
-      {
-        ref: { ...view(0, 500), scrollTo: () => assert.fail('away from the edge') },
-        offset: () => 0,
-        insets: () => inset,
-      },
+      scrollViewport(
+        { ...view(0, 500), scrollTo: () => assert.fail('away from the edge') },
+        () => 0,
+        () => inset,
+      ),
       () => ['a', 'b', 'c'].map((key, i) => ({ key, view: view(60 + i * 60, 60) })),
       () => true,
       (keys) => {
@@ -192,51 +244,53 @@ test('a sweep checks rows while dragging; cancellation discards only a selection
   }
 });
 
-test('lift includes the newly mounted edge row before the next periodic measurement', async () => {
-  let offset = 0;
-  const selected: string[] = [];
-  const stroke = scrollingStroke(
-    pair(60),
-    360,
-    {
-      ref: { ...view(0, 300), scrollTo: () => assert.fail('manual scroll') },
-      offset: () => offset,
-      insets: () => ({ top: 0, bottom: 0 }),
-    },
-    () =>
-      Array.from({ length: 7 }, (_, i) => {
-        const key = Math.floor(offset / 40) + i;
-        return { key: String(key), view: view(key * 40 - offset, 40) };
-      }),
-    () => true,
-    (keys) => {
-      selected.push(...keys);
-    },
-  )!;
-  const flush = () => new Promise((resolve) => setImmediate(resolve));
-  await flush();
-  stroke.move(pair(243));
-  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6']);
-  await flush();
-  offset = 40;
-  stroke.scroll();
-  await flush();
-  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
-  stroke.finish();
-  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
-});
+for (const when of ['during', 'after']) {
+  test(`lift includes the newly mounted edge row when scrolling ${when} selection layout`, async () => {
+    let offset = 0;
+    const selected: string[] = [];
+    const stroke = scrollingSelectionStroke(
+      pair(60),
+      360,
+      scrollViewport(
+        { ...view(0, 300), scrollTo: () => assert.fail('manual scroll') },
+        () => offset,
+        () => ({ top: 0, bottom: 0 }),
+      ),
+      () =>
+        Array.from({ length: 7 }, (_, i) => {
+          const key = Math.floor(offset / 40) + i;
+          return { key: String(key), view: view(key * 40 - offset, 40) };
+        }),
+      () => true,
+      (keys) => {
+        selected.push(...keys);
+      },
+    )!;
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    await flush();
+    stroke.move(pair(243));
+    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6']);
+    if (when === 'after') await flush();
+    offset = 40;
+    stroke.scroll(offset);
+    await flush();
+    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
+    stroke.finish();
+    assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
+  });
+}
 
 test('the first drag stops at the remaining file slots before release', async () => {
   const quotes = [fileQuote('already.ts')];
   let selected: string[] = [];
-  const stroke = scrollingStroke(
+  const stroke = scrollingSelectionStroke(
     pair(60),
     360,
-    {
-      ref: { ...view(0, 300), scrollTo: () => assert.fail('file quota exhausted') },
-      offset: () => 0,
-      insets: () => ({ top: 0, bottom: 0 }),
-    },
+    scrollViewport(
+      { ...view(0, 300), scrollTo: () => assert.fail('file quota exhausted') },
+      () => 0,
+      () => ({ top: 0, bottom: 0 }),
+    ),
     () =>
       ['a.ts', undefined, 'already.ts', 'b.ts', 'c.ts'].map((key, i) => ({
         key,

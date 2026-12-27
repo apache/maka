@@ -21,14 +21,15 @@ import { cleanup, windowSize, type GestureResponderEvent, type ScrollRef, type V
 import { spacing } from '../../theme/tokens';
 import {
   nearbyRows,
-  scrollingStroke,
+  scrollingSelectionStroke,
+  scrollViewport,
   type StrokeSelection,
   type StrokeViewport,
 } from './selectionStroke';
 
 export function fileStroke(enabled: () => boolean, select: StrokeSelection) {
   const rows = new Map<number, { view: ViewRef; path?: string }>();
-  let stroke: ReturnType<typeof scrollingStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   let viewport: StrokeViewport | undefined;
   let offset = 0;
   let firstDown: number | undefined;
@@ -43,13 +44,14 @@ export function fileStroke(enabled: () => boolean, select: StrokeSelection) {
 
   return {
     attach(ref: ScrollRef, insets: StrokeViewport['insets']) {
-      viewport = { ref, offset: () => offset, insets };
+      viewport = scrollViewport(ref, () => offset, insets);
       offset = 0;
     },
     scroll(y: number) {
       offset = y;
-      stroke?.scroll();
+      stroke?.scroll(y);
     },
+    layout: () => stroke?.layout(),
     rows,
     cancel,
     suppressPress: () => suppressPress,
@@ -69,7 +71,7 @@ export function fileStroke(enabled: () => boolean, select: StrokeSelection) {
       if (!enabled() || !rows.get(index)?.path || !viewport) return false;
       const size = windowSize();
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
-      stroke = scrollingStroke(
+      stroke = scrollingSelectionStroke(
         touches,
         size.width,
         viewport,

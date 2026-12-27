@@ -267,7 +267,7 @@ import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
-import { scrollingStroke } from './selectionStroke';
+import { scrollingSelectionStroke, scrollViewport } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
@@ -2467,7 +2467,7 @@ export function ChatScreen(
   const messageRows = new Map<string, ViewRef>();
   const stroking = signal(false);
   let firstDown: number | undefined;
-  let stroke: ReturnType<typeof scrollingStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   const endStroke = () => {
     firstDown = undefined;
     stroke?.cancel();
@@ -3745,6 +3745,11 @@ export function ChatScreen(
       pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     let transcriptOffset = 0;
+    const strokeInsets = computed(() => ({ top: transcriptTop(), bottom: transcriptBottom() }));
+    effect(() => {
+      strokeInsets();
+      untracked(() => stroke?.layout());
+    });
     cleanup(endStroke);
     const captureStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
       if (touches.length === 1) {
@@ -3760,14 +3765,10 @@ export function ChatScreen(
       firstDown = undefined;
       const ref = transcriptRef();
       if (!ref || !canStroke() || !visibleRange() || turns().length < 2) return false;
-      stroke = scrollingStroke(
+      stroke = scrollingSelectionStroke(
         touches,
         windowSize().width,
-        {
-          ref,
-          offset: () => transcriptOffset,
-          insets: () => ({ top: transcriptTop(), bottom: transcriptBottom() }),
-        },
+        scrollViewport(ref, () => transcriptOffset, strokeInsets),
         () => Array.from(messageRows, ([key, view]) => ({ key, view })),
         canStroke,
         applyStroke,
@@ -4232,14 +4233,16 @@ export function ChatScreen(
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           viewabilityConfig={{
-            viewportInset: { top: transcriptTop(), bottom: transcriptBottom() },
+            viewportInset: strokeInsets(),
           }}
           onViewableItemsChange={({ viewableItems }) => visibleRows.set(viewableItems)}
           onLayout={({ bounds }) => {
+            stroke?.layout();
             readingWidth.set(bounds.size.width - left() - right());
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
+            stroke?.layout();
             folded.set(reading.contentHeight(folded(), size.height));
           }}
           onScrollDragStart={({ offset }) => {
@@ -4258,7 +4261,7 @@ export function ChatScreen(
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
             transcriptOffset = offset.y;
-            stroke?.scroll();
+            stroke?.scroll(offset.y);
             if (ctrl.isRoom() && !openedTranscript) return;
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));

@@ -406,16 +406,21 @@ export function ProjectFilesScreen(props: {
 
   function ProjectContent() {
     const insets = safeAreaInsets();
+    const strokeInsets = computed(() => ({
+      top: insets().top,
+      bottom: editing() ? 0 : insets().bottom,
+    }));
+    effect(() => {
+      strokeInsets();
+      if (segment() === 1) dirEntries();
+      stroke.layout();
+    });
     cleanup(stroke.cancel);
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
-          ref={(view) =>
-            stroke.attach(view, () => ({
-              top: insets().top,
-              bottom: editing() ? 0 : insets().bottom,
-            }))
-          }
+          ref={(view) => stroke.attach(view, strokeInsets)}
+          onLayout={stroke.layout}
           onScroll={({ offset }) => stroke.scroll(offset.y)}
           onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}

@@ -21,7 +21,22 @@ import type { TouchPoint } from 'nsh';
 
 export type Finger = Pick<TouchPoint, 'identifier' | 'pageX' | 'pageY' | 'pointerType'>;
 export type Frame = { key?: string; top: number; bottom: number; index?: number };
-type Insets = { top: number; bottom: number };
+export type Insets = { top: number; bottom: number };
+
+export function frameStep(speed: number, elapsedMs: number) {
+  return (speed * Math.min(elapsedMs, 1000 / 30)) / 1000;
+}
+
+export function catalogInsets(page: Insets, tabsHeight: number, bottomPadding: number): Insets {
+  return { top: page.top + tabsHeight, bottom: Math.max(page.bottom, bottomPadding) };
+}
+
+export function scrollOffset(
+  viewportTop: number,
+  marker: { bounds: { origin: { y: number } }; pagePosition: { y: number } },
+) {
+  return viewportTop + marker.bounds.origin.y - marker.pagePosition.y;
+}
 
 export function strokeModel(start: Finger[], width: number) {
   if (
@@ -62,10 +77,9 @@ export function strokeModel(start: Finger[], width: number) {
       cancelled = true;
     },
     initialize(y: number) {
-      offset = y;
-      low = high = origin + y;
-    },
-    measured(y: number) {
+      // Touch moves can arrive before the first measurement resolves.
+      low += y - offset;
+      high += y - offset;
       offset = y;
     },
     move(points: Finger[]): 'cancel' | 'stop' | 'claim' | 'move' {
@@ -98,8 +112,9 @@ export function strokeModel(start: Finger[], width: number) {
       return 'move';
     },
     scroll(y: number) {
-      if (cancelled || finger === undefined || offset === y) return false;
+      if (cancelled || offset === y) return false;
       offset = y;
+      if (finger === undefined) return false;
       extend();
       return true;
     },
@@ -108,7 +123,7 @@ export function strokeModel(start: Finger[], width: number) {
       const to = Math.min(high, bottom - inset.bottom + offset);
       const entering = visited.size < 2;
       const keys: string[] = [];
-      if (!cancelled && high !== low)
+      if (!cancelled && from < to)
         for (const frame of frames) {
           if (
             frame.key === undefined ||
@@ -125,17 +140,17 @@ export function strokeModel(start: Finger[], width: number) {
         entering,
       };
     },
-    next(step: number, enabled: boolean): 'stop' | 'scroll' {
-      return step && enabled && !cancelled ? 'scroll' : 'stop';
+    next(speed: number, enabled: boolean): 'stop' | 'scroll' {
+      return speed && enabled && !cancelled ? 'scroll' : 'stop';
     },
-    step(top: number, bottom: number, inset: Insets) {
-      if (finger === undefined) return 0;
+    speed(top: number, bottom: number, inset: Insets) {
+      if (cancelled || finger === undefined) return 0;
       const start = top + inset.top;
       const end = bottom - inset.bottom;
       const edge = Math.min(56, (end - start) / 4);
       if (edge <= 0) return 0;
       const depth = Math.max(0, finger - end + edge) - Math.max(0, start + edge - finger);
-      return Math.sign(depth) * Math.ceil(12 * Math.min(1, Math.abs(depth) / edge));
+      return Math.sign(depth) * 60 * Math.ceil(12 * Math.min(1, Math.abs(depth) / edge));
     },
   };
 }
