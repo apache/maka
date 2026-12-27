@@ -18,7 +18,12 @@
  */
 
 import { createUsageHosts } from './usageHosts';
-import { followScanLink, isPendingDeepLink } from './pendingDeepLink';
+import {
+  followScanLink,
+  isPendingDeepLink,
+  sessionLink,
+  type SessionLink,
+} from './pendingDeepLink';
 import {
   batch,
   computed,
@@ -81,14 +86,6 @@ const pairingError = signal<string | null>(null);
 let pairingGeneration = 0;
 let manualWebSocketRoot: string | undefined;
 
-export type SessionLink = {
-  target: 'session';
-  rootId?: string;
-  sessionId: string;
-  inChat: boolean;
-  binding?: string;
-};
-
 type DeepLink =
   | SessionLink
   | { target: 'roomInvite'; uri: string }
@@ -97,7 +94,7 @@ type DeepLink =
 const deepLinkRequest = signal<DeepLink | null>(null);
 
 export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
-  deepLinkRequest.set({ target: 'session', ...target, inChat: false });
+  deepLinkRequest.set({ target: 'session', ...target });
 }
 
 export const currentDeepLink = () => deepLinkRequest();
@@ -363,17 +360,6 @@ function applySnapshot(next: HostStateSnapshot) {
 export function isValidPairUri(raw: string): boolean {
   const trimmed = raw.trim();
   return trimmed.startsWith(PAIR_URI_PREFIX) && trimmed.length > PAIR_URI_PREFIX.length;
-}
-
-function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined {
-  const match = /^maka:\/\/(?:root\/([a-f0-9]{64})\/)?session\/([A-Za-z0-9_-]+)$/.exec(url);
-  if (match)
-    return {
-      target: 'session',
-      rootId: match[1] ?? sourceRoot,
-      sessionId: match[2]!,
-      inChat: sourceRoot !== undefined,
-    };
 }
 
 export function openChatLink(

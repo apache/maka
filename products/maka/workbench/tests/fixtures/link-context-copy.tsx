@@ -20,7 +20,7 @@
 import { cleanup, mount, signal, Text, View } from 'nsh';
 import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { AnswerSourceList } from '../../app/AnswerSources';
-import { BotReply } from '../../app/BotReply';
+import { BakaReply } from '../../app/BakaReply';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { FinalActions } from '../../app/FinalActions';
@@ -31,7 +31,7 @@ import { toast } from '../../app/toastStore';
 const CHAT_MARKDOWN =
   'Plain chat intro. Visit [Apache Maka](https://github.com/apache/maka) or [**bold** and `code` docs](https://example.com/nested?a=1&b=2) or [blank link](<>) today.';
 const ROOM_MARKDOWN = 'Room notes with [Room Guide](https://example.com/room-guide).';
-const BOT_MARKDOWN = 'Bot reply linking to [Bot Docs](https://example.com/bot-docs).';
+const BAKA_MARKDOWN = 'Baka reply linking to [Baka Docs](https://example.com/baka-docs).';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
@@ -83,14 +83,14 @@ mount(() => {
     pinned: false,
   });
 
-  const botMessages = [
+  const bakaMessages = [
     {
       sequence: 1,
       messageId: 'b1',
       index: 0,
       at: 1000,
       turnId: 't1',
-      text: BOT_MARKDOWN,
+      text: BAKA_MARKDOWN,
     },
   ];
 
@@ -172,8 +172,8 @@ mount(() => {
           onPreviewImage={() => {}}
           onUserScroll={() => {}}
         />
-        <BotReply
-          messages={() => botMessages}
+        <BakaReply
+          messages={() => bakaMessages}
           sessionId="s1"
           live={() => false}
           openLink={openLink}

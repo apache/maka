@@ -479,7 +479,7 @@ pub(crate) fn landmarks_selected_index(
             origin_raw.map(|s| serde_json::from_str(&s)).transpose()?;
         let label = if origin.is_some() {
             // Never expose internal host-authored wake-up prompt text in landmark labels;
-            // Bot callers populate sanitized SendUser previews for these turns.
+            // Baka callers populate sanitized SendUser previews for these turns.
             String::new()
         } else {
             let body = if let (Some(bid), Some(bslot)) = (block_id, block_slot) {

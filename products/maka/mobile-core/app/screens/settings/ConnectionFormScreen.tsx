@@ -81,6 +81,7 @@ export function ConnectionFormScreen(
   const progress = signal('');
   const login = signal<SettingsLoginPrompt | null>(null);
   const target = props.target;
+  let initial: ReturnType<typeof suggestConnection>;
   let connectionId = 'connectionId' in target ? target.connectionId : undefined;
 
   cleanup(() => {
@@ -117,7 +118,7 @@ export function ConnectionFormScreen(
     detail.set(facts);
     credential.set(stored);
     usage.set(storedUsage);
-    const initial = facts
+    initial = facts
       ? { name: facts.name, slug: facts.target.slug }
       : suggestConnection(
           descriptor,
@@ -125,20 +126,19 @@ export function ConnectionFormScreen(
         );
     name.set(initial.name);
     slug.set(initial.slug);
+    provider.set(descriptor);
     baseUrl.set(String(configuration().baseUrl ?? ''));
     enabled.set(facts?.enabled ?? true);
     compaction.set(configuration().serverSideCompaction === true);
     overlay.set(initialOverlay());
-    provider.set(descriptor);
-    if (!facts) baseUrl.set(String(configuration().baseUrl ?? ''));
   };
   const reload = () => void work.run(load);
   const dirtyDetails = () =>
     !!provider() &&
-    (!detail() ||
-      name() !== detail()!.name ||
+    (name() !== initial.name ||
+      slug() !== initial.slug ||
       baseUrl() !== String(configuration().baseUrl ?? '') ||
-      enabled() !== detail()!.enabled ||
+      enabled() !== (detail()?.enabled ?? true) ||
       compaction() !== (configuration().serverSideCompaction === true) ||
       overlay() !== initialOverlay());
   const save = () =>
@@ -321,8 +321,8 @@ export function ConnectionFormScreen(
       work={work}
       ready={!!provider()}
       reload={reload}
-      dirty={dirtyDetails() || !!key() || !!usageSecret()}
-      save={dirtyDetails() ? save : undefined}
+      dirty={dirtyDetails() || key() || usageSecret() ? true : undefined}
+      save={provider() && (!detail() || dirtyDetails()) ? save : undefined}
     >
       <InsetGroup header={tr('Connection')}>
         <GroupRow title={tr('Provider')} value={provider()?.descriptor.label} divider />

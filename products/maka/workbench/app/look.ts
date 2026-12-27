@@ -146,7 +146,7 @@ export type Look = {
   cssVars: {
     light: LookColors;
     dark: LookColors;
-    theme: { 'font-sans'?: string } & Choices & LookShape;
+    theme: { 'font-sans'?: string | null } & Choices & LookShape;
   };
 };
 
@@ -158,6 +158,24 @@ export const lookElevation = (look: Look | null): Elevation =>
 
 export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
+/** Windows desktop default sans stack when a look omits `font-sans` (preserves CJK optical balance). */
+export const WINDOWS_DEFAULT_SANS_FONT = '"Noto Sans SC", "Microsoft YaHei", sans-serif';
+/**
+ * Resolves the effective sans-serif font stack for `look` on the given platform.
+ * Preserves the omitted `font-sans` = platform default contract: non-Windows platforms
+ * and terminal surfaces stay `undefined` (native system font / `setTheme(null)`), while
+ * Windows graphical surfaces use `WINDOWS_DEFAULT_SANS_FONT` unless the look explicitly
+ * sets `'font-sans': null` (native system font) or a custom family.
+ */
+export const resolveSansFont = (
+  look: Look | null,
+  os: string,
+  idiom: string,
+): string | undefined => {
+  const font = look?.cssVars.theme['font-sans'];
+  if (font === null) return undefined;
+  return font ?? (os === 'windows' && idiom !== 'terminal' ? WINDOWS_DEFAULT_SANS_FONT : undefined);
+};
 // Lists as CSS writes them: each platform draws with the first family it has.
 export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
   serif: 'Georgia, "Songti SC", "Noto Serif CJK SC", serif',
@@ -165,8 +183,8 @@ export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
   geometric: 'Futura, "Century Gothic", "PingFang SC", sans-serif',
 };
 /** The choice a font family is, or null for one typed by name. */
-export const fontChoice = (family: string | undefined): FontChoice | null =>
-  family === undefined
+export const fontChoice = (family: string | null | undefined): FontChoice | null =>
+  family === undefined || family === null
     ? 'system'
     : ((Object.entries(fontFamilies).find(([, value]) => value === family)?.[0] as FontChoice) ??
       null);
@@ -200,7 +218,7 @@ export const defaultRuntimePalette = {
     surface: '#f3f5f8',
     raised: '#eaeef3',
     sidebar: '#f0f2f5',
-    text: '#141820',
+    text: '#1a1c1f',
     secondary: '#3b4250',
     muted: '#57606f',
     accent: '#2563eb',
@@ -432,7 +450,11 @@ export function readLook(value: unknown): Look | null {
       light: { ...saved.cssVars.light },
       dark: { ...saved.cssVars.dark },
       theme: {
-        ...(typeof font === 'string' && font.trim() ? { 'font-sans': font } : {}),
+        ...(font === null
+          ? { 'font-sans': null }
+          : typeof font === 'string' && font.trim()
+            ? { 'font-sans': font }
+            : {}),
         ...choices,
         ...readShape(saved.cssVars.theme),
       },
@@ -446,6 +468,8 @@ export type ThemeBlock = { look: Look; name: string | null; ignored: number };
 const blockName = 40;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const DEFAULT_SANS_BLOCK_VALUE = 'default';
 
 /** Reads a block with a known preset and a cssVars object. */
 export function readThemeBlock(value: unknown): ThemeBlock | null {
@@ -483,7 +507,9 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
     const choice = Object.hasOwn(choiceKeys, key) ? (key as ChoiceKey) : undefined;
     // A choice reset to the app's default keeps it, since a look without the key takes its preset's.
     if (field === null && choice) theme[key] = choiceKeys[choice][1];
-    else if (field === null && (key === 'font-sans' || limits)) delete theme[key];
+    else if (field === null && key === 'font-sans') theme[key] = null;
+    else if (key === 'font-sans' && field === DEFAULT_SANS_BLOCK_VALUE) delete theme[key];
+    else if (field === null && limits) delete theme[key];
     else if (key === 'font-sans' && typeof field === 'string' && field.trim()) theme[key] = field;
     else if (choice && validChoice(choice, field)) theme[key] = field;
     else if (limits && typeof field === 'number' && field >= limits[0] && field <= limits[1])
@@ -509,8 +535,15 @@ export function readThemeBlock(value: unknown): ThemeBlock | null {
 export function writeThemeBlock(look: Look): string {
   const preset = presetLooks[look.base].cssVars;
   const part = (key: keyof Look['cssVars']) => ({
-    ...Object.fromEntries(Object.keys(preset[key]).map((name) => [name, null])),
-    ...look.cssVars[key],
+    ...Object.fromEntries(
+      Object.keys(preset[key]).map((name) => [
+        name,
+        key === 'theme' && name === 'font-sans' ? DEFAULT_SANS_BLOCK_VALUE : null,
+      ]),
+    ),
+    ...Object.fromEntries(
+      Object.entries(look.cssVars[key]).filter(([, value]) => value !== undefined),
+    ),
   });
   return JSON.stringify(
     {

@@ -75,11 +75,11 @@ function Fixture() {
         {
           entries: () => [
             {
-              id: 'bot',
+              id: 'baka',
               icon: 'maka',
-              title: 'Maka Bot',
-              keywords: ['bot'],
-              run: () => triggered.set('entry:bot'),
+              title: 'Maka Baka',
+              keywords: ['baka'],
+              run: () => triggered.set('entry:baka'),
             },
           ],
           items: () => [],
