@@ -25,6 +25,7 @@ import {
   keyboardFrame,
   safeAreaInsets,
   lifecycle,
+  platform,
   PluginSurface,
   Scroll,
   signal,
@@ -662,13 +663,17 @@ export function IosRoomSpaceStage(props: {
         <MenuButton
           accessibilityLabel={tr('More')}
           items={[
-            {
-              id: 'fullscreen',
-              label: fullscreen() ? tr('Exit fullscreen') : tr('Enter fullscreen'),
-              icon: fullscreen()
-                ? 'arrow.down.right.and.arrow.up.left'
-                : 'arrow.up.left.and.arrow.down.right',
-            },
+            ...(space.toggleFullscreen
+              ? [
+                  {
+                    id: 'fullscreen',
+                    label: fullscreen() ? tr('Exit fullscreen') : tr('Enter fullscreen'),
+                    icon: fullscreen()
+                      ? 'arrow.down.right.and.arrow.up.left'
+                      : 'arrow.up.left.and.arrow.down.right',
+                  },
+                ]
+              : []),
             {
               id: 'spaces',
               label: tr('Room spaces'),
@@ -678,7 +683,7 @@ export function IosRoomSpaceStage(props: {
             { id: 'info', label: tr('Room info'), subtitle: props.roomTitle, icon: 'info.circle' },
           ]}
           onSelect={({ id }) => {
-            if (id === 'fullscreen') space.toggleFullscreen();
+            if (id === 'fullscreen') space.toggleFullscreen?.();
             else if (id === 'spaces') space.openSpaces();
             else if (id === 'info') props.onInfo();
           }}
@@ -770,6 +775,21 @@ export function RoomSpaceReturnBanner(props: {
   );
 }
 
+function useRoomSpaceFullscreen(pluginSpaceActive: () => boolean) {
+  // Only iOS forwards local safe-area insets to the embedded plugin.
+  if (platform.os !== 'ios') return { fullscreen: () => false, toggleFullscreen: undefined };
+
+  const landscape = computed(() => pluginSpaceActive() && windowSize().width > windowSize().height);
+  const override = signal<boolean>();
+  effect(() => {
+    void landscape();
+    void pluginSpaceActive();
+    override.set(undefined);
+  });
+  const fullscreen = computed(() => pluginSpaceActive() && (override() ?? landscape()));
+  return { fullscreen, toggleFullscreen: () => override.set(!fullscreen()) };
+}
+
 export function useRoomSpaceLayout(options: {
   rootId: string;
   sessionId: string;
@@ -851,14 +871,6 @@ export function useRoomSpaceLayout(options: {
     return Boolean(binding && binding.package !== CHAT_PACKAGE);
   });
   const pluginSpaceActive = computed(() => !localEscapedToChat() && activeIsPlugin());
-  const landscape = computed(() => pluginSpaceActive() && windowSize().width > windowSize().height);
-  const override = signal<boolean>();
-  effect(() => {
-    void landscape();
-    void pluginSpaceActive();
-    override.set(undefined);
-  });
-  const fullscreen = computed(() => pluginSpaceActive() && (override() ?? landscape()));
   const escapedFromPlugin = computed(() => localEscapedToChat() && activeIsPlugin());
   const primaryTitle = computed(() => {
     const binding = activeBinding();
@@ -911,8 +923,7 @@ export function useRoomSpaceLayout(options: {
     layoutError,
     activeBinding,
     pluginSpaceActive,
-    fullscreen,
-    toggleFullscreen: () => override.set(!fullscreen()),
+    ...useRoomSpaceFullscreen(pluginSpaceActive),
     escapedFromPlugin,
     primaryTitle,
     spacesOpen,
