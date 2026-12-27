@@ -24,7 +24,7 @@ import type {
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../../locale';
 import { InsetGroup } from '../../ui';
-import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { saveNetwork } from '../../state/settings/network';
 import {
   SettingChoice,
@@ -36,7 +36,7 @@ import {
 
 export function NetworkSettingsScreen(props: SettingsPageProps) {
   const work = settingsWork(props.rootId, props.active);
-  const rpc = settingsRpc(props.rootId, work.writeGeneration);
+  const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
   const basis = signal<SettingsNetworkSnapshot | null>(null);
   const draft = signal<NetworkProxy | null>(null);
   const port = signal('');
@@ -50,7 +50,10 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     bypass.set(value.proxy.bypassList.join('\n'));
   };
   const reload = () =>
-    void work.run(async () => accept(await rpc.query('settings', 'network', {})));
+    void work.run(async () => {
+      const value = await rpc.query('settings', 'network', {});
+      if (work.canWrite()) accept(value);
+    });
   reload();
   const proxy = () => draft()!;
   const edit = (changes: Partial<NetworkProxy>) => draft.set({ ...proxy(), ...changes });
@@ -74,7 +77,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     const secret = password();
     void work.run(
       async () => {
-        const value = await saveNetwork(
+        await saveNetwork(
           rpc,
           basis()!,
           {
@@ -89,7 +92,14 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           secret,
         );
         password.set('');
-        accept(value);
+        basis.set(null);
+        draft.set(null);
+        try {
+          const value = await rpc.query('settings', 'network', {});
+          if (work.canWrite()) accept(value);
+        } catch (cause) {
+          throw new LocalizedSettingsError('Could not read or update settings.', { cause });
+        }
       },
       secret ? tr('Could not save the proxy password.') : undefined,
     );
