@@ -19,6 +19,7 @@
 
 //! Atomic durable application sources; no legacy composition translation.
 mod changes;
+pub mod migrate_v115;
 pub(crate) mod migrate_v65;
 pub(crate) mod migrate_v79;
 pub(crate) mod migrate_v81;

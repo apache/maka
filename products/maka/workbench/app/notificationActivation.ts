@@ -49,8 +49,11 @@ type KnownSessionCatalog = () => readonly KnownSessionSummary[] | null | undefin
 
 type KnownSessionSources = {
   readonly catalogs: readonly KnownSessionCatalog[];
-  readonly botSessionId?: () => string | null;
-  readonly botHead?: () => { readonly sessionId?: string | null; readonly isBot?: boolean } | null;
+  readonly bakaSessionId?: () => string | null;
+  readonly bakaHead?: () => {
+    readonly sessionId?: string | null;
+    readonly isBaka?: boolean;
+  } | null;
   readonly openSessionId?: () => string | null;
 };
 
@@ -68,14 +71,14 @@ function findKnownSession(
   return null;
 }
 
-function isKnownBotSession(
+function isKnownBakaSession(
   sessionId: string,
-  sources: Pick<KnownSessionSources, 'botSessionId' | 'botHead'>,
+  sources: Pick<KnownSessionSources, 'bakaSessionId' | 'bakaHead'>,
 ): boolean {
-  const botSessionId = sources.botSessionId?.();
-  if (botSessionId && sessionId === botSessionId) return true;
-  const botHead = sources.botHead?.();
-  return Boolean(botHead?.isBot && botHead.sessionId && botHead.sessionId === sessionId);
+  const bakaSessionId = sources.bakaSessionId?.();
+  if (bakaSessionId && sessionId === bakaSessionId) return true;
+  const bakaHead = sources.bakaHead?.();
+  return Boolean(bakaHead?.isBaka && bakaHead.sessionId && bakaHead.sessionId === sessionId);
 }
 
 export function resolveKnownSessionKind(
@@ -84,7 +87,7 @@ export function resolveKnownSessionKind(
 ): AgentSessionKind | null {
   const known = findKnownSession(sessionId, sources.catalogs);
   if (known) return known.kind;
-  if (isKnownBotSession(sessionId, sources)) return 'agent';
+  if (isKnownBakaSession(sessionId, sources)) return 'agent';
   if (sources.openSessionId?.() === sessionId) return 'agent';
   return null;
 }
@@ -93,7 +96,7 @@ export function resolveSessionWindowTitle(options: {
   selectedSessionId: string | null;
   activeHandle: { readonly sessionId: string; title(): string | null } | null;
   sources: Omit<KnownSessionSources, 'openSessionId'>;
-  labels: { readonly botTitle: string; readonly untitledTitle: string };
+  labels: { readonly bakaTitle: string; readonly untitledTitle: string };
 }): string | null {
   const id = options.selectedSessionId;
   if (id === null) return null;
@@ -103,6 +106,6 @@ export function resolveSessionWindowTitle(options: {
   }
   const known = findKnownSession(id, options.sources.catalogs);
   if (known?.title) return known.title;
-  if (isKnownBotSession(id, options.sources)) return options.labels.botTitle;
+  if (isKnownBakaSession(id, options.sources)) return options.labels.bakaTitle;
   return known ? options.labels.untitledTitle : null;
 }

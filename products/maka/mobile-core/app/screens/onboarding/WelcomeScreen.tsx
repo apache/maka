@@ -27,11 +27,7 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
-export function WelcomeScreen(props: {
-  onStartScan: () => void;
-  onServer: () => void;
-  onCloseModal?: () => void;
-}) {
+export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
   const insets = safeAreaInsets();
 
   const closeButton = () =>
@@ -113,16 +109,15 @@ export function WelcomeScreen(props: {
 
         <View style={{ gap: 10 }}>
           <ActionButton
-            title={tr('Scan QR code on computer')}
+            title={tr('Scan QR code to connect computer')}
             icon="qr"
             onPress={() => {
               hapticSelection();
               props.onStartScan();
             }}
           />
-          <ActionButton title={tr('Join Maka Server')} variant="quiet" onPress={props.onServer} />
           <ActionButton
-            title={tr('Paste pairing link or connect manually')}
+            title={tr('Paste link or connect manually')}
             variant="quiet"
             onPress={() => {
               hapticSelection();

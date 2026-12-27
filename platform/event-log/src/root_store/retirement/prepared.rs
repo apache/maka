@@ -258,6 +258,9 @@ impl<S: Statement> Statement for RetirementChange<S> {
                 }
                 if changed {
                     notify(&preview.id, *archived);
+                    for room in removal::bump_rooms_containing_member(connection, &preview.id)? {
+                        notify(&room, false);
+                    }
                 }
                 for extra in additional {
                     if catalog::session_visible(connection, extra)? {
@@ -266,6 +269,9 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         )?;
                         if extra_changed {
                             notify(extra, *archived);
+                            for room in removal::bump_rooms_containing_member(connection, extra)? {
+                                notify(&room, false);
+                            }
                         }
                     }
                 }

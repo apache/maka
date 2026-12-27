@@ -21,6 +21,7 @@ import type {
   AgentCreate,
   AgentSession,
   AgentWorkspaceAccess,
+  AgentWorkspaceSelection,
   HostCapabilities,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
 import type { RoleSummary } from '../../../../products/maka/workbench/app/roleSettingsState';
@@ -99,4 +100,195 @@ export function draftPermissionChange(
     ...(sandboxChanged ? { permissions: { settings, revokeGrants: false } } : {}),
     ...(hostChanged ? { hostCapabilities } : {}),
   };
+}
+
+export function sameDraftWorkspace(
+  a: AgentWorkspaceSelection | null,
+  b: AgentWorkspaceSelection,
+): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'directory':
+      return b.kind === 'directory' && a.path === b.path;
+    case 'isolated_git':
+      return b.kind === 'isolated_git' && a.path === b.path;
+    case 'project':
+      return b.kind === 'project' && a.projectId === b.projectId && a.path === b.path;
+    case 'session':
+      return b.kind === 'session' && a.sessionId === b.sessionId;
+  }
+}
+
+export type PendingWorkspaceTransition =
+  | { readonly kind: 'keep' }
+  | { readonly kind: 'update-workspace'; readonly clearRole: boolean }
+  | { readonly kind: 'replace' };
+
+/**
+ * Decides how opening a new-conversation draft with nextWorkspace updates an
+ * existing pending draft. Explicit workspace picks (project "+", WorkspacePicker,
+ * RecentWorkspaces, or cross-root openDraft) switch the draft's workspace and
+ * clear project-scoped roles that do not belong to the new workspace; implicit
+ * session triggers from an open conversation preserve an unfinished draft.
+ */
+export function resolvePendingWorkspaceTransition(input: {
+  currentWorkspace: AgentWorkspaceSelection | null;
+  nextWorkspace: AgentWorkspaceSelection;
+  fromDraftScreen: boolean;
+  hasEdits: boolean;
+  currentRoleScope: 'user' | 'project' | null;
+}): PendingWorkspaceTransition {
+  const { currentWorkspace, nextWorkspace, fromDraftScreen, hasEdits, currentRoleScope } = input;
+  if (!currentWorkspace) return { kind: 'replace' };
+  const explicitWorkspace = fromDraftScreen || nextWorkspace.kind !== 'session';
+  if (sameDraftWorkspace(currentWorkspace, nextWorkspace)) {
+    return hasEdits || fromDraftScreen ? { kind: 'keep' } : { kind: 'replace' };
+  }
+  if (explicitWorkspace) {
+    return hasEdits || fromDraftScreen
+      ? { kind: 'update-workspace', clearRole: currentRoleScope === 'project' }
+      : { kind: 'replace' };
+  }
+  return hasEdits ? { kind: 'keep' } : { kind: 'replace' };
+}
+
+export type NewConversationStart =
+  | { readonly kind: 'inherit-session'; readonly sessionId: string }
+  | { readonly kind: 'resume-pending' }
+  | { readonly kind: 'focus-pending' }
+  | { readonly kind: 'directory'; readonly path: string }
+  | { readonly kind: 'pick-workspace' };
+
+/**
+ * Resolves the workspace action for an in-surface "New conversation" trigger.
+ * Never inherits Baka's $HOME workspace when starting a regular conversation.
+ */
+export function resolveNewConversationStart(input: {
+  sessionId: string | null;
+  bakaSessionId: string | null;
+  hasPendingWorkspace: boolean;
+  recentWorkspacePath: string | null;
+}): NewConversationStart {
+  const { sessionId, bakaSessionId, hasPendingWorkspace, recentWorkspacePath } = input;
+  if (sessionId && sessionId !== bakaSessionId) {
+    return { kind: 'inherit-session', sessionId };
+  }
+  if (hasPendingWorkspace) {
+    return sessionId !== null ? { kind: 'resume-pending' } : { kind: 'focus-pending' };
+  }
+  if (sessionId && sessionId === bakaSessionId && recentWorkspacePath) {
+    return { kind: 'directory', path: recentWorkspacePath };
+  }
+  return { kind: 'pick-workspace' };
+}
+
+export type DisposablePendingFile = { readonly file: { dispose(): void } };
+
+export type StashablePendingDraft = {
+  readonly text: string;
+  readonly files: readonly DisposablePendingFile[];
+  readonly target: unknown;
+  readonly role: unknown;
+  readonly access: unknown;
+  readonly requests: unknown;
+  readonly hostCapabilities?: { readonly desktop?: boolean; readonly browser?: boolean };
+  readonly modelChosen: boolean;
+};
+
+export function hasPendingDraftEdits(draft: StashablePendingDraft | null): boolean {
+  if (!draft) return false;
+  return Boolean(
+    draft.text ||
+      draft.files.length ||
+      draft.target !== null ||
+      draft.role !== null ||
+      draft.access !== null ||
+      draft.requests !== null ||
+      draft.hostCapabilities?.desktop === false ||
+      draft.hostCapabilities?.browser === false ||
+      draft.modelChosen,
+  );
+}
+
+function disposePendingDraftFiles(draft: StashablePendingDraft) {
+  for (const entry of draft.files) entry.file.dispose();
+}
+
+export function createPendingDraftStash<T extends StashablePendingDraft>() {
+  const entries = new Map<string, T>();
+  let scopeCount = 0;
+
+  const disposeAll = () => {
+    for (const draft of entries.values()) disposePendingDraftFiles(draft);
+    entries.clear();
+  };
+
+  return {
+    openScope() {
+      scopeCount += 1;
+      let closed = false;
+      return () => {
+        if (closed) return;
+        closed = true;
+        scopeCount = Math.max(0, scopeCount - 1);
+        if (scopeCount === 0) disposeAll();
+      };
+    },
+    stash(rootId: string, draft: T) {
+      if (scopeCount === 0 || !hasPendingDraftEdits(draft)) {
+        disposePendingDraftFiles(draft);
+        return false;
+      }
+      const previous = entries.get(rootId);
+      if (previous && previous !== draft) disposePendingDraftFiles(previous);
+      entries.set(rootId, draft);
+      return true;
+    },
+    take(rootId: string): T | null {
+      const draft = entries.get(rootId) ?? null;
+      if (draft !== null) entries.delete(rootId);
+      return draft;
+    },
+    has(rootId: string): boolean {
+      return entries.has(rootId);
+    },
+    prune(liveRootIds: ReadonlySet<string>) {
+      for (const [rootId, draft] of entries) {
+        if (!liveRootIds.has(rootId)) {
+          entries.delete(rootId);
+          disposePendingDraftFiles(draft);
+        }
+      }
+    },
+    disposeAll,
+  };
+}
+
+const PENDING_DRAFT_STASH = Symbol.for('maka.agent.pendingDraftStash');
+type PendingDraftStashStore = ReturnType<typeof createPendingDraftStash<StashablePendingDraft>>;
+const globalDraftStash = globalThis as typeof globalThis & {
+  [PENDING_DRAFT_STASH]?: PendingDraftStashStore;
+};
+const sharedPendingDraftStash =
+  globalDraftStash[PENDING_DRAFT_STASH] ??
+  (globalDraftStash[PENDING_DRAFT_STASH] = createPendingDraftStash<StashablePendingDraft>());
+
+export function openPendingDraftStashScope() {
+  return sharedPendingDraftStash.openScope();
+}
+
+export function stashPendingDraft<T extends StashablePendingDraft>(rootId: string, draft: T) {
+  return sharedPendingDraftStash.stash(rootId, draft);
+}
+
+export function takePendingDraft<T extends StashablePendingDraft>(rootId: string): T | null {
+  return sharedPendingDraftStash.take(rootId) as T | null;
+}
+
+export function hasStashedPendingDraft(rootId: string): boolean {
+  return sharedPendingDraftStash.has(rootId);
+}
+
+export function prunePendingDrafts(liveRootIds: ReadonlySet<string>) {
+  sharedPendingDraftStash.prune(liveRootIds);
 }

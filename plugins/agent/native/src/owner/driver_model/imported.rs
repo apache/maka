@@ -116,6 +116,7 @@ impl DriverModel {
                                 self.media_projection(modalities),
                                 false,
                                 None,
+                                None,
                                 &self.resources,
                                 &self.cancellation,
                             )

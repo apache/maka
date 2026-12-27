@@ -74,12 +74,12 @@ impl Owner {
         let Some(session) = session.filter(|session| !session.archived) else {
             return Ok(Some(InteractionRejection::Unavailable));
         };
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
         match &scope.identity {
             Identity::Remote { .. } => Ok(None),
-            Identity::Native if self.settings.bot => {
+            Identity::Native if self.settings.baka => {
                 let (Some(request_id), Some(operation)) = (request_id, operation) else {
                     return Ok(Some(InteractionRejection::NotYourChild));
                 };
@@ -96,12 +96,12 @@ impl Owner {
                 if !authorized {
                     return Ok(Some(InteractionRejection::NotYourChild));
                 }
-                let allowed_target = self.bot.is(target)
+                let allowed_target = self.baka.is(target)
                     || session
                         .configuration
                         .parent_session_id
                         .as_deref()
-                        .is_some_and(|parent| self.bot.is(parent));
+                        .is_some_and(|parent| self.baka.is(parent));
                 if allowed_target {
                     Ok(None)
                 } else {
@@ -111,8 +111,8 @@ impl Owner {
             Identity::Agent { execution, .. }
                 if session.configuration.parent_session_id.as_deref()
                     == Some(execution.session_id.as_str())
-                    || (self.settings.bot
-                        && self.bot.is(&execution.session_id)
+                    || (self.settings.baka
+                        && self.baka.is(&execution.session_id)
                         && target != execution.session_id) =>
             {
                 if execution.is_automation() {
