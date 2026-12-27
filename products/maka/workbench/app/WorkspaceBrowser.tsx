@@ -114,6 +114,7 @@ import {
   isRemoteRowKey,
   mergeMultiComputerSidebar,
   remoteRowKey,
+  resolveNewConversationRoute,
   type FleetMarkReadTarget,
   type UnifiedSessionEntry,
   type UnifiedSidebarGroup,
@@ -1731,18 +1732,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           onPress={() => {
             const fleet = props.fleet;
             if (fleet) {
-              const filter = fleet.computerFilter();
-              if (
-                filter &&
-                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
-              ) {
-                fleet.newConversationOn(filter);
+              const route = resolveNewConversationRoute({
+                computerFilter: fleet.computerFilter(),
+                activeRootId: fleet.activeRootId(),
+                localRootId: fleet.localRootId,
+                roots: fleet.roots(),
+                isWeb: platform.os === 'web',
+              });
+              if (route.kind === 'on-root') {
+                fleet.newConversationOn(route.rootId);
                 return;
               }
-              const connectedRoots = fleet
-                .roots()
-                .filter((r) => r.connected && r.endpoints.includes('agent'));
-              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+              if (route.kind === 'multi') {
                 fleet.newConversationMulti();
                 return;
               }

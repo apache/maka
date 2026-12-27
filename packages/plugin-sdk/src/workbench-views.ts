@@ -20,6 +20,7 @@
 import type {
   AgentSession,
   AgentSessionKind,
+  AgentWorkspaceSelection,
   InstanceId,
   ModelSelection,
   QuoteRef,
@@ -129,6 +130,10 @@ export interface ConversationSessionHandle {
   closeAutomations?(): void;
   /** True while Automations is currently open inside this Root's surface. */
   automationsOpen?(): boolean;
+  /** Opens a pending conversation draft for workspace inside this Root's surface. */
+  openDraft?(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
+  /** True while a pending conversation draft is open inside this Root's surface. */
+  draftOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */

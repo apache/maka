@@ -2285,3 +2285,70 @@ fn sidebar_baka_entry_does_not_render_bot_worker_rows() {
         app.screen().texts()
     );
 }
+
+#[test]
+fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/role-select.tsx",
+        Size::new(px(960.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Start in Project A: both personal roles and Project A's role appear.
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("role:button[project a helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+
+    // Select Project A's project-scoped role, gate Project B's first watchRoles snapshot,
+    // then switch workspace to Project B: stale Project A roles must clear immediately
+    // and never appear while Project B is still loading.
+    app.press("role:button[project a helper]").unwrap();
+    app.wait_for("text:selected:project-a-helper").unwrap();
+    app.send_host_event("fixture.gate", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-b").unwrap();
+    app.wait_for("text:selected:none").unwrap();
+
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("text:Loading…").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "stale project A role must not be selectable before project B snapshot arrives"
+    );
+    assert!(
+        !app.screen().shows("maka regular"),
+        "previous workspace roles must clear while new workspace snapshot is pending"
+    );
+
+    // Release Project B's first snapshot: Project B's roles and personal roles appear.
+    app.send_host_event("fixture.release", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("role:button[project b helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "project A role must not appear after switching workspace to project B"
+    );
+    assert!(
+        !app.screen().shows("Loading…"),
+        "loading indicator must clear once project B snapshot arrives"
+    );
+
+    // Selecting a personal (user-scoped) role must persist across workspace switches.
+    app.press("role:button[maka regular]").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+}

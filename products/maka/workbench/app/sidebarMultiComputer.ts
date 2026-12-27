@@ -970,6 +970,33 @@ type ComputerTarget = {
   roots: readonly RootInfo[];
 };
 
+export type NewConversationRoute =
+  | { readonly kind: 'on-root'; readonly rootId: string }
+  | { readonly kind: 'multi' }
+  | { readonly kind: 'surface' };
+
+/**
+ * Single source of truth for routing top-level "New conversation" triggers
+ * (sidebar button, Cmd+N, and native menu) across local, remote/WSL, and web.
+ */
+export function resolveNewConversationRoute(input: {
+  computerFilter: string | null;
+  activeRootId: string | null;
+  localRootId: string | null;
+  roots: readonly Pick<RootInfo, 'rootId' | 'connected' | 'endpoints'>[];
+  isWeb?: boolean;
+}): NewConversationRoute {
+  const { computerFilter: filter, activeRootId, localRootId, roots, isWeb } = input;
+  if (filter && (filter !== localRootId || activeRootId !== localRootId)) {
+    return { kind: 'on-root', rootId: filter };
+  }
+  const connected = roots.filter((r) => r.connected && r.endpoints.includes('agent'));
+  if (isWeb || (filter === null && (connected.length > 1 || localRootId === null))) {
+    return { kind: 'multi' };
+  }
+  return { kind: 'surface' };
+}
+
 export function resolveSidebarSearch(input: ComputerTarget, mounted: boolean) {
   const preferred = input.computerFilter ?? input.activeRootId;
   const root = input.roots.find((item) => item.rootId === preferred);
