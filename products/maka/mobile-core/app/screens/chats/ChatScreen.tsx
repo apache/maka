@@ -278,6 +278,7 @@ import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { insertWorkerReferenceDraft } from '../../../../workbench/app/bakaWorkerStatus';
 import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
+import { activeTaskRows } from './familyRows';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { selectionStroke } from './selectionStroke';
@@ -881,17 +882,13 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal<'all' | 'active' | null>(null);
-  const bakaTasks = computed(() => {
-    if (!props.bakaHome || childrenCatalog.error()) return [];
-    const waiting: AgentSession[] = [];
-    const running: AgentSession[] = [];
-    for (const child of childrenCatalog.sessions() ?? []) {
-      if (child.archived || child.parentSessionId !== sessionId) continue;
-      if (child.activity === 'waiting') waiting.push(child);
-      if (child.activity === 'working') running.push(child);
-    }
-    return waiting.concat(running);
-  });
+  const taskGroup = computed(() =>
+    activeTaskRows(
+      props.bakaHome && !childrenCatalog.error() ? (childrenCatalog.sessions() ?? []) : [],
+      sessionId,
+    ),
+  );
+  const bakaTasks = () => taskGroup().rows;
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -5060,7 +5057,7 @@ export function ChatScreen(
             </Button>
           </If>
           <If when={showTasks()}>
-            <BakaTaskButton rows={bakaTasks()} onPress={() => familyOpen.set('active')} />
+            <BakaTaskButton group={taskGroup()} onPress={() => familyOpen.set('active')} />
           </If>
           <If when={hasChatSettings()}>
             <PredictionRow
@@ -5570,7 +5567,7 @@ export function ChatScreen(
             sides={familyOpen() === 'all' && canBranch() ? sideCatalog : undefined}
             tasks={
               familyOpen() === 'active'
-                ? { rows: bakaTasks(), reference: referenceTask }
+                ? { group: taskGroup(), reference: referenceTask }
                 : undefined
             }
             onOpenSide={openContextSide}
