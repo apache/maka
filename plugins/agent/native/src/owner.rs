@@ -780,7 +780,7 @@ impl Owner {
         };
         let credentials = crate::model::Credentials {
             #[cfg(test)]
-            observation: None,
+            observation: resources.model_observation,
             executor: models.clone(),
             router: inference_router,
             inventory: Arc::new(crate::model::codex_inventory::Authority::new(

@@ -3140,3 +3140,105 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
     drop(prep_lease);
     drop(prep_root);
 }
+
+#[test]
+fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
+    use crate::owner::decisions::effort::StepEscalationSignals;
+    use maka_agent_facts::execution::ThinkingLevel;
+    use maka_agent_facts::model::request::ProviderKind;
+
+    let full = [
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+    ];
+    let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
+    // Inactive (requested = None) must return early without scanning attempts or tools.
+    assert!(
+        select_step_effort(
+            None,
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when requested is None"),
+            || panic!("signals scan must not run when requested is None"),
+        )
+        .is_none()
+    );
+
+    // Non-canonical / unsupported endpoint (ephemeral_effort = false) must return early without scanning.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            false,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when ephemeral_effort is false"),
+            || panic!("signals scan must not run when ephemeral_effort is false"),
+        )
+        .is_none()
+    );
+
+    // Explicit Off anchor must return early before scanning attempts or signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (
+                &ProviderKind::OpenaiResponses,
+                &json!({ "openai": { "reasoningEffort": "none" } }),
+            ),
+            Some(ThinkingLevel::Off),
+            &full,
+            || panic!("attempt steering scan must not run when anchor is Off"),
+            || panic!("signals scan must not run when anchor is Off"),
+        )
+        .is_none()
+    );
+
+    // Zero-level model must return early before scanning attempts or tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            None,
+            &[],
+            || panic!("attempt steering scan must not run when model declares no thinking levels"),
+            || panic!("signals scan must not run when model declares no thinking levels"),
+        )
+        .is_none()
+    );
+
+    // Prior model steering cancels the turn recommendation before scanning tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || false,
+            || panic!("signals scan must not run when turn is ineligible due to prior steering"),
+        )
+        .is_none()
+    );
+
+    // Active canonical request computes signals and returns the expected directive.
+    let (level, _) = select_step_effort(
+        Some(ThinkingLevel::Low),
+        true,
+        (&ProviderKind::OpenaiResponses, &openai_high),
+        Some(ThinkingLevel::High),
+        &full,
+        || true,
+        || StepEscalationSignals {
+            prior_steps: 2,
+            ..Default::default()
+        },
+    )
+    .expect("active canonical request resolves step effort");
+    assert_eq!(level, ThinkingLevel::Medium);
+}

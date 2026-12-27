@@ -618,9 +618,57 @@ pub(super) struct RecommendationContext<'a> {
     pub available_skills: Option<&'a skills::AvailableSkillInventory>,
     pub surface: effort::EffortSurface,
     pub protocol: &'a maka_agent_facts::model::request::ProviderKind,
+    pub ephemeral_effort: bool,
     pub anchor_thinking_level: Option<ThinkingLevel>,
-    pub supported_thinking_levels: Vec<ThinkingLevel>,
+    pub supported_thinking_levels: &'a [ThinkingLevel],
     pub origin: Option<&'a maka_agent_facts::message::MessageOrigin>,
+}
+
+pub(super) struct NotificationEffortRequest {
+    pub recipient: String,
+    pub identity: String,
+    pub model: crate::model::AcceptedModel,
+    pub origin: maka_agent_facts::message::MessageOrigin,
+    pub message: MessageInput,
+}
+
+#[derive(Clone)]
+pub(super) struct ClassifiedNotificationEffort {
+    pub level: ThinkingLevel,
+    pub model: crate::model::AcceptedModel,
+}
+
+pub(super) enum EffortPass<'a> {
+    None,
+    Collect {
+        language: Language,
+        requests: &'a mut Vec<NotificationEffortRequest>,
+    },
+    Apply(&'a BTreeMap<(String, String), ClassifiedNotificationEffort>),
+}
+
+impl EffortPass<'_> {
+    pub(super) fn reborrow(&mut self) -> EffortPass<'_> {
+        match self {
+            Self::None => EffortPass::None,
+            Self::Collect { language, requests } => EffortPass::Collect {
+                language: *language,
+                requests,
+            },
+            Self::Apply(efforts) => EffortPass::Apply(efforts),
+        }
+    }
+
+    pub(super) fn applied(
+        &self,
+        recipient: &str,
+        identity: &str,
+    ) -> Option<&ClassifiedNotificationEffort> {
+        match self {
+            Self::Apply(efforts) => efforts.get(&(recipient.to_owned(), identity.to_owned())),
+            Self::None | Self::Collect { .. } => None,
+        }
+    }
 }
 
 impl Owner {
@@ -902,24 +950,39 @@ impl Owner {
         }
     }
 
-    pub(super) async fn prepare_notification_effort(
+    pub(super) async fn dynamic_effort_language(&self) -> Option<Language> {
+        self.decisions.as_ref()?;
+        let snapshot = self.configuration.runtime_policy().await.ok()?;
+        snapshot
+            .policy
+            .decisions
+            .dynamic_effort
+            .then(|| self.resolve_language(&snapshot))
+    }
+
+    pub(super) fn model_supports_dynamic_effort(model: &crate::model::AcceptedModel) -> bool {
+        model.ephemeral_effort
+            && maka_model::reasoning::supports_ephemeral_effort(&model.route.protocol)
+            && model.thinking_level != Some(ThinkingLevel::Off)
+            && effort::has_multiple_active_levels(model.declared_thinking_levels())
+    }
+
+    async fn evaluate_notification_effort(
         &self,
         session_id: &str,
         model: &crate::model::AcceptedModel,
         origin: &maka_agent_facts::message::MessageOrigin,
-        message: &mut MessageInput,
-    ) {
-        let Some(client) = &self.decisions else {
-            return;
-        };
-        if !maka_model::reasoning::supports_ephemeral_effort(&model.route.protocol) {
-            return;
+        message: &MessageInput,
+    ) -> Option<ThinkingLevel> {
+        let client = self.decisions.as_ref()?;
+        if !model.ephemeral_effort
+            || !maka_model::reasoning::supports_ephemeral_effort(&model.route.protocol)
+        {
+            return None;
         }
-        let Ok(policy) = self.configuration.runtime_policy().await else {
-            return;
-        };
+        let policy = self.configuration.runtime_policy().await.ok()?;
         if !policy.policy.decisions.dynamic_effort {
-            return;
+            return None;
         }
         let supported_levels = model.declared_thinking_levels();
         let surface = if self.bot.is(session_id) {
@@ -930,20 +993,19 @@ impl Owner {
         let routing_input = effort::EffortRoutingInput {
             surface,
             protocol: &model.route.protocol,
+            ephemeral_effort: model.ephemeral_effort,
             anchor: model.thinking_level,
-            supported_levels: &supported_levels,
+            supported_levels,
             origin: Some(origin),
             message,
         };
-        let Some(evaluation) = effort::build_effort_evaluation(&routing_input) else {
-            return;
-        };
-        let Ok(scope) = maka_capabilities::call::Issuer::default().issue(
-            maka_capabilities::call::Identity::Native,
-            self.stop.child_token(),
-        ) else {
-            return;
-        };
+        let evaluation = effort::build_effort_evaluation(&routing_input)?;
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                self.stop.child_token(),
+            )
+            .ok()?;
         let owned = maka_capabilities::call::Owned::new(scope);
         let scope = owned.scope();
         let evaluate = async {
@@ -968,18 +1030,43 @@ impl Owner {
             level = evaluate => (level, true),
         };
         self.settle_decision_scope(owned, settled).await;
-        if let Some(level) = level {
-            let recommendations =
-                message
-                    .turn_recommendations
-                    .get_or_insert_with(|| TurnRecommendations {
-                        tools: Vec::new(),
-                        skills: Vec::new(),
-                        skill_load_tool_declaration: None,
-                        thinking_level: None,
-                    });
-            recommendations.thinking_level = Some(level);
+        level
+    }
+
+    /// Classifies notification effort strictly outside `producer_gate` and `goals.gate`.
+    pub(super) async fn classify_notification_efforts(
+        &self,
+        requests: Vec<NotificationEffortRequest>,
+    ) -> BTreeMap<(String, String), ClassifiedNotificationEffort> {
+        let mut results = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for request in requests {
+            if self.stop.is_cancelled() {
+                break;
+            }
+            let key = (request.recipient, request.identity);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(level) = self
+                .evaluate_notification_effort(
+                    &key.0,
+                    &request.model,
+                    &request.origin,
+                    &request.message,
+                )
+                .await
+            {
+                results.insert(
+                    key,
+                    ClassifiedNotificationEffort {
+                        level,
+                        model: request.model,
+                    },
+                );
+            }
         }
+        results
     }
 
     pub(super) async fn prepare_turn_recommendations(
@@ -996,7 +1083,7 @@ impl Owner {
             && ctx.tool_discovery
             && ctx.tool_mode == ToolMode::CodeMode;
         let want_skills = decisions_policy.recommend_skills && ctx.available_skills.is_some();
-        let want_effort = decisions_policy.dynamic_effort;
+        let want_effort = decisions_policy.dynamic_effort && ctx.ephemeral_effort;
         if !want_tools && !want_skills && !want_effort {
             return;
         }
@@ -1007,8 +1094,9 @@ impl Owner {
         let effort_input = effort::EffortRoutingInput {
             surface: ctx.surface,
             protocol: ctx.protocol,
+            ephemeral_effort: ctx.ephemeral_effort,
             anchor: ctx.anchor_thinking_level,
-            supported_levels: &ctx.supported_thinking_levels,
+            supported_levels: ctx.supported_thinking_levels,
             origin: ctx.origin,
             message,
         };

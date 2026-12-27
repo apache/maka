@@ -408,6 +408,7 @@ impl Owner {
                                 decisions::effort::EffortSurface::Chat
                             },
                             protocol: &model.route.protocol,
+                            ephemeral_effort: model.ephemeral_effort,
                             anchor_thinking_level: model.thinking_level,
                             supported_thinking_levels: model.declared_thinking_levels(),
                             origin: source.message.origin.as_ref(),
