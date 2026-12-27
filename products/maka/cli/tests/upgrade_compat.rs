@@ -7257,7 +7257,9 @@ async fn activation_capsule_roundtrip() {
     activation_compat::verify(&bin, &base, &dirs, &capsule).await;
 }
 
-async fn start_bot_choices_compat_mock() -> MockAiServer {
+async fn start_bot_choices_compat_mock(
+    worker_session_id: Arc<std::sync::OnceLock<String>>,
+) -> MockAiServer {
     let turn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     MockAiBuilder::new()
         .control(ControlPlaneConfig {
@@ -7297,25 +7299,33 @@ async fn start_bot_choices_compat_mock() -> MockAiServer {
                     .finish(FinishReason::ToolCalls);
             }
             if latest.contains("compat choice card") {
+                let mut messages = Vec::new();
+                if let Some(worker_id) = worker_session_id.get() {
+                    messages.push(json!({
+                        "text": "Worker compatibility report.",
+                        "workerSessionId": worker_id
+                    }));
+                }
+                messages.push(json!({
+                    "text": "Upgrade compatibility decision ready.",
+                    "choices": {
+                        "id": "compat_deploy",
+                        "prompt": "Promote upgraded build?",
+                        "mode": "single",
+                        "allowOther": true,
+                        "options": [
+                            { "id": "staging", "label": "Staging first" },
+                            { "id": "prod", "label": "Production" }
+                        ]
+                    }
+                }));
                 return TurnPlan::new()
                     .push_tool_call(
                         format!("compat-choice-{n}"),
                         "SendUser",
                         json!({
                             "messageId": format!("compat-choice-card-{n}"),
-                            "messages": [{
-                                "text": "Upgrade compatibility decision ready.",
-                                "choices": {
-                                    "id": "compat_deploy",
-                                    "prompt": "Promote upgraded build?",
-                                    "mode": "single",
-                                    "allowOther": true,
-                                    "options": [
-                                        { "id": "staging", "label": "Staging first" },
-                                        { "id": "prod", "label": "Production" }
-                                    ]
-                                }
-                            }]
+                            "messages": messages
                         }),
                     )
                     .with_usage(Usage::new(24, 12))
@@ -7331,7 +7341,8 @@ async fn start_bot_choices_compat_mock() -> MockAiServer {
 }
 
 async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, connection_id: &str) {
-    let server = start_bot_choices_compat_mock().await;
+    let worker_slot = Arc::new(std::sync::OnceLock::new());
+    let server = start_bot_choices_compat_mock(worker_slot.clone()).await;
     let mock_url = server.base_url();
 
     // 1. Cold-start upgraded Host from the verified capsule root, send an inline choice card,
@@ -7415,6 +7426,32 @@ async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, con
         )
         .await;
         let before_through = initial_outbox["through"].as_u64().expect("through");
+        assert!(
+            initial_outbox["messages"]
+                .as_array()
+                .expect("initial messages")
+                .iter()
+                .all(|m| m.get("workerSessionId").is_none() || m["workerSessionId"].is_null()),
+            "pre-existing outbox messages must default workerSessionId to absent/null: {initial_outbox}"
+        );
+
+        let created_worker = call(
+            &client,
+            "agent",
+            "create",
+            json!({
+                "workspace": { "kind": "directory", "path": dirs.workspace.to_string_lossy() },
+                "title": "compat-worker",
+                "labels": []
+            }),
+            Attachments::new(),
+        )
+        .await;
+        let worker_id = created_worker["session"]["id"]
+            .as_str()
+            .expect("compat worker sessionId")
+            .to_owned();
+        let _ = worker_slot.set(worker_id.clone());
 
         let sent = call(
             &client,
@@ -7444,12 +7481,23 @@ async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, con
             Attachments::new(),
         )
         .await;
+        let worker_msg = after_card["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["workerSessionId"].as_str() == Some(worker_id.as_str()))
+            .unwrap_or_else(|| panic!("worker-attributed message missing in outbox: {after_card}"));
+        let worker_seq = worker_msg["sequence"].as_u64().expect("worker sequence");
         let card_msg = after_card["messages"]
             .as_array()
             .expect("messages")
             .iter()
             .find(|m| m["choices"]["id"] == "compat_deploy")
             .unwrap_or_else(|| panic!("choice card missing in outbox: {after_card}"));
+        assert!(
+            card_msg.get("workerSessionId").is_none() || card_msg["workerSessionId"].is_null(),
+            "omitted workerSessionId must stay unattributed: {card_msg}"
+        );
         let card_seq = card_msg["sequence"].as_u64().expect("card sequence");
 
         let responded = call(
@@ -7484,7 +7532,7 @@ async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, con
         )
         .await;
 
-        (bot_session, card_seq, resolution, res_rev)
+        (bot_session, worker_id, worker_seq, card_seq, resolution, res_rev)
     })
     .catch_unwind()
     .await;
@@ -7493,16 +7541,17 @@ async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, con
     if cleanup1.is_ok() {
         remove_fixture_control(&dirs.root).await;
     }
-    let (bot_session, card_seq, expected_resolution, expected_rev) = match settled_state {
-        Ok(state) => {
-            cleanup1.expect("Host 1 cleanup");
-            state
-        }
-        Err(panic) => {
-            let _ = server.shutdown_taking_panics().await;
-            std::panic::resume_unwind(panic);
-        }
-    };
+    let (bot_session, worker_id, worker_seq, card_seq, expected_resolution, expected_rev) =
+        match settled_state {
+            Ok(state) => {
+                cleanup1.expect("Host 1 cleanup");
+                state
+            }
+            Err(panic) => {
+                let _ = server.shutdown_taking_panics().await;
+                std::panic::resume_unwind(panic);
+            }
+        };
 
     // 2. Cold-restart Host on the same upgraded state root: verify durable recovery of
     //    choices + resolution + ring buffer and idempotent replay rejection.
@@ -7519,12 +7568,30 @@ async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, con
             Attachments::new(),
         )
         .await;
+        let recovered_worker = recovered["messages"]
+            .as_array()
+            .expect("recovered messages")
+            .iter()
+            .find(|m| m["sequence"].as_u64() == Some(worker_seq))
+            .unwrap_or_else(|| {
+                panic!("worker seq {worker_seq} missing after restart: {recovered}")
+            });
+        assert_eq!(
+            recovered_worker["workerSessionId"].as_str(),
+            Some(worker_id.as_str()),
+            "persisted workerSessionId must survive cold restart: {recovered_worker}"
+        );
         let recovered_card = recovered["messages"]
             .as_array()
             .expect("recovered messages")
             .iter()
             .find(|m| m["sequence"].as_u64() == Some(card_seq))
             .unwrap_or_else(|| panic!("card seq {card_seq} missing after restart: {recovered}"));
+        assert!(
+            recovered_card.get("workerSessionId").is_none()
+                || recovered_card["workerSessionId"].is_null(),
+            "unattributed message must remain unattributed after restart: {recovered_card}"
+        );
         assert_eq!(recovered_card["choices"]["id"], "compat_deploy");
         assert_eq!(recovered_card["choices"]["resolution"], expected_resolution);
         assert_eq!(recovered["choiceResolution"]["revision"], expected_rev);

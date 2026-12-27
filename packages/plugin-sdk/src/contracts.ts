@@ -3115,6 +3115,11 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
@@ -37352,6 +37357,11 @@ export const contracts: {
                   turnId: {
                     description:
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
+                    type: ['string', 'null'],
+                  },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
                 },
@@ -74841,6 +74851,11 @@ export const contracts: {
                   turnId: {
                     description:
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
+                    type: ['string', 'null'],
+                  },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
                     type: ['string', 'null'],
                   },
                 },

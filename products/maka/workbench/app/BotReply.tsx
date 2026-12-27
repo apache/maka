@@ -27,6 +27,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
   type JSX,
   type ViewRef,
 } from 'nsh';
@@ -49,7 +50,7 @@ import {
   type BotOpenChoiceLike,
 } from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
-import { botPartPrefix } from './botTranscriptCore';
+import { botPartPrefix, describeBotReplyMessages } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { MessageTextView } from './LinkContextMenu';
 import { chatMarkdownBlockGap, chatMarkdownStyles } from './MarkdownBody';
@@ -59,6 +60,7 @@ import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
+import { BakaStaticAvatar } from './BakaSidebarAvatar';
 export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
@@ -88,6 +90,8 @@ import {
   controlStyle,
   disclosureInset,
   dropdownMotionProps,
+  fontSizes,
+  fontWeights,
   motion,
   floatingStyle,
   isTouchIdiom,
@@ -101,12 +105,147 @@ import {
   radius,
   secondaryTextStyle,
   singleLineText,
+  stateLayer,
   textTooltip,
 } from './ui';
+
+function BakaReplyHeader(props: {
+  showRecord: () => boolean;
+  recordLabel: () => string;
+  workerTitle: () => string;
+  openWorker?: () => void;
+  timestamp: () => string;
+  timestampTooltip: () => string | undefined;
+  paneWidth?: () => number;
+}) {
+  const measuredWidth = signal<number | null>(null);
+  const effectiveWidth = () => {
+    const pane = props.paneWidth?.();
+    return (
+      measuredWidth() ??
+      (pane !== undefined && pane > 0 ? pane : undefined) ??
+      Math.max(0, windowSize().width - 32)
+    );
+  };
+  const stackRecord = () => props.showRecord() && effectiveWidth() < 340;
+  const recordButton = () => (
+    <Button
+      accessibilityLabel={props.recordLabel()}
+      tooltip={textTooltip(() => props.workerTitle() || props.recordLabel())}
+      onPress={() => props.openWorker?.()}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        minHeight: 22,
+        paddingHorizontal: 5,
+        marginHorizontal: -2,
+        borderRadius: radius(6),
+        minWidth: 0,
+        flexShrink: 1,
+        backgroundColor: 'transparent',
+      }}
+      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
+      focusStyle={quietFocusStyle()}
+    >
+      <Icon name="split" size={14} color={C.secondary} />
+      <Text
+        style={[
+          {
+            fontSize: fontSizes.small,
+            lineHeight: 18,
+            fontWeight: fontWeights.regular,
+            color: C.secondary,
+            minWidth: 0,
+            flexShrink: 1,
+          },
+          singleLineText,
+        ]}
+      >
+        {props.workerTitle() || props.recordLabel()}
+      </Text>
+      <Icon name="right" size={14} color={C.muted} />
+    </Button>
+  );
+  return (
+    <View
+      onLayout={({ bounds }) => {
+        const width = bounds.size.width;
+        if (width > 0 && measuredWidth() !== width) measuredWidth.set(width);
+      }}
+      style={{
+        width: '100%',
+        gap: 2,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          minHeight: 22,
+          width: '100%',
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <BakaStaticAvatar size={18} />
+          <Text
+            style={{
+              fontSize: fontSizes.secondary,
+              lineHeight: 18,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+            }}
+          >
+            {tr('Baka')}
+          </Text>
+        </View>
+        <If when={props.showRecord() && !stackRecord()}>{recordButton()}</If>
+        <If when={Boolean(props.timestamp())}>
+          <Text
+            tooltip={textTooltip(props.timestampTooltip)}
+            style={{
+              fontSize: fontSizes.small,
+              lineHeight: 18,
+              color: C.muted,
+              flexShrink: 0,
+            }}
+          >
+            {props.timestamp()}
+          </Text>
+        </If>
+      </View>
+      <If when={stackRecord()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            width: '100%',
+            minWidth: 0,
+          }}
+        >
+          {recordButton()}
+        </View>
+      </If>
+    </View>
+  );
+}
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
   messages: () => BotTranscriptMessage[];
+  /** Desktop main-view Baka chat layout: per-group header attribution and top task source. */
+  bakaChat?(): boolean;
+  /** Current reading pane width (px) so narrow headers avoid a first-frame layout jump. */
+  paneWidth?(): number;
   retrySpec?: {
     canSend(): boolean;
     busy?(): boolean;
@@ -130,8 +269,12 @@ export function BotReply(props: {
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
   scrollTick?(): number;
   openInvestigation?(sessionId: string): void;
-  /** The worker whose finished run this reply reports, when the Turn was started by one. */
-  worker?: { title: () => string; exists: () => boolean; open(): void };
+  /** Resolves a per-message worker session id into a live clickable worker record handle. */
+  resolveWorker?(workerSessionId: string): {
+    title: () => string;
+    exists: () => boolean;
+    open(): void;
+  };
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   highlighted?: () => boolean;
@@ -155,12 +298,17 @@ export function BotReply(props: {
     if (matched.size === prev.size && [...matched].every((id) => prev.has(id))) return;
     marked.set(matched);
   };
-  const recordLabel = () => {
-    const title = props.worker?.title().trim() ?? '';
-    return title
-      ? tr('View the record of {title}', { title })
-      : tr('View the record of the worker');
-  };
+  const formatRecordLabel = (title: string) =>
+    title ? tr('View the record of {title}', { title }) : tr('View the record of the worker');
+  const isVisibleBotMessage = (message: BotTranscriptMessage) =>
+    isBotMessageExportable(message) ||
+    Boolean(props.sessionId && (message.attachments?.length ?? 0) > 0) ||
+    Boolean(message.discovery) ||
+    Boolean(message.choices);
+  const useBakaHeader = () => Boolean(props.bakaChat?.()) && !props.metrics;
+  const messageLayouts = computed(() =>
+    describeBotReplyMessages(props.messages(), isVisibleBotMessage),
+  );
   return (
     <View
       class={
@@ -170,14 +318,38 @@ export function BotReply(props: {
       }
       style={{
         width: '100%',
-        paddingVertical: props.metrics ? 0 : 8,
-        gap: props.metrics ? 0 : 16,
+        paddingTop: props.metrics || useBakaHeader() ? 0 : 8,
+        paddingBottom: props.metrics || useBakaHeader() ? 0 : 8,
+        gap: props.metrics ? 0 : useBakaHeader() ? 0 : 16,
         borderRadius: radius(12),
         backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
       }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
+          const layout = () => messageLayouts().get(message().sequence);
+          const groupWorker = () => {
+            const id = layout()?.workerSessionId;
+            return id ? props.resolveWorker?.(id) : undefined;
+          };
+          const showGroupHeader = () => useBakaHeader() && Boolean(layout()?.isFirstVisibleInGroup);
+          const showGroupRecord = () =>
+            showGroupHeader() && Boolean(groupWorker()?.exists()) && !layout()?.groupHasDiscovery;
+          const showInlineGroupRecord = () =>
+            !useBakaHeader() &&
+            Boolean(layout()?.isLastInGroup) &&
+            Boolean(groupWorker()?.exists()) &&
+            !layout()?.groupHasDiscovery;
+          const groupHeaderTimestamp = computed(() => {
+            const value = layout()?.groupFirstVisibleAt;
+            return isValidMessageTimestamp(value) ? messageTime(value) : '';
+          });
+          const groupHeaderTimestampTooltip = () => {
+            const value = layout()?.groupFirstVisibleAt;
+            return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
+          };
+          const isSubsequentGroupStart = () =>
+            Boolean(layout()?.isGroupStart) && (layout()?.groupIndex ?? 0) > 0;
           const segments = computed(() => splitSpecMarkdown(message().text));
           const plainText = () => formatBotMessagePlainText(message());
           const hasText = () => isBotMessageExportable(message());
@@ -192,7 +364,9 @@ export function BotReply(props: {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
           };
-          const showTimestamp = () => hasContent() && isValidMessageTimestamp(message().at);
+          const headerShowsThisTime = () => showGroupHeader() && Boolean(groupHeaderTimestamp());
+          const showTimestamp = () =>
+            hasContent() && isValidMessageTimestamp(message().at) && !headerShowsThisTime();
           const showFooter = () => hasText() || showTimestamp();
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
@@ -274,8 +448,16 @@ export function BotReply(props: {
               }
             : undefined;
           const itemBody = (
-            <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
-              <View style={{ gap: 16 }}>
+            <View
+              class="group"
+              style={{
+                position: 'relative',
+                width: '100%',
+                gap: props.metrics ? 0 : useBakaHeader() ? 0 : 8,
+                paddingBottom: useBakaHeader() ? 20 : 0,
+              }}
+            >
+              <View style={{ gap: useBakaHeader() ? 6 : 12 }}>
                 <If when={!!message().discovery}>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
                     {tr('Proactive discovery')}
@@ -374,7 +556,10 @@ export function BotReply(props: {
                                       rowGap: chatMarkdownBlockGap(Boolean(props.metrics)),
                                     }}
                                     options={{ preserveLineBreaks: true }}
-                                    labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
+                                    labels={{
+                                      table: tr('Markdown table'),
+                                      copied: tr('Copied'),
+                                    }}
                                     sessionId={props.sessionId}
                                     selection={selection}
                                     onScrollIntent={props.userScroll}
@@ -650,20 +835,35 @@ export function BotReply(props: {
                   <If when={showFooter()}>
                     <View
                       class={
-                        platform.idiom === 'terminal' || isTouchIdiom()
-                          ? undefined
-                          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                        useBakaHeader()
+                          ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                          : platform.idiom === 'terminal' || isTouchIdiom()
+                            ? undefined
+                            : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
                       }
-                      style={{
-                        flexDirection: 'row',
-                        flexWrap: 'wrap',
-                        width: '100%',
-                        alignItems: 'center',
-                        gap: 4,
-                        minWidth: 0,
-                        marginLeft:
-                          platform.idiom === 'terminal' || !hasText() ? 0 : compactCopyInset,
-                      }}
+                      style={
+                        useBakaHeader()
+                          ? {
+                              position: 'absolute',
+                              left: hasText() ? compactCopyInset : 0,
+                              bottom: 0,
+                              height: 20,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              zIndex: 10,
+                            }
+                          : {
+                              flexDirection: 'row',
+                              flexWrap: 'wrap',
+                              width: '100%',
+                              alignItems: 'center',
+                              gap: 4,
+                              minWidth: 0,
+                              marginLeft:
+                                platform.idiom === 'terminal' || !hasText() ? 0 : compactCopyInset,
+                            }
+                      }
                     >
                       <If when={hasText()}>
                         <LocalMessageCopy text={plainText} />
@@ -692,7 +892,11 @@ export function BotReply(props: {
                       <If when={showTimestamp()}>
                         <Text
                           tooltip={textTooltip(timestampTooltip)}
-                          style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
+                          style={{
+                            color: C.muted,
+                            ...menuDetailTextStyle,
+                            flexShrink: 1,
+                          }}
                         >
                           {timestamp()}
                         </Text>
@@ -743,8 +947,7 @@ export function BotReply(props: {
               </If>
             </View>
           );
-          if (!props.multiSelect) return itemBody;
-          return (
+          const rowContent = props.multiSelect ? (
             <View
               style={{
                 alignSelf: 'stretch',
@@ -767,62 +970,88 @@ export function BotReply(props: {
               </If>
               <View style={{ flex: 1, minWidth: 0 }}>{itemBody}</View>
             </View>
+          ) : (
+            itemBody
+          );
+          const inlineRecordLabel = () => formatRecordLabel(groupWorker()?.title().trim() ?? '');
+          return (
+            <View
+              style={{
+                width: '100%',
+                paddingTop: useBakaHeader() && isSubsequentGroupStart() ? 8 : 0,
+                gap: showGroupHeader() ? 6 : 0,
+              }}
+            >
+              <If when={showGroupHeader()}>
+                <BakaReplyHeader
+                  showRecord={showGroupRecord}
+                  recordLabel={inlineRecordLabel}
+                  workerTitle={() => groupWorker()?.title().trim() ?? ''}
+                  openWorker={() => groupWorker()?.open()}
+                  timestamp={groupHeaderTimestamp}
+                  timestampTooltip={groupHeaderTimestampTooltip}
+                  paneWidth={props.paneWidth}
+                />
+              </If>
+              {rowContent}
+              <If when={showInlineGroupRecord()}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    minWidth: 0,
+                    marginTop: 6,
+                    marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
+                  }}
+                >
+                  <Button
+                    accessibilityLabel={inlineRecordLabel()}
+                    style={{
+                      ...controlStyle(),
+                      paddingHorizontal: disclosureInset(0),
+                      flex: 1,
+                      minWidth: 0,
+                      flexDirection: 'row',
+                      justifyContent: 'flex-start',
+                      alignItems: 'center',
+                      gap: DISCLOSURE_GAP,
+                    }}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                    onPress={() => groupWorker()?.open()}
+                  >
+                    <View
+                      style={
+                        platform.idiom === 'terminal'
+                          ? { flexShrink: 0 }
+                          : {
+                              width: DISCLOSURE_LEADING_SLOT,
+                              height: DISCLOSURE_LEADING_SLOT,
+                              flexShrink: 0,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }
+                      }
+                    >
+                      <Icon name="split" color={C.accentText} />
+                    </View>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
+                        singleLineText,
+                      ]}
+                    >
+                      {inlineRecordLabel()}
+                    </Text>
+                  </Button>
+                </View>
+              </If>
+            </View>
           );
         }}
       </Each>
       <If when={props.replyNotes !== undefined && !props.metrics}>{props.replyNotes?.(marked)}</If>
-      <If when={props.worker?.exists() && !props.messages().some((message) => !!message.discovery)}>
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            minWidth: 0,
-            marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
-          }}
-        >
-          <Button
-            accessibilityLabel={recordLabel()}
-            style={{
-              ...controlStyle(),
-              paddingHorizontal: disclosureInset(0),
-              flex: 1,
-              minWidth: 0,
-              flexDirection: 'row',
-              justifyContent: 'flex-start',
-              alignItems: 'center',
-              gap: DISCLOSURE_GAP,
-            }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
-            onPress={() => props.worker?.open()}
-          >
-            <View
-              style={
-                platform.idiom === 'terminal'
-                  ? { flexShrink: 0 }
-                  : {
-                      width: DISCLOSURE_LEADING_SLOT,
-                      height: DISCLOSURE_LEADING_SLOT,
-                      flexShrink: 0,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }
-              }
-            >
-              <Icon name="split" color={C.accentText} />
-            </View>
-            <Text
-              style={[
-                { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
-                singleLineText,
-              ]}
-            >
-              {recordLabel()}
-            </Text>
-          </Button>
-        </View>
-      </If>
     </View>
   );
 }

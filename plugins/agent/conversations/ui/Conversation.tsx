@@ -312,7 +312,6 @@ import {
   botTurnActivity,
   botTurnEnding,
   botTurnStartTimestamps,
-  reportedWorker,
   rowStartTimestamp,
   botChatHidesRow,
   resolveBotHiddenTailAnchorKey,
@@ -1078,7 +1077,24 @@ export function Conversation(props: ConversationProps) {
   // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
   const stableBotView = computed(() => botView());
   const stableBotTurns = computed(() => bot.turns());
+  const bakaMainChat = () =>
+    botView() === 'bot' &&
+    reading() === 'chat' &&
+    !props.compact &&
+    !props.side &&
+    (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
+    platform.os !== 'web';
   const readingSize = signal({ width: 640, height: 192 });
+  const readingSizeMeasured = signal(false);
+  const readingRowWidth = () =>
+    readingSizeMeasured()
+      ? Math.max(
+          0,
+          Math.min(readingSize().width, readingColumn.maxWidth) -
+            readingColumn.paddingLeft -
+            readingColumn.paddingRight,
+        )
+      : 0;
   let historyOffset = 0;
   let historyMaxOffset = 0;
   let historyLayoutMeasured = false;
@@ -1442,6 +1458,9 @@ export function Conversation(props: ConversationProps) {
       for (const entry of queued()?.entries ?? []) {
         const id = senderSession(entry.origin);
         if (id !== null) ids.add(id);
+      }
+      for (const id of bot.workerSessionIds()) {
+        ids.add(id);
       }
       return ids;
     },
@@ -2075,7 +2094,7 @@ export function Conversation(props: ConversationProps) {
         sources?: AnswerSource[];
         citationRowIds?: string[];
       }
-    | { kind: 'bot'; key: string; turnId: string; worker?: string }
+    | { kind: 'bot'; key: string; turnId: string }
     | { kind: 'botNote'; key: string; turnId: string }
     | { kind: 'botWorking'; key: string };
   const chatSections = new WeakMap<
@@ -2244,14 +2263,12 @@ export function Conversation(props: ConversationProps) {
         if (!current) return;
         const turnId = current.turnKey;
         const sent = bot.forTurn(turnId).length > 0;
-        const worker = sent ? reportedWorker(section.rowsById.values(), turnId) : undefined;
         if (sent) {
           current.hasBotReply = true;
           current.trailingVisible.push({
             kind: 'bot',
             key: `bot/${turnId}`,
             turnId,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(turnId, sent)) {
@@ -2443,15 +2460,11 @@ export function Conversation(props: ConversationProps) {
       if (openTurn !== undefined) {
         working(openTurn);
         const sent = bot.forTurn(openTurn).length > 0;
-        // A Turn the Bot started because a worker finished carries that worker as the
-        // origin of its opening message; the reply can then link to the worker's record.
-        const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
         if (sent) {
           result.push({
             kind: 'bot',
             key: `bot/${openTurn}`,
             turnId: openTurn,
-            ...(worker !== undefined ? { worker } : {}),
           });
         }
         if (unanswered(openTurn, sent))
@@ -10086,12 +10099,10 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botNote')
             return <BotNote text={() => tr('Baka did not reply this time')} />;
           if (initial.kind === 'bot') {
-            const worker = () => {
-              const latest = entry();
-              return latest.kind === 'bot' ? latest.worker : initial.worker;
-            };
             return (
               <BotReply
+                bakaChat={bakaMainChat}
+                paneWidth={() => readingSize().width}
                 retrySpec={botRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
@@ -10199,22 +10210,13 @@ export function Conversation(props: ConversationProps) {
                 }
                 scrollTick={selectionScrollTick}
                 openInvestigation={openWorker}
-                worker={
-                  worker() !== undefined && canOpenWorker()
-                    ? {
-                        title: () => {
-                          const id = worker();
-                          return id !== undefined ? (senders.session(id)?.title ?? '') : '';
-                        },
-                        exists: () => {
-                          const id = worker();
-                          return id !== undefined && senders.session(id) !== null;
-                        },
-                        open: () => {
-                          const id = worker();
-                          if (id !== undefined) openWorker(id);
-                        },
-                      }
+                resolveWorker={
+                  canOpenWorker()
+                    ? (workerId: string) => ({
+                        title: () => senders.session(workerId)?.title ?? '',
+                        exists: () => senders.session(workerId) !== null,
+                        open: () => openWorker(workerId),
+                      })
                     : undefined
                 }
                 imageSession={(target) =>
@@ -10281,6 +10283,8 @@ export function Conversation(props: ConversationProps) {
               : undefined;
           return (
             <MessageRow
+              bakaChat={bakaMainChat}
+              paneWidth={readingRowWidth}
               item={row}
               retrySpec={rowRetrySpec(row)}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
@@ -10548,7 +10552,10 @@ export function Conversation(props: ConversationProps) {
       <View
         onFocusIn={() => focused.set(true)}
         onFocusOut={() => focused.set(false)}
-        onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
+        onLayout={({ bounds: frame }) => {
+          readingSize.set(frame.size);
+          readingSizeMeasured.set(true);
+        }}
         style={{
           flexShrink: 1,
           minHeight: 0,
@@ -10956,6 +10963,7 @@ export function Conversation(props: ConversationProps) {
               ref={list}
               onLayout={({ bounds: frame }) => {
                 readingSize.set(frame.size);
+                readingSizeMeasured.set(true);
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;

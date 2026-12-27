@@ -217,6 +217,10 @@ pub struct BotMessage {
     /// Turn's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// Worker Session whose completion or result this message reports, when known
+    /// from structured attribution (never guessed from text, title, or ordering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

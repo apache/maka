@@ -1246,13 +1246,29 @@ impl Owner {
                     }
                 }
                 let effort = effort_pass.applied(recipient, &identity);
+                let recipient_is_bot = self.is_bot_session(recipient).await?;
                 let Some(prepared) = self
                     .enqueue_candidates(
                         (recipient, &identity),
                         watches,
                         origin,
                         |language| {
-                            notice.message(worker_session, &display_message_id, &result, language)
+                            let mut text = notice.message(
+                                worker_session,
+                                &display_message_id,
+                                &result,
+                                language,
+                            );
+                            if recipient_is_bot {
+                                text.push('\n');
+                                text.push_str(
+                                    &maka_agent_facts::i18n::bot::worker_attribution_hint(
+                                        language,
+                                        worker_session,
+                                    ),
+                                );
+                            }
+                            text
                         },
                         effort,
                         now,

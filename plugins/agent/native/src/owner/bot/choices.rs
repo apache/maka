@@ -2580,6 +2580,7 @@ mod tests {
             choices: Some(prompt),
             at: 1700000000001,
             turn_id: Some("turn-1".into()),
+            worker_session_id: None,
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");
     }

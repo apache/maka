@@ -387,6 +387,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
+                    worker_session_id: item.worker_session_id.clone(),
                 })?),
             });
         }
@@ -684,7 +685,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), workerSessionId (ALWAYS set this to the worker's session ID whenever a message reports a specific background worker's result—and emit separate messages items when reporting multiple workers in the same Turn—while omitting it for ordinary Bot replies or cross-worker summaries), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -1224,10 +1225,11 @@ pub(super) struct RecordedBotMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BotAttachment>,
     pub choices: Option<choices::NormalizedChoiceInput>,
+    pub worker_session_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendUserMessage {
     /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
     #[serde(default)]
@@ -1240,6 +1242,12 @@ struct SendUserMessage {
     /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choices: Option<choices::SendUserChoiceInput>,
+    /// Background worker session ID whose result this message reports.
+    /// ALWAYS set this when reporting a specific worker task (especially when multiple
+    /// workers complete in the same Turn—send separate messages with each worker's ID).
+    /// Omit for ordinary Bot replies or cross-worker summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_session_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -1288,7 +1296,7 @@ struct PublishedBotReply {
 
 fn prepare_bot_reply(
     message_id: String,
-    messages: Vec<SendUserMessage>,
+    mut messages: Vec<SendUserMessage>,
     discovery: Option<DiscoveryDecision>,
     automation: bool,
 ) -> Result<PreparedBotReply, ToolRejection> {
@@ -1298,6 +1306,17 @@ fn prepare_bot_reply(
     }
     if messages.is_empty() {
         return Err(invalid("messages must not be empty"));
+    }
+    for message in &mut messages {
+        if let Some(worker_id) = &mut message.worker_session_id {
+            let trimmed = worker_id.trim();
+            if trimmed.is_empty() {
+                return Err(invalid("workerSessionId must not be empty"));
+            }
+            if trimmed.len() != worker_id.len() {
+                *worker_id = trimmed.to_owned();
+            }
+        }
     }
     if messages.iter().any(|message| {
         message.text.trim().is_empty()
@@ -1636,6 +1655,39 @@ impl Owner {
                     .zip(normalized_choices.iter())
                     .enumerate()
                 {
+                    let worker_session_id = match msg.worker_session_id.as_deref() {
+                        Some(raw) => {
+                            if raw == context.execution.session_id {
+                                return Err(ToolError::Failed(
+                                    "workerSessionId must not refer to the Bot session itself"
+                                        .into(),
+                                ));
+                            }
+                            match captured.session(raw).await {
+                                Ok(_) => {
+                                    let is_room = captured
+                                        .rooms()
+                                        .map_err(ToolError::Failed)?
+                                        .exists(raw)
+                                        .await
+                                        .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                    if is_room {
+                                        return Err(ToolError::Failed(format!(
+                                            "workerSessionId '{raw}' must refer to a worker session, not a Room"
+                                        )));
+                                    }
+                                    Some(raw.to_owned())
+                                }
+                                Err(error) if error == "agent_session_unavailable" => {
+                                    return Err(ToolError::Failed(format!(
+                                        "workerSessionId '{raw}' does not refer to a known session"
+                                    )));
+                                }
+                                Err(error) => return Err(ToolError::Failed(error)),
+                            }
+                        }
+                        None => None,
+                    };
                     let (attachments, copies) = captured
                         .prepare_bot_outbox_attachments(
                             &context.execution.session_id,
@@ -1651,6 +1703,7 @@ impl Owner {
                         text: msg.text.clone(),
                         attachments,
                         choices: choice.clone(),
+                        worker_session_id,
                     });
                 }
                 let writer = captured
@@ -3055,9 +3108,29 @@ fn send_user_fingerprint(
     normalized_choices: &[Option<choices::NormalizedChoiceInput>],
     discovery: &Option<DiscoveryDecision>,
 ) -> Result<String, serde_json::Error> {
+    let has_worker_sources = messages.iter().any(|m| m.worker_session_id.is_some());
     let has_choices = normalized_choices.iter().any(Option::is_some);
     let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
-    let bytes = if has_choices {
+    let bytes = if has_worker_sources {
+        let canonical: Vec<(
+            &str,
+            &[String],
+            Option<&choices::NormalizedChoiceInput>,
+            Option<&str>,
+        )> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| {
+                (
+                    m.text.as_str(),
+                    m.attachments.as_slice(),
+                    c.as_ref(),
+                    m.worker_session_id.as_deref(),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_choices {
         let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
             .iter()
             .zip(normalized_choices.iter())
@@ -3313,6 +3386,7 @@ mod prompt_tests {
             text: "Hello".into(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
         }];
         let legacy_text = hex::encode(Sha256::digest(
             serde_json::to_vec(&vec!["Hello"]).expect("legacy text"),
@@ -3339,6 +3413,7 @@ mod prompt_tests {
             text: "See chart".into(),
             attachments: vec!["attachment:att-1".into()],
             choices: None,
+            worker_session_id: None,
         }];
         let legacy_att_msgs = vec![LegacyMessage {
             text: "See chart".into(),
@@ -3395,6 +3470,7 @@ mod prompt_tests {
             text: String::new(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
         }];
         assert_eq!(
             send_user_fingerprint(&choice_msg, &[Some(c1)], &None).expect("fp1"),
@@ -3903,6 +3979,7 @@ mod prompt_tests {
                             choices: None,
                             at: 3_010,
                             turn_id: Some("t-async".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4121,6 +4198,7 @@ mod prompt_tests {
                             choices: None,
                             at: 1_000,
                             turn_id: Some("t-1".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4170,6 +4248,7 @@ mod prompt_tests {
                             choices: None,
                             at: 2_000,
                             turn_id: Some("t-2".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4230,6 +4309,7 @@ mod prompt_tests {
                             choices: None,
                             at: 3_000,
                             turn_id: Some("tb-1".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4682,6 +4762,7 @@ mod prompt_tests {
             text: value.into(),
             attachments: Vec::new(),
             choices: None,
+            worker_session_id: None,
         };
         let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
             .expect("valid sleep reply");
@@ -4777,6 +4858,7 @@ mod prompt_tests {
                             choices: Some(mk_prompt("closed_old", true)),
                             at: 100,
                             turn_id: Some("t1".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4795,6 +4877,7 @@ mod prompt_tests {
                             choices: Some(mk_prompt("open_old", false)),
                             at: 101,
                             turn_id: Some("t2".into()),
+                            worker_session_id: None,
                         })
                         .unwrap(),
                     ),
@@ -4847,6 +4930,7 @@ mod prompt_tests {
                 }],
                 allow_other: false,
             }),
+            worker_session_id: None,
         };
 
         // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
@@ -4962,6 +5046,7 @@ mod prompt_tests {
                 at: 10_000 + seq as i64,
                 turn_id: Some(format!("turn-{seq}")),
                 discovery: None,
+                worker_session_id: None,
             };
             mutations.push(Mutation {
                 key: message_key(session, seq),
@@ -5039,6 +5124,7 @@ mod prompt_tests {
                 at: 20_000 + seq as i64,
                 turn_id: Some(format!("st-{seq}")),
                 discovery: None,
+                worker_session_id: None,
             };
             sparse_mutations.push(Mutation {
                 key: message_key(sparse, seq),
@@ -5074,6 +5160,135 @@ mod prompt_tests {
         let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
         assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
         assert_eq!(sp_nb2, None);
+    }
+
+    #[tokio::test]
+    async fn append_persists_distinct_worker_session_ids_in_same_turn_and_reloads_cleanly() {
+        let (_dir, root, bot) = temp_bot_store("s_multi_worker_").await;
+        let writer = root.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_bot_multi_worker";
+        let shared_turn = "turn-shared-multi-worker";
+
+        // Two separate SendUser calls in the same turn reporting two independent workers.
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            shared_turn,
+            true,
+            "m-worker-a",
+            "fp-worker-a",
+            vec![RecordedBotMessage {
+                text: "Worker A completed Git check.".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("worker-git".into()),
+            }],
+            10_000,
+            None,
+        )
+        .await
+        .expect("append worker A report");
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            shared_turn,
+            true,
+            "m-worker-b",
+            "fp-worker-b",
+            vec![
+                RecordedBotMessage {
+                    text: "Worker B finished doc count.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: Some("worker-docs".into()),
+                },
+                RecordedBotMessage {
+                    text: "Ordinary follow-up note without worker source.".into(),
+                    attachments: Vec::new(),
+                    choices: None,
+                    worker_session_id: None,
+                },
+            ],
+            10_500,
+            None,
+        )
+        .await
+        .expect("append worker B report and ordinary note");
+
+        // Reload via both forward `page` and tail `page_before` and verify exact per-message attribution.
+        let (_, forward, more) = bot.page(session, 0, 20).await.unwrap();
+        assert!(!more);
+        assert_eq!(forward.len(), 3);
+        assert_eq!(forward[0].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[0].worker_session_id.as_deref(), Some("worker-git"));
+        assert_eq!(forward[1].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[1].worker_session_id.as_deref(), Some("worker-docs"));
+        assert_eq!(forward[2].turn_id.as_deref(), Some(shared_turn));
+        assert_eq!(forward[2].worker_session_id, None);
+
+        let (_, tail, next_before) = bot.page_before(session, None, 20).await.unwrap();
+        assert_eq!(next_before, None);
+        assert_eq!(tail, forward);
+
+        // Legacy persisted JSON without `workerSessionId` deserializes cleanly as `None`.
+        let legacy_json = serde_json::json!({
+            "sequence": 9,
+            "messageId": "m-legacy",
+            "index": 0,
+            "text": "Legacy Bot reply",
+            "at": 11_000,
+            "turnId": "turn-legacy"
+        });
+        let legacy: BotMessage = serde_json::from_value(legacy_json).expect("legacy BotMessage");
+        assert_eq!(legacy.worker_session_id, None);
+
+        // prepare_bot_reply rejects blank workerSessionId and distinguishes fingerprints.
+        let blank_err = prepare_bot_reply(
+            "m-blank".into(),
+            vec![SendUserMessage {
+                text: "Hello".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("   ".into()),
+            }],
+            None,
+            false,
+        );
+        assert!(blank_err.is_err());
+
+        let fp_a = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some(" worker-a ".into()),
+            }],
+            None,
+            false,
+        )
+        .expect("fp_a")
+        .fingerprint;
+        let fp_b = prepare_bot_reply(
+            "m-fp".into(),
+            vec![SendUserMessage {
+                text: "Done".into(),
+                attachments: Vec::new(),
+                choices: None,
+                worker_session_id: Some("worker-b".into()),
+            }],
+            None,
+            false,
+        )
+        .expect("fp_b")
+        .fingerprint;
+        assert_ne!(fp_a, fp_b);
     }
 
     #[tokio::test]
@@ -5131,6 +5346,7 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
+                        worker_session_id: None,
                     })
                     .unwrap(),
                 ),
@@ -5362,6 +5578,7 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
+                        worker_session_id: None,
                     })
                     .unwrap(),
                 ),
@@ -5782,6 +5999,72 @@ mod prompt_tests {
         let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("马上开个 worker"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_user_publish_bot_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let worker_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let worker_for_mock = worker_id_slot.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let worker_for_mock = worker_for_mock.clone();
+            async move {
+                match last_tool(&req) {
+                    None => {
+                        let worker_id = worker_for_mock.lock().unwrap().clone();
+                        tool_call(
+                            format!("call-send-mixed-{n}"),
+                            SEND_USER,
+                            serde_json::json!({
+                                "messageId": "m-mixed-attribution",
+                                "messages": [
+                                    {
+                                        "text": "Worker A completed check.",
+                                        "workerSessionId": worker_id
+                                    },
+                                    {
+                                        "text": "Ordinary summary with no worker attribution."
+                                    }
+                                ]
+                            }),
+                        )
+                    }
+                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, None).await;
+        let bot_id = open_bot_on(&fx).await;
+        let created = fx
+            .mutate(
+                "create",
+                serde_json::json!({
+                    "workspace": { "kind": "directory", "path": fx.ws_path },
+                    "title": "worker-a",
+                    "labels": [],
+                }),
+            )
+            .await;
+        let worker_id = created["session"]["id"]
+            .as_str()
+            .expect("worker session id")
+            .to_owned();
+        *worker_id_slot.lock().unwrap() = worker_id.clone();
+
+        let sent = send_bot(&fx, &bot_id, "report worker and summary").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].worker_session_id.as_deref(),
+            Some(worker_id.as_str())
+        );
+        assert_eq!(msgs[1].worker_session_id, None);
         fx.shutdown().await;
     }
 

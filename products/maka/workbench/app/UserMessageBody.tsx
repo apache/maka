@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Text, windowSize, type JSX, type Signal } from 'nsh';
+import { computed, effect, signal, Text, View, windowSize, type JSX, type Signal } from 'nsh';
 import { roomInvitation } from './RoomInviteCard';
 import { tr } from './locale';
 import {
@@ -29,6 +29,9 @@ import {
   readingTextStyle,
 } from './ui';
 import {
+  hasHardLineOverflow,
+  isTextLayoutOverflowing,
+  normalizeUserMessagePreviewText,
   userMessagePreview,
   userMessagePreviewLines,
 } from '../../../../plugins/shared/userMessagePreview';
@@ -46,29 +49,117 @@ export function UserMessageBody(props: {
   children: JSX.Element;
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
+  /** Override max preview lines (e.g. 7 in Baka main chat) using native `onTextLayout` measurement. */
+  maxLines?: number;
+  /** Measured maximum bubble outer width (px) derived from the full-width row container. */
+  availableWidth?(): number;
+  /** Reports whether the current body exceeds `maxLines` (used to coordinate virtualization). */
+  onOverflowChange?(overflow: boolean): void;
 }) {
-  const preview = computed(() => userMessagePreviewText(props.text()));
+  const effectiveMaxLines = () => props.maxLines ?? userMessagePreviewLines;
+  const useLayoutProbe = () => props.maxLines !== undefined;
+  const normalizedText = computed(() =>
+    normalizeUserMessagePreviewText(
+      props.text().replace(roomInvitation, () => tr('Room invitation')),
+    ),
+  );
+  const hardOverflow = computed(() =>
+    useLayoutProbe() ? hasHardLineOverflow(normalizedText(), effectiveMaxLines()) : false,
+  );
+  const measured = signal<{ text: string; maxLines: number; overflow: boolean } | null>(null);
+  const probeWidth = () => {
+    const outer = props.availableWidth?.() ?? 0;
+    return outer > 40 ? Math.max(80, outer - 28) : 0;
+  };
+  const showProbe = () =>
+    useLayoutProbe() && !hardOverflow() && probeWidth() > 0 && normalizedText().length > 0;
+  effect(() => {
+    if (!showProbe() && measured() !== null) measured.set(null);
+  });
+  const measuredOverflow = () => {
+    if (!showProbe()) return false;
+    const current = measured();
+    return (
+      current !== null &&
+      current.text === normalizedText() &&
+      current.maxLines === effectiveMaxLines() &&
+      current.overflow
+    );
+  };
+  const legacyPreview = computed(() =>
+    useLayoutProbe() ? null : userMessagePreviewText(props.text()),
+  );
+  const overflows = computed(() =>
+    useLayoutProbe() ? hardOverflow() || measuredOverflow() : legacyPreview() !== null,
+  );
+  effect(() => {
+    props.onOverflowChange?.(overflows());
+  });
   const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
+  const collapsedText = () => (useLayoutProbe() ? normalizedText() : legacyPreview());
   const previewBody = () => (
     <Text
       style={{
         ...readingTextStyle(),
         color: C.text,
-        numberOfLines: userMessagePreviewLines,
+        numberOfLines: effectiveMaxLines(),
         textOverflow: 'ellipsis',
       }}
     >
-      {preview()}
+      {collapsedText()}
     </Text>
   );
 
   return (
-    <>
-      <If when={preview() !== null && !expanded()} else={props.children}>
+    <View style={{ position: 'relative', minWidth: 0 }}>
+      <If when={showProbe()}>
+        <View
+          accessibilityElementsHidden
+          style={[
+            {
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              width: probeWidth(),
+              height: 0,
+              overflow: 'hidden',
+              opacity: 0,
+              alignItems: 'flex-start',
+            },
+            { pointerEvents: 'none' },
+          ]}
+        >
+          <Text
+            onTextLayout={({ lines }) => {
+              const text = normalizedText();
+              const maxLines = effectiveMaxLines();
+              const overflow = isTextLayoutOverflowing(lines, text, maxLines);
+              const prev = measured();
+              if (
+                prev === null ||
+                prev.text !== text ||
+                prev.maxLines !== maxLines ||
+                prev.overflow !== overflow
+              ) {
+                measured.set({ text, maxLines, overflow });
+              }
+            }}
+            style={{
+              ...readingTextStyle(),
+              width: probeWidth(),
+              flexShrink: 0,
+              numberOfLines: effectiveMaxLines() + 1,
+            }}
+          >
+            {normalizedText()}
+          </Text>
+        </View>
+      </If>
+      <If when={overflows() && !expanded()} else={props.children}>
         {props.menu ? props.menu(previewBody()) : previewBody()}
       </If>
-      <If when={preview() !== null}>
+      <If when={overflows()}>
         <Button
           accessibilityLabel={label()}
           accessibilityState={{ expanded: expanded() }}
@@ -91,6 +182,6 @@ export function UserMessageBody(props: {
           </Text>
         </Button>
       </If>
-    </>
+    </View>
   );
 }

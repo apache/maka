@@ -53,6 +53,7 @@ import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
 import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
+import { bakaUserMessagePreviewLines } from '../../../../plugins/shared/userMessagePreview';
 import { useLiveMessageStyle } from './roomMotion';
 import {
   animateDisclosure,
@@ -68,6 +69,7 @@ import {
   disclosureTitleStyle,
   layered,
   floatingStyle,
+  highContrast,
   IconButton,
   isTouchIdiom,
   lineWidth,
@@ -215,6 +217,8 @@ type MessageRowToggle = {
 
 export function MessageRow({
   item,
+  bakaChat,
+  paneWidth,
   retrySpec,
   localQuickReply,
   compactChat,
@@ -261,6 +265,10 @@ export function MessageRow({
   testID,
 }: {
   item: () => Row;
+  /** Desktop main-view Baka chat layout: soft right-aligned user bubble without border/shadow. */
+  bakaChat?(): boolean;
+  /** Available row content width (px) before MessageRow's own onLayout fires. */
+  paneWidth?(): number;
   fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
@@ -396,6 +404,21 @@ export function MessageRow({
         const quickDetails = () => !row().position && Boolean(row().replyInfo);
         const actionRow = () => iconActions() || quickDetails();
         const sourceId = () => `${sessionId}/${rowKey(row())}`;
+        const isBakaMainChat = () => Boolean(bakaChat?.()) && platform.idiom !== 'terminal';
+        const userRowWidth = signal(0);
+        const userBodyOverflow = signal(false);
+        // Measure only the full-width outer row container (78% max bubble width), never the
+        // shrink-wrapped inner bubble, to avoid false folding or expand/collapse oscillation.
+        const effectiveUserRowWidth = () => {
+          const measured = userRowWidth();
+          if (measured > 0) return measured;
+          const pane = paneWidth?.();
+          return pane !== undefined && pane > 0 ? pane : 0;
+        };
+        const maxUserBubbleWidth = () => {
+          const width = effectiveUserRowWidth();
+          return width > 0 ? Math.floor(width * 0.78) : 0;
+        };
         const userPresentation = computed(() => userMessagePresentation(row()));
         const userMarkdownVirtualized = computed(
           () =>
@@ -403,7 +426,7 @@ export function MessageRow({
             userPresentation().kind === 'markdown' &&
             !isInvitationOnly(row().text) &&
             expanded() &&
-            userMessagePreviewText(row().text) !== null,
+            (isBakaMainChat() ? userBodyOverflow() : userMessagePreviewText(row().text) !== null),
         );
         const sender = () => {
           const value = row();
@@ -802,15 +825,27 @@ export function MessageRow({
         );
         const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
+        const userTopPadding = () => (!userTopSpacer() ? 0 : isBakaMainChat() ? 6 : 16);
+        const bakaBubbleFill = () => C.raised;
         const message = (
           <View
             testID={testID}
             class={menu && 'group'}
+            onLayout={
+              user() && isBakaMainChat()
+                ? ({ bounds }) => {
+                    const width = bounds.size.width;
+                    if (width > 0 && Math.abs(width - userRowWidth()) >= 2) {
+                      userRowWidth.set(width);
+                    }
+                  }
+                : undefined
+            }
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
             style={[
               {
-                paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
+                paddingTop: !multiSelect ? userTopPadding() : 0,
                 paddingBottom: user()
                   ? compactChat
                     ? 12
@@ -1249,19 +1284,30 @@ export function MessageRow({
                               ? {
                                   borderRadius: compactChat ? radius(12) : radius(14),
                                 }
-                              : {
-                                  borderRadius: radius(12),
-                                  borderWidth: lineWidth(),
-                                  borderColor: C.lineSoft,
-                                  ...raisedShadow(),
-                                }),
-                            backgroundColor: highlighted?.()
-                              ? layered(C.surface, 'selected')
-                              : beside
-                                ? C.panel
-                                : platform.idiom === 'terminal'
-                                  ? C.card
-                                  : C.surface,
+                              : isBakaMainChat()
+                                ? {
+                                    borderRadius: radius(13),
+                                    ...(highContrast()
+                                      ? { borderWidth: lineWidth(), borderColor: C.line }
+                                      : { borderWidth: 0 }),
+                                  }
+                                : {
+                                    borderRadius: radius(12),
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.lineSoft,
+                                    ...raisedShadow(),
+                                  }),
+                            backgroundColor: isBakaMainChat()
+                              ? highlighted?.()
+                                ? layered(bakaBubbleFill(), 'selected')
+                                : bakaBubbleFill()
+                              : highlighted?.()
+                                ? layered(C.surface, 'selected')
+                                : beside
+                                  ? C.panel
+                                  : platform.idiom === 'terminal'
+                                    ? C.card
+                                    : C.surface,
                           }}
                         >
                           <MessageQuotes
@@ -1276,6 +1322,17 @@ export function MessageRow({
                           <UserMessageBody
                             text={() => row().text}
                             expanded={expanded}
+                            maxLines={isBakaMainChat() ? bakaUserMessagePreviewLines : undefined}
+                            availableWidth={isBakaMainChat() ? maxUserBubbleWidth : undefined}
+                            onOverflowChange={
+                              isBakaMainChat()
+                                ? (overflow) => {
+                                    if (userBodyOverflow() !== overflow) {
+                                      userBodyOverflow.set(overflow);
+                                    }
+                                  }
+                                : undefined
+                            }
                             menu={menu ? withMenu : undefined}
                             onCollapse={selection.clear}
                           >
@@ -1429,7 +1486,7 @@ export function MessageRow({
         const rowContent = !menu ? message : withMenu(message);
         if (!multiSelect) return rowContent;
         return (
-          <View style={{ alignSelf: 'stretch', paddingTop: userTopSpacer() ? 16 : 0 }}>
+          <View style={{ alignSelf: 'stretch', paddingTop: userTopPadding() }}>
             <View
               style={{
                 alignSelf: 'stretch',

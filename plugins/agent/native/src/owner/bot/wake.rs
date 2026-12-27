@@ -777,7 +777,13 @@ fn worker_message(
         WorkerResult::Failed => "failed",
         WorkerResult::Cancelled => "cancelled",
     };
-    maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker)
+    let mut text =
+        maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker);
+    text.push('\n');
+    text.push_str(&maka_agent_facts::i18n::bot::worker_attribution_hint(
+        language, worker,
+    ));
+    text
 }
 
 #[cfg(test)]
