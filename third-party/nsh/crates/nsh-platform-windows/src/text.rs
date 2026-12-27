@@ -5348,17 +5348,16 @@ pub(crate) fn set(
     view.changed();
 }
 
-/// Minimum display gamma for DirectWrite text rendering. Windows' uncalibrated
-/// default (`1.8`) renders lighter and thinner than Chromium/Skia and macOS;
-/// `2.0` matches Chrome's effective optical weight on both light and dark
-/// backgrounds while preserving any higher value set in ClearType Tuner.
-const MIN_TEXT_GAMMA: f32 = 2.0;
-
-/// Minimum enhanced contrast for DirectWrite text rendering (ClearType and
-/// grayscale). Windows' uncalibrated default (`0.5` ClearType) washes out stem
-/// weight; `1.0` matches Chrome without over-bolding light-mode text while
+/// Minimum display gamma for DirectWrite text rendering. Keeping Windows'
+/// native default (`1.8`) avoids darkening dark-on-light CJK strokes while
 /// preserving any higher value set in ClearType Tuner.
-const MIN_TEXT_CONTRAST: f32 = 1.0;
+const MIN_TEXT_GAMMA: f32 = 1.8;
+
+/// Minimum enhanced contrast for DirectWrite text rendering. Aligning with
+/// Windows' native ClearType default (`0.5`) keeps grayscale stems matched to
+/// Chromium/Skia without over-bolding light-mode text, while preserving any
+/// higher value set in ClearType Tuner.
+const MIN_TEXT_CONTRAST: f32 = 0.5;
 
 thread_local! {
     /// Cached DirectWrite rendering params per `(HMONITOR as isize, symmetric)`.
@@ -5461,10 +5460,11 @@ fn build_rendering_params(monitor: HMONITOR, symmetric: bool) -> Option<IDWriteR
         .ok()?;
         let gamma = base.GetGamma().max(MIN_TEXT_GAMMA);
         let enhanced_contrast = base.GetEnhancedContrast().max(MIN_TEXT_CONTRAST);
-        let grayscale_contrast = base
-            .cast::<IDWriteRenderingParams1>()
-            .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
-            .max(MIN_TEXT_CONTRAST);
+        // DirectWrite's uncalibrated grayscale contrast defaults to 1.0 (twice
+        // its 0.5 ClearType contrast), which visibly over-bolds dark-on-light
+        // CJK strokes when NSH draws all text in grayscale mode. Keep grayscale
+        // contrast aligned with the monitor's ClearType contrast instead.
+        let grayscale_contrast = enhanced_contrast;
         let base_mode = base.GetRenderingMode();
         let grid_fit_mode = base
             .cast::<IDWriteRenderingParams2>()
@@ -5519,15 +5519,14 @@ struct Resources {
     brush: ID2D1SolidColorBrush,
 }
 
-/// How much of NSH's extra gamma (above the system's) and of the enhanced
+/// How much of any extra gamma (above `system_gamma()`) and of the enhanced
 /// contrast text of `color` keeps. Windows itself draws light text on a
 /// dark background with more ink than dark text on light (about +15%
-/// grayscale, +20% ClearType at the system gamma of 1.8); NSH's gamma floor
-/// of 2.0 adds more on top, so light text on a dark background (a
-/// terminal's) looks bold next to other Windows apps. The extra eases off
-/// as the color gets light and is gone at 75% luminance, the light-on-dark
-/// factor Windows Terminal applies to enhanced contrast; the system gamma
-/// itself is kept, so light text stays as heavy as native apps draw it.
+/// grayscale, +20% ClearType at the system gamma of 1.8); easing enhanced
+/// contrast and any excess gamma above `system_gamma()` as the color gets
+/// light — down to zero at 75% luminance, the light-on-dark factor Windows
+/// Terminal applies — preserves the user's ClearType Tuner system gamma
+/// while keeping light text crisp next to native apps.
 fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
     let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
     (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)

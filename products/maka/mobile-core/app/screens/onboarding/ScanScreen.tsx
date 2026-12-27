@@ -100,7 +100,7 @@ export function ScanScreen(props: {
   const scanError = signal<string | null>(null);
   const canOpenSettings = signal(false);
   const serverMode = () => props.mode === 'server';
-  const pasteLabel = () => (serverMode() ? tr('Paste invitation link') : tr('Paste pairing link'));
+  const pasteLabel = () => tr('Paste link');
   const openPaste = () => {
     if (isPairingBusy()) return;
     if (serverMode()) {
@@ -294,14 +294,14 @@ export function ScanScreen(props: {
                     {serverMode()
                       ? isUnavailable()
                         ? tr(
-                            'This device or simulator has no camera. Paste a Maka Server invitation link instead.',
+                            'This device has no camera. Paste a Maka Server invitation link instead.',
                           )
                         : tr(
                             'Allow Maka to use the camera in iOS Settings to scan a Maka Server QR code, or paste an invitation link.',
                           )
                       : isUnavailable()
                         ? tr(
-                            'This device or simulator has no camera. Paste a pairing link copied from Maka on your computer instead.',
+                            'This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.',
                           )
                         : tr(
                             'Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.',
@@ -436,7 +436,7 @@ export function ScanScreen(props: {
                             : serverMode()
                               ? tr('Maka Server') + ' · ' + tr('Scan QR Code')
                               : tr(
-                                  'Open Maka Settings on your computer to show the pairing QR code.',
+                                  'Open Settings → Remote Access on your computer and scan the QR code.',
                                 )}
                       </Text>
                     </View>

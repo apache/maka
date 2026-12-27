@@ -73,7 +73,7 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
-  type QuickBotDraftInput,
+  type QuickBakaDraftInput,
   type QuickFallback,
   type QuickIcon,
   type QuickInlineScope,
@@ -86,7 +86,7 @@ import {
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
 import { loadDraft, saveDraft, type Output } from './host';
-import { createNavigationGuard, stageBotDraft } from './quick-bot-draft';
+import { createNavigationGuard, stageBakaDraft } from './quick-baka-draft';
 import { roomResult } from './roomMessage';
 import { getToastStore } from './toastStore';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -127,21 +127,16 @@ import {
 } from './QuickTools';
 import {
   createFrontmostTracker,
+  createUsagePersistence,
   entryRecommendedAt,
   entryTrailing,
-  hasLegacyLibraryItemUsage,
   homeRecommendations,
-  LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
   selectionAfterAction,
   type RowSelection,
   isFrequent,
-  migrateUsage,
-  parseLibraryToolKinds,
-  parseUsage,
   ranked,
   recommended,
-  recordUse,
   type Usage,
   type UsageContext,
 } from './quick-results';
@@ -216,63 +211,27 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
-  let saving: Promise<void> = Promise.resolve();
-  let initialized = false;
-  const pendingRecords: Array<{ key: string; at: number; context?: UsageContext }> = [];
-  const initPromise = Promise.resolve(prepare ? prepare() : undefined)
-    .catch(() => undefined)
-    .then(() => Storage.getItem(USAGE_KEY))
-    .then(async (stored) => {
-      const parsed = parseUsage(stored);
-      let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
-      if (hasLegacyLibraryItemUsage(parsed)) {
-        try {
-          libraryKinds = parseLibraryToolKinds(await Storage.getItem(LEGACY_LIBRARY_ITEMS_KEY));
-        } catch {
-          libraryKinds = null;
-        }
-      }
-      const { value, migrated } = migrateUsage(parsed, libraryKinds);
-      let merged = value;
-      for (const entry of pendingRecords) {
-        merged = recordUse(merged, entry.key, entry.at, entry.context);
-      }
-      const hadPending = pendingRecords.length > 0;
-      pendingRecords.length = 0;
-      initialized = true;
-      batch(() => {
-        usage.set(merged);
-        loaded.set(true);
-      });
-      if (migrated || hadPending) {
-        const serialized = JSON.stringify(merged);
-        saving = saving
-          .then(() => Storage.setItem(USAGE_KEY, serialized))
-          .then(() => failure.set(null), report);
-      }
-    })
-    .catch((reason) => {
-      initialized = true;
-      pendingRecords.length = 0;
-      report(reason);
-    });
-  saving = initPromise;
+  const persistence = createUsagePersistence({
+    storage: Storage,
+    usageKey: USAGE_KEY,
+    prepare,
+    onChange(next) {
+      usage.set(next);
+    },
+    onLoaded() {
+      loaded.set(true);
+    },
+    onSaved() {
+      failure.set(null);
+    },
+    onError: report,
+  });
   return {
     current: usage,
     loaded,
     failure,
     record(key, context) {
-      const at = Date.now();
-      const next = recordUse(usage(), key, at, context);
-      usage.set(next);
-      if (!initialized) {
-        pendingRecords.push({ key, at, context });
-        return;
-      }
-      const value = JSON.stringify(next);
-      saving = saving
-        .then(() => Storage.setItem(USAGE_KEY, value))
-        .then(() => failure.set(null), report);
+      persistence.record(key, context);
     },
   };
 }
@@ -2144,9 +2103,9 @@ export function QuickLauncher(
       lease.release();
     }
   };
-  const stageToolBotDraft = async (
+  const stageToolBakaDraft = async (
     target: UiContributionRef,
-    draft: QuickBotDraftInput,
+    draft: QuickBakaDraftInput,
   ): Promise<boolean> => {
     const canStart =
       props.opened() && !props.conversing() && quick.enabled() && hasActiveTool(target);
@@ -2160,11 +2119,11 @@ export function QuickLauncher(
       quick.enabled() &&
       hasActiveTool(target);
     try {
-      return await stageBotDraft(draft, {
+      return await stageBakaDraft(draft, {
         isActive: active,
-        openBotSession: async () => {
-          const observed = (await host.control('openBot', {})) as { reply: unknown };
-          const result = roomResult<Output<'agent', 'openBot'>>(observed.reply);
+        openBakaSession: async () => {
+          const observed = (await host.control('openBaka', {})) as { reply: unknown };
+          const result = roomResult<Output<'agent', 'openBaka'>>(observed.reply);
           if (result.kind !== 'opened') throw Error(result.reason);
           return result.sessionId;
         },
@@ -2261,7 +2220,7 @@ export function QuickLauncher(
         openSettings: () => openToolSettings(tool),
         openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
         openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
-        stageBotDraft: (draft) => stageToolBotDraft(tool, draft),
+        stageBakaDraft: (draft) => stageToolBakaDraft(tool, draft),
         openStageUri: (uri) => openToolStageUri(tool, uri),
         currentSession: props.currentSession,
         visible: props.opened,

@@ -75,7 +75,7 @@ import {
   formatQuietRunSummary,
   formatQuietTurnLabel,
   type TurnActivityTotals,
-} from './botQuietRuns';
+} from './bakaQuietRuns';
 import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImage';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
@@ -292,7 +292,7 @@ export function TurnSummary(props: {
   row(id: string): Row | undefined;
   expanded: () => boolean;
   canFold: () => boolean;
-  /** Suppress context token watermark on collapsed Bot chat summary rows; keep it when expanded. */
+  /** Suppress context token watermark on collapsed Baka chat summary rows; keep it when expanded. */
   hideCollapsedUsage?: boolean;
   /** Optional jump into Trajectory view when expanded. */
   onOpenTrajectory?: () => void;
