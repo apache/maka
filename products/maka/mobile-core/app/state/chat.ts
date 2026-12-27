@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { sessionMentions } from './sessionMentions';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -871,7 +872,7 @@ onRecoveredSend((receipt) => {
 
 export function sendPreview(draft: DraftContent) {
   return (
-    trimHostWhitespace(draft.input.text) ||
+    trimHostWhitespace(sessionMentions(draft.input.text).text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
     ''
