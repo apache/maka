@@ -2486,6 +2486,7 @@ export function ChatScreen(
     if (!selection.active() || selection.busy()) endStroke();
   });
   const applyStroke = (keys: string[]) => {
+    const starting = !selection.active();
     batch(() => {
       for (const key of keys) {
         const index = selection.index(key);
@@ -2499,6 +2500,7 @@ export function ChatScreen(
         if (message && !selection.selected(message)) selection.toggle(message);
       }
     });
+    if (starting && selection.active()) return selection.cancel;
   };
   const AgentTranscriptItem = (props: {
     turn: DisplayTurn;
@@ -3744,19 +3746,20 @@ export function ChatScreen(
     const transcriptBottom = () => (hideComposer() ? 0 : composerHeight()) + bottomInset();
     let transcriptOffset = 0;
     cleanup(endStroke);
-    const prepareStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
+    const captureStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
       if (touches.length === 1) {
         endStroke();
         firstDown = timestamp;
-        return;
+        return false;
       }
-      if (touches.length !== 2) return endStroke();
-      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
-        return;
+      if (
+        touches.length !== 2 ||
+        (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+      )
+        return false;
       firstDown = undefined;
       const ref = transcriptRef();
-      if (!ref || !canStroke() || !visibleRange() || turns().length < 2) return;
-      stroke?.cancel();
+      if (!ref || !canStroke() || !visibleRange() || turns().length < 2) return false;
       stroke = scrollingStroke(
         touches,
         windowSize().width,
@@ -3767,18 +3770,9 @@ export function ChatScreen(
         },
         () => Array.from(messageRows, ([key, view]) => ({ key, view })),
         canStroke,
-        selection.active,
         applyStroke,
       );
-    };
-    const moveStroke = ({ touches }: GestureResponderEvent) => {
-      if (!stroke) return false;
-      const vertical = stroke.move(touches);
-      if (stroke.cancelled || !canStroke()) {
-        endStroke();
-        return false;
-      }
-      return !!vertical;
+      return !!stroke;
     };
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
@@ -4204,20 +4198,20 @@ export function ChatScreen(
         </If>
         <List
           ref={(ref) => transcriptRef.set(ref)}
-          onTouchStartCapture={prepareStroke}
-          onTouchCancelCapture={endStroke}
-          onTouchEndCapture={() => {
-            if (!stroking()) endStroke();
-          }}
-          onMoveShouldSetResponderCapture={moveStroke}
+          // NSH blocks ancestor pans, not the responder's own UIScrollView. Rows recycle.
+          scrollable={!stroking()}
+          onStartShouldSetResponderCapture={captureStroke}
           onResponderGrant={() => {
             stroking.set(true);
-            return stroke!.grant();
+            return true;
           }}
           onResponderStart={({ touches }) => {
             if (touches.length !== 2) endStroke();
           }}
-          onResponderMove={moveStroke}
+          onResponderMove={({ touches }) => {
+            stroke?.move(touches);
+            if (stroke?.cancelled || !canStroke()) endStroke();
+          }}
           onResponderEnd={() => {
             stroke?.finish();
             endStroke();

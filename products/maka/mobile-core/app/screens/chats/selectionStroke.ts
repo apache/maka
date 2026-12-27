@@ -70,21 +70,23 @@ export function selectionStroke(start: Finger[], width: number) {
   };
 }
 
+// Only a stroke that starts a new selection owns its cancellation.
+export type StrokeSelection = (keys: string[]) => void | (() => void);
+
 export function scrollingStroke(
   start: Finger[],
   width: number,
   viewport: StrokeViewport,
   rows: (at?: number) => Row[],
   enabled: () => boolean,
-  editing: () => boolean,
-  select: (keys: string[]) => void,
+  select: StrokeSelection,
 ) {
   const candidate = strokeModel(start, width);
   if (!candidate) return;
   const model = candidate;
   model.initialize(viewport.offset());
   const { origin } = model;
-  let granted = false;
+  let discard: (() => void) | void;
   let tick: number | undefined;
   let measuring = false;
   let frames: Frame[] = [];
@@ -99,9 +101,16 @@ export function scrollingStroke(
     tick = undefined;
   }
 
-  function cancel() {
+  function finish() {
+    discard = undefined;
     model.cancel();
     stop();
+  }
+
+  function cancel() {
+    const undo = discard;
+    finish();
+    undo?.();
   }
 
   function step() {
@@ -110,10 +119,15 @@ export function scrollingStroke(
   }
 
   function apply() {
-    if (!granted || model.cancelled || measuring || !frames.length || !model.hasRange) return;
-    if (!enabled()) return cancel();
-    const { keys } = model.select(frames, top, bottom, viewport.insets());
-    if (keys.length && editing()) select(keys);
+    if (model.cancelled || measuring || !frames.length || !model.hasRange) return;
+    if (!enabled()) return stop();
+    const { keys, entering } = model.select(frames, top, bottom, viewport.insets());
+    if (keys.length) {
+      const undo = select(keys);
+      if (undo) discard = undo;
+      if (!enabled()) return stop();
+      if (entering) return void measure();
+    }
     const dy = step();
     if (!dy || model.cancelled || model.next(dy, enabled()) === 'stop') return stop();
     if (tick !== undefined) return;
@@ -176,19 +190,7 @@ export function scrollingStroke(
     get cancelled() {
       return model.cancelled;
     },
-    grant() {
-      granted = true;
-      apply();
-      return true;
-    },
-    finish() {
-      // Entering selection changes row widths and the dock. Commit the sweep on lift.
-      if (granted && !editing() && enabled()) {
-        const keys = model.selected();
-        if (keys.length) select(keys);
-      }
-      cancel();
-    },
+    finish,
     scroll() {
       if (model.cancelled || model.finger === undefined || !model.scroll(viewport.offset())) return;
       const y = model.offset + model.finger;
@@ -206,7 +208,6 @@ export function scrollingStroke(
       if (result === 'cancel') return cancel();
       if (result !== 'move') stop();
       else apply();
-      return frames.length > 0 && result !== 'stop';
     },
   };
 }

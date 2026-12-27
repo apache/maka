@@ -125,9 +125,6 @@ export function strokeModel(start: Finger[], width: number) {
         entering,
       };
     },
-    selected() {
-      return !cancelled && visited.size >= 2 ? [...visited] : [];
-    },
     next(step: number, enabled: boolean): 'stop' | 'scroll' {
       return step && enabled && !cancelled ? 'scroll' : 'stop';
     },

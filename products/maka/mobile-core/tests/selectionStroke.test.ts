@@ -19,6 +19,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileQuote } from '../app/draftQuotes.ts';
+import { selectFiles } from '../app/state/fileQuotes.ts';
 import { scrollingStroke } from '../app/screens/chats/selectionStroke.ts';
 import { strokeModel, type Frame } from '../app/screens/chats/selectionStrokeModel.ts';
 
@@ -151,9 +153,10 @@ const view = (y: number, height: number) => ({
   }),
 });
 
-test('a new sweep commits on lift, an existing selection extends live, and cancellation discards the sweep', async () => {
-  for (const mode of ['start', 'extend', 'cancel']) {
-    const selected: string[] = [];
+test('a sweep checks rows while dragging; cancellation discards only a selection it started', async () => {
+  for (const mode of ['start', 'extend', 'cancel', 'cancel-extend']) {
+    const previous = mode.endsWith('extend') ? ['earlier'] : [];
+    const selected = [...previous];
     const stroke = scrollingStroke(
       pair(100),
       360,
@@ -164,18 +167,28 @@ test('a new sweep commits on lift, an existing selection extends live, and cance
       },
       () => ['a', 'b', 'c'].map((key, i) => ({ key, view: view(60 + i * 60, 60) })),
       () => true,
-      () => mode === 'extend',
-      (keys) => selected.push(...keys),
+      (keys) => {
+        const starting = !selected.length;
+        selected.push(...keys);
+        if (starting)
+          return () => {
+            selected.length = 0;
+          };
+      },
     )!;
-    assert.equal(stroke.move(pair(105)), false);
+    stroke.move(pair(105));
+    assert.deepEqual(selected, previous);
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(stroke.move(pair(110)), true);
-    stroke.grant();
+    stroke.move(pair(110));
+    assert.deepEqual(selected, previous);
+    stroke.move(pair(160));
+    assert.deepEqual(selected, [...previous, 'a', 'b']);
+    await new Promise((resolve) => setImmediate(resolve));
     stroke.move(pair(210));
-    assert.deepEqual(selected, mode === 'extend' ? ['a', 'b', 'c'] : []);
-    if (mode === 'cancel') stroke.cancel();
+    assert.deepEqual(selected, [...previous, 'a', 'b', 'c']);
+    if (mode.startsWith('cancel')) stroke.cancel();
     stroke.finish();
-    assert.deepEqual(selected, mode === 'cancel' ? [] : ['a', 'b', 'c']);
+    assert.deepEqual(selected, mode === 'cancel' ? [] : [...previous, 'a', 'b', 'c']);
   }
 });
 
@@ -196,16 +209,47 @@ test('lift includes the newly mounted edge row before the next periodic measurem
         return { key: String(key), view: view(key * 40 - offset, 40) };
       }),
     () => true,
-    () => false,
-    (keys) => selected.push(...keys),
+    (keys) => {
+      selected.push(...keys);
+    },
   )!;
   const flush = () => new Promise((resolve) => setImmediate(resolve));
   await flush();
-  assert.ok(stroke.move(pair(243)));
-  stroke.grant();
+  stroke.move(pair(243));
+  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6']);
+  await flush();
   offset = 40;
   stroke.scroll();
   await flush();
+  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
   stroke.finish();
   assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
+});
+
+test('the first drag stops at the remaining file slots before release', async () => {
+  const quotes = [fileQuote('already.ts')];
+  let selected: string[] = [];
+  const stroke = scrollingStroke(
+    pair(60),
+    360,
+    {
+      ref: { ...view(0, 300), scrollTo: () => assert.fail('file quota exhausted') },
+      offset: () => 0,
+      insets: () => ({ top: 0, bottom: 0 }),
+    },
+    () =>
+      ['a.ts', undefined, 'already.ts', 'b.ts', 'c.ts'].map((key, i) => ({
+        key,
+        view: view(40 + i * 50, 50),
+      })),
+    () => selected.length + quotes.length < 3,
+    (paths) => {
+      selected = selectFiles(selected, paths, quotes, 3);
+    },
+  )!;
+  await new Promise((resolve) => setImmediate(resolve));
+  stroke.move(pair(310));
+  assert.deepEqual(selected, ['a.ts', 'b.ts']);
+  stroke.finish();
+  assert.deepEqual(selected, ['a.ts', 'b.ts']);
 });

@@ -154,7 +154,14 @@ export function ProjectFilesScreen(props: {
     selected.set(next);
     hapticSelection();
   };
-  const stroke = fileStroke(() => available() && !full(), editing, add);
+  const stroke = fileStroke(
+    () => available() && !full(),
+    (paths) => {
+      const starting = !editing();
+      add(paths);
+      if (starting && editing()) return () => selected.set(null);
+    },
+  );
   const cancel = () => {
     stroke.cancel();
     selected.set(null);
@@ -353,17 +360,16 @@ export function ProjectFilesScreen(props: {
           row.drag?.(view);
           mounted.set(view);
         }}
-        onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
-        onTouchEndCapture={stroke.touchEnd}
-        onTouchCancelCapture={stroke.cancel}
-        onMoveShouldSetResponderCapture={stroke.move}
-        onResponderGrant={stroke.grant}
+        onStartShouldSetResponderCapture={(event) => stroke.capture(row.index, event)}
+        onResponderGrant={() => true}
         onResponderMove={stroke.move}
-        onResponderStart={stroke.cancel}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) stroke.cancel();
+        }}
         onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
         onResponderTerminate={stroke.cancel}
-        onResponderTerminationRequest={stroke.canTerminate}
+        onResponderTerminationRequest={() => false}
       >
         <ContextMenu
           disabled={editing()}
