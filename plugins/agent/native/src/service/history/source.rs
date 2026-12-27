@@ -79,7 +79,7 @@ pub(super) struct Cache {
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
-    pub bot_history: bool,
+    pub baka_history: bool,
     pub include_thinking: bool,
     pub transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     #[cfg(test)]
@@ -88,13 +88,13 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) fn new(
         chat: bool,
-        bot_history: bool,
+        baka_history: bool,
         include_thinking: bool,
         transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     ) -> Self {
         Self {
             chat,
-            bot_history,
+            baka_history,
             include_thinking,
             transcript_filter,
             ..Self::default()
@@ -353,7 +353,7 @@ async fn completed_work(
                     .completed_work(
                         run,
                         &original.spec.turn_id,
-                        cache.bot_history,
+                        cache.baka_history,
                         cache.include_thinking,
                     )
                     .await
@@ -1476,7 +1476,7 @@ fn summarize(mut members: Vec<Selected>) -> Option<Selected> {
             non_room_input.get_or_insert(index);
         }
         let sender = match origin {
-            MessageOrigin::BotWorker { session_id, .. }
+            MessageOrigin::BakaWorker { session_id, .. }
             | MessageOrigin::DiscoveryReport { session_id }
             | MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {

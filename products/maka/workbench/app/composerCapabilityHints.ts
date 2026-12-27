@@ -22,7 +22,7 @@ import type { SettingsAssistantPreferences } from '../../../../packages/plugin-s
 export const COMPOSER_HINT_SOURCE_PREFIX = 'composer-hint:';
 export const COMPOSER_HINTS_STORAGE_KEY = 'maka.composer-capability-hints.v1';
 
-export type ComposerHintContext = 'makabot' | 'workspace';
+export type ComposerHintContext = 'makabaka' | 'workspace';
 
 export interface ComposerSuggestion {
   readonly sourceTurnId: string;
@@ -36,24 +36,24 @@ export interface CapabilityHintStorage {
 
 export const COMPOSER_CAPABILITY_HINTS = [
   {
-    id: 'makabot.channels',
-    context: 'makabot',
-    messageKey: 'composer.hint.makabot.channels',
+    id: 'makabaka.channels',
+    context: 'makabaka',
+    messageKey: 'composer.hint.makabaka.channels',
   },
   {
-    id: 'makabot.schedule',
-    context: 'makabot',
-    messageKey: 'composer.hint.makabot.schedule',
+    id: 'makabaka.schedule',
+    context: 'makabaka',
+    messageKey: 'composer.hint.makabaka.schedule',
   },
   {
-    id: 'makabot.quickTools',
-    context: 'makabot',
-    messageKey: 'composer.hint.makabot.quickTools',
+    id: 'makabaka.quickTools',
+    context: 'makabaka',
+    messageKey: 'composer.hint.makabaka.quickTools',
   },
   {
-    id: 'makabot.notes',
-    context: 'makabot',
-    messageKey: 'composer.hint.makabot.notes',
+    id: 'makabaka.notes',
+    context: 'makabaka',
+    messageKey: 'composer.hint.makabaka.notes',
   },
   {
     id: 'workspace.overview',
@@ -77,6 +77,12 @@ export type ComposerCapabilityHintKey = ComposerCapabilityHint['messageKey'];
 export type ComposerCapabilityHintTranslator = (key: ComposerCapabilityHintKey) => string;
 
 const VALID_HINT_IDS = new Set<string>(COMPOSER_CAPABILITY_HINTS.map((hint) => hint.id));
+const LEGACY_HINT_IDS: Readonly<Record<string, string>> = {
+  'makabot.channels': 'makabaka.channels',
+  'makabot.schedule': 'makabaka.schedule',
+  'makabot.quickTools': 'makabaka.quickTools',
+  'makabot.notes': 'makabaka.notes',
+};
 
 export function isCapabilityHintSource(sourceTurnId: string): boolean {
   return sourceTurnId.startsWith(COMPOSER_HINT_SOURCE_PREFIX);
@@ -93,7 +99,7 @@ export function capabilityHintsAllowed(
   context: ComposerHintContext | null,
 ): boolean {
   if (!prefs || !prefs.predictions.enabled || context === null) return false;
-  if (context === 'makabot' && prefs.predictions.ordinarySessionsOnly) return false;
+  if (context === 'makabaka' && prefs.predictions.ordinarySessionsOnly) return false;
   return true;
 }
 
@@ -106,16 +112,25 @@ function stableHash(input: string): number {
   return hash >>> 0;
 }
 
-function parseRetiredIds(raw: string | null): string[] {
-  if (!raw) return [];
+function parseRetiredIds(raw: string | null): { ids: string[]; migrated: boolean } {
+  if (!raw) return { ids: [], migrated: false };
   try {
     const parsed = JSON.parse(raw) as { dismissed?: unknown };
-    if (!Array.isArray(parsed?.dismissed)) return [];
-    return parsed.dismissed.filter(
-      (entry): entry is string => typeof entry === 'string' && VALID_HINT_IDS.has(entry),
-    );
+    if (!Array.isArray(parsed?.dismissed)) return { ids: [], migrated: false };
+    const seen = new Set<string>();
+    let migrated = false;
+    for (const entry of parsed.dismissed) {
+      if (typeof entry !== 'string') continue;
+      if (Object.hasOwn(LEGACY_HINT_IDS, entry)) {
+        seen.add(LEGACY_HINT_IDS[entry]!);
+        migrated = true;
+      } else if (VALID_HINT_IDS.has(entry)) {
+        seen.add(entry);
+      }
+    }
+    return { ids: [...seen], migrated };
   } catch {
-    return [];
+    return { ids: [], migrated: false };
   }
 }
 
@@ -135,8 +150,15 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
     if (loadTask) return loadTask;
     loadTask = storage
       .getItem(COMPOSER_HINTS_STORAGE_KEY)
-      .then((raw) => {
-        for (const id of parseRetiredIds(raw)) retiredIds.add(id);
+      .then(async (raw) => {
+        const { ids, migrated } = parseRetiredIds(raw);
+        for (const id of ids) retiredIds.add(id);
+        if (migrated) {
+          const payload = JSON.stringify({ dismissed: [...retiredIds] });
+          await storage.setItem(COMPOSER_HINTS_STORAGE_KEY, payload).catch((reason) => {
+            console.warn('Composer capability hints migration write failed:', reason);
+          });
+        }
       })
       .catch((reason) => {
         console.warn('Composer capability hints storage read failed:', reason);

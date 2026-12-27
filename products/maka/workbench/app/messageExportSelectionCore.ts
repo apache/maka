@@ -33,7 +33,7 @@ export interface ExportableHistoryRowLike {
   totalBytes?: number;
 }
 
-export interface ExportableBotMessageLike {
+export interface ExportableBakaMessageLike {
   text: string;
   choices?: unknown;
 }
@@ -47,7 +47,7 @@ export interface ExportableRoomMessageLike {
 }
 
 const HISTORY_SELECTION_PREFIX = 'row:';
-const BOT_SELECTION_PREFIX = 'bot:';
+const BAKA_SELECTION_PREFIX = 'baka:';
 
 export function historySelectionId(rowId: string): string {
   return `${HISTORY_SELECTION_PREFIX}${rowId}`;
@@ -59,15 +59,15 @@ export function parseHistorySelectionId(id: string): string | null {
     : null;
 }
 
-export function botSelectionId(sequence: number): string {
-  return `${BOT_SELECTION_PREFIX}${sequence}`;
+export function bakaSelectionId(sequence: number): string {
+  return `${BAKA_SELECTION_PREFIX}${sequence}`;
 }
 
-export function parseBotSelectionId(id: string): number | null {
-  if (!id.startsWith(BOT_SELECTION_PREFIX) || id.length === BOT_SELECTION_PREFIX.length) {
+export function parseBakaSelectionId(id: string): number | null {
+  if (!id.startsWith(BAKA_SELECTION_PREFIX) || id.length === BAKA_SELECTION_PREFIX.length) {
     return null;
   }
-  const sequence = Number(id.slice(BOT_SELECTION_PREFIX.length));
+  const sequence = Number(id.slice(BAKA_SELECTION_PREFIX.length));
   return Number.isSafeInteger(sequence) ? sequence : null;
 }
 
@@ -84,15 +84,15 @@ export function isHistoryRowExportable(
   return false;
 }
 
-export function isBotMessageExportable(message: ExportableBotMessageLike): boolean {
+export function isBakaMessageExportable(message: ExportableBakaMessageLike): boolean {
   return message.text.trim().length > 0 || Boolean(message.choices);
 }
 
-export function recentBotReply(ordinal: number) {
-  return <T extends ExportableBotMessageLike>(messages: readonly T[]): T | null => {
+export function recentBakaReply(ordinal: number) {
+  return <T extends ExportableBakaMessageLike>(messages: readonly T[]): T | null => {
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i]!;
-      if (isBotMessageExportable(message) && --ordinal === 0) return message;
+      if (isBakaMessageExportable(message) && --ordinal === 0) return message;
     }
     return null;
   };

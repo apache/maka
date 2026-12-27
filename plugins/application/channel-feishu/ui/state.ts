@@ -73,14 +73,14 @@ export interface FeishuChannelAccount {
   readonly pairings: readonly FeishuPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly FeishuChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -141,7 +141,7 @@ export function createFeishuSettingsStore(
   host?: Pick<UiHost, 'settingsMutation'> | undefined,
 ) {
   const accounts = signal<readonly FeishuChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const profiles = signal<Record<string, FeishuAccountProfile>>({});
   const loading = signal(true);
   const busy = signal(false);

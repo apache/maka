@@ -425,7 +425,7 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
             _dir,
             root,
             store: _store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop,
@@ -453,7 +453,7 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
                 json!({
                     "id": account_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key.to_string()],
+                    "installationId": [baka_key.to_string()],
                     "providerPackage": "maka.channel.slack",
                     "channelKind": "slack",
                     "enabled": true,
@@ -585,7 +585,7 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
             let conn = rusqlite::Connection::open(&settings_db_path).unwrap();
             let status: Option<String> = conn
                 .query_row(
-                    "SELECT status FROM channel_outbox WHERE account_id = ? AND bot_outbox_sequence = 1",
+                    "SELECT status FROM channel_outbox WHERE account_id = ? AND baka_outbox_sequence = 1",
                     [account_id.to_string()],
                     |r| r.get(0),
                 )

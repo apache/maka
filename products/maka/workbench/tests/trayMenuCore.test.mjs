@@ -25,6 +25,7 @@ import {
   buildNativeTrayMenu,
   canInsertTraySeparator,
   canMoveTrayMenuItem,
+  createTrayMenuStore,
   defaultTrayClickMode,
   defaultTrayMenuConfig,
   insertTraySeparator,
@@ -36,6 +37,7 @@ import {
   sanitizeTrayMenuShortcut,
   shouldSuppressTrayLauncherReopen,
   TRAY_MENU_CONFIG_VERSION,
+  TRAY_MENU_STORAGE_KEY,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
 
@@ -351,7 +353,7 @@ test('moveTrayMenuItem preserves separator invariants and keeps items reorderabl
     { kind: 'system', id: 'open-maka' },
     { kind: 'separator', id: 'sep-1' },
     { kind: 'system', id: 'settings' },
-    { kind: 'system', id: 'maka-bot' },
+    { kind: 'system', id: 'maka-baka' },
     { kind: 'separator', id: 'sep-2' },
     { kind: 'system', id: 'quit' },
   ];
@@ -362,7 +364,7 @@ test('moveTrayMenuItem preserves separator invariants and keeps items reorderabl
     { kind: 'system', id: 'open-maka' },
     { kind: 'system', id: 'settings' },
     { kind: 'separator', id: 'sep-1' },
-    { kind: 'system', id: 'maka-bot' },
+    { kind: 'system', id: 'maka-baka' },
     { kind: 'separator', id: 'sep-2' },
     { kind: 'system', id: 'quit' },
   ]);
@@ -580,4 +582,53 @@ test('default tray menu includes restart above quit and gates it by canRestart a
     { kind: 'system', id: 'quit' },
   ]);
   assert.deepEqual(removeTrayMenuItem(normalized, 0), [{ kind: 'system', id: 'quit' }]);
+});
+
+test('createTrayMenuStore upgrades legacy maka-bot and bot quick tool keys in place once', async () => {
+  const saved = new Map();
+  let writes = 0;
+  saved.set(
+    TRAY_MENU_STORAGE_KEY,
+    JSON.stringify({
+      version: TRAY_MENU_CONFIG_VERSION,
+      clickMode: 'menu',
+      items: [
+        { kind: 'system', id: 'maka-bot' },
+        { kind: 'tool', key: 'quick-chat-ui/tool/bot' },
+        { kind: 'tool', key: 'conversations-ui/quickConversations/bot' },
+        { kind: 'system', id: 'quit' },
+      ],
+    }),
+  );
+  const storage = {
+    async getItem(key) {
+      return saved.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      writes += 1;
+      saved.set(key, value);
+    },
+  };
+
+  const store = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await store.initialize();
+  await store.whenIdle();
+
+  assert.equal(writes, 1);
+  assert.deepEqual(store.items(), [
+    { kind: 'system', id: 'maka-baka' },
+    { kind: 'tool', key: 'quick-chat-ui/tool/baka' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  const persisted = JSON.parse(saved.get(TRAY_MENU_STORAGE_KEY));
+  assert.deepEqual(persisted.items, store.items());
+
+  // Second boot does not rewrite already-upgraded preferences and runtime normalizer rejects legacy id.
+  const store2 = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await store2.initialize();
+  await store2.whenIdle();
+  assert.equal(writes, 1);
+  assert.deepEqual(normalizeTrayMenuItems([{ kind: 'system', id: 'maka-bot' }]), [
+    { kind: 'system', id: 'quit' },
+  ]);
 });

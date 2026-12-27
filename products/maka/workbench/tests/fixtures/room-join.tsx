@@ -114,8 +114,8 @@ function Fixture() {
             membershipId: null,
           };
         }
-        if (endpoint === 'agent' && method === 'botOutbox') {
-          return { sessionId: 'bot_1', items: [] };
+        if (endpoint === 'agent' && method === 'bakaOutbox') {
+          return { sessionId: 'baka_1', items: [] };
         }
         return {};
       },
