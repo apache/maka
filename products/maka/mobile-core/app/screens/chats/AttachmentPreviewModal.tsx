@@ -233,6 +233,9 @@ function PreviewBody(
   const video = () => isVideo(info()?.mimeType ?? '');
   const drag = createAnimatedValue(0);
   const dismissPanEnabled = () => !zoomed() && (props.nativeZoom() === false || reduceMotion());
+  effect(() => {
+    if (!dismissPanEnabled()) drag.set(0);
+  });
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
@@ -262,7 +265,7 @@ function PreviewBody(
   const size = signal({ width: 0, height: 0 });
   const pageWidth = computed(() => size().width);
   effect(() => {
-    pageWidth();
+    if (gallery()) pageWidth();
     url();
     zoomed.set(false);
   });
@@ -429,7 +432,7 @@ function PreviewBody(
     <View
       testID="chat-image-preview-body"
       pan={dismissPanEnabled() ? { y: drag } : undefined}
-      panActivation={{ direction: 'down' }}
+      panActivation={{ direction: 'down', activeOffsetY: 24 }}
       onPanEnd={
         dismissPanEnabled()
           ? (event) => {
