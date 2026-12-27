@@ -240,25 +240,22 @@ export function ReviewDetailScreen(props: {
   function ReviewContent() {
     const insets = safeAreaInsets();
     const detailsRef = signal<ScrollRef | undefined>(undefined);
-    const actionsHeight = signal(0);
     effect(() => {
       if (resolved() || sync().kind === 'missing' || sync().kind === 'failed')
         untracked(() => detailsRef()?.scrollTo({ y: -insets().top, animated: !reduceMotion() }));
     });
-    const keyboardHeight = () => keyboardFrame().height;
-    const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           ref={(ref) => detailsRef.set(ref)}
           testID="review-details"
-          style={{ flex: 1 }}
+          style={{ flex: 1, minHeight: 0 }}
           keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 12,
             paddingLeft: Math.max(0, insets().left - spacing.pageX),
             paddingRight: Math.max(0, insets().right - spacing.pageX),
-            paddingBottom: bottom() + (showActions() ? actionsHeight() + 8 : 12),
+            paddingBottom: showActions() ? 8 : insets().bottom + 20,
           }}
         >
           <If when={resolved()}>
@@ -394,19 +391,15 @@ export function ReviewDetailScreen(props: {
         <If when={showActions()}>
           <View
             testID="review-actions"
-            ios={{
-              scrollEdgeElement: detailsRef()
-                ? { scrollView: detailsRef()!, edge: 'bottom' }
-                : undefined,
-            }}
-            onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
               ...glassSurfaceStyle(20),
-              position: 'absolute',
-              left: Math.max(spacing.pageX, insets().left),
-              right: Math.max(spacing.pageX, insets().right),
-              bottom: 8,
-              marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+              flexShrink: 0,
+              marginLeft: Math.max(spacing.pageX, insets().left),
+              marginRight: Math.max(spacing.pageX, insets().right),
+              marginBottom:
+                keyboardFrame().height > 0
+                  ? 'calc(env(keyboard-inset-height) + 8px)'
+                  : insets().bottom + 8,
               padding: 6,
             }}
           >
