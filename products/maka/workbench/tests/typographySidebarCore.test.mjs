@@ -21,10 +21,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   contrast,
+  fontChoice,
   lookTokens,
   presetLooks,
+  readLook,
+  readThemeBlock,
   resolveSansFont,
+  sameLook,
+  unchanged,
   WINDOWS_DEFAULT_SANS_FONT,
+  writeThemeBlock,
 } from '../app/look.ts';
 import {
   duplicateProjectNameCounts,
@@ -58,6 +64,43 @@ test('resolveSansFont scopes Windows Noto stack strictly to Windows non-terminal
   };
   assert.equal(resolveSansFont(customLook, 'windows', 'desktop'), 'Georgia, serif');
   assert.equal(resolveSansFont(customLook, 'macos', 'mac'), 'Georgia, serif');
+
+  // Explicit `"font-sans": null` restores the native platform system font even on Windows.
+  const systemBlock = readThemeBlock({
+    base: 'default',
+    cssVars: { theme: { 'font-sans': null } },
+  });
+  assert.ok(systemBlock);
+  assert.equal(systemBlock.ignored, 0);
+  assert.equal(systemBlock.look.cssVars.theme['font-sans'], null);
+  assert.equal(fontChoice(systemBlock.look.cssVars.theme['font-sans']), 'system');
+  assert.equal(resolveSansFont(systemBlock.look, 'windows', 'desktop'), undefined);
+  assert.equal(resolveSansFont(systemBlock.look, 'macos', 'mac'), undefined);
+  assert.equal(unchanged(systemBlock.look), false);
+
+  // Explicit system font survives persistence and copy/paste theme block round-trips.
+  const restored = readLook(JSON.parse(JSON.stringify(systemBlock.look)));
+  assert.ok(restored);
+  assert.ok(sameLook(systemBlock.look, restored));
+  assert.equal(resolveSansFont(restored, 'windows', 'desktop'), undefined);
+  const copied = readThemeBlock(JSON.parse(writeThemeBlock(restored)));
+  assert.ok(copied);
+  assert.ok(sameLook(systemBlock.look, copied.look));
+
+  // Clearing a preset font (e.g. Paper serif) with `"font-sans": null` also restores native system font on Windows
+  // and round-trips cleanly through persistence and theme blocks with sameLook === true.
+  const paperSystem = readThemeBlock({
+    base: 'paper',
+    cssVars: { theme: { 'font-sans': null } },
+  });
+  assert.ok(paperSystem);
+  assert.equal(paperSystem.ignored, 0);
+  assert.equal(paperSystem.look.cssVars.theme['font-sans'], null);
+  assert.equal(resolveSansFont(paperSystem.look, 'windows', 'desktop'), undefined);
+  assert.equal(resolveSansFont(paperSystem.look, 'macos', 'mac'), undefined);
+  const paperCopied = readThemeBlock(JSON.parse(writeThemeBlock(paperSystem.look)));
+  assert.ok(paperCopied);
+  assert.ok(sameLook(paperSystem.look, paperCopied.look));
 });
 
 test('shouldMergeProjectsHeader uses measured tab width so wide locales or narrow sidebars never clip Add project', () => {

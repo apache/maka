@@ -134,7 +134,6 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const {
     sheetElevation,
     floatingElevation,
-    raisedControlStyle,
     segmentedThumbStyle,
     sidebarSelectedRowStyle,
   } = lookDepth(props.look, props.dark);
@@ -241,7 +240,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
               paddingHorizontal: 8,
               paddingVertical: 5,
               borderRadius: radius(8),
-              ...raisedControlStyle(),
+              backgroundColor: 'transparent',
             }}
           >
             <Icon name="edit" size={12} color={C.text} />
