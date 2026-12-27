@@ -156,6 +156,7 @@ export function BakaHome(props: {
   return (
     <NavPage
       title="Baka"
+      animation="none"
       headerTitle={
         savedHosts().length > 1 && root() ? (
           <BakaTitle rootId={root()!} choose={props.choose} />
