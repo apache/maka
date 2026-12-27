@@ -27,7 +27,9 @@ export {
   resolveBotHiddenTailAnchorKey,
   botTurnActivity,
   botTurnEnding,
+  botTurnStartTimestamps,
   reportedWorker,
+  rowStartTimestamp,
 } from './botTranscriptCore';
 export type { ActiveWorker } from './botTranscriptCore';
 
@@ -56,6 +58,7 @@ export function createBotTranscript(
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
     hasMoreBefore: () => (version(), core.hasMoreBefore()),
+    coversBefore: (timestamp: number | null) => (version(), core.coversBefore(timestamp)),
     loadOlder: () => core.loadOlder(),
     ensureTurnLoaded: (
       turnId: string,

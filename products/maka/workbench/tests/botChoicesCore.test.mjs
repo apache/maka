@@ -55,8 +55,10 @@ import {
   toggleChoiceOption,
 } from '../app/botChoicesCore.ts';
 import {
+  botTurnActivity,
   botTurnEnding,
   botTurnReply,
+  botTurnStartTimestamps,
   createBotTranscriptCore,
   reportedImageSession,
   reportedWorker,
@@ -2117,4 +2119,177 @@ test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancel
   const queriesAfter = mock.queries.length;
   await core.ensureCoveredBefore(200_000);
   assert.equal(mock.queries.length, queriesAfter);
+});
+
+test('coversBefore suppresses premature bot/<turn>/note across 320 paged outbox messages until each turn is covered', async (t) => {
+  // 320 outbox messages across 4 pages of 100: [221..320], [121..220], [21..120], [1..20].
+  const all = Array.from({ length: 320 }, (_, idx) => {
+    const seq = idx + 1;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Reply #' + seq,
+      at: 100_000 + seq * 1000,
+      turnId: 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  let changes = 0;
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {
+      changes += 1;
+    },
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  const turnSpecs = [
+    { turnId: 'turn-pre-outbox', startAt: 50_000, slept: false },
+    { turnId: 'turn-10', startAt: 110_000, slept: false },
+    { turnId: 'turn-50', startAt: 150_000, slept: false },
+    { turnId: 'turn-unanswered-old', startAt: 160_000, slept: false },
+    { turnId: 'turn-slept-old', startAt: 165_000, slept: true },
+    { turnId: 'turn-150', startAt: 250_000, slept: false },
+    { turnId: 'turn-unanswered-mid', startAt: 240_000, slept: false },
+    { turnId: 'turn-boundary-221', startAt: 321_000, slept: false },
+    { turnId: 'turn-unanswered-recent', startAt: 350_000, slept: false },
+    { turnId: 'turn-slept-recent', startAt: 360_000, slept: true },
+    { turnId: 'turn-280', startAt: 380_000, slept: false },
+  ];
+  const rows = turnSpecs.map((spec) => ({
+    turnId: spec.turnId,
+    role: 'user',
+    timestamp: spec.startAt,
+    timing: { startedAt: spec.startAt, finished: { outcome: 'completed', at: spec.startAt + 500 } },
+    ...(spec.slept ? { foldedWork: { slept: true } } : {}),
+  }));
+  const activities = botTurnActivity(rows);
+  const starts = botTurnStartTimestamps(rows);
+
+  const projectTurn = (turnId) => {
+    const sent = core.forTurn(turnId).length > 0;
+    const startAt = starts.get(turnId) ?? null;
+    const note =
+      core.coversBefore(startAt) &&
+      botTurnEnding({
+        finished: true,
+        outcome: 'completed',
+        sent,
+        activity: activities.get(turnId),
+      }) === 'unanswered';
+    if (sent) return `bot/${turnId}`;
+    if (note) return `bot/${turnId}/note`;
+    return null;
+  };
+
+  // Before initial sync finishes, nothing is covered and no unanswered notes appear.
+  assert.equal(core.outboxStatus(), 'loading');
+  for (const spec of turnSpecs) {
+    assert.equal(projectTurn(spec.turnId), null);
+  }
+
+  // Page 1 (tail: seq 221..320, earliestAt = 321_000, hasMoreBefore = true).
+  await core.started;
+  await new Promise(setImmediate);
+  assert.equal(core.outboxStatus(), 'ready');
+  assert.equal(core.hasMoreBefore(), true);
+
+  assert.equal(projectTurn('turn-280'), 'bot/turn-280');
+  assert.equal(projectTurn('turn-unanswered-recent'), 'bot/turn-unanswered-recent/note');
+  assert.equal(projectTurn('turn-slept-recent'), null);
+  // Boundary timestamp (=== earliestAt) and all older turns must NOT flash bot/<turn>/note.
+  assert.equal(projectTurn('turn-boundary-221'), null);
+  assert.equal(projectTurn('turn-150'), null);
+  assert.equal(projectTurn('turn-unanswered-mid'), null);
+  assert.equal(projectTurn('turn-50'), null);
+  assert.equal(projectTurn('turn-unanswered-old'), null);
+  assert.equal(projectTurn('turn-10'), null);
+  assert.equal(projectTurn('turn-pre-outbox'), null);
+  assert.equal(core.coversBefore(null), false);
+
+  // Page 2 (seq 121..220, earliestAt = 221_000, hasMoreBefore = true).
+  assert.equal(await core.loadOlder(), true);
+  assert.equal(projectTurn('turn-boundary-221'), 'bot/turn-boundary-221/note');
+  assert.equal(projectTurn('turn-150'), 'bot/turn-150');
+  assert.equal(projectTurn('turn-unanswered-mid'), 'bot/turn-unanswered-mid/note');
+  // Still uncovered older turns must NOT flash bot/<turn>/note.
+  assert.equal(projectTurn('turn-50'), null);
+  assert.equal(projectTurn('turn-unanswered-old'), null);
+  assert.equal(projectTurn('turn-10'), null);
+  assert.equal(projectTurn('turn-pre-outbox'), null);
+
+  // Page 3 (seq 21..120, earliestAt = 121_000, hasMoreBefore = true).
+  assert.equal(await core.loadOlder(), true);
+  assert.equal(projectTurn('turn-50'), 'bot/turn-50');
+  assert.equal(projectTurn('turn-unanswered-old'), 'bot/turn-unanswered-old/note');
+  assert.equal(projectTurn('turn-slept-old'), null);
+  assert.equal(projectTurn('turn-10'), null);
+  assert.equal(projectTurn('turn-pre-outbox'), null);
+
+  // Page 4 (final: seq 1..20, nextBefore = null, hasMoreBefore = false).
+  assert.equal(await core.loadOlder(), true);
+  assert.equal(core.hasMoreBefore(), false);
+  assert.equal(projectTurn('turn-10'), 'bot/turn-10');
+  // Turns predating the earliest outbox message (and null timestamps) are now covered.
+  assert.equal(projectTurn('turn-pre-outbox'), 'bot/turn-pre-outbox/note');
+  assert.equal(core.coversBefore(null), true);
+
+  // An empty terminal older page clearing nextBefore must still notify subscribers so coversBefore updates.
+  const emptyTailHost = {
+    query: async (_ep, _method, input) => {
+      if (input.tail) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: 10,
+          nextBefore: 10,
+          messages: [
+            {
+              sequence: 10,
+              messageId: 'm-10',
+              index: 0,
+              text: 'Latest',
+              at: 200_000,
+              turnId: 't-10',
+            },
+          ],
+        };
+      }
+      if (input.before === 10) {
+        return { sessionId: 'bot-1', isBot: true, through: 10, nextBefore: null, messages: [] };
+      }
+      return { sessionId: 'bot-1', isBot: true, through: 10, nextBefore: null, messages: [] };
+    },
+    subscribe: async () => ({
+      async next() {
+        return new Promise(() => {});
+      },
+      async close() {},
+    }),
+  };
+  let emptyChanges = 0;
+  const emptyCore = createBotTranscriptCore(
+    emptyTailHost,
+    'bot-1',
+    () => {
+      emptyChanges += 1;
+    },
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => emptyCore.close());
+  await emptyCore.started;
+  await new Promise(setImmediate);
+  assert.equal(emptyCore.hasMoreBefore(), true);
+  assert.equal(emptyCore.coversBefore(100_000), false);
+  const changesBeforeEmptyPage = emptyChanges;
+  assert.equal(await emptyCore.loadOlder(), false);
+  assert.equal(emptyCore.hasMoreBefore(), false);
+  assert.equal(emptyCore.coversBefore(100_000), true);
+  assert.ok(emptyChanges > changesBeforeEmptyPage);
+  assert.ok(changes > 0);
 });
