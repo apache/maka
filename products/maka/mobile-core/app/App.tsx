@@ -27,6 +27,7 @@ import {
   type AgentSession,
 } from './bridge';
 import {
+  batch,
   cleanup,
   computed,
   createMotion,
@@ -144,6 +145,7 @@ import {
   isPairingModalOpen,
   startHostPool,
   rememberConversation,
+  resumeConversation,
   initialComputer,
   hostById,
   hostConnectionState,
@@ -726,9 +728,26 @@ function MainTabShell() {
     });
   };
 
+  const launchRoutes = homeNav.routes();
   effect(() => {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
+    if (link.target === 'restoreMirror') {
+      const server = joinedServer();
+      if (
+        server?.generation !== link.generation ||
+        server.sync === 'accessDenied' ||
+        homeNav.routes() !== launchRoutes ||
+        isPairingModalOpen() ||
+        runningOpen()
+      )
+        return clearDeepLink();
+      if (server.sync !== 'ready') return;
+      return batch(() => {
+        const rootId = resumeConversation(link.saved, server);
+        if (nativeTabs && rootId) homeNav.replace({ name: 'baka', rootId });
+      });
+    }
     if (link.target === 'session') return untracked(() => followSessionLink(link));
     if (link.target === 'newChat') {
       return untracked(() => {
