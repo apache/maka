@@ -1064,6 +1064,121 @@ async fn desktop_composer_previews_markdown_and_sends_its_source() {
     fixture.finish().await;
 }
 
+async fn saved_draft(client: &Client, fixture: &Fixture) -> maka_app_client::Draft {
+    client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn desktop_with_saved_draft(
+    fixture: &Fixture,
+    text: &str,
+) -> (Desktop, maka_app_client::Draft) {
+    select_fixture_model(fixture).await;
+    let desktop = Desktop::open(fixture, &fixture.address).await;
+    desktop.type_text(text).await;
+    desktop
+        .wait(
+            "the initial draft did not persist",
+            super::support::wait_draft(&desktop.client, &fixture.session, text),
+        )
+        .await;
+    let draft = saved_draft(&desktop.client, fixture).await;
+    (desktop, draft)
+}
+
+async fn desktop_retry_preserves_another_clients_newer_draft() {
+    let fixture = Fixture::open().await;
+    let (desktop, draft) = desktop_with_saved_draft(&fixture, "STALE_MESSAGE").await;
+    let other = fixture.client().await;
+    let newer = other
+        .save_draft(
+            "agent",
+            &fixture.session,
+            super::support::EDITOR,
+            Some(draft.revision),
+            "NEWER_DRAFT".into(),
+        )
+        .await
+        .unwrap();
+    assert!(newer.revision > draft.revision);
+    desktop.submit().await;
+    desktop.control("Dismiss messages").await;
+    desktop.press("Messages").await;
+    desktop.press("Retry message").await;
+
+    desktop
+        .until("retry did not report the draft conflict", || {
+            assert_eq!(fixture.request_count(), 0, "stale retry reached provider");
+            (desktop.controls("Retry message").is_empty()
+                && !desktop.controls("Dismiss messages").is_empty())
+            .then_some(())
+        })
+        .await;
+    desktop.press("Messages").await;
+    desktop.control("Retry message").await;
+    desktop.control("Edit message in composer").await;
+    let saved = saved_draft(&other, &fixture).await;
+    assert_eq!(saved.revision, newer.revision);
+    assert_eq!(saved.text, newer.text);
+    assert!(
+        desktop
+            .client
+            .pending_operations("agent", &fixture.session, super::support::EDITOR)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.request_count(), 0);
+    other.close().await.unwrap();
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_retry_sends_after_transient_draft_save_failure() {
+    let mut fixture = Fixture::open().await;
+    let (desktop, draft) = desktop_with_saved_draft(&fixture, "RETRY_THIS_MESSAGE").await;
+    let mut disk = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(fixture.directory.path().join("client.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_draft_save BEFORE UPDATE OF text ON drafts
+         WHEN NEW.consumed = 0 BEGIN SELECT RAISE(ABORT, 'transient draft save failure'); END",
+    )
+    .execute(&mut disk)
+    .await
+    .unwrap();
+    desktop.submit().await;
+    desktop.control("Dismiss messages").await;
+    desktop.press("Messages").await;
+    desktop.control("Retry message").await;
+    let saved = saved_draft(&desktop.client, &fixture).await;
+    assert_eq!(saved.revision, draft.revision);
+    assert_eq!(saved.text, draft.text);
+    assert_eq!(fixture.request_count(), 0);
+
+    sqlx::query("DROP TRIGGER fail_draft_save")
+        .execute(&mut disk)
+        .await
+        .unwrap();
+    disk.close().await.unwrap();
+    desktop.press("Retry message").await;
+    let request = desktop.request(&mut fixture).await;
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "user");
+    assert_eq!(message["content"], draft.text);
+    desktop.finish_turn(request).await;
+    assert_eq!(fixture.request_count(), 1);
+    assert!(saved_draft(&desktop.client, &fixture).await.text.is_empty());
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot() {
     let mut fixture = images_fixture().await;
     let (path, bytes) = image_file(&fixture);
@@ -1397,9 +1512,10 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
             },
         )
         .await;
-    desktop.press("Return to latest").await;
+    desktop
+        .return_to_latest("Thinking · Activity line 134")
+        .await;
     let latest = desktop.control("Thinking · Activity line 134").await;
-    assert!(desktop.controls("Return to latest").is_empty());
     let scroll = |position, distance| {
         use nsh_terminal::{ScrollDelta, TouchPhase};
         for (phase, dy) in [(TouchPhase::Started, distance), (TouchPhase::Ended, 0.)] {
@@ -1703,11 +1819,11 @@ async fn desktop_asks_a_side_question_beside_a_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_asks_a_side_question_beside_a_bot_reply() {
+async fn desktop_asks_a_side_question_beside_a_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({
         "kind": "model",
         "connectionId": fixture.selection["connectionId"],
@@ -1719,7 +1835,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         json!({
             "sessionId": fixture.session,
             "backend": backend,
-            "message": "Explain how the Bot delegates work.",
+            "message": "Explain how the Baka delegates work.",
         }),
     )
     .await;
@@ -1729,9 +1845,9 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .tool_call(
             "SendUser",
             json!({
-                "messageId": "bot-side-reply",
+                "messageId": "baka-side-reply",
                 "messages": [{
-                    "text": "The Bot coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BOT_SIDE_CONTEXT"
+                    "text": "The Baka coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BAKA_SIDE_CONTEXT"
                 }]
             }),
         )
@@ -1756,12 +1872,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     .await;
     let listed = desktop.sessions().await.len();
 
-    // Hover the Bot reply to reveal its bottom action bar, then open a side question.
+    // Hover the Baka reply to reveal its bottom action bar, then open a side question.
     let original = desktop.platform.text_input_target();
     let ask = desktop.control("Ask beside").await;
     desktop.hover_at(point(ask.center().x, ask.top() - px(12.)));
     let ask = desktop
-        .until("Ask beside did not appear on the Bot reply", || {
+        .until("Ask beside did not appear on the Baka reply", || {
             let [ask] = desktop.controls("Ask beside")[..] else {
                 return None;
             };
@@ -1771,7 +1887,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(ask.center());
     desktop.control("Close side question").await;
     desktop.target_after(original).await;
-    desktop.artifact("bot-side-1-ask");
+    desktop.artifact("baka-side-1-ask");
     assert_eq!(desktop.sessions().await.len(), listed);
 
     desktop
@@ -1781,8 +1897,8 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     let mut side = desktop.request(&mut fixture).await;
     let body = side.body.to_string();
     assert!(
-        body.contains("BOT_SIDE_CONTEXT"),
-        "Bot side question must inherit the Bot's SendUser history: {body}"
+        body.contains("BAKA_SIDE_CONTEXT"),
+        "Baka side question must inherit the Baka's SendUser history: {body}"
     );
     assert!(
         body.contains("How does worker delegation keep context separate?"),
@@ -1790,7 +1906,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     );
     assert!(
         body.contains("do not call SendUser or sleep"),
-        "Bot side question must carry direct-reply guidance: {body}"
+        "Baka side question must carry direct-reply guidance: {body}"
     );
     let tool_names: Vec<&str> = side.body["tools"]
         .as_array()
@@ -1804,23 +1920,23 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .collect();
     assert!(
         !tool_names.contains(&"SendUser") && !tool_names.contains(&"sleep"),
-        "Bot side question must not declare SendUser or sleep tools: {tool_names:?}"
+        "Baka side question must not declare SendUser or sleep tools: {tool_names:?}"
     );
     side.delta(
-        "Each worker runs in its own isolated session and reports its final outcome back to the Bot. BOT_SIDE_ANSWER",
+        "Each worker runs in its own isolated session and reports its final outcome back to the Baka. BAKA_SIDE_ANSWER",
     )
     .await;
     desktop
-        .wait("the Bot side answer did not finish", side.finish())
+        .wait("the Baka side answer did not finish", side.finish())
         .await;
     desktop.control("Simpler").await;
     desktop
         .control("Side question: How does worker delegation keep context separate?")
         .await;
-    desktop.artifact("bot-side-2-answered");
+    desktop.artifact("baka-side-2-answered");
     assert_eq!(desktop.sessions().await.len(), listed);
 
-    // Multi-turn follow-up inside the Bot side question card.
+    // Multi-turn follow-up inside the Baka side question card.
     desktop.press("Simpler").await;
     let mut simpler = desktop.request(&mut fixture).await;
     let simpler_body = simpler.body.to_string();
@@ -1829,18 +1945,18 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         "{simpler_body}"
     );
     simpler
-        .delta("Workers have separate histories so heavy tool output stays out of the Bot chat.")
+        .delta("Workers have separate histories so heavy tool output stays out of the Baka chat.")
         .await;
     desktop
-        .wait("the Bot side follow-up did not finish", simpler.finish())
+        .wait("the Baka side follow-up did not finish", simpler.finish())
         .await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-3-followup");
+    desktop.artifact("baka-side-3-followup");
 
-    // Bringing the side question back puts its session reference into MakaBot's main draft.
+    // Bringing the side question back puts its session reference into MakaBaka's main draft.
     desktop.press("Bring to the main conversation").await;
     desktop
-        .wait("the reference did not reach MakaBot's main draft", async {
+        .wait("the reference did not reach MakaBaka's main draft", async {
             loop {
                 let draft = desktop.copy_input().await;
                 if draft.starts_with(
@@ -1851,12 +1967,12 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
             }
         })
         .await;
-    desktop.artifact("bot-side-4-brought-back");
+    desktop.artifact("baka-side-4-brought-back");
 
-    // Closing and reopening via SideNotes under the Bot reply.
+    // Closing and reopening via SideNotes under the Baka reply.
     desktop.press("Got it, close").await;
     desktop
-        .until("the Bot side card did not close", || {
+        .until("the Baka side card did not close", || {
             desktop
                 .controls("Close side question")
                 .is_empty()
@@ -1868,7 +1984,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
         .await;
     desktop.control("Close side question").await;
     desktop.control("Simpler").await;
-    desktop.artifact("bot-side-5-reopened");
+    desktop.artifact("baka-side-5-reopened");
 
     // Wait for the reopened card's layout to settle before clicking Discard.
     let mut previous = None;
@@ -1886,7 +2002,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     desktop.press_at(discard.center());
     desktop
         .until(
-            "the discarded Bot side question stayed on the reply",
+            "the discarded Baka side question stayed on the reply",
             || {
                 (desktop.controls("Close side question").is_empty()
                     && desktop
@@ -1908,8 +2024,7 @@ enum ForwardDestination {
     Split,
 }
 
-async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestination) -> Desktop {
-    let split = matches!(destination, ForwardDestination::Split);
+async fn select_fixture_model(fixture: &Fixture) {
     let client = fixture.client().await;
     let selected = mutate(
         &client,
@@ -1926,6 +2041,11 @@ async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestina
     .await;
     assert_eq!(selected["kind"], "committed", "{selected}");
     client.close().await.unwrap();
+}
+
+async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestination) -> Desktop {
+    let split = matches!(destination, ForwardDestination::Split);
+    select_fixture_model(fixture).await;
     let desktop = Desktop::open_at(
         fixture,
         &fixture.address,
@@ -2165,9 +2285,19 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
     desktop.control("Add to draft · NSH real Agent").await;
     desktop.control("Add to draft · Implementation").await;
     forward_dialog_artifact(&desktop, "forward-messages-picker").await;
-    let selector = desktop.control("Project").await;
+    desktop.control("Project").await;
     let previous = desktop.platform.text_input_target();
-    desktop.press_at(point(selector.right() + px(35.), selector.center().y));
+    for _ in 0..8 {
+        desktop.key("tab", false);
+        desktop.pump();
+        if desktop
+            .platform
+            .text_input_target()
+            .is_some_and(|target| Some(target) != previous)
+        {
+            break;
+        }
+    }
     desktop.target_after(previous).await;
     desktop.replace_text("NSH").await;
     desktop
@@ -2183,8 +2313,14 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
     desktop.press("Project").await;
     forward_dialog_artifact(&desktop, "forward-messages-projects").await;
     desktop.press("Reports").await;
-    desktop.control("Add to draft · Implementation").await;
-    assert!(desktop.controls("Add to draft · NSH real Agent").is_empty());
+    desktop.control("New conversation in Reports").await;
+    desktop
+        .until("project filter should narrow the conversation list", || {
+            (desktop.controls("Add to draft · NSH real Agent").is_empty()
+                && desktop.controls("Add to draft · Implementation").len() == 1)
+                .then_some(())
+        })
+        .await;
     desktop.press("Add to draft · Implementation").await;
     desktop.control("Remove quote").await;
     desktop.control("Expand 2 messages").await;
@@ -4530,11 +4666,11 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
-async fn desktop_groups_folded_bot_turns_around_the_reply() {
+async fn desktop_groups_folded_baka_turns_around_the_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let observed = client
         .query("agent", "observe", json!({"sessionId":fixture.session}))
         .await
@@ -4565,7 +4701,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     }
     fixture.idle(&client, &fixture.session).await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    // Consecutive silent Bot turns share one grouped `Background work` row;
+    // Consecutive silent Baka turns share one grouped `Background work` row;
     // only the turn that replied keeps its own summary above the reply.
     let (first, reply, copy, background) = desktop
         .until(
@@ -4590,10 +4726,12 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             },
         )
         .await;
-    desktop.artifact("grouped-bot-turns");
-    assert_eq!(reply.top() - first.bottom(), px(8.));
-    assert_eq!(copy.top() - reply.bottom(), px(8.));
-    assert_eq!(background.top() - copy.bottom(), px(8.));
+    desktop.artifact("grouped-baka-turns");
+    // Desktop Baka replies render BakaReplyHeader (22pt) + 6pt gap above the body,
+    // and reserve a 24pt hover action slot directly below the body with 0pt outer padding.
+    assert_eq!(reply.top() - first.bottom(), px(28.));
+    assert_eq!(copy.top() - reply.bottom(), px(0.));
+    assert_eq!(background.top() - copy.bottom(), px(0.));
     assert_eq!(desktop.controls("Turn work details").len(), 1);
     assert_eq!(desktop.controls("Background work").len(), 1);
 
@@ -4621,7 +4759,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             .len(),
         1
     );
-    desktop.artifact("grouped-bot-turns-expanded");
+    desktop.artifact("grouped-baka-turns-expanded");
 
     desktop.press_at(first_update.center());
     desktop
@@ -4629,7 +4767,7 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
             (!desktop.controls("Process group").is_empty()).then_some(())
         })
         .await;
-    desktop.artifact("grouped-bot-turn-work-expanded");
+    desktop.artifact("grouped-baka-turn-work-expanded");
     desktop.press_at(first_update.center());
     desktop
         .until("refolding the update should hide its work", || {
@@ -4659,11 +4797,11 @@ async fn desktop_groups_folded_bot_turns_around_the_reply() {
     fixture.finish().await;
 }
 
-async fn desktop_copies_individual_bot_reply_blocks() {
+async fn desktop_copies_individual_baka_reply_blocks() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     mutate(&client, "send", json!({"sessionId":fixture.session, "backend":backend, "message":"Show a function and a shell command."})).await;
     let code = "def greet():\n    return 'Hello'";
@@ -4702,7 +4840,7 @@ async fn desktop_copies_individual_bot_reply_blocks() {
         })
         .await;
     buttons.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-    desktop.artifact("bot-block-copy");
+    desktop.artifact("baka-block-copy");
     for (button, expected) in buttons.iter().zip([code, command]) {
         assert_eq!(
             desktop
@@ -4715,17 +4853,17 @@ async fn desktop_copies_individual_bot_reply_blocks() {
     fixture.finish().await;
 }
 
-async fn desktop_markdown_toc_loads_an_older_bot_reply() {
+async fn desktop_markdown_toc_loads_an_older_baka_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
-    let bot = mutate(&client, "openBot", json!({})).await;
-    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
     let backend = json!({"kind":"model", "connectionId":fixture.selection["connectionId"], "modelId":fixture.selection["modelId"]});
     for n in 1..=5 {
         let prompt = if n == 4 {
             format!("Long turn\n{}", "Fill the history page.\n".repeat(4000))
         } else {
-            format!("Bot turn {n}")
+            format!("Baka turn {n}")
         };
         mutate(
             &client,
@@ -4758,10 +4896,10 @@ async fn desktop_markdown_toc_loads_an_older_bot_reply() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["text"] == "Bot turn 1")
+            .any(|row| row["text"] == "Baka turn 1")
     );
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let first = desktop.control("Jump to turn: Bot turn 1").await;
+    let first = desktop.control("Jump to turn: Baka turn 1").await;
     desktop.hover_at(first.center());
     let mut entries = desktop
         .until(
@@ -5201,6 +5339,148 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
     desktop.close().await;
     fixture.finish().await;
 }
+
+async fn assert_composer_and_selection_bar_centered(
+    dimensions: nsh_terminal::Size<nsh_terminal::DevicePixels>,
+    wide: bool,
+) {
+    let mut fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        dimensions,
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    let window_width = px(dimensions.width.0 as f32);
+
+    // 1. Empty state (Logo + Composer).
+    let empty_composer = desktop.control("Focus message composer").await;
+    assert!(
+        empty_composer.left() >= px(0.) && empty_composer.right() <= window_width,
+        "empty composer overflowed viewport {dimensions:?}: {empty_composer:?}"
+    );
+    assert!(
+        empty_composer.size.width <= px(800.),
+        "empty composer exceeded max column width at {dimensions:?}: {empty_composer:?}"
+    );
+    if !wide {
+        assert!(
+            (empty_composer.center().x - window_width / 2.).abs() <= px(4.),
+            "narrow empty composer should center in {dimensions:?}: {empty_composer:?}"
+        );
+    }
+
+    // Pending new conversation empty state (selected() === null, hero Logo + Composer).
+    desktop.new_draft().await;
+    let pending_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (pending_composer.left() - empty_composer.left()).abs() <= px(2.)
+            && (pending_composer.right() - empty_composer.right()).abs() <= px(2.),
+        "pending empty composer shifted horizontally at {dimensions:?}: empty={empty_composer:?}, pending={pending_composer:?}"
+    );
+
+    // 2. Active conversation (messages + Composer dock).
+    desktop
+        .type_text("Verify composer horizontal centering")
+        .await;
+    desktop.submit().await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("Centering reply body").await;
+    desktop.finish_turn(reply).await;
+    desktop.control("Quote message").await;
+    let active_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (active_composer.left() - empty_composer.left()).abs() <= px(2.)
+            && (active_composer.right() - empty_composer.right()).abs() <= px(2.),
+        "active composer shifted horizontally relative to empty composer at {dimensions:?}: empty={empty_composer:?}, active={active_composer:?}"
+    );
+
+    // 3. Multi-select mode (Composer hidden, selection bar centered to reading column).
+    desktop.press("Export").await;
+    desktop.press("Select messages").await;
+    let reading_row = desktop.control("Select message").await;
+    desktop
+        .until("composer should hide in message selection mode", || {
+            desktop
+                .controls("Focus message composer")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+
+    if wide {
+        assert!(
+            reading_row.left() > px(400.),
+            "wide reading column should sit well inside the main pane, not flush left: {reading_row:?}"
+        );
+    } else {
+        assert!(
+            (reading_row.center().x - window_width / 2.).abs() <= px(4.),
+            "narrow reading column should center in {dimensions:?}: {reading_row:?}"
+        );
+    }
+    assert!(
+        (empty_composer.center().x - reading_row.center().x).abs() <= px(2.)
+            && (active_composer.center().x - reading_row.center().x).abs() <= px(2.),
+        "composer did not share the centered reading column at {dimensions:?}: empty={empty_composer:?}, active={active_composer:?}, reading_row={reading_row:?}"
+    );
+    let left_inset = active_composer.left() - reading_row.left();
+    let right_inset = reading_row.right() - active_composer.right();
+    assert!(
+        (left_inset - right_inset).abs() <= px(2.) && left_inset.abs() <= px(16.),
+        "composer horizontal edges were not symmetric with the reading column at {dimensions:?}: active={active_composer:?}, reading_row={reading_row:?}"
+    );
+
+    let cancel = desktop.control("Cancel").await;
+    let forward = desktop.control("Forward to conversation").await;
+    assert!(
+        cancel.left() >= active_composer.left() - px(2.)
+            && forward.right() <= active_composer.right() + px(2.)
+            && cancel.left() >= px(0.)
+            && forward.right() <= window_width,
+        "selection bar escaped the centered column at {dimensions:?}: cancel={cancel:?}, forward={forward:?}, composer={active_composer:?}"
+    );
+    if wide {
+        assert!(
+            (active_composer.right() - forward.right()).abs() <= px(24.),
+            "wide selection bar should align to the right edge of the centered column: forward={forward:?}, composer={active_composer:?}"
+        );
+    }
+
+    // 4. Exit multi-select mode (display: none -> flex keeps column centering).
+    desktop.press("Cancel").await;
+    let restored_composer = desktop.control("Focus message composer").await;
+    assert!(
+        (restored_composer.left() - active_composer.left()).abs() <= px(2.)
+            && (restored_composer.right() - active_composer.right()).abs() <= px(2.)
+            && (restored_composer.center().x - reading_row.center().x).abs() <= px(2.),
+        "restored composer lost horizontal centering at {dimensions:?}: restored={restored_composer:?}, active={active_composer:?}, reading_row={reading_row:?}"
+    );
+
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_composer_and_selection_bar_stay_horizontally_centered() {
+    assert_composer_and_selection_bar_centered(
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(800),
+        ),
+        true,
+    )
+    .await;
+    assert_composer_and_selection_bar_centered(
+        size(
+            nsh_terminal::DevicePixels(720),
+            nsh_terminal::DevicePixels(640),
+        ),
+        false,
+    )
+    .await;
+}
+
 /// Native cases run on the process main thread, required by AppKit.
 pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
@@ -5211,6 +5491,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_remembers_home_model_across_reopen_and_unavailable_fallback",
     "desktop_composer_click_and_ime_follow_the_text_after_a_mention",
     "desktop_composer_previews_markdown_and_sends_its_source",
+    "desktop_retry_preserves_another_clients_newer_draft",
+    "desktop_retry_sends_after_transient_draft_save_failure",
     "desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot",
     "desktop_continues_a_failed_run_without_duplicating_the_user_message",
     "desktop_history_anchors_keep_the_reader_off_live_output_until_latest",
@@ -5220,7 +5502,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
     "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
-    "desktop_asks_a_side_question_beside_a_bot_reply",
+    "desktop_asks_a_side_question_beside_a_baka_reply",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_forwards_to_a_new_conversation_in_an_empty_project",
     "desktop_forwards_to_an_unopened_conversation_by_project",
@@ -5232,13 +5514,14 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
     "desktop_composer_large_paste_keeps_controls_on_screen",
+    "desktop_composer_and_selection_bar_stay_horizontally_centered",
     "desktop_system_permission_guidance_uses_native_actions_without_paths",
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
-    "desktop_groups_folded_bot_turns_around_the_reply",
-    "desktop_copies_individual_bot_reply_blocks",
-    "desktop_markdown_toc_loads_an_older_bot_reply",
+    "desktop_groups_folded_baka_turns_around_the_reply",
+    "desktop_copies_individual_baka_reply_blocks",
+    "desktop_markdown_toc_loads_an_older_baka_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
 ];
 
@@ -5273,6 +5556,12 @@ pub(crate) fn run(name: &str) {
         "desktop_composer_previews_markdown_and_sends_its_source" => {
             runtime.block_on(desktop_composer_previews_markdown_and_sends_its_source())
         }
+        "desktop_retry_preserves_another_clients_newer_draft" => {
+            runtime.block_on(desktop_retry_preserves_another_clients_newer_draft())
+        }
+        "desktop_retry_sends_after_transient_draft_save_failure" => {
+            runtime.block_on(desktop_retry_sends_after_transient_draft_save_failure())
+        }
         "desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot" => runtime
             .block_on(
                 desktop_creates_only_on_first_submission_and_preserves_the_confirmed_snapshot(),
@@ -5296,8 +5585,8 @@ pub(crate) fn run(name: &str) {
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())
         }
-        "desktop_asks_a_side_question_beside_a_bot_reply" => {
-            runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
+        "desktop_asks_a_side_question_beside_a_baka_reply" => {
+            runtime.block_on(desktop_asks_a_side_question_beside_a_baka_reply())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())
@@ -5332,6 +5621,9 @@ pub(crate) fn run(name: &str) {
         "desktop_composer_large_paste_keeps_controls_on_screen" => {
             runtime.block_on(desktop_composer_large_paste_keeps_controls_on_screen())
         }
+        "desktop_composer_and_selection_bar_stay_horizontally_centered" => {
+            runtime.block_on(desktop_composer_and_selection_bar_stay_horizontally_centered())
+        }
         "desktop_system_permission_guidance_uses_native_actions_without_paths" => {
             runtime.block_on(desktop_system_permission_guidance_uses_native_actions_without_paths())
         }
@@ -5344,14 +5636,14 @@ pub(crate) fn run(name: &str) {
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
         }
-        "desktop_groups_folded_bot_turns_around_the_reply" => {
-            runtime.block_on(desktop_groups_folded_bot_turns_around_the_reply())
+        "desktop_groups_folded_baka_turns_around_the_reply" => {
+            runtime.block_on(desktop_groups_folded_baka_turns_around_the_reply())
         }
-        "desktop_copies_individual_bot_reply_blocks" => {
-            runtime.block_on(desktop_copies_individual_bot_reply_blocks())
+        "desktop_copies_individual_baka_reply_blocks" => {
+            runtime.block_on(desktop_copies_individual_baka_reply_blocks())
         }
-        "desktop_markdown_toc_loads_an_older_bot_reply" => {
-            runtime.block_on(desktop_markdown_toc_loads_an_older_bot_reply())
+        "desktop_markdown_toc_loads_an_older_baka_reply" => {
+            runtime.block_on(desktop_markdown_toc_loads_an_older_baka_reply())
         }
         "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline" => {
             runtime.block_on(desktop_markdown_toc_tracks_multi_row_turns_and_long_outline())

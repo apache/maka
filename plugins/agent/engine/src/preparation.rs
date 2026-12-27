@@ -549,6 +549,7 @@ pub fn prepare_request(
 
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
+pub use crate::history::canonical_prompt::inspect as prompt_inspect;
 pub use snapshot::{
     ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
     snapshot_prompt,
@@ -596,6 +597,7 @@ pub async fn project_input(
     media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    user_message_id: Option<&str>,
     resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
@@ -609,6 +611,7 @@ pub async fn project_input(
         media_projection,
         steering,
         origin,
+        user_message_id,
         resources,
         cancellation,
     )
@@ -626,6 +629,7 @@ pub async fn project_input_from(
     media_projection: MediaProjection,
     steering: bool,
     origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    user_message_id: Option<&str>,
     _resources: &maka_model::ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<maka_model::prompt::Message, RunError> {
@@ -638,6 +642,7 @@ pub async fn project_input_from(
         steering,
         language,
         origin,
+        user_message_id,
     )?;
     let Message::User { content: parts, .. } = &mut message else {
         unreachable!()

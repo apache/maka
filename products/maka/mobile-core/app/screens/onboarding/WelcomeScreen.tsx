@@ -32,11 +32,7 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
-export function WelcomeScreen(props: {
-  onStartScan: () => void;
-  onServer: () => void;
-  onCloseModal?: () => void;
-}) {
+export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
   const insets = safeAreaInsets();
   const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
@@ -137,7 +133,7 @@ export function WelcomeScreen(props: {
             />
           </If>
           <ActionButton
-            title={tr('Scan QR code on computer')}
+            title={tr('Scan QR code to connect computer')}
             icon="qr"
             onPress={() => {
               hapticSelection();
@@ -145,14 +141,13 @@ export function WelcomeScreen(props: {
             }}
           />
           <ActionButton
-            title={tr('Paste pairing link or connect manually')}
+            title={tr('Paste link or connect manually')}
             variant="secondary"
             onPress={() => {
               hapticSelection();
               openAdvancedConnectSheet();
             }}
           />
-          <ActionButton title={tr('Join Maka Server')} variant="quiet" onPress={props.onServer} />
         </View>
       </Scroll>
     </NavPage>

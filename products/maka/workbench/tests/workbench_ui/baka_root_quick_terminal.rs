@@ -95,18 +95,18 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     assert!(!app.shows("Changes"));
     assert!(!app.shows("Agent commands"));
 
-    // 2. Production Root scope (mounted sessions() = [], explicit botSession = bot-session-1):
+    // 2. Production Root scope (mounted sessions() = [], explicit bakaSession = baka-session-1):
     //    Quick terminal is reachable, launches real PersonalTerminals -> Terminal with humanOnly: true and no cwd,
     //    accepts real keyboard input over a validated control receipt, and hides model-visible PTYs on the same session.
     app.press("role:button[mode:root]").unwrap();
     app.wait_for("role:button[Quick terminal]").unwrap();
     app.press("role:button[Quick terminal]").unwrap();
-    app.wait_for("text:start:bot-session-1:human=true:cwd=none")
+    app.wait_for("text:start:baka-session-1:human=true:cwd=none")
         .unwrap();
-    app.wait_for("text:watch:bot-session-1:true").unwrap();
+    app.wait_for("text:watch:baka-session-1:true").unwrap();
     app.wait_for("text:watch-open:1").unwrap();
     app.wait_for("text:shells:user-pty-1").unwrap();
-    assert!(!app.shows("model-on-bot"));
+    assert!(!app.shows("model-on-baka"));
 
     app.wait_for("id:terminal-cursor").unwrap();
     app.press_key("enter").unwrap();
@@ -120,14 +120,14 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     app.wait_for("text:sections:launchpad").unwrap();
     app.wait_for("text:watch-open:0").unwrap();
 
-    // 4. Re-open via root toggleTerminal(null), then drop botSession -> unavailable section collapses and stops watching.
+    // 4. Re-open via root toggleTerminal(null), then drop bakaSession -> unavailable section collapses and stops watching.
     app.press("role:button[action:toggleRootTerminal]").unwrap();
     app.wait_for("text:sections:launchpad,terminals").unwrap();
     app.wait_for("text:watch-open:1").unwrap();
-    app.press("role:button[toggle:botReady]").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
     app.wait_for("text:sections:launchpad").unwrap();
     app.wait_for("text:watch-open:0").unwrap();
-    app.press("role:button[toggle:botReady]").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
 
     // 5. Remote root (localFolderPicker = false): Quick terminal card hides and toggleTerminal(null) no-ops.
     app.press("role:button[toggle:localHost]").unwrap();
@@ -138,8 +138,8 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     app.press("role:button[toggle:localHost]").unwrap();
     app.wait_for("role:button[Quick terminal]").unwrap();
 
-    // 6. Root scope without any Bot session: never borrows a regular session.
-    app.press("role:button[mode:root-no-bot]").unwrap();
+    // 6. Root scope without any Baka session: never borrows a regular session.
+    app.press("role:button[mode:root-no-baka]").unwrap();
     assert!(app.shows("Notes"));
     assert!(!app.shows("Quick terminal"));
     assert!(!app.shows("Files"));
@@ -152,46 +152,46 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     assert!(app.shows("Changes"));
     assert!(!app.shows("Quick terminal"));
 
-    // 8. Async botSession resolution while Terminal tab is already open on unchanged sessionId (local Host):
+    // 8. Async bakaSession resolution while Terminal tab is already open on unchanged sessionId (local Host):
     //    humanOnly flips false -> true and watchList follow effect restarts automatically.
     app.press("role:button[mode:baka]").unwrap();
-    app.press("role:button[toggle:botReady]").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
     app.wait_for("role:button[Terminal]").unwrap();
     app.press("role:button[Terminal]").unwrap();
-    app.wait_for("text:watch:bot-session-1:false").unwrap();
+    app.wait_for("text:watch:baka-session-1:false").unwrap();
     app.wait_for("text:watch-open:1").unwrap();
-    app.press("role:button[toggle:botReady]").unwrap();
-    app.wait_for("text:watch:bot-session-1:true").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
+    app.wait_for("text:watch:baka-session-1:true").unwrap();
     app.wait_for("text:watch-open:1").unwrap();
 }
 
 #[test]
-fn remote_host_collapses_open_terminal_and_stops_watching_when_session_resolves_as_bot() {
+fn remote_host_collapses_open_terminal_and_stops_watching_when_session_resolves_as_baka() {
     let mut app = quick_terminal_app("en", ColorScheme::Light);
 
-    // Start on a remote Host where the mounted session has not yet resolved as the Bot.
+    // Start on a remote Host where the mounted session has not yet resolved as the Baka.
     app.wait_for("role:button[toggle:localHost]").unwrap();
     app.press("role:button[toggle:localHost]").unwrap();
     app.wait_for("text:Host:remote").unwrap();
-    app.press("role:button[toggle:botReady]").unwrap();
-    app.wait_for("text:Bot:pending").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
+    app.wait_for("text:Baka:pending").unwrap();
     app.wait_for("role:button[Terminal]").unwrap();
 
     // Open the ordinary workspace Terminal tab and verify observation is active.
     app.press("role:button[Terminal]").unwrap();
     app.wait_for("text:sections:launchpad,terminals").unwrap();
-    app.wait_for("text:watch:bot-session-1:false").unwrap();
+    app.wait_for("text:watch:baka-session-1:false").unwrap();
     app.wait_for("text:watch-open:1").unwrap();
 
-    // Resolve the same mounted session as the Bot on the remote Host:
+    // Resolve the same mounted session as the Baka on the remote Host:
     // the local-only guard must collapse the open terminals section, stop its watchList stream,
     // never start a humanOnly watch, and never relabel the tab as Quick terminal (local only).
-    app.press("role:button[toggle:botReady]").unwrap();
-    app.wait_for("text:Bot:ready").unwrap();
+    app.press("role:button[toggle:bakaReady]").unwrap();
+    app.wait_for("text:Baka:ready").unwrap();
     app.wait_for("text:sections:launchpad").unwrap();
     app.wait_for("text:watch-open:0").unwrap();
-    assert!(app.shows("watch:bot-session-1:false"));
-    assert!(!app.shows("watch:bot-session-1:true"));
+    assert!(app.shows("watch:baka-session-1:false"));
+    assert!(!app.shows("watch:baka-session-1:true"));
     assert!(!app.shows("Quick terminal"));
     assert!(!app.shows("Quick terminal (local only)"));
     assert!(app.shows("Notes"));

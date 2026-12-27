@@ -69,6 +69,7 @@ function Fixture() {
   installWorkbenchLocaleCatalog();
   const baseNow = Date.now();
   const selected = signal<string | null>('s-selected');
+  const beside = signal<string[]>([]);
   const sessions = signal<BrowserSession[]>([
     makeSession('s-selected', 'Selected conversation', baseNow - 60_000),
     makeSession('s-alpha', 'Alpha review', baseNow - 120_000),
@@ -133,11 +134,15 @@ function Fixture() {
     <HostProvider value={stubHost}>
       <View style={{ flex: 1 }}>
         <Text>{'selected:' + (selected() ?? '')}</Text>
+        <Text>{'beside:' + beside().join(',')}</Text>
         <WorkspaceBrowser
           browsing={browsing}
           docked={() => true}
           connectionLost={() => false}
           selected={selected}
+          canOpenBeside={() => true}
+          beside={beside}
+          openBeside={(id) => beside.set([...beside(), id])}
           switching={() => false}
           focusRequest={() => false}
           focusHandled={() => {}}

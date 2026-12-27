@@ -575,12 +575,12 @@ export function createComposerCompletion(options: Options) {
       read,
       groups.flatMap((group, groupIndex) =>
         group.map((session, index) => {
-          if (session.isBot) {
-            const botId = session.id;
+          if (session.isBaka) {
+            const bakaId = session.id;
             const resolve = session.resolveSessionId;
             return row(read, {
-              id: `bot:${session.rootId ?? 'local'}:${botId || 'pending'}`,
-              ...(botId
+              id: `baka:${session.rootId ?? 'local'}:${bakaId || 'pending'}`,
+              ...(bakaId
                 ? { kind: 'insert' as const, insert: sessionInvocation(session) }
                 : {
                     kind: 'lazy-insert' as const,
@@ -1622,7 +1622,7 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'baka',
+  baka: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',

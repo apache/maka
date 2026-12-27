@@ -64,7 +64,7 @@ export function PredictionRow(props: {
   });
   cleanup(prediction.dispose);
   const eligible = () => {
-    const obs = ctrl.predictionObservation();
+    const obs = ctrl.settledObservation();
     const queue = ctrl.queue();
     return (
       props.active &&
@@ -108,7 +108,7 @@ export function PredictionRow(props: {
     return value &&
       eligible() &&
       !props.occupied &&
-      ctrl.predictionObservation()?.lastCompletedTurnId === value.sourceTurnId &&
+      ctrl.settledObservation()?.lastCompletedTurnId === value.sourceTurnId &&
       !ctrl.predictionDismissed(value.sourceTurnId)
       ? value
       : null;

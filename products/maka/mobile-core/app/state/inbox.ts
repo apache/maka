@@ -64,7 +64,8 @@ interface InboxStatus {
   watchError?: string;
 }
 const statusByHost = signal<Record<string, InboxStatus>>({});
-const busyKeys = signal<Record<string, boolean>>({});
+type InboxResponse = Promise<AgentInteractionRecord | null>;
+const responses = signal<Partial<Record<string, InboxResponse>>>({});
 let initialized = false;
 
 export function hostInboxSync(rootId: string) {
@@ -110,8 +111,12 @@ export function pendingCountForHost(rootId: string): number {
   return (itemsByHost()[rootId] ?? []).length;
 }
 
+export function pendingInboxResponse(key: string) {
+  return responses()[key];
+}
+
 export function isInboxItemBusy(key: string): boolean {
-  return !!busyKeys()[key];
+  return !!pendingInboxResponse(key);
 }
 
 interface InboxHost {
@@ -304,7 +309,24 @@ export async function respondInboxItem(
   active: () => boolean,
 ) {
   if (!active() || isInboxItemBusy(item.key)) return null;
-  busyKeys.update((prev) => ({ ...prev, [item.key]: true }));
+  const response = sendInboxResponse(item, answer, active);
+  responses.update((prev) => ({ ...prev, [item.key]: response }));
+  try {
+    return await response;
+  } finally {
+    responses.update((prev) => {
+      const next = { ...prev };
+      delete next[item.key];
+      return next;
+    });
+  }
+}
+
+async function sendInboxResponse(
+  item: InboxItem,
+  answer: Record<string, unknown>,
+  active: () => boolean,
+) {
   const generation = activeHostInfo(item.rootId)?.generation;
   const current = () =>
     generation !== undefined && activeHostInfo(item.rootId)?.generation === generation;
@@ -335,12 +357,6 @@ export async function respondInboxItem(
     if (active() && current()) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return null;
-  } finally {
-    busyKeys.update((prev) => {
-      const next = { ...prev };
-      delete next[item.key];
-      return next;
-    });
   }
 }
 
