@@ -31,7 +31,6 @@ import type { BakaAvatarState } from './bakaAvatarState';
 import { BakaSidebarAvatar, BakaStaticAvatar } from './BakaSidebarAvatar';
 import { Icon } from './Icon';
 import { currentLocale, tr } from './locale';
-import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { SettingsAnchor } from './SettingsAnchor';
 import {
   SettingsBody,
@@ -131,7 +130,6 @@ export function BakaAppearanceSettings() {
   const previewState = signal<BakaAvatarState>('thinking');
   const busy = signal(false);
   const error = signal('');
-  const copiedPrompt = signal(false);
 
   const importLocalImage = () => {
     if (busy()) return;
@@ -161,20 +159,6 @@ export function BakaAppearanceSettings() {
         busy.set(false);
       }
     })();
-  };
-
-  const designPrompt = () =>
-    isZh()
-      ? '给自己换个橘猫头像，工作时轻轻点头'
-      : 'Give yourself an orange cat avatar that gently nods while working';
-
-  const copyDesignPrompt = () => {
-    void writeClipboardText(designPrompt())
-      .then(() => {
-        copiedPrompt.set(true);
-        setTimeout(() => copiedPrompt.set(false), 1800);
-      })
-      .catch(reportClipboardError);
   };
 
   const activeMotion = () => bakaAppearance.motionFor(previewState());
@@ -380,7 +364,7 @@ export function BakaAppearanceSettings() {
             choices={[
               { value: 'default', title: isZh() ? '默认形象' : 'Default' },
               { value: 'image', title: isZh() ? '本地图片' : 'Local image' },
-              { value: 'design', title: isZh() ? '让 Baka 设计' : 'Let Baka design' },
+              { value: 'design', title: isZh() ? '内置预设' : 'Built-in presets' },
             ]}
             change={(value) => {
               const next = value as SourceTab;
@@ -452,8 +436,8 @@ export function BakaAppearanceSettings() {
             <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 12 }}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
                 {isZh()
-                  ? '一键试用内置形象与配套动作，或在聊天中直接告诉 Baka 你想要的形象：'
-                  : 'Try a built-in look + motion pair below, or ask Baka directly in chat:'}
+                  ? '一键选用内置形象与配套工作动作：'
+                  : 'Apply a built-in look and paired working motion:'}
               </Text>
               <SettingsPresetGrid>
                 {BAKA_AVATAR_PRESETS.map((preset) => {
@@ -488,37 +472,6 @@ export function BakaAppearanceSettings() {
                 })}
               </SettingsPresetGrid>
             </View>
-            <SettingsRow
-              label={isZh() ? '对话换装示例提示词' : 'Prompt example for Baka'}
-              description={`「${designPrompt()}」`}
-              trailing={
-                <SettingsButton
-                  label={
-                    copiedPrompt()
-                      ? isZh()
-                        ? '已复制'
-                        : 'Copied'
-                      : isZh()
-                        ? '复制提示词'
-                        : 'Copy prompt'
-                  }
-                  tone="quiet"
-                  onPress={copyDesignPrompt}
-                />
-              }
-            />
-            <SettingsSwitch
-              label={isZh() ? '允许 Baka 自主换装' : 'Allow Baka to customize its own look'}
-              description={
-                isZh()
-                  ? '仅限于允许的素材与预设动作；Baka 无法修改真实任务状态或隐藏待确认/失败提示。'
-                  : 'Limited to allowed assets and preset motions. Never alters real task status or hides badges.'
-              }
-              checked={bakaAppearance.allowAutoCustomize()}
-              onPress={() =>
-                bakaAppearance.setAllowAutoCustomize(!bakaAppearance.allowAutoCustomize())
-              }
-            />
           </If>
         </SettingsSection>
       </SettingsAnchor>

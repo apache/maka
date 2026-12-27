@@ -43,7 +43,6 @@ export type BakaStateMotionConfig = {
 export type BakaAppearanceState = {
   readonly source: BakaAvatarSource;
   readonly motions: Readonly<Record<BakaAvatarState, BakaStateMotionConfig>>;
-  readonly allowAutoCustomize: boolean;
 };
 
 export const BAKA_AVATAR_STATES: readonly BakaAvatarState[] = [
@@ -109,7 +108,6 @@ export function defaultBakaAppearance(): BakaAppearanceState {
   return {
     source: { kind: 'default' },
     motions: defaultBakaMotions(),
-    allowAutoCustomize: false,
   };
 }
 
@@ -167,14 +165,10 @@ export function parseBakaAppearance(raw: unknown): BakaAppearanceState {
     }
   }
 
-  const allowAutoCustomize =
-    typeof obj.allowAutoCustomize === 'boolean' ? obj.allowAutoCustomize : false;
-
-  return { source, motions, allowAutoCustomize };
+  return { source, motions };
 }
 
 export function sameBakaAppearance(a: BakaAppearanceState, b: BakaAppearanceState): boolean {
-  if (a.allowAutoCustomize !== b.allowAutoCustomize) return false;
   if (a.source.kind !== b.source.kind) return false;
   if (a.source.kind === 'preset' && b.source.kind === 'preset') {
     if (a.source.presetId !== b.source.presetId) return false;
@@ -217,7 +211,6 @@ function createBakaAppearanceOwner() {
     state: current,
     source: () => current().source,
     motionFor: (state: BakaAvatarState): BakaStateMotionConfig => current().motions[state],
-    allowAutoCustomize: () => current().allowAutoCustomize,
     canUndo: () => history().length > 0,
     isDefault: () => sameBakaAppearance(current(), defaultBakaAppearance()),
     setSource(source: BakaAvatarSource) {
@@ -254,9 +247,6 @@ function createBakaAppearanceOwner() {
           },
         },
       });
-    },
-    setAllowAutoCustomize(value: boolean) {
-      commit({ ...current(), allowAutoCustomize: value });
     },
     undo() {
       const list = history();
