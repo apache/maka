@@ -28,6 +28,7 @@ import {
   hostConnectionState,
   hostStatusKind,
   hostStatusText,
+  manualHostConnection,
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
@@ -80,7 +81,7 @@ export function BakaHome(props: {
   const select = (id: string) => {
     const state = hostConnectionState(id);
     if (state.status === 'offline' || state.status === 'error') {
-      if (hostById(id)?.mirrored) retryDisconnectedHosts(id);
+      if (hostById(id)?.mirrored && !manualHostConnection(id)) retryDisconnectedHosts(id);
       else void connectSavedHost(id);
     }
     if (id !== root()) props.choose(id);

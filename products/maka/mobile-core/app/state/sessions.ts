@@ -155,6 +155,13 @@ export function isHostBotSession(rootId: string, sessionId: string): boolean {
   return botsByHost()[rootId]?.sessionId === sessionId;
 }
 
+// A missing live head is unknown; a live head without an active session needs an explicit open.
+export function activeHostBotSessionId(rootId: string) {
+  const head = botsByHost()[rootId];
+  if (!head || head.generation !== activeHostInfo(rootId)?.generation) return;
+  return head.activeSessionId ?? null;
+}
+
 export const scopedBots = computed(() =>
   connectedHosts()
     .filter(
@@ -190,6 +197,7 @@ export async function openHostBot(
   hostName: string,
   generation = activeHostInfo(rootId)?.generation,
 ): Promise<ScopedSession> {
+  const previous = untracked(botsByHost)[rootId];
   const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
     'agent',
     'openBot',
@@ -206,6 +214,17 @@ export async function openHostBot(
     generation,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
+  // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
+  const heads = untracked(botsByHost);
+  if (
+    previous?.activeSessionId &&
+    previous.generation === generation &&
+    previous.activeSessionId !== result.sessionId &&
+    heads[rootId] === previous
+  ) {
+    const { [rootId]: _, ...rest } = heads;
+    botsByHost.set(rest);
+  }
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
