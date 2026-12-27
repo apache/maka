@@ -50,7 +50,7 @@ import {
   type AgentInteractionRecord,
 } from '../../bridge';
 import { ApprovalActions, ApprovalOutcome } from '../../ui/ApprovalCard';
-import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
+import { QuestionFields, QuestionSubmit, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
 import {
   activeHostInfo,
@@ -67,7 +67,7 @@ import {
   type InboxItem,
 } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { BannerNotice } from '../../ui/BannerNotice';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
@@ -200,14 +200,7 @@ export function ReviewDetailScreen(props: {
   const controls = () => approvalControls(req());
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
-    if (
-      !props.active() ||
-      lifecycle() !== 'active' ||
-      !ready() ||
-      busy() ||
-      (questions() && !draft.canSubmit())
-    )
-      return;
+    if (!props.active() || lifecycle() !== 'active' || !ready() || busy()) return;
     const result = await respondInboxItem(props.item, payload, props.active);
     if (disposed) return;
     if (!result) {
@@ -437,13 +430,12 @@ export function ReviewDetailScreen(props: {
                 />
               }
             >
-              <ActionButton
-                title={tr('Submit Answer')}
-                variant="glassPrimary"
+              <QuestionSubmit
                 compact
-                minHeight={spacing.rowMinHeight}
-                disabled={busy() || !draft.canSubmit()}
-                onPress={() => void submitAnswer(draft.answer(questions()!.length))}
+                draft={draft}
+                count={questions()!.length}
+                busy={busy()}
+                submit={submitAnswer}
               />
             </If>
           </View>
