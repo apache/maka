@@ -31,12 +31,19 @@ import {
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
+  showToast,
 } from '../../state/hostPool';
-import { connectedBakas, openHostBaka, type ScopedSession } from '../../state/sessions';
+import {
+  connectedBakas,
+  markHostBakaRead,
+  openHostBaka,
+  type ScopedSession,
+} from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
 import { ActionButton, EmptyState, Icon, StatusDot } from '../../ui';
+import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
   return { key: 'chats', symbol: 'bubble.left.and.bubble.right', label: tr('Chats'), onPress };
@@ -72,6 +79,31 @@ export function BakaTitle(props: {
     }
     return roots;
   });
+  const busy = signal(false);
+  const readTargets = computed(() =>
+    connectedBakas().flatMap((baka) => {
+      if (baka.host.rootId === props.rootId || baka.outbox?.generation !== baka.generation)
+        return [];
+      const target = bakaReadTarget(baka);
+      return target
+        ? [{ id: 'read:' + JSON.stringify(target), label: baka.host.hostName, target }]
+        : [];
+    }),
+  );
+  const markRead = async (id: string) => {
+    if (busy()) return;
+    const target = readTargets().find((item) => item.id === id)?.target;
+    if (!target) return showToast(tr('Refresh and try again.'));
+    busy.set(true);
+    try {
+      await markHostBakaRead(target);
+    } catch (cause) {
+      console.warn('Could not mark Baka as read', cause);
+      showToast(tr('Could not mark conversations as read.'));
+    } finally {
+      busy.set(false);
+    }
+  };
   return (
     <MenuButton
       title={tr('Computer')}
@@ -96,11 +128,23 @@ export function BakaTitle(props: {
             };
           }),
         },
+        ...(readTargets().length
+          ? [
+              {
+                id: 'mark-read',
+                label: tr('Mark as read'),
+                icon: 'envelope.open',
+                disabled: busy(),
+                items: readTargets().map(({ id, label }) => ({ id, label })),
+              },
+            ]
+          : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
         { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
       ]}
       onSelect={({ id }) => {
-        if (id === 'add') openAddComputerFlow();
+        if (id.startsWith('read:')) void markRead(id);
+        else if (id === 'add') openAddComputerFlow();
         else if (id === 'settings') props.settings();
         else if (id !== props.rootId && hostById(id)) props.choose(id);
       }}
