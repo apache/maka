@@ -116,6 +116,18 @@ impl AcceptedModel {
         self.model_override.clone()
     }
 
+    pub(crate) fn declared_thinking_levels(&self) -> Vec<ThinkingLevel> {
+        self.model_override
+            .as_ref()
+            .and_then(|o| o.thinking_levels.clone())
+            .or_else(|| {
+                self.public_model
+                    .as_ref()
+                    .and_then(|m| m.thinking_levels.clone())
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn same_execution_route(&self, current: &Self) -> bool {
         self.binding.host_root_id == current.binding.host_root_id
             && self.binding.connection_id == current.binding.connection_id

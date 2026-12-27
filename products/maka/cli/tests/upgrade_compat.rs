@@ -5008,7 +5008,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(
             prefs["decisions"]["recommendTools"].is_boolean()
                 && prefs["decisions"]["recommendSkills"].is_boolean()
-                && prefs["decisions"]["computerRisk"]==false,
+                && prefs["decisions"]["computerRisk"] == false
+                && prefs["decisions"]["dynamicEffort"] == false,
             "assistantPreferences missing decisions policy after upgrade: {prefs}"
         );
         assert!(
@@ -5349,7 +5350,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "expectedRevision": prefs_after["revision"],
                 "mutation": {
                     "kind": "decisions",
-                    "value": { "recommendTools": false, "recommendSkills": true, "computerRisk": true }
+                    "value": { "recommendTools": false, "recommendSkills": true, "computerRisk": true, "dynamicEffort": true }
                 }
             }),
             Attachments::new(),
@@ -5366,7 +5367,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(
             prefs_decisions["decisions"],
-            json!({ "recommendTools": false, "recommendSkills": true, "computerRisk": true }),
+            json!({ "recommendTools": false, "recommendSkills": true, "computerRisk": true, "dynamicEffort": true }),
             "{prefs_decisions}"
         );
 

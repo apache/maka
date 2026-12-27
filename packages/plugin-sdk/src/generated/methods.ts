@@ -12876,6 +12876,7 @@ export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   id: string;
@@ -13555,6 +13556,7 @@ export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
   id: string;

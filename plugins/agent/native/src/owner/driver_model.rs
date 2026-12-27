@@ -1183,7 +1183,8 @@ impl DriverModel {
             None
         };
         let step_effort = if !summary && !manual_continuation_admission {
-            let requested = if !steering_refs.is_empty() {
+            let fresh_steering = !steering_refs.is_empty();
+            let requested = if fresh_steering {
                 steering_thinking_level
             } else if prior_steering || view.attempts.keys().any(|id| view.model_steered(*id)) {
                 None
@@ -1195,13 +1196,35 @@ impl DriverModel {
             } else {
                 None
             };
-            if let Some(level) = requested
-                && let Some(directive) = maka_model::reasoning::ephemeral_effort_directive(
-                    &model.provider.kind,
-                    &model.options,
-                    level,
-                )
-            {
+            let anchor =
+                maka_model::reasoning::anchor_thinking_level(&model.provider.kind, &model.options)
+                    .or(source.accepted.thinking_level);
+            let signals = super::decisions::effort::StepEscalationSignals {
+                fresh_steering,
+                prior_steps: view.steps.len(),
+                has_tool_failure: view.tools.values().any(|tool| {
+                    tool.prohibited_before_host.is_some()
+                        || tool.approval_refusal.is_some()
+                        || tool
+                            .accepted
+                            .as_ref()
+                            .is_some_and(|a| a.outcome != AcceptedResult::Succeeded)
+                }),
+                has_attempt_failure: view.attempts.values().any(|attempt| {
+                    attempt.has_provider_failure_evidence() || attempt.retry.is_some()
+                }),
+            };
+            let supported_levels = source.accepted.declared_thinking_levels();
+            if let Some(level) = super::decisions::effort::resolve_step_effort(
+                requested,
+                anchor,
+                &supported_levels,
+                signals,
+            ) && let Some(directive) = maka_model::reasoning::ephemeral_effort_directive(
+                &model.provider.kind,
+                &model.options,
+                level,
+            ) {
                 messages.append(directive).await?;
                 Some(level)
             } else {

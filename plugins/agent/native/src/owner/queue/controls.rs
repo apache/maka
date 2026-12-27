@@ -402,6 +402,15 @@ impl Owner {
                             tool_discovery: entry.request.spec.tool_discovery,
                             deferred_tools,
                             available_skills: available_skills.as_ref(),
+                            surface: if self.bot.is(&input.session_id) {
+                                decisions::effort::EffortSurface::Bot
+                            } else {
+                                decisions::effort::EffortSurface::Chat
+                            },
+                            protocol: &model.route.protocol,
+                            anchor_thinking_level: model.thinking_level,
+                            supported_thinking_levels: model.declared_thinking_levels(),
+                            origin: source.message.origin.as_ref(),
                         },
                         &mut message,
                         parent,
