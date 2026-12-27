@@ -38,9 +38,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-struct BotLandmarkFixture(Fixture);
+struct BakaLandmarkFixture(Fixture);
 
-impl BotLandmarkFixture {
+impl BakaLandmarkFixture {
     async fn open() -> Self {
         Self(Fixture::open().await)
     }
@@ -215,7 +215,7 @@ impl BotLandmarkFixture {
 
 #[tokio::test]
 async fn discovery_openings_fold_as_activity_without_becoming_human_input_or_worker_reports() {
-    let fx = BotLandmarkFixture::open().await;
+    let fx = BakaLandmarkFixture::open().await;
     let session = "s_discovery";
     fx.create_session(session, 1_000).await;
     let opening = MessageOrigin::Discovery {
@@ -321,9 +321,9 @@ async fn discovery_openings_fold_as_activity_without_becoming_human_input_or_wor
 }
 
 #[tokio::test]
-async fn live_landmarks_with_extra_turns_includes_bot_reports_without_exposing_host_prompts() {
-    let fx = BotLandmarkFixture::open().await;
-    let session = "s_bot_landmarks";
+async fn live_landmarks_with_extra_turns_includes_baka_reports_without_exposing_host_prompts() {
+    let fx = BakaLandmarkFixture::open().await;
+    let session = "s_baka_landmarks";
     fx.create_session(session, 1_000).await;
 
     fx.append_turn(
@@ -383,7 +383,7 @@ async fn live_landmarks_with_extra_turns_includes_bot_reports_without_exposing_h
         .collect();
     assert_eq!(ordinary_ids, vec!["t-1-human", "t-5-human"]);
 
-    // Bot landmarks include visible SendUser extra turns (with human turn deduplicated),
+    // Baka landmarks include visible SendUser extra turns (with human turn deduplicated),
     // exclude silent wake-up turns, preserve chronological order, and blank out raw origin labels.
     let extra = [
         "t-1-human",
@@ -391,28 +391,28 @@ async fn live_landmarks_with_extra_turns_includes_bot_reports_without_exposing_h
         "t-4-automation",
         "t-missing-off-history",
     ];
-    let bot_landmarks = tree.landmarks(64, &extra, stop).await.unwrap();
-    let bot_ids: Vec<&str> = bot_landmarks
+    let baka_landmarks = tree.landmarks(64, &extra, stop).await.unwrap();
+    let baka_ids: Vec<&str> = baka_landmarks
         .iter()
         .filter_map(|item| item.turn_id.as_deref())
         .collect();
     assert_eq!(
-        bot_ids,
+        baka_ids,
         vec!["t-1-human", "t-3-async", "t-4-automation", "t-5-human"]
     );
 
-    assert_eq!(bot_landmarks[0].origin, None);
-    assert_eq!(bot_landmarks[0].label, "Start background research");
-    assert!(bot_landmarks[1].origin.is_some());
+    assert_eq!(baka_landmarks[0].origin, None);
+    assert_eq!(baka_landmarks[0].label, "Start background research");
+    assert!(baka_landmarks[1].origin.is_some());
     assert_eq!(
-        bot_landmarks[1].label, "",
+        baka_landmarks[1].label, "",
         "non-human landmark must never expose raw wake-up prompt text"
     );
-    assert!(bot_landmarks[2].origin.is_some());
+    assert!(baka_landmarks[2].origin.is_some());
     assert_eq!(
-        bot_landmarks[2].label, "",
+        baka_landmarks[2].label, "",
         "automation landmark must never expose raw wake-up prompt text"
     );
-    assert_eq!(bot_landmarks[3].origin, None);
-    assert_eq!(bot_landmarks[3].label, "Thanks, looks great");
+    assert_eq!(baka_landmarks[3].origin, None);
+    assert_eq!(baka_landmarks[3].label, "Thanks, looks great");
 }

@@ -31,7 +31,7 @@
 
 ## 主动发现评估
 
-- **`maka-eval discovery`**（[`src/discovery.rs`](src/discovery.rs)）— 在全新的隔离本地 Host（临时 HOME 与 State Root）上运行内嵌的 [`seeded-inbox`](fixtures/discovery/scenario.json) 场景，通过真实 proactive-discovery 调度器与 Bot outbox 推进多轮。该工具只做测量，不修改发现提示词、调度、限制或其他产品行为。报告包含 `told`、`misses`（在 `fromRound` 及之后从未被告知的发现）、`repeats`（没有实质变化却再次通知）、`latencyMs`（`perRound` 与 `totalMs`，从触发到调度结算且 Bot 空闲）、`cost`（来自 Host 用量账本的已结算模型汇总），以及每轮 `notified`/`usage` 明细。`--api-key-env` 接收宿主环境变量名，不要把密钥直接写在命令行。场景文件中的日期占位符（`{{date:+N}}`）会按评测运行时间渲染。
+- **`maka-eval discovery`**（[`src/discovery.rs`](src/discovery.rs)）— 在全新的隔离本地 Host（临时 HOME 与 State Root）上运行内嵌的 [`seeded-inbox`](fixtures/discovery/scenario.json) 场景，通过真实 proactive-discovery 调度器与 Baka outbox 推进多轮。该工具只做测量，不修改发现提示词、调度、限制或其他产品行为。报告包含 `told`、`misses`（在 `fromRound` 及之后从未被告知的发现）、`repeats`（没有实质变化却再次通知）、`latencyMs`（`perRound` 与 `totalMs`，从触发到调度结算且 Baka 空闲）、`cost`（来自 Host 用量账本的已结算模型汇总），以及每轮 `notified`/`usage` 明细。`--api-key-env` 接收宿主环境变量名，不要把密钥直接写在命令行。场景文件中的日期占位符（`{{date:+N}}`）会按评测运行时间渲染。
 
 ```sh
 maka-eval discovery --out /tmp/discovery-report \

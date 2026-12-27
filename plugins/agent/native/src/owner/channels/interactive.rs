@@ -1772,7 +1772,7 @@ mod tests {
         )]);
         let form_active = addressable(form.clone(), false, true);
         assert_eq!(
-            parse_inbound_reply("hello makabot", &form_active, &[], now),
+            parse_inbound_reply("hello makabaka", &form_active, &[], now),
             ReplyDecision::NotInteractive
         );
         assert_eq!(
@@ -1801,7 +1801,7 @@ mod tests {
         )]);
         let sys_active = addressable(sys, false, true);
         assert_eq!(
-            parse_inbound_reply("hello makabot", &sys_active, &[], now),
+            parse_inbound_reply("hello makabaka", &sys_active, &[], now),
             ReplyDecision::NotInteractive
         );
         assert!(matches!(
@@ -1956,7 +1956,7 @@ mod tests {
                 None,
                 false,
             ),
-            build_pending_prompt(question_record("bot", "req-q-active", 1), None, None, true),
+            build_pending_prompt(question_record("baka", "req-q-active", 1), None, None, true),
         ]);
         let mixed_active = vec![
             AddressablePrompt {
@@ -1987,7 +1987,7 @@ mod tests {
     fn active_turn_question_enforces_bare_reply_delivery_and_time_gate() {
         let now = Instant::now();
         let q = assign_short_ids(vec![build_pending_prompt(
-            question_record("bot", "req-q-gate", 1),
+            question_record("baka", "req-q-gate", 1),
             None,
             None,
             true,
@@ -2032,7 +2032,7 @@ mod tests {
             ("quick_tools", crate::owner::quick_tools_tools::UPDATE),
         ] {
             let record = InteractionRecord {
-                execution: exec("bot", "turn-settings"),
+                execution: exec("baka", "turn-settings"),
                 request_id: format!("req-{service}"),
                 created_at: 100,
                 request: InteractionRequest::ServiceApproval {

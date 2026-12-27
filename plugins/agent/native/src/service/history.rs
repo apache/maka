@@ -163,20 +163,20 @@ pub(crate) async fn read(
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
     let history = state.session_history(owner.run_owner(), input.session_id.clone());
-    let (bot_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
-        let bot_history = owner.has_bot_history(&input.session_id).await?;
+    let (baka_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
+        let baka_history = owner.has_baka_history(&input.session_id).await?;
         let filter = match owner
-            .bot_chat_send_user_turns(&input.session_id, &scope.cancellation)
+            .baka_chat_send_user_turns(&input.session_id, &scope.cancellation)
             .await?
         {
             Some(send_user_turns) => {
-                maka_agent_state::session_history::source_tree::TranscriptFilter::BotChat {
+                maka_agent_state::session_history::source_tree::TranscriptFilter::BakaChat {
                     send_user_turns,
                 }
             }
             None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
         };
-        (bot_history, filter)
+        (baka_history, filter)
     } else {
         (
             false,
@@ -189,7 +189,7 @@ pub(crate) async fn read(
         &history,
         &cut,
         &input,
-        bot_history,
+        baka_history,
         transcript_filter,
     )
     .await?;
@@ -445,7 +445,7 @@ async fn window(
     history: &SessionHistory,
     cut: &HistoryCut,
     input: &ui::History,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
@@ -459,7 +459,7 @@ async fn window(
         input.work_through,
         input.include_thinking,
         input.view,
-        bot_history,
+        baka_history,
         transcript_filter,
         &scope.cancellation,
     )
@@ -638,7 +638,7 @@ async fn tree_window(
 }
 #[expect(
     clippy::too_many_arguments,
-    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, transcript filter, and cancellation"
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, baka metadata flag, transcript filter, and cancellation"
 )]
 fn tree_window_inner<'a>(
     tree: &'a maka_agent_state::session_history::source_tree::SourceTree,
@@ -648,7 +648,7 @@ fn tree_window_inner<'a>(
     work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     stop: &'a tokio_util::sync::CancellationToken,
 ) -> futures_util::future::BoxFuture<'a, Result<wire::Page, String>> {
@@ -714,7 +714,7 @@ fn tree_window_inner<'a>(
         };
         let mut cache = source::Cache::new(
             view == wire::HistoryView::Chat,
-            bot_history,
+            baka_history,
             include_thinking,
             transcript_filter,
         );
@@ -2453,7 +2453,7 @@ mod readable_context_tail_tests {
             automation_id: "task".into(),
             title: "Report".into(),
         };
-        let worker = MessageOrigin::BotWorker {
+        let worker = MessageOrigin::BakaWorker {
             session_id: "worker".into(),
             run_id: None,
         };
@@ -3896,7 +3896,7 @@ mod readable_context_tail_tests {
         let steered_id = "m-ext-steer-visible".to_owned();
         let mut steered_input = MessageInput::from("mid-turn steered follow-up".to_owned());
         steered_input.quotes = Some(vec![QuoteRef {
-            source_message_id: Some("bot/1".into()),
+            source_message_id: Some("baka/1".into()),
             text: "quoted snippet".into(),
             label: Some("Baka".into()),
             source_turn_id: None,
@@ -4354,7 +4354,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
+    async fn baka_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{Fact, ModelAttemptId, StepId, Terminal, ToolDecision, ToolDisplay, ToolKey},
@@ -4367,7 +4367,7 @@ mod readable_context_tail_tests {
         let mut fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        async fn append_bot_turn(
+        async fn append_baka_turn(
             fx: &mut Fixture,
             prompt: &str,
             origin: Option<MessageOrigin>,
@@ -4574,11 +4574,11 @@ mod readable_context_tail_tests {
         }
 
         let t1 =
-            append_bot_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
-        let t2 = append_bot_turn(
+            append_baka_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
+        let t2 = append_baka_turn(
             &mut fx,
             "worker report 1",
-            Some(MessageOrigin::BotWorker {
+            Some(MessageOrigin::BakaWorker {
                 session_id: "worker-1".into(),
                 run_id: None,
             }),
@@ -4587,7 +4587,7 @@ mod readable_context_tail_tests {
             Some("internal 2"),
         )
         .await;
-        let t3 = append_bot_turn(
+        let t3 = append_baka_turn(
             &mut fx,
             "worker quiet completion",
             Some(MessageOrigin::SessionCompletion {
@@ -4600,7 +4600,7 @@ mod readable_context_tail_tests {
         )
         .await;
         let t4 =
-            append_bot_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
+            append_baka_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
 
         let cut = fx.history.capture().await.unwrap();
         let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
@@ -4696,10 +4696,10 @@ mod readable_context_tail_tests {
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t1.as_str()))
             .expect("human landmark");
-        let bot_lmk = landmarks
+        let baka_lmk = landmarks
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t2.as_str()))
-            .expect("bot worker landmark");
+            .expect("baka worker landmark");
 
         let wire::Page::Ready {
             chunks: human_jump, ..
@@ -4726,14 +4726,14 @@ mod readable_context_tail_tests {
         );
 
         let wire::Page::Ready {
-            chunks: bot_jump,
-            before: bot_jump_before,
+            chunks: baka_jump,
+            before: baka_jump_before,
             ..
         } = Box::pin(tree_window_inner(
             &tree,
             Some(cut.through_sequence),
             wire::Position::Row {
-                position: bot_lmk.position.clone(),
+                position: baka_lmk.position.clone(),
                 field: wire::HistoryField::Body,
             },
             None,
@@ -4747,10 +4747,10 @@ mod readable_context_tail_tests {
         .await
         .unwrap();
         assert_eq!(
-            bot_jump.first().and_then(|c| c.turn_id.as_deref()),
+            baka_jump.first().and_then(|c| c.turn_id.as_deref()),
             Some(t2.as_str())
         );
-        let before_cursor = bot_jump_before.expect("t2 has earlier turn t1");
+        let before_cursor = baka_jump_before.expect("t2 has earlier turn t1");
 
         let wire::Page::Ready {
             chunks: prev_page,
@@ -4784,7 +4784,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
+    async fn baka_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{
@@ -4800,7 +4800,7 @@ mod readable_context_tail_tests {
         let fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        // Single tool-only completed Bot turn (no final assistant text) with:
+        // Single tool-only completed Baka turn (no final assistant text) with:
         // - First worker report from "s_z_first" referencing attachment:img_z and attachment:img_shared
         // - Second steered worker report from "s_a_second" (lexicographically smaller!) referencing
         //   maka://runtime/attachments/img_a and attachment:img_shared
@@ -4816,7 +4816,7 @@ mod readable_context_tail_tests {
                     .reference()
                     .digest
                     .clone(),
-                origin: Some(MessageOrigin::BotWorker {
+                origin: Some(MessageOrigin::BakaWorker {
                     session_id: "s_z_first".into(),
                     run_id: None,
                 }),
@@ -5100,7 +5100,7 @@ mod readable_context_tail_tests {
         // B1 + B2 + B3 + B4 on indexed tool_name rows: ZERO canonical item BLOBs loaded.
         let mut cache = source::Cache::default();
         cache.chat = true;
-        cache.bot_history = true;
+        cache.baka_history = true;
         let window_rows = source::window(
             &tree,
             None,
@@ -5116,7 +5116,7 @@ mod readable_context_tail_tests {
         .unwrap();
         assert_eq!(
             cache.loaded_canonical_items, 0,
-            "completed tool-only Bot turn must fold via index metadata without loading tool BLOBs"
+            "completed tool-only Baka turn must fold via index metadata without loading tool BLOBs"
         );
         assert_eq!(window_rows.len(), 1);
         let source::WindowRow::Work(chunk) = &window_rows[0] else {
@@ -5171,7 +5171,7 @@ mod readable_context_tail_tests {
             .unwrap();
         let mut legacy_cache = source::Cache::default();
         legacy_cache.chat = true;
-        legacy_cache.bot_history = true;
+        legacy_cache.baka_history = true;
         let legacy_rows = source::window(
             &tree,
             None,
@@ -5196,7 +5196,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
+    async fn baka_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
         use maka_agent_facts::{
             accounting::Outcome,
             cells::{CellEvent, CellId, CellOwner},
@@ -5313,13 +5313,13 @@ mod readable_context_tail_tests {
             *ts += 1;
         };
 
-        // Turn 1 (R3-2): Completed Bot turn with Code Mode Cell child calls + trailing sleep.
+        // Turn 1 (R3-2): Completed Baka turn with Code Mode Cell child calls + trailing sleep.
         let cell_turn = format!("turn-{}", fx.ts);
         {
             let (run, head) = fx
                 .admit_run(
                     "worker wakeup",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_cell_worker".into(),
                         run_id: None,
                     }),
@@ -5676,7 +5676,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "worker done",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_commentary".into(),
                         run_id: None,
                     }),
@@ -5782,7 +5782,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "early commentary worker",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_early".into(),
                         run_id: None,
                     }),
@@ -6048,7 +6048,7 @@ mod readable_context_tail_tests {
         // Only the 1 human user row from Turn 4 is loaded as a canonical item; all 4 WorkGroups are synthesized.
         assert_eq!(
             cache.loaded_canonical_items, 1,
-            "all 4 Bot work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
+            "all 4 Baka work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
         );
         let by_turn = |turn: &str| {
             rows.iter()
@@ -6073,7 +6073,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_final.len(),
             1,
-            "R3-3: final-attempt commentary + sleep Bot turn must keep a visible WorkGroup anchor"
+            "R3-3: final-attempt commentary + sleep Baka turn must keep a visible WorkGroup anchor"
         );
         let c_final_work = c_final[0].work.as_ref().unwrap();
         assert!(c_final_work.slept);
@@ -6087,7 +6087,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_early.len(),
             1,
-            "R3-3: early-attempt commentary + final sleep Bot turn must stay on lightweight WorkGroup path"
+            "R3-3: early-attempt commentary + final sleep Baka turn must stay on lightweight WorkGroup path"
         );
         let c_early_work = c_early[0].work.as_ref().unwrap();
         assert!(c_early_work.slept);

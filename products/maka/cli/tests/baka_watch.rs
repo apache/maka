@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! A Bot reports a worker's finished Run on the route it has now, not the one it
+//! A Baka reports a worker's finished Run on the route it has now, not the one it
 //! cached when the worker was created.
 
 use crate::host_support as host;
@@ -57,13 +57,13 @@ impl maka_capabilities::call::ReadResource for FixtureKey {
         }
     }
     fn bytes(&self) -> usize {
-        b"bot-watch-fixture".len()
+        b"baka-watch-fixture".len()
     }
     fn metadata(&self) -> Value {
         json!({})
     }
     fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
-        b"bot-watch-fixture"
+        b"baka-watch-fixture"
             .get(range)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| "invalid fixture key range".into())
@@ -85,7 +85,7 @@ pub(super) async fn call(
         call.start().await.unwrap();
         let mut reply = call.receive().await.unwrap();
         if let Reply::Prepared { .. } = reply {
-            reply = call.confirm(json!({"purpose":"bot-watch"})).await.unwrap();
+            reply = call.confirm(json!({"purpose":"baka-watch"})).await.unwrap();
         }
         reply
             .cleanup()
@@ -151,7 +151,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
         .control(ControlPlaneConfig {
             models: vec![
                 ModelEntry::simple("gpt-4.1"),
-                // A second model makes the Bot's latest Run route observable.
+                // A second model makes the Baka's latest Run route observable.
                 ModelEntry::simple("gpt-4.1-mini"),
             ],
             ..Default::default()
@@ -159,7 +159,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
         .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
             assert_eq!(request.protocol, Protocol::OpenaiChatCompletions);
             let text = message_text(request);
-            if text.contains("\"kind\":\"bot_worker\"") {
+            if text.contains("\"kind\":\"baka_worker\"") {
                 state.wakes.fetch_add(1, Ordering::SeqCst);
                 state
                     .wake_models
@@ -167,7 +167,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                     .unwrap()
                     .push(request.model.clone());
                 return TurnPlan::new()
-                    .with_response_id("bot-watch")
+                    .with_response_id("baka-watch")
                     .push_text("Acknowledged.")
                     .with_usage(Usage::new(100, 10))
                     .finish(FinishReason::Stop);
@@ -181,14 +181,14 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
             }) {
                 *state.worker.lock().unwrap() = Some(created);
                 return TurnPlan::new()
-                    .with_response_id("bot-watch")
+                    .with_response_id("baka-watch")
                     .push_text("Delegated.")
                     .with_usage(Usage::new(100, 10))
                     .finish(FinishReason::Stop);
             }
             if text.contains(&format!("finish-{nonce}")) {
                 return TurnPlan::new()
-                    .with_response_id("bot-watch")
+                    .with_response_id("baka-watch")
                     .push_text(format!("worker-done-{nonce}"))
                     .with_usage(Usage::new(100, 10))
                     .finish(FinishReason::Stop);
@@ -200,7 +200,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                     .any(|tool| tool.name == "SessionCreate")
                 {
                     return TurnPlan::new()
-                        .with_response_id("bot-watch")
+                        .with_response_id("baka-watch")
                         .push_tool_call(
                             format!("create-{nonce}"),
                             "SessionCreate",
@@ -210,7 +210,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                         .finish(FinishReason::ToolCalls);
                 }
                 return TurnPlan::new()
-                    .with_response_id("bot-watch")
+                    .with_response_id("baka-watch")
                     .push_tool_call(
                         format!("search-{nonce}"),
                         "tool_search",
@@ -220,7 +220,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
                     .finish(FinishReason::ToolCalls);
             }
             TurnPlan::new()
-                .with_response_id("bot-watch")
+                .with_response_id("baka-watch")
                 .push_text("auxiliary complete")
                 .with_usage(Usage::new(100, 10))
                 .finish(FinishReason::Stop)
@@ -230,7 +230,7 @@ async fn start_mock(state: Arc<MockState>, nonce: String) -> MockAiServer {
         .unwrap()
 }
 
-async fn wait_worker(client: &Client, bot: &str, state: &MockState) -> String {
+async fn wait_worker(client: &Client, baka: &str, state: &MockState) -> String {
     for _ in 0..600 {
         if let Some(worker) = state.worker.lock().unwrap().clone() {
             return worker;
@@ -241,11 +241,11 @@ async fn wait_worker(client: &Client, bot: &str, state: &MockState) -> String {
         client,
         "agent",
         "sessionRead",
-        json!({"sessionId": bot}),
+        json!({"sessionId": baka}),
         Attachments::new(),
     )
     .await;
-    panic!("the Bot never created a worker: {session}");
+    panic!("the Baka never created a worker: {session}");
 }
 
 pub(super) async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
@@ -288,8 +288,8 @@ pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
         json!({
             "expectedCatalogRevision": catalog["revision"],
             "connection": {
-                "slug": "bot-watch",
-                "name": "Bot watch loopback",
+                "slug": "baka-watch",
+                "name": "Baka watch loopback",
                 "provider": {
                     "packageId": "maka.providers",
                     "entryId": "maka.providers",
@@ -332,14 +332,14 @@ pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_head_tracks_only_the_live_registered_session() {
+async fn baka_head_tracks_only_the_live_registered_session() {
     async fn next_head(watch: &mut LocalCall) -> Value {
         let reply = tokio::time::timeout(Duration::from_secs(10), watch.pull())
             .await
-            .expect("Bot lifecycle change did not reach watchBotOutbox")
+            .expect("Baka lifecycle change did not reach watchBakaOutbox")
             .unwrap();
         let Reply::Item { value } = reply else {
-            panic!("unexpected Bot subscription reply: {reply:?}");
+            panic!("unexpected Baka subscription reply: {reply:?}");
         };
         value
     }
@@ -350,7 +350,7 @@ async fn bot_head_tracks_only_the_live_registered_session() {
     let mut watch = client
         .call(
             "agent",
-            "watchBotOutbox".into(),
+            "watchBakaOutbox".into(),
             json!({"limit": 0}),
             Default::default(),
         )
@@ -363,14 +363,14 @@ async fn bot_head_tracks_only_the_live_registered_session() {
     let agent = |method, input| call(&client, "agent", method, input, Attachments::new());
     let mut previous = Value::Null;
     for action in ["archive", "remove"] {
-        let opened = agent("openBot", json!({})).await;
+        let opened = agent("openBaka", json!({})).await;
         assert_eq!(opened["created"], true, "{opened}");
         let id = &opened["sessionId"];
         assert_ne!(id, &previous);
         let head = next_head(&mut watch).await;
         assert_eq!(head["sessionId"], *id);
         assert_eq!(head["activeSessionId"], *id);
-        let existing = agent("openBot", json!({})).await;
+        let existing = agent("openBaka", json!({})).await;
         assert_eq!(existing["sessionId"], *id);
         assert_eq!(existing["created"], false);
 
@@ -392,7 +392,7 @@ async fn bot_head_tracks_only_the_live_registered_session() {
         assert_eq!(head["activeSessionId"], Value::Null);
         previous = id.clone();
     }
-    let replacement = agent("openBot", json!({})).await;
+    let replacement = agent("openBaka", json!({})).await;
     assert_eq!(replacement["created"], true, "{replacement}");
     assert_ne!(replacement["sessionId"], previous);
     assert_eq!(
@@ -404,7 +404,7 @@ async fn bot_head_tracks_only_the_live_registered_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_reports_a_worker_on_its_current_route() {
+async fn baka_reports_a_worker_on_its_current_route() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let state = Arc::new(MockState {
         worker: Mutex::new(None),
@@ -424,20 +424,20 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({"title": "Bot watch regression"}),
+        "openBaka",
+        json!({"title": "Baka watch regression"}),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
 
     let sent = call(
         &client,
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("delegate-{nonce}"),
             "delivery": "queue",
             "backend": {
@@ -451,28 +451,28 @@ async fn bot_reports_a_worker_on_its_current_route() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    let worker = wait_worker(&client, &bot, &state).await;
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    let worker = wait_worker(&client, &baka, &state).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
-    // Bot sessions are pinned to $HOME and reject changeSessionWorkspace.
+    // Baka sessions are pinned to $HOME and reject changeSessionWorkspace.
     let session = call(
         &client,
         "agent",
         "sessionRead",
-        json!({"sessionId": bot}),
+        json!({"sessionId": baka}),
         Attachments::new(),
     )
     .await;
     let original_workspace = session["session"]["workspacePath"]
         .as_str()
-        .expect("bot workspace path")
+        .expect("baka workspace path")
         .to_owned();
     let changed = call(
         &client,
         "agent",
         "changeSessionWorkspace",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "expectedRevision": session["session"]["revision"],
             "path": rebound.to_string_lossy(),
         }),
@@ -485,24 +485,24 @@ async fn bot_reports_a_worker_on_its_current_route() {
         &client,
         "agent",
         "sessionRead",
-        json!({"sessionId": bot}),
+        json!({"sessionId": baka}),
         Attachments::new(),
     )
     .await;
     assert_eq!(
         after_reject["session"]["workspacePath"].as_str(),
         Some(original_workspace.as_str()),
-        "rejected workspace change must leave the Bot workspace unchanged"
+        "rejected workspace change must leave the Baka workspace unchanged"
     );
 
-    // Move the Bot away from the route cached when the worker was created:
+    // Move the Baka away from the route cached when the worker was created:
     // the model picker updates the saved preference without starting a Run.
     let selected = call(
         &client,
         "agent",
         "selectBackend",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "backend": {
                 "kind": "model",
                 "connectionId": connection,
@@ -551,7 +551,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     assert_eq!(
         state.wake_models.lock().unwrap().as_slice(),
         ["gpt-4.1-mini"],
-        "the wake must use the Bot's latest route, not the watch's cached one"
+        "the wake must use the Baka's latest route, not the watch's cached one"
     );
 
     server.assert_no_panics();
@@ -580,20 +580,20 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({"title": "Bot completion regression"}),
+        "openBaka",
+        json!({"title": "Baka completion regression"}),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
 
     let sent = call(
         &client,
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("delegate-{nonce}"),
             "delivery": "queue",
             "backend": {
@@ -607,18 +607,18 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    let worker = wait_worker(&client, &bot, &state).await;
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    let worker = wait_worker(&client, &baka, &state).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
     let db_path = sandbox.root.join("runtime-rust.sqlite");
     // Session ids are `<owner prefix><32 hex chars>`; the completion key hex-encodes
     // the owner, worker and recipient exactly as the store does.
-    let prefix = &bot[..bot.len() - 32];
+    let prefix = &baka[..baka.len() - 32];
     let owner_prefix = format!("v1/{}/", hex::encode(prefix));
     let pair_prefix = format!(
         "{owner_prefix}{}/{}/",
         hex::encode(&worker),
-        hex::encode(&bot)
+        hex::encode(&baka)
     );
     let bad_row = format!("{pair_prefix}00undecodable");
     let bad_request = format!("{pair_prefix}01badrequest");
@@ -630,7 +630,7 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
     let binding_id: String = db
         .query_row(
             "SELECT json_extract(configuration, '$.workspace.id') FROM session_control WHERE id=?",
-            [&bot],
+            [&baka],
             |row| row.get(0),
         )
         .unwrap();
@@ -642,19 +642,19 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
         )
         .unwrap();
     let workspace: serde_json::Value = serde_json::from_str(&workspace_json).unwrap();
-    let bot_run: String = db
+    let baka_run: String = db
         .query_row(
             "SELECT run FROM agent_catalog_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
-            [&bot],
+            [&baka],
             |row| row.get(0),
         )
         .unwrap();
     let valid_request = |epoch: u64| {
         json!({
             "source": {
-                "sessionId": bot,
+                "sessionId": baka,
                 "turnId": format!("turn-{nonce}"),
-                "runId": bot_run,
+                "runId": baka_run,
             },
             "model": {
                 "connectionId": connection,
@@ -675,7 +675,7 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
             json!({
                 "session_id": worker,
                 "message_id": "bad-request-msg",
-                "recipient": bot,
+                "recipient": baka,
                 "request": {"bad": true},
                 "notification": null,
             })
@@ -686,7 +686,7 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
             json!({
                 "session_id": worker,
                 "message_id": "bad-frozen-msg",
-                "recipient": bot,
+                "recipient": baka,
                 "request": valid_request(permission_epoch),
                 "notification": {"bad": true},
             })
@@ -697,7 +697,7 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
             json!({
                 "session_id": worker,
                 "message_id": "bad-retire-msg",
-                "recipient": bot,
+                "recipient": baka,
                 "request": valid_request(permission_epoch + 1),
                 "notification": {"bad": true},
             })
@@ -790,20 +790,20 @@ async fn undecodable_completion_rows_are_retired_without_blocking_the_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_controls_existing_sessions_tools_and_prompt() {
+async fn baka_controls_existing_sessions_tools_and_prompt() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let other_id = Arc::new(Mutex::new(String::new()));
     let user_task_id = Arc::new(Mutex::new(String::new()));
     let other_models = Arc::new(Mutex::new(Vec::<String>::new()));
     let other_answered = Arc::new(Mutex::new(Vec::<String>::new()));
-    let bot_system_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let baka_system_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
     let tool_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let mock_other_id = other_id.clone();
     let mock_user_task_id = user_task_id.clone();
     let mock_other_models = other_models.clone();
     let mock_other_answered = other_answered.clone();
-    let mock_bot_prompts = bot_system_prompts.clone();
+    let mock_baka_prompts = baka_system_prompts.clone();
     let mock_tool_outputs = tool_outputs.clone();
     let mock_nonce = nonce.clone();
 
@@ -837,7 +837,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                         .finish(FinishReason::Stop);
                 }
 
-                if text.contains(&format!("ask-bot-{mock_nonce}")) {
+                if text.contains(&format!("ask-baka-{mock_nonce}")) {
                     let asked = request.messages.iter().any(|m| {
                         m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("o_ask")
                     });
@@ -883,13 +883,13 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                     if let Some(sys) = request.messages.iter().find(|m| {
                         matches!(m.role, NormalizedRole::System | NormalizedRole::Developer)
                     }) {
-                        mock_bot_prompts.lock().unwrap().push(sys.text.clone());
+                        mock_baka_prompts.lock().unwrap().push(sys.text.clone());
                     }
                     let target = mock_other_id.lock().unwrap().clone();
                     match tool_results.len() {
                         0 => {
                             return TurnPlan::new()
-                                .with_response_id("bot-step-0")
+                                .with_response_id("baka-step-0")
                                 .push_tool_call(
                                     "c_search",
                                     "tool_search",
@@ -903,7 +903,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                         }
                         1 => {
                             return TurnPlan::new()
-                                .with_response_id("bot-step-1")
+                                .with_response_id("baka-step-1")
                                 .push_tool_call(
                                     "c_search_web",
                                     "tool_search",
@@ -918,13 +918,13 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[1].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-2")
+                                .with_response_id("baka-step-2")
                                 .push_tool_call(
                                     "c_manage",
                                     "SessionManage",
                                     json!({
                                         "sessionId": target,
-                                        "action": { "kind": "update", "title": "Renamed by Bot" },
+                                        "action": { "kind": "update", "title": "Renamed by Baka" },
                                     }),
                                 )
                                 .with_usage(Usage::new(10, 5))
@@ -936,7 +936,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[2].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-3")
+                                .with_response_id("baka-step-3")
                                 .push_tool_call("c_note", "NoteSearch", json!({}))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -947,7 +947,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[3].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-4")
+                                .with_response_id("baka-step-4")
                                 .push_tool_call("c_mem", "ManageMemory", json!({ "action": "add", "content": "User prefers concise deployment reports", "pinned": false }))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -958,7 +958,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[4].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-5")
+                                .with_response_id("baka-step-5")
                                 .push_tool_call(
                                     "c_send",
                                     "SessionSend",
@@ -978,7 +978,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[5].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-6")
+                                .with_response_id("baka-step-6")
                                 .push_tool_call(
                                     "c_sched_list",
                                     "ScheduledTask",
@@ -994,7 +994,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .push(tool_results[6].to_owned());
                             let task_id = mock_user_task_id.lock().unwrap().clone();
                             return TurnPlan::new()
-                                .with_response_id("bot-step-7")
+                                .with_response_id("baka-step-7")
                                 .push_tool_call(
                                     "c_sched_pause",
                                     "ScheduledTask",
@@ -1009,7 +1009,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[7].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-8")
+                                .with_response_id("baka-step-8")
                                 .push_tool_call(
                                     "c_read_other",
                                     "SessionRead",
@@ -1027,7 +1027,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap_or_default()
                                 .to_owned();
                             return TurnPlan::new()
-                                .with_response_id("bot-step-9")
+                                .with_response_id("baka-step-9")
                                 .push_tool_call(
                                     "c_respond",
                                     "SessionRespond",
@@ -1046,7 +1046,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
                                 .unwrap()
                                 .push(tool_results[9].to_owned());
                             return TurnPlan::new()
-                                .with_response_id("bot-step-10")
+                                .with_response_id("baka-step-10")
                                 .push_tool_call("c_sleep", "sleep", json!({}))
                                 .with_usage(Usage::new(10, 5))
                                 .finish(FinishReason::ToolCalls);
@@ -1074,20 +1074,20 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({"title": "Coordinator Bot"}),
+        "openBaka",
+        json!({"title": "Coordinator Baka"}),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
 
-    // Bot supports session-level system prompt read/write.
-    let bot_meta = call(
+    // Baka supports session-level system prompt read/write.
+    let baka_meta = call(
         &client,
         "agent",
         "sessionRead",
-        json!({"sessionId": bot}),
+        json!({"sessionId": baka}),
         Attachments::new(),
     )
     .await;
@@ -1096,9 +1096,9 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "agent",
         "setSystemPrompt",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_meta["session"]["revision"],
-            "prompt": format!("BOT_CUSTOM_PROMPT_{nonce}"),
+            "sessionId": baka,
+            "expectedRevision": baka_meta["session"]["revision"],
+            "prompt": format!("BAKA_CUSTOM_PROMPT_{nonce}"),
         }),
         Attachments::new(),
     )
@@ -1108,13 +1108,13 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         &client,
         "agent",
         "systemPrompt",
-        json!({"sessionId": bot}),
+        json!({"sessionId": baka}),
         Attachments::new(),
     )
     .await;
     assert_eq!(
         prompt_read["prompt"].as_str(),
-        Some(format!("BOT_CUSTOM_PROMPT_{nonce}").as_str())
+        Some(format!("BAKA_CUSTOM_PROMPT_{nonce}").as_str())
     );
 
     let preferences = call(
@@ -1138,9 +1138,9 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     .await;
     assert_eq!(enabled["kind"], "committed", "{enabled}");
 
-    // Bot owns Baka Memory v2 exclusively when memory is enabled.
+    // Baka owns Baka Memory v2 exclusively when memory is enabled.
 
-    // Independent user-created session using gpt-4.1-mini (different from Bot's gpt-4.1).
+    // Independent user-created session using gpt-4.1-mini (different from Baka's gpt-4.1).
     let created_other = call(
         &client,
         "agent",
@@ -1204,7 +1204,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "send",
         json!({
             "sessionId": other,
-            "message": format!("ask-bot-{nonce}"),
+            "message": format!("ask-baka-{nonce}"),
             "delivery": "queue",
         }),
         Attachments::new(),
@@ -1234,7 +1234,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("coord-{nonce}"),
             "delivery": "queue",
             "backend": {
@@ -1248,9 +1248,9 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
-    // Wait for the independent session to finish the message Bot sent to it.
+    // Wait for the independent session to finish the message Baka sent to it.
     for _ in 0..200 {
         if !other_models.lock().unwrap().is_empty() {
             break;
@@ -1259,12 +1259,12 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     }
 
     assert!(
-        bot_system_prompts
+        baka_system_prompts
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains(&format!("BOT_CUSTOM_PROMPT_{nonce}"))),
-        "Bot custom system prompt must be delivered alongside Bot instructions"
+            .any(|p| p.contains(&format!("BAKA_CUSTOM_PROMPT_{nonce}"))),
+        "Baka custom system prompt must be delivered alongside Baka instructions"
     );
 
     let other_after = call(
@@ -1276,14 +1276,14 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     )
     .await;
     assert_eq!(
-        other_after["session"]["title"], "Renamed by Bot",
-        "Bot must be able to manage non-child sessions via SessionManage"
+        other_after["session"]["title"], "Renamed by Baka",
+        "Baka must be able to manage non-child sessions via SessionManage"
     );
 
     assert_eq!(
         other_models.lock().unwrap().as_slice(),
         ["gpt-4.1-mini"],
-        "Bot SessionSend must preserve target session's configured model instead of overwriting with Bot's model"
+        "Baka SessionSend must preserve target session's configured model instead of overwriting with Baka's model"
     );
 
     {
@@ -1295,7 +1295,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         );
         assert!(
             !outputs[0].contains("WebSearch"),
-            "WebSearch must not appear in Bot tool_search results, got: {}",
+            "WebSearch must not appear in Baka tool_search results, got: {}",
             outputs[0]
         );
         let note_result: Value = serde_json::from_str(&outputs[2]).unwrap_or_else(|err| {
@@ -1313,7 +1313,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         });
         assert_eq!(
             mem_result["ok"], true,
-            "ManageMemory must persist a Baka memory for a Bot run, got: {mem_result}"
+            "ManageMemory must persist a Baka memory for a Baka run, got: {mem_result}"
         );
         assert!(
             mem_result["id"]
@@ -1327,7 +1327,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         );
         assert!(
             outputs[5].contains(&created_task_id),
-            "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
+            "Baka ScheduledTask list must include user-created tasks across conversations, got: {}",
             outputs[5]
         );
     }
@@ -1341,7 +1341,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
     .await;
     assert_eq!(
         task_after["detail"]["task"]["status"], "paused",
-        "Bot must be able to pause a user-created ScheduledTask, got: {task_after}"
+        "Baka must be able to pause a user-created ScheduledTask, got: {task_after}"
     );
     wait_completed(&client, &other, &ask_sent["messageId"]).await;
     assert!(
@@ -1350,7 +1350,7 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
             .unwrap()
             .iter()
             .any(|ans| ans.contains("Yes")),
-        "Bot SessionRespond must deliver the answer to a non-child session, got: {:?}",
+        "Baka SessionRespond must deliver the answer to a non-child session, got: {:?}",
         *other_answered.lock().unwrap()
     );
 
@@ -1526,7 +1526,7 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
+async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let created_sessions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let created_for_mock = created_sessions.clone();
@@ -1645,15 +1645,15 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     let open_a = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot A" }),
+        "openBaka",
+        json!({ "title": "Baka A" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open_a["kind"], "opened", "{open_a}");
-    let bot_a = open_a["sessionId"].as_str().unwrap().to_owned();
+    let baka_a = open_a["sessionId"].as_str().unwrap().to_owned();
 
-    // Ordinary root session with its own child to prove non-Bot archiving is untouched.
+    // Ordinary root session with its own child to prove non-Baka archiving is untouched.
     let created_plain = call(
         &client,
         "agent",
@@ -1701,18 +1701,18 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         }
     };
 
-    let worker_a1 = spawn_under(bot_a.clone(), "worker-a1").await;
+    let worker_a1 = spawn_under(baka_a.clone(), "worker-a1").await;
     let grandchild_a2 = spawn_under(worker_a1.clone(), "grandchild-a2").await;
     let plain_child = spawn_under(plain_parent.clone(), "plain-child").await;
 
-    // Reset Bot A once worker_a1's completion wake on Bot A settles.
+    // Reset Baka A once worker_a1's completion wake on Baka A settles.
     let mut archived_a = json!(null);
     for _ in 0..100 {
         let obs = call(
             &client,
             "agent",
             "sessionRead",
-            json!({ "sessionId": bot_a }),
+            json!({ "sessionId": baka_a }),
             Attachments::new(),
         )
         .await;
@@ -1721,7 +1721,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
             "agent",
             "changeSession",
             json!({
-                "sessionId": bot_a,
+                "sessionId": baka_a,
                 "expectedRevision": obs["session"]["revision"],
                 "action": "archive",
             }),
@@ -1740,17 +1740,17 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     let open_b = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot B" }),
+        "openBaka",
+        json!({ "title": "Baka B" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open_b["kind"], "opened", "{open_b}");
     assert_eq!(open_b["created"], true, "{open_b}");
-    let bot_b = open_b["sessionId"].as_str().unwrap().to_owned();
-    assert_ne!(bot_b, bot_a);
+    let baka_b = open_b["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(baka_b, baka_a);
 
-    for id in [&bot_a, &worker_a1, &grandchild_a2] {
+    for id in [&baka_a, &worker_a1, &grandchild_a2] {
         let obs = call(
             &client,
             "agent",
@@ -1761,7 +1761,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         .await;
         assert_eq!(
             obs["session"]["archived"], true,
-            "expected Bot A descendant {id} to be archived: {obs}"
+            "expected Baka A descendant {id} to be archived: {obs}"
         );
     }
 
@@ -1783,12 +1783,12 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         .iter()
         .filter_map(|s| s["id"].as_str())
         .collect();
-    assert!(active_ids.contains(&bot_b.as_str()), "{active_ids:?}");
+    assert!(active_ids.contains(&baka_b.as_str()), "{active_ids:?}");
     assert!(
         active_ids.contains(&plain_parent.as_str()),
         "{active_ids:?}"
     );
-    assert!(!active_ids.contains(&bot_a.as_str()), "{active_ids:?}");
+    assert!(!active_ids.contains(&baka_a.as_str()), "{active_ids:?}");
     assert!(!active_ids.contains(&worker_a1.as_str()), "{active_ids:?}");
     assert!(
         !active_ids.contains(&grandchild_a2.as_str()),
@@ -1813,7 +1813,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         .iter()
         .filter_map(|s| s["id"].as_str())
         .collect();
-    assert!(archived_ids.contains(&bot_a.as_str()), "{archived_ids:?}");
+    assert!(archived_ids.contains(&baka_a.as_str()), "{archived_ids:?}");
     assert!(
         archived_ids.contains(&worker_a1.as_str()),
         "{archived_ids:?}"
@@ -1823,9 +1823,9 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         "{archived_ids:?}"
     );
 
-    // Atomic rejection when a Bot descendant is busy: neither Bot B nor its idle sibling is archived.
-    let worker_b_idle = spawn_under(bot_b.clone(), "worker-b-idle").await;
-    let worker_b_busy = spawn_under(bot_b.clone(), "worker-b-busy").await;
+    // Atomic rejection when a Baka descendant is busy: neither Baka B nor its idle sibling is archived.
+    let worker_b_idle = spawn_under(baka_b.clone(), "worker-b-idle").await;
+    let worker_b_busy = spawn_under(baka_b.clone(), "worker-b-busy").await;
     let busy_sent = call(
         &client,
         "agent",
@@ -1863,11 +1863,11 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     }
     let request_id = pending_request_id.expect("busy worker must reach pending AskUserQuestion");
 
-    let bot_b_obs = call(
+    let baka_b_obs = call(
         &client,
         "agent",
         "sessionRead",
-        json!({ "sessionId": bot_b }),
+        json!({ "sessionId": baka_b }),
         Attachments::new(),
     )
     .await;
@@ -1876,8 +1876,8 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot_b,
-            "expectedRevision": bot_b_obs["session"]["revision"],
+            "sessionId": baka_b,
+            "expectedRevision": baka_b_obs["session"]["revision"],
             "action": "archive",
         }),
         Attachments::new(),
@@ -1886,7 +1886,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     assert_eq!(rejected_b["kind"], "rejected", "{rejected_b}");
     assert_eq!(rejected_b["reason"], "busy", "{rejected_b}");
 
-    for id in [&bot_b, &worker_b_idle, &worker_b_busy] {
+    for id in [&baka_b, &worker_b_idle, &worker_b_busy] {
         let obs = call(
             &client,
             "agent",
@@ -1901,7 +1901,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         );
     }
 
-    // Answer the busy worker, then archive Bot B cleanly.
+    // Answer the busy worker, then archive Baka B cleanly.
     let answered = call(
         &client,
         "agent",
@@ -1917,14 +1917,14 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     assert_eq!(answered["kind"], "recorded", "{answered}");
     wait_completed(&client, &worker_b_busy, &busy_sent["messageId"]).await;
 
-    // Wait briefly for Bot B's wake pass (if any) to settle before archiving Bot B.
+    // Wait briefly for Baka B's wake pass (if any) to settle before archiving Baka B.
     let mut archived_b = json!(null);
     for _ in 0..100 {
         let obs = call(
             &client,
             "agent",
             "sessionRead",
-            json!({ "sessionId": bot_b }),
+            json!({ "sessionId": baka_b }),
             Attachments::new(),
         )
         .await;
@@ -1933,7 +1933,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
             "agent",
             "changeSession",
             json!({
-                "sessionId": bot_b,
+                "sessionId": baka_b,
                 "expectedRevision": obs["session"]["revision"],
                 "action": "archive",
             }),
@@ -1948,7 +1948,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(archived_b["kind"], "changed", "{archived_b}");
-    for id in [&bot_b, &worker_b_idle, &worker_b_busy] {
+    for id in [&baka_b, &worker_b_idle, &worker_b_busy] {
         let obs = call(
             &client,
             "agent",
@@ -1991,16 +1991,16 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     .await;
     assert_eq!(
         plain_child_obs["session"]["archived"], false,
-        "archiving an ordinary non-Bot session must not cascade-archive its child: {plain_child_obs}"
+        "archiving an ordinary non-Baka session must not cascade-archive its child: {plain_child_obs}"
     );
 
-    // Restoring a replaced former Bot turns it into an ordinary session: archiving it later
+    // Restoring a replaced former Baka turns it into an ordinary session: archiving it later
     // must not cascade-archive children created after restore.
-    let bot_a_archived_obs = call(
+    let baka_a_archived_obs = call(
         &client,
         "agent",
         "sessionRead",
-        json!({ "sessionId": bot_a }),
+        json!({ "sessionId": baka_a }),
         Attachments::new(),
     )
     .await;
@@ -2009,20 +2009,20 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot_a,
-            "expectedRevision": bot_a_archived_obs["session"]["revision"],
+            "sessionId": baka_a,
+            "expectedRevision": baka_a_archived_obs["session"]["revision"],
             "action": "restore",
         }),
         Attachments::new(),
     )
     .await;
     assert_eq!(restored_a["kind"], "changed", "{restored_a}");
-    let restored_child = spawn_under(bot_a.clone(), "restored-former-bot-child").await;
-    let bot_a_restored_obs = call(
+    let restored_child = spawn_under(baka_a.clone(), "restored-former-baka-child").await;
+    let baka_a_restored_obs = call(
         &client,
         "agent",
         "sessionRead",
-        json!({ "sessionId": bot_a }),
+        json!({ "sessionId": baka_a }),
         Attachments::new(),
     )
     .await;
@@ -2031,8 +2031,8 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot_a,
-            "expectedRevision": bot_a_restored_obs["session"]["revision"],
+            "sessionId": baka_a,
+            "expectedRevision": baka_a_restored_obs["session"]["revision"],
             "action": "archive",
         }),
         Attachments::new(),
@@ -2049,7 +2049,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
     .await;
     assert_eq!(
         restored_child_obs["session"]["archived"], false,
-        "re-archiving a restored former Bot must not cascade-archive its children: {restored_child_obs}"
+        "re-archiving a restored former Baka must not cascade-archive its children: {restored_child_obs}"
     );
 
     server.assert_no_panics();
@@ -2058,7 +2058,7 @@ async fn bot_reset_archives_descendants_atomically_and_keeps_list_clean() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
+async fn migration_v87_archives_quiescent_former_baka_descendants_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let root = Arc::new(
         maka_event_log::root::RootOwner::create(
@@ -2093,44 +2093,44 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
         .unwrap();
 
     let prefix = "ma_test_";
-    let bot_archived = format!("{prefix}bot_archived");
+    let baka_archived = format!("{prefix}baka_archived");
     let child_idle = format!("{prefix}child_idle");
     let child_already_archived = format!("{prefix}child_archived");
     let grandchild_idle = format!("{prefix}grandchild_idle");
     let child_busy = format!("{prefix}child_busy");
     let child_legacy_pub_unsettled = format!("{prefix}child_legacy_pub_unsettled");
     let child_legacy_pub_settled = format!("{prefix}child_legacy_pub_settled");
-    let bot_legacy = format!("{prefix}bot_legacy");
+    let baka_legacy = format!("{prefix}baka_legacy");
     let legacy_child = format!("{prefix}legacy_child");
-    let bot_active = format!("{prefix}bot_active");
+    let baka_active = format!("{prefix}baka_active");
     let active_child = format!("{prefix}active_child");
     let plain_archived = format!("{prefix}plain_archived");
     let plain_child = format!("{prefix}plain_child");
 
     for (id, parent, archived) in [
-        (&bot_archived, None, true),
-        (&child_idle, Some(bot_archived.as_str()), false),
-        (&child_already_archived, Some(bot_archived.as_str()), true),
+        (&baka_archived, None, true),
+        (&child_idle, Some(baka_archived.as_str()), false),
+        (&child_already_archived, Some(baka_archived.as_str()), true),
         (
             &grandchild_idle,
             Some(child_already_archived.as_str()),
             false,
         ),
-        (&child_busy, Some(bot_archived.as_str()), false),
+        (&child_busy, Some(baka_archived.as_str()), false),
         (
             &child_legacy_pub_unsettled,
-            Some(bot_archived.as_str()),
+            Some(baka_archived.as_str()),
             false,
         ),
         (
             &child_legacy_pub_settled,
-            Some(bot_archived.as_str()),
+            Some(baka_archived.as_str()),
             false,
         ),
-        (&bot_legacy, None, true),
-        (&legacy_child, Some(bot_legacy.as_str()), false),
-        (&bot_active, None, false),
-        (&active_child, Some(bot_active.as_str()), false),
+        (&baka_legacy, None, true),
+        (&legacy_child, Some(baka_legacy.as_str()), false),
+        (&baka_active, None, false),
+        (&active_child, Some(baka_active.as_str()), false),
         (&plain_archived, None, true),
         (&plain_child, Some(plain_archived.as_str()), false),
     ] {
@@ -2154,25 +2154,25 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
         maka_event_log::content::register_sql_functions(&conn).unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.bot', 'profile', ?1, 1, '{}')",
-            [format!("{prefix}former/{bot_archived}")],
+             VALUES ('maka.baka', 'profile', ?1, 1, '{}')",
+            [format!("{prefix}former/{baka_archived}")],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
+             VALUES ('maka.baka', 'profile', ?1, 1, ?2)",
             [
-                format!("{prefix}outbox/{bot_legacy}/head"),
+                format!("{prefix}outbox/{baka_legacy}/head"),
                 json!({ "through": 1 }).to_string(),
             ],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
+             VALUES ('maka.baka', 'profile', ?1, 1, ?2)",
             [
-                format!("{prefix}bot"),
-                json!({ "sessionId": bot_active }).to_string(),
+                format!("{prefix}baka"),
+                json!({ "sessionId": baka_active }).to_string(),
             ],
         )
         .unwrap();
@@ -2272,14 +2272,14 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
 
     let backfilled_former: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id='maka.bot' AND scope_id='profile' AND key=?1)",
-            [format!("{prefix}former/{bot_legacy}")],
+            "SELECT EXISTS(SELECT 1 FROM plugin_data WHERE package_id='maka.baka' AND scope_id='profile' AND key=?1)",
+            [format!("{prefix}former/{baka_legacy}")],
             |r| r.get(0),
         )
         .unwrap();
     assert!(
         backfilled_former,
-        "v87 must backfill former/ marker for legacy outbox-only Bot"
+        "v87 must backfill former/ marker for legacy outbox-only Baka"
     );
 
     let catalog_rev_after: i64 = conn
@@ -2293,7 +2293,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
+async fn baka_reset_cascades_side_questions_and_preserves_standalone_forks() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let side_request_seen = Arc::new(Mutex::new(None::<(String, bool, bool, bool)>));
     let side_request_seen_mock = side_request_seen.clone();
@@ -2312,7 +2312,7 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
                 .map(|m| m.text.clone())
                 .unwrap_or_default();
 
-            if last_user.contains(&format!("bot-turn-{mock_nonce}")) {
+            if last_user.contains(&format!("baka-turn-{mock_nonce}")) {
                 let sent_user = request.messages.iter().any(|m| {
                     m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some("send-1")
                 });
@@ -2321,13 +2321,13 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
                 });
                 if !sent_user {
                     return TurnPlan::new()
-                        .with_response_id("bot-send")
+                        .with_response_id("baka-send")
                         .push_tool_call(
                             "send-1",
                             "SendUser",
                             json!({
                                 "messageId": format!("msg-{mock_nonce}"),
-                                "messages": [{ "text": format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}") }]
+                                "messages": [{ "text": format!("BAKA_SEND_USER_PAYLOAD_{mock_nonce}") }]
                             }),
                         )
                         .with_usage(Usage::new(10, 5))
@@ -2335,13 +2335,13 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
                 }
                 if !slept {
                     return TurnPlan::new()
-                        .with_response_id("bot-sleep")
+                        .with_response_id("baka-sleep")
                         .push_tool_call("sleep-1", "sleep", json!({}))
                         .with_usage(Usage::new(10, 5))
                         .finish(FinishReason::ToolCalls);
                 }
                 return TurnPlan::new()
-                    .with_response_id("bot-done")
+                    .with_response_id("baka-done")
                     .push_text("done")
                     .with_usage(Usage::new(5, 2))
                     .finish(FinishReason::Stop);
@@ -2349,7 +2349,7 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
 
             if last_user.contains(&format!("side-question-{mock_nonce}"))
                 || last_user.contains(&format!("nested-fork-{mock_nonce}"))
-                || last_user.contains(&format!("restored-bot-{mock_nonce}"))
+                || last_user.contains(&format!("restored-baka-{mock_nonce}"))
             {
                 let system_text = request
                     .messages
@@ -2358,16 +2358,16 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
                     .map(|m| m.text.clone())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let has_bot_tool = request
+                let has_baka_tool = request
                     .tools
                     .iter()
                     .any(|t| t.name == "SendUser" || t.name == "sleep");
                 let raw = serde_json::to_string(&request.messages).unwrap_or_default();
                 let has_inherited_payload =
-                    raw.contains(&format!("BOT_SEND_USER_PAYLOAD_{mock_nonce}"));
+                    raw.contains(&format!("BAKA_SEND_USER_PAYLOAD_{mock_nonce}"));
                 let has_ordinary_note = system_text.contains("do not call SendUser or sleep");
                 *side_request_seen_mock.lock().unwrap() =
-                    Some((system_text, has_bot_tool, has_inherited_payload, has_ordinary_note));
+                    Some((system_text, has_baka_tool, has_inherited_payload, has_ordinary_note));
                 return TurnPlan::new()
                     .with_response_id("side-answer")
                     .push_text("Plain side answer without SendUser")
@@ -2438,21 +2438,21 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     let open = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot Side Archive" }),
+        "openBaka",
+        json!({ "title": "Baka Side Archive" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open["kind"], "opened", "{open}");
-    let bot = open["sessionId"].as_str().unwrap().to_owned();
+    let baka = open["sessionId"].as_str().unwrap().to_owned();
 
     let sent = call(
         &client,
         "agent",
         "send",
         json!({
-            "sessionId": bot,
-            "message": format!("bot-turn-{nonce}"),
+            "sessionId": baka,
+            "message": format!("baka-turn-{nonce}"),
             "delivery": "queue",
             "backend": backend,
         }),
@@ -2460,14 +2460,14 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
     let history = call(
         &client,
         "agent",
         "history",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "through": null,
             "position": { "kind": "tail" },
             "includeThinking": false,
@@ -2481,28 +2481,28 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
         .as_array()
         .and_then(|chunks| chunks.last())
         .map(|chunk| chunk["position"].clone())
-        .expect("bot turn must have a history row position");
+        .expect("baka turn must have a history row position");
 
-    let bot_obs = call(
+    let baka_obs = call(
         &client,
         "agent",
         "sessionRead",
-        json!({ "sessionId": bot }),
+        json!({ "sessionId": baka }),
         Attachments::new(),
     )
     .await;
-    let bot_rev = bot_obs["session"]["revision"].clone();
+    let baka_rev = baka_obs["session"]["revision"].clone();
 
-    // 1. Fork a tucked side question (side: true) from MakaBot.
+    // 1. Fork a tucked side question (side: true) from MakaBaka.
     let forked_side = call(
         &client,
         "agent",
         "fork",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_rev,
+            "sessionId": baka,
+            "expectedRevision": baka_rev,
             "position": { "kind": "through_source_turn", "position": position },
-            "title": "Bot side question",
+            "title": "Baka side question",
             "labels": [],
             "side": true,
         }),
@@ -2512,20 +2512,20 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     assert_eq!(forked_side["kind"], "forked", "{forked_side}");
     assert_eq!(
         forked_side["session"]["backend"], backend,
-        "forking a Bot with backend=None must inherit remembered_backend: {forked_side}"
+        "forking a Baka with backend=None must inherit remembered_backend: {forked_side}"
     );
     let side_id = forked_side["session"]["id"].as_str().unwrap().to_owned();
 
-    // 2. Fork a standalone conversation (side: false) from MakaBot.
+    // 2. Fork a standalone conversation (side: false) from MakaBaka.
     let forked_plain = call(
         &client,
         "agent",
         "fork",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_rev,
+            "sessionId": baka,
+            "expectedRevision": baka_rev,
             "position": { "kind": "through_source_turn", "position": position },
-            "title": "Bot standalone fork",
+            "title": "Baka standalone fork",
             "labels": [],
             "side": false,
         }),
@@ -2556,25 +2556,25 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     assert_eq!(side_sent["kind"], "queued", "{side_sent}");
     wait_completed(&client, &side_id, &side_sent["messageId"]).await;
 
-    let (sys, has_bot_tool, has_inherited_payload, has_ordinary_note) = side_request_seen
+    let (sys, has_baka_tool, has_inherited_payload, has_ordinary_note) = side_request_seen
         .lock()
         .unwrap()
         .clone()
         .expect("side question must invoke model");
     assert!(
-        !has_bot_tool,
-        "side question forked from Bot must not expose SendUser or sleep tools"
+        !has_baka_tool,
+        "side question forked from Baka must not expose SendUser or sleep tools"
     );
     assert!(
         has_inherited_payload,
-        "side question must inherit Bot SendUser conversation history"
+        "side question must inherit Baka SendUser conversation history"
     );
     assert!(
         has_ordinary_note,
-        "side question forked from Bot must include direct-reply note; got system: {sys}"
+        "side question forked from Baka must include direct-reply note; got system: {sys}"
     );
 
-    // 4. Busy side question must atomically block Bot reset archive.
+    // 4. Busy side question must atomically block Baka reset archive.
     let busy_sent = call(
         &client,
         "agent",
@@ -2617,8 +2617,8 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_rev,
+            "sessionId": baka,
+            "expectedRevision": baka_rev,
             "action": "archive",
         }),
         Attachments::new(),
@@ -2643,14 +2643,14 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     assert_eq!(answered["kind"], "recorded", "{answered}");
     wait_completed(&client, &side_id, &busy_sent["messageId"]).await;
 
-    // 5. Archiving the Bot now cascades to the side question, while leaving the standalone fork unarchived.
+    // 5. Archiving the Baka now cascades to the side question, while leaving the standalone fork unarchived.
     let archived = call(
         &client,
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_rev,
+            "sessionId": baka,
+            "expectedRevision": baka_rev,
             "action": "archive",
         }),
         Attachments::new(),
@@ -2668,7 +2668,7 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     .await;
     assert_eq!(
         side_after["session"]["archived"], true,
-        "Bot reset must cascade-archive Lineage::Branch side questions: {side_after}"
+        "Baka reset must cascade-archive Lineage::Branch side questions: {side_after}"
     );
 
     let plain_after = call(
@@ -2681,11 +2681,11 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     .await;
     assert_eq!(
         plain_after["session"]["archived"], false,
-        "Bot reset must not archive non-side standalone forks: {plain_after}"
+        "Baka reset must not archive non-side standalone forks: {plain_after}"
     );
 
-    // 6. Nested fork (Bot -> standalone fork -> fork2) still walks lineage to Bot history
-    //    and receives direct-reply guidance without exposing Bot-only tools.
+    // 6. Nested fork (Baka -> standalone fork -> fork2) still walks lineage to Baka history
+    //    and receives direct-reply guidance without exposing Baka-only tools.
     let plain_history = call(
         &client,
         "agent",
@@ -2714,7 +2714,7 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
             "sessionId": plain_fork_id,
             "expectedRevision": plain_after["session"]["revision"],
             "position": { "kind": "through_source_turn", "position": plain_pos },
-            "title": "Nested fork of Bot fork",
+            "title": "Nested fork of Baka fork",
             "labels": [],
             "side": false,
         }),
@@ -2739,43 +2739,43 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
     .await;
     assert_eq!(nested_sent["kind"], "queued", "{nested_sent}");
     wait_completed(&client, &nested_id, &nested_sent["messageId"]).await;
-    let (nested_sys, nested_has_bot_tool, nested_has_payload, nested_has_note) = side_request_seen
+    let (nested_sys, nested_has_baka_tool, nested_has_payload, nested_has_note) = side_request_seen
         .lock()
         .unwrap()
         .clone()
         .expect("nested fork must invoke model");
     assert!(
-        !nested_has_bot_tool,
+        !nested_has_baka_tool,
         "nested fork must not expose SendUser/sleep"
     );
     assert!(
         nested_has_payload,
-        "nested fork must retain inherited Bot SendUser payload"
+        "nested fork must retain inherited Baka SendUser payload"
     );
     assert!(
         nested_has_note,
         "nested fork must inherit direct-reply note via bounded ancestor walk; got: {nested_sys}"
     );
 
-    // 7. Open a fresh Bot B, then restore the archived former Bot A as an ordinary conversation:
-    //    it is no longer the active Bot, yet its own history used SendUser/sleep so it must
-    //    likewise receive direct-reply guidance and hide Bot-only tools.
+    // 7. Open a fresh Baka B, then restore the archived former Baka A as an ordinary conversation:
+    //    it is no longer the active Baka, yet its own history used SendUser/sleep so it must
+    //    likewise receive direct-reply guidance and hide Baka-only tools.
     let open_b = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot B Replacement" }),
+        "openBaka",
+        json!({ "title": "Baka B Replacement" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open_b["kind"], "opened", "{open_b}");
-    assert_ne!(open_b["sessionId"].as_str().unwrap(), bot);
+    assert_ne!(open_b["sessionId"].as_str().unwrap(), baka);
 
-    let bot_archived_obs = call(
+    let baka_archived_obs = call(
         &client,
         "agent",
         "sessionRead",
-        json!({ "sessionId": bot }),
+        json!({ "sessionId": baka }),
         Attachments::new(),
     )
     .await;
@@ -2784,8 +2784,8 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
         "agent",
         "changeSession",
         json!({
-            "sessionId": bot,
-            "expectedRevision": bot_archived_obs["session"]["revision"],
+            "sessionId": baka,
+            "expectedRevision": baka_archived_obs["session"]["revision"],
             "action": "restore",
         }),
         Attachments::new(),
@@ -2799,32 +2799,32 @@ async fn bot_reset_cascades_side_questions_and_preserves_standalone_forks() {
         "agent",
         "send",
         json!({
-            "sessionId": bot,
-            "message": format!("restored-bot-{nonce}"),
+            "sessionId": baka,
+            "message": format!("restored-baka-{nonce}"),
             "delivery": "queue",
         }),
         Attachments::new(),
     )
     .await;
     assert_eq!(restored_sent["kind"], "queued", "{restored_sent}");
-    wait_completed(&client, &bot, &restored_sent["messageId"]).await;
-    let (restored_sys, restored_has_bot_tool, restored_has_payload, restored_has_note) =
+    wait_completed(&client, &baka, &restored_sent["messageId"]).await;
+    let (restored_sys, restored_has_baka_tool, restored_has_payload, restored_has_note) =
         side_request_seen
             .lock()
             .unwrap()
             .clone()
-            .expect("restored former Bot must invoke model");
+            .expect("restored former Baka must invoke model");
     assert!(
-        !restored_has_bot_tool,
-        "restored former Bot must not expose SendUser/sleep"
+        !restored_has_baka_tool,
+        "restored former Baka must not expose SendUser/sleep"
     );
     assert!(
         restored_has_payload,
-        "restored former Bot must retain its prior SendUser history"
+        "restored former Baka must retain its prior SendUser history"
     );
     assert!(
         restored_has_note,
-        "restored former Bot must receive direct-reply guidance; got: {restored_sys}"
+        "restored former Baka must receive direct-reply guidance; got: {restored_sys}"
     );
 }
 
@@ -2907,13 +2907,13 @@ pub(super) async fn upload_bytes(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_multimodal_ax_foundation_end_to_end() {
-    let nonce = format!("bot-mm-ax-{}", std::process::id());
+async fn baka_multimodal_ax_foundation_end_to_end() {
+    let nonce = format!("baka-mm-ax-{}", std::process::id());
     let shared_worker: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let shared_bot_att: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let shared_baka_att: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_worker_audio_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     type ObservedTools = Arc<Mutex<Option<Vec<(String, String)>>>>;
-    let observed_bot_tools: ObservedTools = Arc::new(Mutex::new(None));
+    let observed_baka_tools: ObservedTools = Arc::new(Mutex::new(None));
     let observed_local_read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_local_video_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_wake_artifacts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2921,9 +2921,9 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     let observed_audio_read_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
 
     let sw = shared_worker.clone();
-    let sba = shared_bot_att.clone();
+    let sba = shared_baka_att.clone();
     let swau = shared_worker_audio_uri.clone();
-    let obt = observed_bot_tools.clone();
+    let obt = observed_baka_tools.clone();
     let olre = observed_local_read_err.clone();
     let olve = observed_local_video_err.clone();
     let owa = observed_wake_artifacts.clone();
@@ -2958,8 +2958,8 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                     .with_usage(Usage::new(10, 5));
             }
 
-            // Bot second turn: verify cross-session audio Read.
-            if user_text.contains(&format!("bot-read-audio-{nonce_h}")) {
+            // Baka second turn: verify cross-session audio Read.
+            if user_text.contains(&format!("baka-read-audio-{nonce_h}")) {
                 let audio_uri = swau
                     .lock()
                     .unwrap()
@@ -2986,7 +2986,7 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                 return TurnPlan::new().finish(FinishReason::Stop);
             }
 
-            // Bot wake turn from worker completion: verify <worker_artifacts>, then Read cross-session worker image!
+            // Baka wake turn from worker completion: verify <worker_artifacts>, then Read cross-session worker image!
             if user_text.contains("<worker_artifacts>") {
                 *owa.lock().unwrap() = Some(user_text.clone());
                 let uri = user_text
@@ -3026,8 +3026,8 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                     .with_usage(Usage::new(10, 5));
             }
 
-            // Bot first turn: load SessionCreate/SessionSend/Read via tool_search if deferred,
-            // then record tool definitions, test ResourcesOnly rejections, create worker, and forward Bot attachment.
+            // Baka first turn: load SessionCreate/SessionSend/Read via tool_search if deferred,
+            // then record tool definitions, test ResourcesOnly rejections, create worker, and forward Baka attachment.
             if !request.tools.iter().any(|t| t.name == "SessionCreate")
                 || !request.tools.iter().any(|t| t.name == "SessionSend")
             {
@@ -3097,7 +3097,7 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                     .lock()
                     .unwrap()
                     .clone()
-                    .expect("bot attachment id must exist");
+                    .expect("baka attachment id must exist");
                 return TurnPlan::new()
                     .push_tool_call(
                         "b-dispatch",
@@ -3144,26 +3144,26 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     let open = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot MM AX" }),
+        "openBaka",
+        json!({ "title": "Baka MM AX" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open["kind"], "opened", "{open}");
-    let bot = open["sessionId"].as_str().unwrap().to_owned();
+    let baka = open["sessionId"].as_str().unwrap().to_owned();
 
-    // Upload a PNG attachment into the Bot session.
-    let bot_att_id = upload_bytes(&client, &bot, "user-shot.png", PNG_1X1_BYTES.to_vec()).await;
-    *shared_bot_att.lock().unwrap() = Some(bot_att_id.clone());
+    // Upload a PNG attachment into the Baka session.
+    let baka_att_id = upload_bytes(&client, &baka, "user-shot.png", PNG_1X1_BYTES.to_vec()).await;
+    *shared_baka_att.lock().unwrap() = Some(baka_att_id.clone());
 
     let sent = call(
         &client,
         "agent",
         "send",
         json!({
-            "sessionId": bot,
-            "message": format!("bot-start-{nonce}"),
-            "attachments": [bot_att_id],
+            "sessionId": baka,
+            "message": format!("baka-start-{nonce}"),
+            "attachments": [baka_att_id],
             "delivery": "queue",
             "backend": backend,
         }),
@@ -3171,40 +3171,40 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
-    // 1. Verify Bot tool surface has ResourcesOnly Read & VideoView, and no Write/Edit/Shell.
-    let defs = observed_bot_tools
+    // 1. Verify Baka tool surface has ResourcesOnly Read & VideoView, and no Write/Edit/Shell.
+    let defs = observed_baka_tools
         .lock()
         .unwrap()
         .clone()
-        .expect("bot tools observed");
+        .expect("baka tools observed");
     let read_def = defs
         .iter()
         .find(|(name, _)| name == "Read")
-        .expect("Bot must expose Read");
+        .expect("Baka must expose Read");
     assert!(
         read_def.1.contains("Maka resource URI only"),
-        "Bot Read path schema must advertise ResourcesOnly scope: {}",
+        "Baka Read path schema must advertise ResourcesOnly scope: {}",
         read_def.1
     );
     let vv_def = defs
         .iter()
         .find(|(name, _)| name == "VideoView")
-        .expect("Bot must expose VideoView for non-native-video image model");
+        .expect("Baka must expose VideoView for non-native-video image model");
     assert!(
         vv_def.1.contains("Session video attachment URI only"),
-        "Bot VideoView path schema must advertise ResourcesOnly scope: {}",
+        "Baka VideoView path schema must advertise ResourcesOnly scope: {}",
         vv_def.1
     );
     assert!(
         !defs
             .iter()
             .any(|(name, _)| matches!(name.as_str(), "Write" | "Edit" | "Shell")),
-        "Bot must never expose local workspace mutation/shell tools: {defs:?}"
+        "Baka must never expose local workspace mutation/shell tools: {defs:?}"
     );
 
-    // 2. Verify Bot local disk Read & VideoView calls were rejected.
+    // 2. Verify Baka local disk Read & VideoView calls were rejected.
     let local_read_err = observed_local_read_err
         .lock()
         .unwrap()
@@ -3213,7 +3213,7 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     assert!(
         local_read_err.contains("only read Maka resources")
             && !local_read_err.contains("TOP-SECRET-DATA"),
-        "Bot Read must block local workspace files: {local_read_err}"
+        "Baka Read must block local workspace files: {local_read_err}"
     );
     let local_video_err = observed_local_video_err
         .lock()
@@ -3222,10 +3222,10 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
         .expect("local VideoView result recorded");
     assert!(
         local_video_err.contains("only inspect Maka session video attachments"),
-        "Bot VideoView must block local workspace videos: {local_video_err}"
+        "Baka VideoView must block local workspace videos: {local_video_err}"
     );
 
-    // 3. Wait for Bot wake turn after worker finishes and delivers <worker_artifacts>.
+    // 3. Wait for Baka wake turn after worker finishes and delivers <worker_artifacts>.
     for _ in 0..200 {
         if *observed_cross_read_ok.lock().unwrap() {
             break;
@@ -3236,14 +3236,14 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
         .lock()
         .unwrap()
         .clone()
-        .expect("Bot must receive <worker_artifacts> in worker completion notice");
+        .expect("Baka must receive <worker_artifacts> in worker completion notice");
     assert!(
         wake_text.contains("<worker_artifacts>") && wake_text.contains("maka://session/"),
         "completion notice must list canonical worker artifact URIs: {wake_text}"
     );
     assert!(
         *observed_cross_read_ok.lock().unwrap(),
-        "Bot must be able to Read worker-produced image attachment across sessions"
+        "Baka must be able to Read worker-produced image attachment across sessions"
     );
 
     // 4. Verify SessionRead(worker) exposes both forwarded user attachments AND run.artifacts.
@@ -3279,7 +3279,7 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
         "SessionRead(worker) must show forwarded user-shot.png on user entry: {worker_read}"
     );
 
-    // 5. Upload a WAV audio clip to the worker and verify Bot can Read it across sessions.
+    // 5. Upload a WAV audio clip to the worker and verify Baka can Read it across sessions.
     let wav_id = upload_bytes(&client, &worker_id, "clip.wav", tiny_wav_bytes()).await;
     *shared_worker_audio_uri.lock().unwrap() =
         Some(format!("maka://session/{worker_id}/attachments/{wav_id}"));
@@ -3288,18 +3288,18 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
         "agent",
         "send",
         json!({
-            "sessionId": bot,
-            "message": format!("bot-read-audio-{nonce}"),
+            "sessionId": baka,
+            "message": format!("baka-read-audio-{nonce}"),
             "delivery": "queue",
         }),
         Attachments::new(),
     )
     .await;
     assert_eq!(sent_audio["kind"], "queued", "{sent_audio}");
-    wait_completed(&client, &bot, &sent_audio["messageId"]).await;
+    wait_completed(&client, &baka, &sent_audio["messageId"]).await;
     assert!(
         *observed_audio_read_ok.lock().unwrap(),
-        "Bot must be able to Read bounded cross-session WAV audio attachment"
+        "Baka must be able to Read bounded cross-session WAV audio attachment"
     );
 
     server.assert_no_panics();
@@ -3308,8 +3308,8 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only_messages() {
-    let nonce = format!("bot-send-att-{}", std::process::id());
+async fn baka_send_user_delivers_projected_worker_attachments_and_attachment_only_messages() {
+    let nonce = format!("baka-send-att-{}", std::process::id());
     let shared_worker_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_mismatch_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_dup_ok: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
@@ -3423,13 +3423,13 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     let open = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot SendUser Att" }),
+        "openBaka",
+        json!({ "title": "Baka SendUser Att" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(open["kind"], "opened", "{open}");
-    let bot = open["sessionId"].as_str().unwrap().to_owned();
+    let baka = open["sessionId"].as_str().unwrap().to_owned();
 
     // Create a separate worker session and upload a PNG into it.
     let worker_created = call(
@@ -3463,7 +3463,7 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("deliver-{nonce}"),
             "delivery": "queue",
             "backend": backend,
@@ -3472,7 +3472,7 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
     assert!(
         *observed_dup_ok.lock().unwrap(),
@@ -3491,7 +3491,7 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     let outbox = call(
         &client,
         "agent",
-        "botOutbox",
+        "bakaOutbox",
         json!({ "after": 0, "limit": 10 }),
         Attachments::new(),
     )
@@ -3508,17 +3508,19 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[0]["text"], "Here is the worker image.");
     assert_eq!(msgs[1]["text"], "");
-    let bot_att = &msgs[1]["attachments"][0];
-    let bot_att_id = bot_att["id"].as_str().expect("projected Bot attachment id");
+    let baka_att = &msgs[1]["attachments"][0];
+    let baka_att_id = baka_att["id"]
+        .as_str()
+        .expect("projected Baka attachment id");
     assert_ne!(
-        bot_att_id, worker_att_id,
-        "SendUser must project a Bot-session-owned CopyArtifact rather than referencing worker id"
+        baka_att_id, worker_att_id,
+        "SendUser must project a Baka-session-owned CopyArtifact rather than referencing worker id"
     );
-    assert_eq!(bot_att["name"], "result-chart.png");
-    assert_eq!(bot_att["mimeType"], "image/png");
-    assert_eq!(bot_att["kind"], "image");
+    assert_eq!(baka_att["name"], "result-chart.png");
+    assert_eq!(baka_att["mimeType"], "image/png");
+    assert_eq!(baka_att["kind"], "image");
 
-    // Archive the worker session and confirm the Bot's projected attachment still reads cleanly.
+    // Archive the worker session and confirm the Baka's projected attachment still reads cleanly.
     let worker_obs = call(
         &client,
         "agent",
@@ -3546,8 +3548,8 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
         "agent",
         "attachmentImage",
         json!({
-            "sessionId": bot,
-            "source": { "kind": "artifact", "id": bot_att_id },
+            "sessionId": baka,
+            "source": { "kind": "artifact", "id": baka_att_id },
             "offset": 0,
         }),
         Attachments::new(),
@@ -3555,7 +3557,7 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     .await;
     assert_eq!(
         img_chunk["kind"], "ready",
-        "Bot-owned projected attachment must remain readable after worker archive: {img_chunk}"
+        "Baka-owned projected attachment must remain readable after worker archive: {img_chunk}"
     );
     assert_eq!(img_chunk["mimeType"], "image/png");
     assert_eq!(img_chunk["totalBytes"], PNG_1X1_BYTES.len());
@@ -3566,7 +3568,7 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
+async fn baka_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
     let room_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let room_for_mock = room_slot.clone();
 
@@ -3695,7 +3697,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
                     .with_usage(Usage::new(10, 5))
                     .finish(FinishReason::ToolCalls);
             }
-            panic!("unexpected request in bot_chat_history test: {last_user}");
+            panic!("unexpected request in baka_chat_history test: {last_user}");
         })
         .start()
         .await
@@ -3713,23 +3715,23 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "modelId": "gpt-4.1"
     });
 
-    let bot = call(
+    let baka = call(
         &client,
         "agent",
-        "openBot",
-        json!({"title": "Bot chat skip room regression"}),
+        "openBaka",
+        json!({"title": "Baka chat skip room regression"}),
         Attachments::new(),
     )
     .await;
-    let bot_id = bot["sessionId"]
+    let baka_id = baka["sessionId"]
         .as_str()
-        .expect("Bot sessionId")
+        .expect("Baka sessionId")
         .to_string();
     let selected = call(
         &client,
         "agent",
         "selectBackend",
-        json!({"sessionId": bot_id, "backend": backend}),
+        json!({"sessionId": baka_id, "backend": backend}),
         Attachments::new(),
     )
     .await;
@@ -3740,24 +3742,24 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         &client,
         "agent",
         "send",
-        json!({"sessionId": bot_id, "message": "Direct question 1", "backend": backend}),
+        json!({"sessionId": baka_id, "message": "Direct question 1", "backend": backend}),
         Attachments::new(),
     )
     .await;
-    wait_completed(&client, &bot_id, &direct1["messageId"]).await;
+    wait_completed(&client, &baka_id, &direct1["messageId"]).await;
 
     // Direct turn 2: user message -> sleep only (quiet turn).
     let direct2 = call(
         &client,
         "agent",
         "send",
-        json!({"sessionId": bot_id, "message": "Direct quiet note", "backend": backend}),
+        json!({"sessionId": baka_id, "message": "Direct quiet note", "backend": backend}),
         Attachments::new(),
     )
     .await;
-    wait_completed(&client, &bot_id, &direct2["messageId"]).await;
+    wait_completed(&client, &baka_id, &direct2["messageId"]).await;
 
-    // Create a Room with Bot as a member and run 3 Room turns at the tail of Bot's log.
+    // Create a Room with Baka as a member and run 3 Room turns at the tail of Baka's log.
     let room = call(
         &client,
         "agent",
@@ -3779,7 +3781,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "roomManage",
         json!({
             "sessionId": room_id,
-            "action": {"kind": "add_members", "memberSessionIds": [bot_id]}
+            "action": {"kind": "add_members", "memberSessionIds": [baka_id]}
         }),
         Attachments::new(),
     )
@@ -3794,22 +3796,22 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
             json!({
                 "sessionId": room_id,
                 "message": format!("Room ping {index}"),
-                "mentions": [bot_id]
+                "mentions": [baka_id]
             }),
             Attachments::new(),
         )
         .await;
         assert_eq!(posted["deliveries"][0]["kind"], "accepted", "{posted}");
-        wait_completed(&client, &bot_id, &posted["deliveries"][0]["messageId"]).await;
+        wait_completed(&client, &baka_id, &posted["deliveries"][0]["messageId"]).await;
     }
 
-    // Opening Bot Chat from tail must skip all 3 Room turns in one page and fold direct turns.
+    // Opening Baka Chat from tail must skip all 3 Room turns in one page and fold direct turns.
     let page = call(
         &client,
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "position": {"kind": "tail"},
             "view": "chat",
             "includeThinking": true
@@ -3821,7 +3823,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
     assert_eq!(
         chunks.len(),
         4,
-        "expected 2 direct Bot turns (user + folded WorkGroup each), got: {page}"
+        "expected 2 direct Baka turns (user + folded WorkGroup each), got: {page}"
     );
     assert_eq!(chunks[0]["role"], "user");
     assert_eq!(chunks[0]["text"], "Direct question 1");
@@ -3843,7 +3845,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "through": page["through"],
             "position": {"kind": "row", "position": chunks[0]["position"], "field": "body"},
             "view": "turn",
@@ -3855,7 +3857,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
     let turn_chunks = turn_page["chunks"].as_array().expect("turn chunks");
     assert!(
         turn_chunks.iter().any(|chunk| chunk["work"].is_object()),
-        "expanded Bot turn should expose folded work group: {turn_page}"
+        "expanded Baka turn should expose folded work group: {turn_page}"
     );
 
     // Trajectory (view=conversation) still exposes Room rows and raw tool rows.
@@ -3864,7 +3866,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "position": {"kind": "tail"},
             "view": "conversation",
             "includeThinking": true
@@ -3889,19 +3891,19 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         json!({
             "sessionId": room_id,
             "message": "Room alert requiring SendUser",
-            "mentions": [bot_id]
+            "mentions": [baka_id]
         }),
         Attachments::new(),
     )
     .await;
-    wait_completed(&client, &bot_id, &escalated["deliveries"][0]["messageId"]).await;
+    wait_completed(&client, &baka_id, &escalated["deliveries"][0]["messageId"]).await;
 
     let after_escalation = call(
         &client,
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "position": {"kind": "tail"},
             "view": "chat",
             "includeThinking": true
@@ -3924,7 +3926,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "completed SendUser room turn should retain its folded turn anchor: {after_escalation}"
     );
 
-    // A failed Room-only turn without SendUser must not leak an orphaned failure row into Bot Chat.
+    // A failed Room-only turn without SendUser must not leak an orphaned failure row into Baka Chat.
     let failed_room = call(
         &client,
         "agent",
@@ -3932,7 +3934,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         json!({
             "sessionId": room_id,
             "message": "Room ping causing failure",
-            "mentions": [bot_id]
+            "mentions": [baka_id]
         }),
         Attachments::new(),
     )
@@ -3951,7 +3953,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
             &client,
             "agent",
             "work",
-            json!({"sessionId": bot_id, "target": failed_target}),
+            json!({"sessionId": baka_id, "target": failed_target}),
             Attachments::new(),
         )
         .await;
@@ -3970,7 +3972,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "position": {"kind": "tail"},
             "view": "chat",
             "includeThinking": true
@@ -3982,13 +3984,13 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
     assert_eq!(
         after_failed_chunks.len(),
         5,
-        "failed Room-only turn must not leak failure rows into Bot Chat: {after_failed_room}"
+        "failed Room-only turn must not leak failure rows into Baka Chat: {after_failed_room}"
     );
     assert!(
         !after_failed_chunks
             .iter()
             .any(|chunk| chunk["role"] == "failure"),
-        "no orphaned failure chunk should appear in Bot Chat: {after_failed_room}"
+        "no orphaned failure chunk should appear in Baka Chat: {after_failed_room}"
     );
     assert!(
         after_failed_room["after"].is_null(),
@@ -3999,7 +4001,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "agent",
         "history",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "position": {"kind": "tail"},
             "view": "conversation",
             "includeThinking": true
@@ -4016,36 +4018,36 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
         "conversation/Trajectory view should retain failed Room turn: {raw_after_failed}"
     );
 
-    // Every Bot Chat landmark returned by historyLandmarks (excluding Room-only reply landmarks)
+    // Every Baka Chat landmark returned by historyLandmarks (excluding Room-only reply landmarks)
     // must resolve cleanly via Position::Row under view="chat".
     let marks = call(
         &client,
         "agent",
         "historyLandmarks",
         json!({
-            "sessionId": bot_id,
+            "sessionId": baka_id,
             "through": after_failed_room["through"]
         }),
         Attachments::new(),
     )
     .await;
     let landmark_items = marks["landmarks"].as_array().expect("landmarks");
-    let visible_bot_landmarks: Vec<&Value> = landmark_items
+    let visible_baka_landmarks: Vec<&Value> = landmark_items
         .iter()
         .filter(|mark| mark["roomReply"].is_null())
         .collect();
     assert_eq!(
-        visible_bot_landmarks.len(),
+        visible_baka_landmarks.len(),
         3,
-        "expected 2 direct turns + 1 SendUser room turn in visible Bot landmarks: {marks}"
+        "expected 2 direct turns + 1 SendUser room turn in visible Baka landmarks: {marks}"
     );
-    for mark in visible_bot_landmarks {
+    for mark in visible_baka_landmarks {
         let jumped = call(
             &client,
             "agent",
             "history",
             json!({
-                "sessionId": bot_id,
+                "sessionId": baka_id,
                 "through": marks["through"],
                 "position": {
                     "kind": "row",
@@ -4064,7 +4066,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
                 .unwrap()
                 .iter()
                 .any(|chunk| chunk["turnId"] == mark["turnId"]),
-            "landmark {mark} must resolve cleanly in Bot view=chat: {jumped}"
+            "landmark {mark} must resolve cleanly in Baka view=chat: {jumped}"
         );
     }
 
@@ -4204,7 +4206,7 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
+async fn baka_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let model_calls = Arc::new(AtomicUsize::new(0));
     let model_calls_mock = model_calls.clone();
@@ -4224,7 +4226,7 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
                     .tools
                     .iter()
                     .find(|tool| tool.name == "sleep")
-                    .expect("Bot request must expose sleep");
+                    .expect("Baka request must expose sleep");
                 assert!(
                     sleep
                         .parameters
@@ -4244,10 +4246,10 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
                     .join("\n");
                 assert!(
                     system.contains("sleep") && system.contains("reply"),
-                    "Bot instructions must describe the sleep reply option: {system}"
+                    "Baka instructions must describe the sleep reply option: {system}"
                 );
                 return TurnPlan::new()
-                    .with_response_id("bot-sleep-reply")
+                    .with_response_id("baka-sleep-reply")
                     .push_tool_call(
                         format!("sleep-reply-{nonce_mock}"),
                         "sleep",
@@ -4284,19 +4286,19 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot sleep reply" }),
+        "openBaka",
+        json!({ "title": "Baka sleep reply" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
     let sent = call(
         &client,
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("sleep-reply-{nonce}"),
             "delivery": "queue",
             "backend": backend,
@@ -4305,7 +4307,7 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
     )
     .await;
     assert_eq!(sent["kind"], "queued", "{sent}");
-    wait_completed(&client, &bot, &sent["messageId"]).await;
+    wait_completed(&client, &baka, &sent["messageId"]).await;
 
     assert_eq!(
         model_calls.load(Ordering::SeqCst),
@@ -4315,8 +4317,8 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
     let outbox = call(
         &client,
         "agent",
-        "botOutbox",
-        json!({ "sessionId": bot, "tail": true }),
+        "bakaOutbox",
+        json!({ "sessionId": baka, "tail": true }),
         Attachments::new(),
     )
     .await;
@@ -4333,7 +4335,7 @@ async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_different_content() {
+async fn baka_sleep_reply_deduplicates_and_rejects_reused_message_id_for_different_content() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mismatch_reported = Arc::new(AtomicUsize::new(0));
     let mismatch_reported_mock = mismatch_reported.clone();
@@ -4375,7 +4377,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
                     format!("sleep-dup-second-{nonce_mock}")
                 };
                 return TurnPlan::new()
-                    .with_response_id("bot-sleep-reply-dup")
+                    .with_response_id("baka-sleep-reply-dup")
                     .push_tool_call(
                         call_id,
                         "sleep",
@@ -4392,7 +4394,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
             if text.contains(&format!("dup-mismatch-{nonce_mock}")) {
                 if !has_result("sleep-mismatch") {
                     return TurnPlan::new()
-                        .with_response_id("bot-sleep-reply-mismatch")
+                        .with_response_id("baka-sleep-reply-mismatch")
                         .push_tool_call(
                             "sleep-mismatch",
                             "sleep",
@@ -4413,7 +4415,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
                     mismatch_reported_mock.fetch_add(1, Ordering::SeqCst);
                 }
                 return TurnPlan::new()
-                    .with_response_id("bot-sleep-reply-mismatch-finish")
+                    .with_response_id("baka-sleep-reply-mismatch-finish")
                     .push_tool_call("sleep-finish", "sleep", json!({}))
                     .with_usage(Usage::new(10, 5))
                     .finish(FinishReason::ToolCalls);
@@ -4441,13 +4443,13 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({ "title": "Bot sleep reply dedupe" }),
+        "openBaka",
+        json!({ "title": "Baka sleep reply dedupe" }),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
 
     for tag in ["dup-first", "dup-second", "dup-mismatch"] {
         let sent = call(
@@ -4455,7 +4457,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
             "agent",
             "send",
             json!({
-                "sessionId": bot,
+                "sessionId": baka,
                 "message": format!("{tag}-{nonce}"),
                 "delivery": "queue",
                 "backend": backend,
@@ -4464,7 +4466,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
         )
         .await;
         assert_eq!(sent["kind"], "queued", "{sent}");
-        wait_completed(&client, &bot, &sent["messageId"]).await;
+        wait_completed(&client, &baka, &sent["messageId"]).await;
     }
 
     assert_eq!(
@@ -4475,8 +4477,8 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
     let outbox = call(
         &client,
         "agent",
-        "botOutbox",
-        json!({ "sessionId": bot, "tail": true }),
+        "bakaOutbox",
+        json!({ "sessionId": baka, "tail": true }),
         Attachments::new(),
     )
     .await;
@@ -4489,7 +4491,7 @@ async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_differen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
+async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mock_nonce = nonce.clone();
     let worker_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -4613,7 +4615,7 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
                     .finish(FinishReason::Stop);
             }
 
-            if last_user.contains(r#""kind":"bot_worker""#) {
+            if last_user.contains(r#""kind":"baka_worker""#) {
                 if !last_user.contains(r#""view":"status_only""#) {
                     return TurnPlan::new()
                         .with_response_id("worker-wake")
@@ -4696,13 +4698,13 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
     let opened = call(
         &client,
         "agent",
-        "openBot",
-        json!({"title": "Attention Bot"}),
+        "openBaka",
+        json!({"title": "Attention Baka"}),
         Attachments::new(),
     )
     .await;
     assert_eq!(opened["kind"], "opened", "{opened}");
-    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let baka = opened["sessionId"].as_str().unwrap().to_owned();
     let connection = save_connection(&client, &base).await;
 
     let delegated = call(
@@ -4710,7 +4712,7 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
         "agent",
         "send",
         json!({
-            "sessionId": bot,
+            "sessionId": baka,
             "message": format!("delegate-{nonce}"),
             "delivery": "queue",
             "backend": {
@@ -4724,7 +4726,7 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
     )
     .await;
     assert_eq!(delegated["kind"], "queued", "{delegated}");
-    wait_completed(&client, &bot, &delegated["messageId"]).await;
+    wait_completed(&client, &baka, &delegated["messageId"]).await;
 
     let worker = loop {
         if let Some(worker) = worker_id.lock().unwrap().clone() {
@@ -4750,13 +4752,13 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
         wait_completed(&client, &worker, &asked["messageId"]),
     )
     .await
-    .expect("Bot must answer the pending worker question");
+    .expect("Baka must answer the pending worker question");
 
     let seen = attention_seen
         .lock()
         .unwrap()
         .clone()
-        .expect("Bot must receive a pending-interaction wake");
+        .expect("Baka must receive a pending-interaction wake");
     assert!(
         seen.contains(&format!("\"sessionId\":\"{worker}\"")),
         "{seen}"
@@ -4765,7 +4767,7 @@ async fn bot_wakes_for_a_pending_worker_question_and_answers_it() {
     let answers = worker_answers.lock().unwrap().clone();
     assert!(
         answers.iter().any(|answer| answer.contains("Yes")),
-        "worker must receive the Bot's answer, got: {answers:?}"
+        "worker must receive the Baka's answer, got: {answers:?}"
     );
 
     server.assert_no_panics();

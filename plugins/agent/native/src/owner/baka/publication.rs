@@ -28,7 +28,7 @@ use maka_host_runtime::storage::Storage;
 use rusqlite::Connection;
 
 struct RecordNotification {
-    bot: Arc<Bot>,
+    baka: Arc<Baka>,
     memory: Arc<Storage>,
     writer: DataWriter,
     session: String,
@@ -61,7 +61,7 @@ impl Owner {
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         writer
             .write(RecordNotification {
-                bot: self.bot.clone(),
+                baka: self.baka.clone(),
                 memory: self.scheduler.storage.clone(),
                 writer: writer.clone(),
                 session,
@@ -81,7 +81,7 @@ impl RecordNotification {
         key: &str,
     ) -> Result<(u64, T), RootError> {
         let entry = self
-            .bot
+            .baka
             .storage
             .read_in_transaction(db, key, &self.writer)?
             .ok_or_else(|| RootError::InvalidTransition("notification_not_recorded".into()))?;
@@ -103,7 +103,7 @@ impl RecordNotification {
         let mut turn_id = None;
         for sequence in call.first..call.first + call.count {
             let key = message_key(&self.session, sequence);
-            let (revision, mut part): (_, BotMessage) = self.read(db, &key)?;
+            let (revision, mut part): (_, BakaMessage) = self.read(db, &key)?;
             if sequence == call.first {
                 if let Some(original) = part.discovery {
                     // SendUser and a late link both publish every part of a call atomically.
@@ -126,7 +126,7 @@ impl RecordNotification {
         }
         let key = head_key(&self.session);
         let (revision, mut head): (_, Head) = self.read(db, &key)?;
-        head.discovery_link = Some(BotDiscoveryLink {
+        head.discovery_link = Some(BakaDiscoveryLink {
             revision: head.discovery_link.map_or(1, |link| link.revision + 1),
             message_id: call.message_id,
             turn_id,
@@ -155,14 +155,14 @@ impl Statement for RecordNotification {
         let changed = !links.is_empty();
         if changed {
             let outbox = self
-                .bot
+                .baka
                 .storage
                 .prepare_statement(links, &self.writer)?
                 .execute(db)?;
             notification = notification.combine(outbox.notification);
         }
         Ok(Prepared {
-            value: changed.then(|| self.bot.changed.clone()),
+            value: changed.then(|| self.baka.changed.clone()),
             changed: memory.changed || changed,
             notification,
         })

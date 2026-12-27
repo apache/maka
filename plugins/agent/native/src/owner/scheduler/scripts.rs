@@ -75,7 +75,9 @@ impl Owner {
         prev_state: Option<&str>,
     ) -> Result<ScriptOutcome, String> {
         let target = &approval.target;
-        if !self.settings.bot || !self.settings.scheduled_tasks || !self.bot.is(&target.session_id)
+        if !self.settings.baka
+            || !self.settings.scheduled_tasks
+            || !self.baka.is(&target.session_id)
         {
             return Err("discovery_cancelled".into());
         }

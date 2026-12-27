@@ -17,13 +17,13 @@
  * under the License.
  */
 
-//! Bot mode: one persistent Session per installation. The model reaches its user
+//! Baka mode: one persistent Session per installation. The model reaches its user
 //! only through `SendUser`; recorded messages form a Host-owned outbox kept apart
 //! from Run state, so a crash neither loses nor repeats a recorded message.
 //!
-//! The registered Bot record is the only source of Bot identity. Tool grants,
+//! The registered Baka record is the only source of Baka identity. Tool grants,
 //! recovery and `SendUser` all consult it, so forks and Sessions derived from the
-//! Bot are ordinary Sessions.
+//! Baka are ordinary Sessions.
 use super::*;
 use maka_agent_facts::{
     tool_call::ToolRejection,
@@ -75,10 +75,10 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     super::quick_tools_tools::UPDATE,
 ];
 const PAGE: usize = 100;
-const RECORD_KEY: &str = "bot";
+const RECORD_KEY: &str = "baka";
 const COMMITMENT_NUDGE_PREFIX: &str = "Commitment check:";
 
-struct BotTurnCommitmentSnapshot {
+struct BakaTurnCommitmentSnapshot {
     user_message: String,
     sandbox_floor: maka_sandbox::Sandbox,
 }
@@ -146,11 +146,11 @@ struct Record {
 struct Head {
     through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    discovery_link: Option<BotDiscoveryLink>,
+    discovery_link: Option<BakaDiscoveryLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    choice_resolution: Option<BotChoiceResolutionUpdate>,
+    choice_resolution: Option<BakaChoiceResolutionUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+    choice_resolutions: Vec<BakaChoiceResolutionUpdate>,
 }
 
 impl Head {
@@ -159,13 +159,13 @@ impl Head {
         sequence: u64,
         turn_id: Option<String>,
         choice_id: String,
-        resolution: BotChoiceResolution,
+        resolution: BakaChoiceResolution,
     ) -> u64 {
         let next_revision = self
             .choice_resolution
             .as_ref()
             .map_or(1, |prev| prev.revision + 1);
-        let update = BotChoiceResolutionUpdate {
+        let update = BakaChoiceResolutionUpdate {
             revision: next_revision,
             sequence,
             turn_id,
@@ -179,9 +179,9 @@ impl Head {
         }
         self.choice_resolution = Some(update.clone());
         self.choice_resolutions.push(update);
-        if self.choice_resolutions.len() > choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
+        if self.choice_resolutions.len() > choices::BAKA_CHOICE_RESOLUTION_HISTORY_LIMIT {
             let overflow =
-                self.choice_resolutions.len() - choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
+                self.choice_resolutions.len() - choices::BAKA_CHOICE_RESOLUTION_HISTORY_LIMIT;
             self.choice_resolutions.drain(..overflow);
         }
         next_revision
@@ -192,7 +192,7 @@ impl Head {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct OpenChoicesIndex {
     #[serde(default)]
-    pub items: Vec<BotOpenChoice>,
+    pub items: Vec<BakaOpenChoice>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -214,7 +214,7 @@ pub(super) fn is_proactive_message_origin(
     matches!(
         origin,
         Some(
-            MessageOrigin::BotWorker { .. }
+            MessageOrigin::BakaWorker { .. }
                 | MessageOrigin::SessionCompletion { .. }
                 | MessageOrigin::Automation { .. }
                 | MessageOrigin::Goal { .. }
@@ -228,7 +228,7 @@ pub(super) enum Appended {
     Duplicate(u64),
 }
 
-struct AppendBotOutbox {
+struct AppendBakaOutbox {
     storage: Arc<maka_host_runtime::storage::Storage>,
     changed: tokio::sync::watch::Sender<()>,
     writer: maka_event_log::root_store::DataWriter,
@@ -239,7 +239,7 @@ struct AppendBotOutbox {
     proactive: bool,
     message_id: String,
     fingerprint: String,
-    messages: Vec<RecordedBotMessage>,
+    messages: Vec<RecordedBakaMessage>,
     at: i64,
     discovery: Option<DiscoveryPublication>,
 }
@@ -256,7 +256,7 @@ fn append_root_error(error: &maka_event_log::StoreError) -> ToolError {
     }
 }
 
-impl AppendBotOutbox {
+impl AppendBakaOutbox {
     fn read_optional<T: serde::de::DeserializeOwned>(
         &self,
         db: &rusqlite::Connection,
@@ -275,7 +275,7 @@ impl AppendBotOutbox {
     }
 }
 
-impl maka_event_log::writeback::Statement for AppendBotOutbox {
+impl maka_event_log::writeback::Statement for AppendBakaOutbox {
     type Value = (Appended, Option<tokio::sync::watch::Sender<()>>);
     type Output = Appended;
 
@@ -367,7 +367,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                         open_prompt.id
                     )));
                 }
-                open_index.items.push(BotOpenChoice {
+                open_index.items.push(BakaOpenChoice {
                     sequence,
                     turn_id: Some(self.turn.clone()),
                     at: self.at,
@@ -377,7 +377,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
             mutations.push(Mutation {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
-                data: Data::Present(serde_json::to_value(&BotMessage {
+                data: Data::Present(serde_json::to_value(&BakaMessage {
                     discovery: self.discovery.clone(),
                     sequence,
                     message_id: self.message_id.clone(),
@@ -445,7 +445,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
     }
 }
 
-/// Written with the claim of every Bot Session, so a replaced Bot is still known as
+/// Written with the claim of every Baka Session, so a replaced Baka is still known as
 /// one. It confers no authority; only the current registration does.
 fn former_key(session: &str) -> String {
     format!("former/{session}")
@@ -478,10 +478,10 @@ pub(super) fn read_open_choices_in_tx(
     if through == 0 {
         return Ok((None, OpenChoicesIndex::default()));
     }
-    // Cold backfill runs asynchronously via `Bot::open_choices` outside SQLite
+    // Cold backfill runs asynchronously via `Baka::open_choices` outside SQLite
     // write locks; never synchronously scan `1..=through` inside a write transaction.
     Err(maka_event_log::StoreError::InvalidTransition(
-        "bot_open_choices_index_uninitialized".into(),
+        "baka_open_choices_index_uninitialized".into(),
     ))
 }
 
@@ -505,9 +505,10 @@ mod wake;
 #[cfg(test)]
 pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
 pub(in crate::owner) use choices::{
-    BotChoiceImSelection, combine_bot_message_text_and_choices,
-    format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
-    format_open_choices_transient_note, parse_bot_choice_im_command, parse_bot_choice_im_selection,
+    BakaChoiceImSelection, combine_baka_message_text_and_choices,
+    format_baka_choice_im_already_resolved, format_baka_choice_im_invalid,
+    format_open_choices_transient_note, parse_baka_choice_im_command,
+    parse_baka_choice_im_selection,
 };
 
 #[derive(Clone)]
@@ -517,12 +518,12 @@ struct LandmarkLabelCache {
     labels: HashMap<String, String>,
 }
 
-pub(super) struct Bot {
+pub(super) struct Baka {
     pub(super) storage: Arc<maka_host_runtime::storage::Storage>,
     owner: OnceLock<Weak<Owner>>,
     current: RwLock<Registration>,
-    /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Bot.
-    /// Never held across storage I/O; cleared when Bot identity changes.
+    /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Baka.
+    /// Never held across storage I/O; cleared when Baka identity changes.
     landmark_cache: RwLock<Option<LandmarkLabelCache>>,
     #[cfg(test)]
     landmark_scan_count: std::sync::atomic::AtomicU64,
@@ -530,16 +531,16 @@ pub(super) struct Bot {
     commitment_history_scans: std::sync::atomic::AtomicUsize,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
-    choice_locks: choices::BotChoiceLocks,
+    choice_locks: choices::BakaChoiceLocks,
 }
-impl Bot {
+impl Baka {
     pub fn new(store: Arc<RootStore>, prefix: String) -> Self {
         Self {
             storage: Arc::new(maka_host_runtime::storage::Storage::new(
                 store,
                 prefix,
-                Namespace::new("maka.bot", maka_plugin_core::scope::Scope::Profile)
-                    .expect("bot namespace"),
+                Namespace::new("maka.baka", maka_plugin_core::scope::Scope::Profile)
+                    .expect("baka namespace"),
             )),
             owner: OnceLock::new(),
             current: RwLock::new(Registration::default()),
@@ -550,10 +551,10 @@ impl Bot {
             commitment_history_scans: std::sync::atomic::AtomicUsize::new(0),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
-            choice_locks: choices::BotChoiceLocks::default(),
+            choice_locks: choices::BakaChoiceLocks::default(),
         }
     }
-    /// Read the registered Bot before any queued work is scheduled.
+    /// Read the registered Baka before any queued work is scheduled.
     pub async fn load(&self) -> Result<(), StoreError> {
         let (revision, record) = self.read::<Record>(RECORD_KEY).await?;
         self.observe(Registration {
@@ -565,16 +566,16 @@ impl Bot {
     pub fn bind(&self, owner: &Arc<Owner>) {
         self.owner
             .set(Arc::downgrade(owner))
-            .expect("bot bound once");
+            .expect("baka bound once");
     }
     pub async fn finish(&self) -> Result<(), String> {
         self.storage.finish().await
     }
-    /// The single decision of whether a Session is the Bot.
+    /// The single decision of whether a Session is the Baka.
     pub(super) fn is(&self, session: &str) -> bool {
         self.current
             .read()
-            .expect("bot identity")
+            .expect("baka identity")
             .session
             .as_deref()
             == Some(session)
@@ -612,7 +613,7 @@ impl Bot {
     }
 
     pub(super) fn observe(&self, registration: Registration) {
-        let mut current = self.current.write().expect("bot identity");
+        let mut current = self.current.write().expect("baka identity");
         if registration.revision <= current.revision {
             return;
         }
@@ -620,7 +621,7 @@ impl Bot {
         *current = registration;
         drop(current);
         if changed {
-            *self.landmark_cache.write().expect("bot landmark cache") = None;
+            *self.landmark_cache.write().expect("baka landmark cache") = None;
             self.changed.send_replace(());
         }
     }
@@ -630,7 +631,7 @@ impl Bot {
         }
     }
     pub(super) fn session(&self) -> Option<String> {
-        self.current.read().expect("bot identity").session.clone()
+        self.current.read().expect("baka identity").session.clone()
     }
     pub(super) async fn has_message(&self, session: &str, message: &str) -> Result<bool, String> {
         Ok(self
@@ -656,8 +657,8 @@ impl Bot {
         &self,
         session: &str,
         sequence: u64,
-    ) -> Result<Option<BotMessage>, String> {
-        self.read::<BotMessage>(&message_key(session, sequence))
+    ) -> Result<Option<BakaMessage>, String> {
+        self.read::<BakaMessage>(&message_key(session, sequence))
             .await
             .map(|(_, message)| message)
             .map_err(|e| e.to_string())
@@ -686,7 +687,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), workerSessionId (ALWAYS set this to the worker's session ID whenever a message reports a specific background worker's result—and emit separate messages items when reporting multiple workers in the same Turn—while omitting it for ordinary Bot replies or cross-worker summaries), optional replyToMessageId (set to the exact `[userMessageId: <id>]` from the user message when explicitly replying to an earlier, delayed, or non-adjacent user question; omit for ordinary adjacent 1-to-1 Q&A), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), workerSessionId (ALWAYS set this to the worker's session ID whenever a message reports a specific background worker's result—and emit separate messages items when reporting multiple workers in the same Turn—while omitting it for ordinary Baka replies or cross-worker summaries), optional replyToMessageId (set to the exact `[userMessageId: <id>]` from the user message when explicitly replying to an earlier, delayed, or non-adjacent user question; omit for ordinary adjacent 1-to-1 Q&A), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -782,7 +783,7 @@ impl Bot {
     pub(in crate::owner) async fn open_choices(
         &self,
         session: &str,
-    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+    ) -> Result<Vec<BakaOpenChoice>, StoreError> {
         let key = open_choices_key(session);
         if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
             return Ok(index.items);
@@ -810,12 +811,12 @@ impl Bot {
                 let Some(value) = entry.record.data.value() else {
                     continue;
                 };
-                let message: BotMessage = serde_json::from_value(value.clone())
+                let message: BakaMessage = serde_json::from_value(value.clone())
                     .map_err(|error| StoreError::Unavailable(error.to_string()))?;
                 if let Some(choices) = message.choices
                     && choices.is_open()
                 {
-                    items.push(BotOpenChoice {
+                    items.push(BakaOpenChoice {
                         sequence: message.sequence,
                         turn_id: message.turn_id,
                         at: message.at,
@@ -858,7 +859,7 @@ impl Bot {
         proactive: bool,
         message_id: &str,
         fingerprint: &str,
-        messages: Vec<RecordedBotMessage>,
+        messages: Vec<RecordedBakaMessage>,
         at: i64,
         discovery: Option<DiscoveryPublication>,
     ) -> Result<Appended, ToolError> {
@@ -866,7 +867,7 @@ impl Bot {
             self.open_choices(session).await.map_err(storage)?;
         }
         writer
-            .write(AppendBotOutbox {
+            .write(AppendBakaOutbox {
                 storage: self.storage.clone(),
                 changed: self.changed.clone(),
                 writer: writer.clone(),
@@ -918,7 +919,7 @@ impl Bot {
         session: &str,
         after: u64,
         limit: usize,
-    ) -> Result<(Head, Vec<BotMessage>, bool), StoreError> {
+    ) -> Result<(Head, Vec<BakaMessage>, bool), StoreError> {
         let head = self
             .read::<Head>(&head_key(session))
             .await?
@@ -941,7 +942,7 @@ impl Bot {
             for entry in page.entries {
                 if let Some(value) = entry.record.data.value() {
                     messages.push(
-                        serde_json::from_value::<BotMessage>(value.clone())
+                        serde_json::from_value::<BakaMessage>(value.clone())
                             .map_err(|error| StoreError::Unavailable(error.to_string()))?,
                     );
                 }
@@ -964,7 +965,7 @@ impl Bot {
         session: &str,
         before: Option<u64>,
         limit: usize,
-    ) -> Result<(Head, Vec<BotMessage>, Option<u64>), StoreError> {
+    ) -> Result<(Head, Vec<BakaMessage>, Option<u64>), StoreError> {
         let head = self
             .read::<Head>(&head_key(session))
             .await?
@@ -981,7 +982,7 @@ impl Bot {
             return Ok((head, vec![], None));
         }
         let prefix = messages_prefix(session);
-        let mut collected = Vec::<BotMessage>::new();
+        let mut collected = Vec::<BakaMessage>::new();
         let mut window_end = upper;
         let mut span = (limit as u64).saturating_add(1);
         while collected.len() <= limit && window_end > 1 {
@@ -1004,7 +1005,7 @@ impl Bot {
                         break;
                     }
                     if let Some(value) = entry.record.data.value() {
-                        let msg = serde_json::from_value::<BotMessage>(value.clone())
+                        let msg = serde_json::from_value::<BakaMessage>(value.clone())
                             .map_err(|error| StoreError::Unavailable(error.to_string()))?;
                         if msg.sequence < window_end {
                             chunk.push(msg);
@@ -1035,8 +1036,8 @@ impl Bot {
     }
 
     /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
-    /// full `BotMessage` payloads across pages, honoring request cancellation.
-    /// For the active Bot, reuses an in-memory incremental cache keyed by `Head.through`
+    /// full `BakaMessage` payloads across pages, honoring request cancellation.
+    /// For the active Baka, reuses an in-memory incremental cache keyed by `Head.through`
     /// so unchanged reads are O(1) (zero outbox scans) and new messages fold only the delta.
     async fn landmark_labels(
         &self,
@@ -1044,13 +1045,13 @@ impl Bot {
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<HashMap<String, String>, String> {
         if stop.is_cancelled() {
-            return Err("bot landmark scan cancelled".into());
+            return Err("baka landmark scan cancelled".into());
         }
         let head_storage_key = head_key(session);
         let head = tokio::select! {
             biased;
             _ = stop.cancelled() => {
-                return Err("bot landmark scan cancelled".into());
+                return Err("baka landmark scan cancelled".into());
             }
             head = self.read::<Head>(&head_storage_key) => {
                 head.map_err(|error| error.to_string())?.1.unwrap_or_default()
@@ -1059,7 +1060,7 @@ impl Bot {
         let is_active = self.is(session);
         if head.through == 0 {
             if is_active {
-                let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+                let mut guard = self.landmark_cache.write().expect("baka landmark cache");
                 if self.is(session) {
                     *guard = Some(LandmarkLabelCache {
                         session_id: session.to_owned(),
@@ -1071,7 +1072,7 @@ impl Bot {
             return Ok(HashMap::new());
         }
         let (base_through, mut labels) = if is_active {
-            let guard = self.landmark_cache.read().expect("bot landmark cache");
+            let guard = self.landmark_cache.read().expect("baka landmark cache");
             match guard.as_ref() {
                 Some(cached) if cached.session_id == session && cached.through == head.through => {
                     return Ok(cached.labels.clone());
@@ -1090,7 +1091,7 @@ impl Bot {
         let mut reached_head = false;
         loop {
             if stop.is_cancelled() {
-                return Err("bot landmark scan cancelled".into());
+                return Err("baka landmark scan cancelled".into());
             }
             #[cfg(test)]
             self.landmark_scan_count
@@ -1098,7 +1099,7 @@ impl Bot {
             let page = tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
-                    return Err("bot landmark scan cancelled".into());
+                    return Err("baka landmark scan cancelled".into());
                 }
                 page = self.storage.scan(Scan {
                     prefix: prefix.clone(),
@@ -1107,12 +1108,12 @@ impl Bot {
             };
             for entry in page.entries {
                 if stop.is_cancelled() {
-                    return Err("bot landmark scan cancelled".into());
+                    return Err("baka landmark scan cancelled".into());
                 }
                 let Data::Present(value) = entry.record.data else {
                     continue;
                 };
-                let message: BotLandmarkEntry =
+                let message: BakaLandmarkEntry =
                     serde_json::from_value(value).map_err(|error| error.to_string())?;
                 if message.sequence > head.through {
                     reached_head = true;
@@ -1139,7 +1140,7 @@ impl Bot {
         }
 
         if is_active && self.is(session) {
-            let mut guard = self.landmark_cache.write().expect("bot landmark cache");
+            let mut guard = self.landmark_cache.write().expect("baka landmark cache");
             if self.is(session) {
                 let should_update = match guard.as_ref() {
                     Some(existing) if existing.session_id == session => {
@@ -1163,7 +1164,7 @@ impl Bot {
         &self,
         session: &str,
         limit: usize,
-    ) -> Result<Vec<BotMessage>, StoreError> {
+    ) -> Result<Vec<BakaMessage>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -1180,7 +1181,7 @@ impl Bot {
         &self,
         session: &str,
         turn_id: &str,
-    ) -> Result<Vec<BotMessage>, StoreError> {
+    ) -> Result<Vec<BakaMessage>, StoreError> {
         let mut before = None;
         let mut collected = Vec::new();
         loop {
@@ -1222,9 +1223,9 @@ struct SendUserInput {
     #[schemars(length(min = 1))]
     messages: Vec<SendUserMessage>,
 }
-pub(super) struct RecordedBotMessage {
+pub(super) struct RecordedBakaMessage {
     pub text: String,
-    pub attachments: Vec<crate::contract::BotAttachment>,
+    pub attachments: Vec<crate::contract::BakaAttachment>,
     pub choices: Option<choices::NormalizedChoiceInput>,
     pub worker_session_id: Option<String>,
     pub reply_to_message_id: Option<String>,
@@ -1247,7 +1248,7 @@ struct SendUserMessage {
     /// Background worker session ID whose result this message reports.
     /// ALWAYS set this when reporting a specific worker task (especially when multiple
     /// workers complete in the same Turn—send separate messages with each worker's ID).
-    /// Omit for ordinary Bot replies or cross-worker summaries.
+    /// Omit for ordinary Baka replies or cross-worker summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_session_id: Option<String>,
     /// Optional user message ID (from the `[userMessageId: <id>]` tag on user messages)
@@ -1287,7 +1288,7 @@ struct SleepReply {
     messages: Vec<SendUserMessage>,
 }
 
-struct PreparedBotReply {
+struct PreparedBakaReply {
     message_id: String,
     messages: Vec<SendUserMessage>,
     normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
@@ -1295,18 +1296,18 @@ struct PreparedBotReply {
     fingerprint: String,
 }
 
-struct PublishedBotReply {
+struct PublishedBakaReply {
     message_id: String,
     count: u64,
     duplicate: bool,
 }
 
-fn prepare_bot_reply(
+fn prepare_baka_reply(
     message_id: String,
     mut messages: Vec<SendUserMessage>,
     discovery: Option<DiscoveryDecision>,
     automation: bool,
-) -> Result<PreparedBotReply, ToolRejection> {
+) -> Result<PreparedBakaReply, ToolRejection> {
     let message_id = message_id.trim().to_owned();
     if message_id.is_empty() {
         return Err(invalid("messageId must not be empty"));
@@ -1355,11 +1356,11 @@ fn prepare_bot_reply(
         .collect::<Result<_, _>>()
         .map_err(invalid)?;
     if automation && discovery.is_some() {
-        return Err(invalid("Discovery decisions require a live Bot turn"));
+        return Err(invalid("Discovery decisions require a live Baka turn"));
     }
     let fingerprint =
         send_user_fingerprint(&messages, &normalized_choices, &discovery).map_err(invalid)?;
-    Ok(PreparedBotReply {
+    Ok(PreparedBakaReply {
         message_id,
         messages,
         normalized_choices,
@@ -1368,7 +1369,7 @@ fn prepare_bot_reply(
     })
 }
 
-impl ToolPreparer for Bot {
+impl ToolPreparer for Baka {
     fn names(&self) -> Vec<String> {
         vec![SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()]
     }
@@ -1394,7 +1395,7 @@ impl ToolPreparer for Bot {
                 let (choice_id, reason) =
                     choices::validate_dismiss_choice_input(raw).map_err(invalid)?;
                 owner
-                    .check_bot_invocation(&context)
+                    .check_baka_invocation(&context)
                     .await
                     .map_err(|message| ToolRejection::PreparationFailed { message })?;
                 return Ok(PreparedEffect::new(move |cancellation| {
@@ -1403,7 +1404,7 @@ impl ToolPreparer for Bot {
                             return Err(ToolError::Failed("DismissChoice call cancelled".into()));
                         }
                         owner
-                            .check_bot_invocation(&context)
+                            .check_baka_invocation(&context)
                             .await
                             .map_err(ToolError::Failed)?;
                         let writer = owner
@@ -1411,7 +1412,7 @@ impl ToolPreparer for Bot {
                             .data_writer()
                             .map_err(|error| ToolError::Failed(error.to_string()))?;
                         let outcome = owner
-                            .bot
+                            .baka
                             .dismiss_open_choice_by_id(
                                 writer,
                                 &context.execution.session_id,
@@ -1421,7 +1422,7 @@ impl ToolPreparer for Bot {
                             )
                             .await?;
                         let (payload, text) = match outcome {
-                            Some(BotChoiceDismissResult::Dismissed {
+                            Some(BakaChoiceDismissResult::Dismissed {
                                 sequence,
                                 choice_id,
                                 resolution,
@@ -1436,7 +1437,7 @@ impl ToolPreparer for Bot {
                                 }),
                                 format!("Dismissed open choice '{choice_id}' (seq {sequence})."),
                             ),
-                            Some(BotChoiceDismissResult::AlreadyResolved {
+                            Some(BakaChoiceDismissResult::AlreadyResolved {
                                 sequence,
                                 choice_id,
                                 ..
@@ -1473,7 +1474,7 @@ impl ToolPreparer for Bot {
                 let SleepInput { discovery, reply } = input;
                 let (reply, discovery) = match reply {
                     Some(reply) => (
-                        Some(prepare_bot_reply(
+                        Some(prepare_baka_reply(
                             reply.message_id,
                             reply.messages,
                             discovery,
@@ -1484,7 +1485,7 @@ impl ToolPreparer for Bot {
                     None => (None, discovery),
                 };
                 owner
-                    .check_bot_invocation(&context)
+                    .check_baka_invocation(&context)
                     .await
                     .map_err(|message| ToolRejection::PreparationFailed { message })?;
                 return Ok(PreparedEffect::new(move |cancellation| {
@@ -1493,7 +1494,7 @@ impl ToolPreparer for Bot {
                             return Err(ToolError::Failed("sleep call cancelled".into()));
                         }
                         owner
-                            .check_bot_invocation(&context)
+                            .check_baka_invocation(&context)
                             .await
                             .map_err(ToolError::Failed)?;
                         if owner
@@ -1506,7 +1507,7 @@ impl ToolPreparer for Bot {
                             ));
                         }
                         owner
-                            .check_bot_commitment_before_sleep(
+                            .check_baka_commitment_before_sleep(
                                 &context,
                                 reply.as_ref(),
                                 &cancellation,
@@ -1514,7 +1515,7 @@ impl ToolPreparer for Bot {
                             .await?;
                         if let Some(prepared) = reply {
                             let published = owner
-                                .publish_bot_reply(context, prepared, SLEEP)
+                                .publish_baka_reply(context, prepared, SLEEP)
                                 .await?;
                             let text = if published.duplicate {
                                 format!(
@@ -1558,7 +1559,7 @@ impl ToolPreparer for Bot {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let prepared = prepare_bot_reply(
+            let prepared = prepare_baka_reply(
                 input.message_id,
                 input.messages,
                 input.discovery,
@@ -1566,7 +1567,7 @@ impl ToolPreparer for Bot {
             )?;
             // Checked here and again at execution: state can change in between.
             owner
-                .check_bot_invocation(&context)
+                .check_baka_invocation(&context)
                 .await
                 .map_err(|message| ToolRejection::PreparationFailed { message })?;
             Ok(PreparedEffect::new(move |cancellation| {
@@ -1575,7 +1576,7 @@ impl ToolPreparer for Bot {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
                     let published = owner
-                        .publish_bot_reply(context, prepared, SEND_USER)
+                        .publish_baka_reply(context, prepared, SEND_USER)
                         .await?;
                     let text = if published.duplicate {
                         format!(
@@ -1601,19 +1602,19 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
-    async fn publish_bot_reply(
+    async fn publish_baka_reply(
         self: &Arc<Self>,
         context: ToolCallContext,
-        reply: PreparedBotReply,
+        reply: PreparedBakaReply,
         tool: &'static str,
-    ) -> Result<PublishedBotReply, ToolError> {
+    ) -> Result<PublishedBakaReply, ToolError> {
         let runs = self.runs.lock().await;
         if runs.closing {
             return Err(ToolError::Failed(format!("{tool} unavailable")));
         }
         let captured = self.clone();
         let job = self.workers.spawn(async move {
-            let PreparedBotReply {
+            let PreparedBakaReply {
                 message_id,
                 messages: raw_messages,
                 normalized_choices,
@@ -1621,18 +1622,18 @@ impl Owner {
                 fingerprint,
             } = reply;
             captured
-                .check_bot_invocation(&context)
+                .check_baka_invocation(&context)
                 .await
                 .map_err(ToolError::Failed)?;
             let publication = if let Some(decision) = &discovery {
                 if captured
-                    .bot
+                    .baka
                     .has_message(&context.execution.session_id, &message_id)
                     .await
                     .map_err(ToolError::Failed)?
                 {
                     captured
-                        .bot
+                        .baka
                         .published_discovery(&context.execution.session_id, &message_id)
                         .await
                         .map_err(ToolError::Failed)?
@@ -1652,11 +1653,11 @@ impl Owner {
             };
             let proactive = context.execution.is_automation()
                 || captured
-                    .is_proactive_bot_run(context.execution.run_id)
+                    .is_proactive_baka_run(context.execution.run_id)
                     .await
                     .map_err(ToolError::Failed)?;
             let appended = if let Some(count) = captured
-                .bot
+                .baka
                 .existing_call(&context.execution.session_id, &message_id, &fingerprint)
                 .await?
             {
@@ -1675,7 +1676,7 @@ impl Owner {
                         Some(raw) => {
                             if raw == context.execution.session_id {
                                 return Err(ToolError::Failed(
-                                    "workerSessionId must not refer to the Bot session itself"
+                                    "workerSessionId must not refer to the Baka session itself"
                                         .into(),
                                 ));
                             }
@@ -1757,7 +1758,7 @@ impl Owner {
                         None => None,
                     };
                     let (attachments, copies) = captured
-                        .prepare_bot_outbox_attachments(
+                        .prepare_baka_outbox_attachments(
                             &context.execution.session_id,
                             &msg.attachments,
                             &call_digest,
@@ -1767,7 +1768,7 @@ impl Owner {
                         .await
                         .map_err(ToolError::Failed)?;
                     pending_copies.extend(copies);
-                    recorded.push(RecordedBotMessage {
+                    recorded.push(RecordedBakaMessage {
                         text: msg.text.clone(),
                         attachments,
                         choices: choice.clone(),
@@ -1780,7 +1781,7 @@ impl Owner {
                     .data_writer()
                     .map_err(|e| ToolError::Failed(e.to_string()))?;
                 captured
-                    .bot
+                    .baka
                     .append(
                         writer,
                         captured.durable.artifacts(),
@@ -1815,7 +1816,7 @@ impl Owner {
                         ))
                     })?;
             }
-            Ok(PublishedBotReply {
+            Ok(PublishedBakaReply {
                 message_id,
                 count,
                 duplicate,
@@ -1882,7 +1883,7 @@ impl Owner {
     ) -> Result<bool, String> {
         use maka_agent_facts::message::MessageOrigin;
         let run = match origin {
-            Some(MessageOrigin::BotWorker { session_id, run_id }) => match run_id {
+            Some(MessageOrigin::BakaWorker { session_id, run_id }) => match run_id {
                 Some(run) => Some(*run),
                 None => self
                     .durable
@@ -1917,7 +1918,7 @@ impl Owner {
         Ok(is_proactive_message_origin(origin))
     }
 
-    pub(super) async fn is_proactive_bot_run(
+    pub(super) async fn is_proactive_baka_run(
         &self,
         run: maka_agent_facts::durable::RunId,
     ) -> Result<bool, String> {
@@ -2047,10 +2048,10 @@ impl Owner {
         Ok(true)
     }
 
-    async fn check_bot_commitment_before_sleep(
+    async fn check_baka_commitment_before_sleep(
         &self,
         context: &ToolCallContext,
-        pending_reply: Option<&PreparedBotReply>,
+        pending_reply: Option<&PreparedBakaReply>,
         cancel: &CancellationToken,
     ) -> Result<(), ToolError> {
         if self.decisions.is_none() || context.execution.is_automation() {
@@ -2072,13 +2073,13 @@ impl Owner {
         }
         let turn_id = &context.execution.turn_id;
         let sent_messages = match self
-            .bot
+            .baka
             .turn_messages(&context.execution.session_id, turn_id)
             .await
         {
             Ok(messages) => messages,
             Err(error) => {
-                tracing::debug!(%error, "Skipping Bot commitment check: outbox read failed");
+                tracing::debug!(%error, "Skipping Baka commitment check: outbox read failed");
                 return Ok(());
             }
         };
@@ -2108,12 +2109,12 @@ impl Owner {
         }
 
         let Some(snapshot) = (match self
-            .bot_turn_commitment_snapshot(context.execution.run_id, turn_id)
+            .baka_turn_commitment_snapshot(context.execution.run_id, turn_id)
             .await
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                tracing::debug!(%error, "Skipping Bot commitment check: run history unavailable");
+                tracing::debug!(%error, "Skipping Baka commitment check: run history unavailable");
                 return Ok(());
             }
         }) else {
@@ -2302,11 +2303,11 @@ impl Owner {
             .is_some_and(|value| is_business_rejected_dispatch(tool_name, &value))
     }
 
-    async fn bot_turn_commitment_snapshot(
+    async fn baka_turn_commitment_snapshot(
         &self,
         run_id: maka_agent_facts::durable::RunId,
         turn_id: &str,
-    ) -> Result<Option<BotTurnCommitmentSnapshot>, String> {
+    ) -> Result<Option<BakaTurnCommitmentSnapshot>, String> {
         use maka_agent_facts::{
             cells::CellEvent,
             durable::{AcceptedResult, Fact, RequestSpec, Trigger},
@@ -2319,7 +2320,7 @@ impl Owner {
         use std::collections::{BTreeSet, HashMap, HashSet};
 
         #[cfg(test)]
-        self.bot
+        self.baka
             .commitment_history_scans
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -2562,7 +2563,7 @@ impl Owner {
             }
         }
 
-        Ok(Some(BotTurnCommitmentSnapshot {
+        Ok(Some(BakaTurnCommitmentSnapshot {
             user_message: user_parts.join("\n\n"),
             sandbox_floor,
         }))
@@ -2581,19 +2582,19 @@ impl Owner {
             .map_err(|error| error.to_string())?;
         Ok(!queue.entries.is_empty())
     }
-    pub(super) async fn check_bot_invocation(
+    pub(super) async fn check_baka_invocation(
         &self,
         context: &ToolCallContext,
     ) -> Result<(), String> {
         let execution = &context.execution;
-        if self.settings.bot {
-            self.bot.load().await.map_err(|error| error.to_string())?;
+        if self.settings.baka {
+            self.baka.load().await.map_err(|error| error.to_string())?;
         }
-        if !self.settings.bot
-            || !self.bot.is(&execution.session_id)
+        if !self.settings.baka
+            || !self.baka.is(&execution.session_id)
             || self.session(&execution.session_id).await?.archived
         {
-            return Err("bot_unavailable".into());
+            return Err("baka_unavailable".into());
         }
         if execution.is_automation() {
             self.tool_store(context)?;
@@ -2609,11 +2610,14 @@ impl Owner {
             || view.stopped
             || view.terminal.is_some()
         {
-            return Err("bot_invocation_closed".into());
+            return Err("baka_invocation_closed".into());
         }
         Ok(())
     }
-    async fn active_bot_session(&self, registered: Option<&str>) -> Result<Option<String>, String> {
+    async fn active_baka_session(
+        &self,
+        registered: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let Some(id) = registered else {
             return Ok(None);
         };
@@ -2624,52 +2628,52 @@ impl Owner {
         }
     }
 
-    /// The registered Bot and its ordinary Session publish with the original receipt.
-    pub async fn open_bot(
+    /// The registered Baka and its ordinary Session publish with the original receipt.
+    pub async fn open_baka(
         self: &Arc<Self>,
-        input: BotOpen,
+        input: BakaOpen,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
-    ) -> Result<NativeMutation<BotOpened>, String> {
-        if !self.settings.bot {
-            return Ok(NativeMutation::Returned(BotOpened::Rejected {
-                reason: BotRejection::Disabled,
+    ) -> Result<NativeMutation<BakaOpened>, String> {
+        if !self.settings.baka {
+            return Ok(NativeMutation::Returned(BakaOpened::Rejected {
+                reason: BakaRejection::Disabled,
             }));
         }
-        let guard = Arc::new(self.bot.creation.clone().lock_owned().await);
+        let guard = Arc::new(self.baka.creation.clone().lock_owned().await);
         let (revision, record) = self
-            .bot
+            .baka
             .read::<Record>(RECORD_KEY)
             .await
             .map_err(|error| error.to_string())?;
         let registered = record.map(|record| record.session_id);
-        self.bot.observe(Registration {
+        self.baka.observe(Registration {
             revision,
             session: registered.clone(),
         });
-        if let Some(session_id) = self.active_bot_session(registered.as_deref()).await? {
-            return Ok(NativeMutation::Returned(BotOpened::Opened {
+        if let Some(session_id) = self.active_baka_session(registered.as_deref()).await? {
+            return Ok(NativeMutation::Returned(BakaOpened::Opened {
                 session_id,
                 created: false,
             }));
         }
         let _ = input.workspace;
-        let Some(workspace) = self.default_bot_workspace().await? else {
-            return Ok(NativeMutation::Returned(BotOpened::Rejected {
-                reason: BotRejection::NoWorkspace,
+        let Some(workspace) = self.default_baka_workspace().await? else {
+            return Ok(NativeMutation::Returned(BakaOpened::Rejected {
+                reason: BakaRejection::NoWorkspace,
             }));
         };
         let mine = self.operation_id(operation);
         let marker_key = former_key(&mine);
         let marker = self
-            .bot
+            .baka
             .storage
             .read(marker_key.clone())
             .await
             .map_err(|error| error.to_string())?
             .map(|record| record.revision);
         let mutations = vec![
-            Bot::mutation(RECORD_KEY.into(), revision, &Record { session_id: mine })
+            Baka::mutation(RECORD_KEY.into(), revision, &Record { session_id: mine })
                 .map_err(|error| error.to_string())?,
             Mutation {
                 key: marker_key,
@@ -2700,17 +2704,17 @@ impl Owner {
                         create,
                         &operation,
                         &scope,
-                        creation::Purpose::Bot { guard, mutations },
+                        creation::Purpose::Baka { guard, mutations },
                     )
                     .await
-                    .map(creation::PreparedCreation::into_bot)
+                    .map(creation::PreparedCreation::into_baka)
             })
         })
         .await
     }
-    /// The Host's default workspace directory for the Bot: always the user's home directory,
+    /// The Host's default workspace directory for the Baka: always the user's home directory,
     /// without falling back to filesystem roots.
-    async fn default_bot_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
+    async fn default_baka_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
         let Some(home) = self
             .settings
             .assistant
@@ -2731,14 +2735,14 @@ impl Owner {
                 .map(|located| WorkspaceSelection::Directory { path: located.path }),
         )
     }
-    /// The Bot uses the available coordination tools within its Session's explicit
+    /// The Baka uses the available coordination tools within its Session's explicit
     /// ceiling. Admitted work retains the authority captured for it.
     pub(super) fn admitted_tools(
         &self,
         session: &str,
         configured: &Option<Vec<String>>,
     ) -> Option<Vec<String>> {
-        let selected = if self.settings.bot && self.bot.is(session) {
+        let selected = if self.settings.baka && self.baka.is(session) {
             Some(
                 COORDINATION_TOOLS
                     .iter()
@@ -2761,12 +2765,12 @@ impl Owner {
                 .and_then(|e| e.grant().permissions.tools.clone()),
         )
     }
-    /// Whether a non-Bot session carries inherited Bot history (`SendUser` / `sleep`):
-    /// either it is a restored former Bot itself, or any ancestor along its bounded
-    /// lineage chain (fork-of-fork / revision) is or was a Bot.
-    pub(super) async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
+    /// Whether a non-Baka session carries inherited Baka history (`SendUser` / `sleep`):
+    /// either it is a restored former Baka itself, or any ancestor along its bounded
+    /// lineage chain (fork-of-fork / revision) is or was a Baka.
+    pub(super) async fn inherits_baka_history(&self, session: &str) -> Result<bool, String> {
         const MAX_LINEAGE_HOPS: usize = 32;
-        if self.has_bot_history(session).await? {
+        if self.has_baka_history(session).await? {
             return Ok(true);
         }
         let catalog = self.canonical_catalog()?;
@@ -2794,7 +2798,7 @@ impl Owner {
             if !visited.insert(next.clone()) || !self.owns(&next) {
                 return Ok(false);
             }
-            if self.has_bot_history(&next).await? {
+            if self.has_baka_history(&next).await? {
                 return Ok(true);
             }
             current = next;
@@ -2802,15 +2806,15 @@ impl Owner {
         Ok(false)
     }
 
-    pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.bot.changed.subscribe()
+    pub fn baka_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.baka.changed.subscribe()
     }
-    pub async fn mark_bot_read(&self, input: BotMarkRead) -> Result<BotOutbox, String> {
-        if !self.owns(&input.session_id) || !self.bot.is_or_was(&input.session_id).await? {
-            return Err("bot_session_unavailable".into());
+    pub async fn mark_baka_read(&self, input: BakaMarkRead) -> Result<BakaOutbox, String> {
+        if !self.owns(&input.session_id) || !self.baka.is_or_was(&input.session_id).await? {
+            return Err("baka_session_unavailable".into());
         }
         let head = self
-            .bot
+            .baka
             .read::<Head>(&head_key(&input.session_id))
             .await
             .map_err(|error| error.to_string())?
@@ -2818,13 +2822,13 @@ impl Owner {
             .unwrap_or_default()
             .through;
         if input.through > head {
-            return Err("bot_read_beyond_head".into());
+            return Err("baka_read_beyond_head".into());
         }
-        self.bot
+        self.baka
             .mark_read(&input.session_id, input.through)
             .await
             .map_err(|error| error.to_string())?;
-        self.bot_outbox(&BotOutboxRead {
+        self.baka_outbox(&BakaOutboxRead {
             session_id: Some(input.session_id),
             after: 0,
             before: None,
@@ -2833,81 +2837,81 @@ impl Owner {
         })
         .await
     }
-    pub(crate) async fn is_bot_session(&self, session: &str) -> Result<bool, String> {
-        if !self.settings.bot {
+    pub(crate) async fn is_baka_session(&self, session: &str) -> Result<bool, String> {
+        if !self.settings.baka {
             return Ok(false);
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        Ok(self.bot.is(session))
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        Ok(self.baka.is(session))
     }
-    pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
-        self.bot.is_or_was(session).await
+    pub(crate) async fn has_baka_history(&self, session: &str) -> Result<bool, String> {
+        self.baka.is_or_was(session).await
     }
-    /// Returns `Some(send_user_turns)` when `session` reads as Bot Chat (active Bot or
-    /// archived former Bot), or `None` for ordinary sessions and restored former Bots.
-    pub(crate) async fn bot_chat_send_user_turns(
+    /// Returns `Some(send_user_turns)` when `session` reads as Baka Chat (active Baka or
+    /// archived former Baka), or `None` for ordinary sessions and restored former Bakas.
+    pub(crate) async fn baka_chat_send_user_turns(
         &self,
         session: &str,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Arc<[String]>>, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        if !self.bot.is(session) {
-            if !self.bot.is_or_was(session).await? {
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        if !self.baka.is(session) {
+            if !self.baka.is_or_was(session).await? {
                 return Ok(None);
             }
             if !self.session(session).await?.archived {
                 return Ok(None);
             }
         }
-        let labels = self.bot.landmark_labels(session, stop).await?;
+        let labels = self.baka.landmark_labels(session, stop).await?;
         let mut turns: Vec<String> = labels.into_keys().collect();
         turns.sort();
         Ok(Some(turns.into()))
     }
 
     /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
-    /// render in Bot view: the active Bot or an archived former Bot. Ordinary sessions
-    /// and restored former Bots return empty without scanning the outbox or calling `load()`.
-    pub(crate) async fn bot_turn_landmark_labels(
+    /// render in Baka view: the active Baka or an archived former Baka. Ordinary sessions
+    /// and restored former Bakas return empty without scanning the outbox or calling `load()`.
+    pub(crate) async fn baka_turn_landmark_labels(
         &self,
         session: &str,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<HashMap<String, String>, String> {
         if stop.is_cancelled() {
-            return Err("bot landmark scan cancelled".into());
+            return Err("baka landmark scan cancelled".into());
         }
-        if !self.bot.is(session) {
-            if !self.bot.is_or_was(session).await? {
+        if !self.baka.is(session) {
+            if !self.baka.is_or_was(session).await? {
                 return Ok(HashMap::new());
             }
             if !self.session(session).await?.archived {
                 return Ok(HashMap::new());
             }
         }
-        self.bot.landmark_labels(session, stop).await
+        self.baka.landmark_labels(session, stop).await
     }
 
-    pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
+    pub async fn baka_outbox(&self, input: &BakaOutboxRead) -> Result<BakaOutbox, String> {
         if (input.after > 0 && (input.before.is_some() || input.tail))
             || (input.tail && input.before.is_some())
         {
-            return Err("botOutbox accepts only one of after, before, or tail".into());
+            return Err("bakaOutbox accepts only one of after, before, or tail".into());
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        let session_id = self.bot.session();
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        let session_id = self.baka.session();
         let target = input.session_id.clone().or_else(|| session_id.clone());
-        let is_bot = match &target {
-            Some(session) => self.bot.is_or_was(session).await?,
+        let is_baka = match &target {
+            Some(session) => self.baka.is_or_was(session).await?,
             None => false,
         };
-        if let Some(session) = target.as_deref().filter(|_| is_bot) {
-            let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        if let Some(session) = target.as_deref().filter(|_| is_baka) {
+            let _ = self.sweep_expired_baka_choices_for_session(session).await?;
         }
         let limit = (input.limit as usize).min(PAGE);
-        let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
+        let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_baka) {
             Some(session) if input.tail || input.before.is_some() => {
                 let (head, messages, next_before) = self
-                    .bot
+                    .baka
                     .page_before(session, input.before, limit)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2915,7 +2919,7 @@ impl Owner {
             }
             Some(session) => {
                 let (head, messages, more) = self
-                    .bot
+                    .baka
                     .page(session, input.after, limit)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2927,10 +2931,10 @@ impl Owner {
             None => (Head::default(), vec![], None, None),
         };
         let through = head.through;
-        let (read_through, preview) = match target.as_ref().filter(|_| is_bot) {
+        let (read_through, preview) = match target.as_ref().filter(|_| is_baka) {
             Some(session) => {
                 let read = self
-                    .bot
+                    .baka
                     .read::<Head>(&read_key(session))
                     .await
                     .map_err(|error| error.to_string())?
@@ -2939,8 +2943,8 @@ impl Owner {
                     .through
                     .min(through);
                 let latest = self
-                    .bot
-                    .read::<BotMessage>(&message_key(session, through))
+                    .baka
+                    .read::<BakaMessage>(&message_key(session, through))
                     .await
                     .map_err(|error| error.to_string())?
                     .1;
@@ -2958,22 +2962,22 @@ impl Owner {
         };
         let open_choices = match target.as_deref() {
             Some(session) => self
-                .bot
+                .baka
                 .open_choices(session)
                 .await
                 .map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
-        let active_session_id = if self.settings.bot && input.session_id.is_none() {
-            self.active_bot_session(session_id.as_deref()).await?
+        let active_session_id = if self.settings.baka && input.session_id.is_none() {
+            self.active_baka_session(session_id.as_deref()).await?
         } else {
             None
         };
-        Ok(BotOutbox {
-            enabled: self.settings.bot,
+        Ok(BakaOutbox {
+            enabled: self.settings.baka,
             session_id,
             active_session_id,
-            is_bot,
+            is_baka,
             read_through,
             preview,
             through,
@@ -2988,7 +2992,7 @@ impl Owner {
     }
 }
 
-pub(super) fn preview_message(message: &BotMessage) -> String {
+pub(super) fn preview_message(message: &BakaMessage) -> String {
     let text = preview(&message.text);
     if !text.is_empty() {
         return text;
@@ -3008,26 +3012,26 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BotLandmarkAttachment {
+struct BakaLandmarkAttachment {
     name: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BotLandmarkChoice {
+struct BakaLandmarkChoice {
     prompt: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BotLandmarkEntry {
+struct BakaLandmarkEntry {
     #[serde(default)]
     sequence: u64,
     text: String,
     #[serde(default)]
-    attachments: Vec<BotLandmarkAttachment>,
+    attachments: Vec<BakaLandmarkAttachment>,
     #[serde(default)]
-    choices: Option<BotLandmarkChoice>,
+    choices: Option<BakaLandmarkChoice>,
     #[serde(default)]
     turn_id: Option<String>,
 }
@@ -3035,7 +3039,7 @@ struct BotLandmarkEntry {
 fn landmark_preview_fields(
     text: &str,
     choice_prompt: Option<&str>,
-    attachments: &[BotLandmarkAttachment],
+    attachments: &[BakaLandmarkAttachment],
 ) -> String {
     let mut summary = preview(text);
     if summary.is_empty()
@@ -3065,20 +3069,20 @@ fn preview(text: &str) -> String {
         .collect()
 }
 
-fn bot_modality_fact(
+fn baka_modality_fact(
     language: Language,
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
 ) -> Option<String> {
-    use maka_agent_facts::i18n::bot as bot_i18n;
+    use maka_agent_facts::i18n::baka as baka_i18n;
 
     let m = modalities?;
-    let list_sep = bot_i18n::list_separator(language);
+    let list_sep = baka_i18n::list_separator(language);
     let mut supported = Vec::new();
     let mut unsupported = Vec::new();
     for (ok, label) in [
-        (m.image, bot_i18n::modality_image(language)),
-        (m.audio, bot_i18n::modality_audio(language)),
-        (m.video, bot_i18n::modality_video(language)),
+        (m.image, baka_i18n::modality_image(language)),
+        (m.audio, baka_i18n::modality_audio(language)),
+        (m.video, baka_i18n::modality_video(language)),
         (m.pdf, "PDF"),
     ] {
         if ok {
@@ -3090,9 +3094,9 @@ fn bot_modality_fact(
     if unsupported.is_empty() {
         None
     } else if supported.is_empty() {
-        Some(bot_i18n::prompt_modality_text_only(language).to_owned())
+        Some(baka_i18n::prompt_modality_text_only(language).to_owned())
     } else {
-        Some(bot_i18n::prompt_modality_partial(
+        Some(baka_i18n::prompt_modality_partial(
             language,
             &supported.join(list_sep),
             &unsupported.join(list_sep),
@@ -3104,7 +3108,7 @@ pub(super) fn ordinary_prompt(
     language: Language,
     settings: &Configuration,
     allowed_tools: Option<&[String]>,
-    inherited_bot_history: bool,
+    inherited_baka_history: bool,
 ) -> String {
     use maka_agent_facts::i18n::assistant;
 
@@ -3118,39 +3122,39 @@ pub(super) fn ordinary_prompt(
             text.push_str(assistant::scheduled_task(language));
         }
     }
-    if inherited_bot_history {
+    if inherited_baka_history {
         if !text.is_empty() {
             text.push_str("\n\n");
         }
-        text.push_str("Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.");
+        text.push_str("Earlier turns in this conversation came from a Baka session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.");
     }
     text
 }
 
-pub(super) fn bot_prompt(
+pub(super) fn baka_prompt(
     language: Language,
     held: &[String],
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
 ) -> String {
-    use maka_agent_facts::i18n::bot as bot_i18n;
+    use maka_agent_facts::i18n::baka as baka_i18n;
 
     let has = |name: &str| held.iter().any(|held| held == name);
     let can_send = has("SessionSend");
     let room = if can_send {
-        bot_i18n::room_reply(language)
+        baka_i18n::room_reply(language)
     } else {
         ""
     };
-    let mut text = bot_i18n::prompt_identity(language).to_owned();
+    let mut text = baka_i18n::prompt_identity(language).to_owned();
     text.push_str("\n\n");
-    text.push_str(&bot_i18n::prompt_runtime(language, room));
+    text.push_str(&baka_i18n::prompt_runtime(language, room));
     text.push('\n');
     text.push_str(if can_send && has("SessionCreate") {
-        bot_i18n::prompt_delegation(language)
+        baka_i18n::prompt_delegation(language)
     } else {
-        bot_i18n::prompt_no_delegation(language)
+        baka_i18n::prompt_no_delegation(language)
     });
-    if let Some(fact) = bot_modality_fact(language, modalities) {
+    if let Some(fact) = baka_modality_fact(language, modalities) {
         text.push('\n');
         text.push_str(&fact);
     }
@@ -3158,16 +3162,16 @@ pub(super) fn bot_prompt(
     let notes = ["NoteSearch", "NoteRead", "NotePatch"].into_iter().all(has);
     if notes {
         let recall = if has("Recall") {
-            bot_i18n::prompt_recall(language)
+            baka_i18n::prompt_recall(language)
         } else {
             ""
         };
         text.push_str("\n\n");
-        text.push_str(&bot_i18n::prompt_notes(language, recall));
+        text.push_str(&baka_i18n::prompt_notes(language, recall));
     }
     if has("ScheduledTask") {
         text.push_str(if notes { "\n" } else { "\n\n" });
-        text.push_str(bot_i18n::prompt_scheduled_task(language));
+        text.push_str(baka_i18n::prompt_scheduled_task(language));
     }
     text
 }
@@ -3270,14 +3274,14 @@ pub(super) fn prompt_settings() -> Configuration {
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
-    use maka_agent_facts::i18n::bot as bot_i18n;
+    use maka_agent_facts::i18n::baka as baka_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     #[test]
-    fn bot_prompt_matches_held_tools_in_every_language() {
+    fn baka_prompt_matches_held_tools_in_every_language() {
         let settings = prompt_settings();
         let full = held(&[
             "SessionCreate",
@@ -3295,8 +3299,8 @@ mod prompt_tests {
             super::super::quick_tools_tools::GET,
         ]);
         for language in Language::all() {
-            let prompt = bot_prompt(language, &full, None);
-            let minimal = bot_prompt(language, &[], None);
+            let prompt = baka_prompt(language, &full, None);
+            let minimal = baka_prompt(language, &[], None);
             for name in ["Baka", "Maka", SEND_USER, SLEEP, "reply"] {
                 assert!(
                     prompt.contains(name) && minimal.contains(name),
@@ -3356,10 +3360,10 @@ mod prompt_tests {
 
     #[test]
     fn room_replies_and_delegation_require_different_grants() {
-        let create = bot_prompt(Language::ZH_CN, &held(&["SessionCreate"]), None);
+        let create = baka_prompt(Language::ZH_CN, &held(&["SessionCreate"]), None);
         assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
         assert!(!create.contains("SessionSend"));
-        let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
+        let send = baka_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
         assert!(
             send.contains(
                 "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
@@ -3369,7 +3373,7 @@ mod prompt_tests {
             assert!(prompt.contains("当前也无法委派"));
             assert!(!prompt.contains("worker"));
         }
-        let both = bot_prompt(
+        let both = baka_prompt(
             Language::ZH_CN,
             &held(&["SessionCreate", "SessionSend"]),
             None,
@@ -3381,25 +3385,25 @@ mod prompt_tests {
     #[test]
     fn notes_need_the_full_tool_set_and_recall_is_optional() {
         let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
-        let notes = bot_prompt(Language::ZH_CN, &tools, None);
+        let notes = baka_prompt(Language::ZH_CN, &tools, None);
         assert!(notes.contains("背景不明时先查笔记，"));
         assert!(notes.ends_with("升级整理进笔记。"));
         assert!(!notes.contains("Recall"));
         assert!(!notes.contains("ScheduledTask"));
         tools.extend(held(&["Recall", "ScheduledTask"]));
-        let full = bot_prompt(Language::ZH_CN, &tools, None);
+        let full = baka_prompt(Language::ZH_CN, &tools, None);
         assert!(full.contains("升级整理进笔记。（需要翻历史对话原话再用 Recall）"));
         assert!(full.contains("（需要翻历史对话原话再用 Recall）\n需要定时提醒"));
         for index in 0..3 {
             let mut partial = tools.clone();
             partial.remove(index);
-            let prompt = bot_prompt(Language::ZH_CN, &partial, None);
+            let prompt = baka_prompt(Language::ZH_CN, &partial, None);
             assert!(
                 !prompt.contains("个人记忆")
                     && !prompt.contains("个人笔记")
                     && !prompt.contains("Recall")
             );
-            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
+            assert!(prompt.ends_with(baka_i18n::prompt_scheduled_task(Language::ZH_CN)));
         }
     }
 
@@ -3430,15 +3434,15 @@ mod prompt_tests {
             image: true,
             ..text
         };
-        let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
+        let full = baka_prompt(Language::ZH_CN, &tools, Some(all));
         assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
         assert!(full.contains("不授予这些能力）。\n\n个人记忆（ManageMemory）与个人笔记"));
         assert!(!full.contains("当前模型"));
-        let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
+        let partial = baka_prompt(Language::ZH_CN, &tools, Some(image));
         assert!(partial.contains(
             "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人记忆（ManageMemory）与个人笔记"
         ));
-        let text_only = bot_prompt(Language::EN, &[], Some(text));
+        let text_only = baka_prompt(Language::EN, &[], Some(text));
         assert!(text_only.contains("cannot delegate"));
         assert!(text_only.contains("Your current model accepts text only"));
     }
@@ -3451,7 +3455,7 @@ mod prompt_tests {
         assert_eq!(ordinary.lines().count(), 3);
         let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(fork.starts_with(&ordinary));
-        assert!(!fork.contains("Baka"));
+        assert!(!fork.contains("Maka Baka"));
         settings.scheduled_tasks = false;
         let managed = ordinary_prompt(Language::ZH_CN, &settings, None, true);
         assert!(managed.starts_with("你是 Maka"));
@@ -3526,7 +3530,7 @@ mod prompt_tests {
         let c1 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
             id: None,
             prompt: "Deploy now?".into(),
-            mode: BotChoiceMode::Single,
+            mode: BakaChoiceMode::Single,
             options: vec![
                 choices::SendUserChoiceOptionInput {
                     id: "yes".into(),
@@ -3545,7 +3549,7 @@ mod prompt_tests {
         let c2 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
             id: None,
             prompt: "  Deploy\nnow?  ".into(),
-            mode: BotChoiceMode::Single,
+            mode: BakaChoiceMode::Single,
             options: vec![
                 choices::SendUserChoiceOptionInput {
                     id: "yes".into(),
@@ -3586,10 +3590,10 @@ mod prompt_tests {
         assert!(preview.starts_with("## 调研报告 核心指标分析"));
 
         let attachments = vec![
-            BotLandmarkAttachment {
+            BakaLandmarkAttachment {
                 name: "summary.pdf".into(),
             },
-            BotLandmarkAttachment {
+            BakaLandmarkAttachment {
                 name: "chart.png".into(),
             },
         ];
@@ -3604,7 +3608,7 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn bot_landmarks_respect_archived_vs_restored_former_bot_and_cancellation() {
+    async fn baka_landmarks_respect_archived_vs_restored_former_baka_and_cancellation() {
         use maka_agent_facts::{
             durable::{
                 BackendSpec, Budget, Fact, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION,
@@ -3765,7 +3769,7 @@ mod prompt_tests {
                             "usePackage": "host",
                             "configuration": {
                                 "values": {
-                                    "bot": true,
+                                    "baka": true,
                                     "permissions": {
                                         "access": "read_only",
                                         "requestPermissions": false
@@ -3798,7 +3802,7 @@ mod prompt_tests {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "openBot",
+                            "openBaka",
                             "sessionRead",
                             "changeSession",
                             "history",
@@ -3890,24 +3894,27 @@ mod prompt_tests {
             }
         };
 
-        // 1. Open active Bot A.
-        let opened_a = mutate("openBot", json!({ "title": "Bot A" })).await;
+        // 1. Open active Baka A.
+        let opened_a = mutate("openBaka", json!({ "title": "Baka A" })).await;
         assert_eq!(opened_a["kind"], "opened", "{opened_a}");
-        let bot_a = opened_a["sessionId"].as_str().expect("bot A id").to_owned();
+        let baka_a = opened_a["sessionId"]
+            .as_str()
+            .expect("baka A id")
+            .to_owned();
 
-        // Derive Bot A's exact RunOwner + storage prefix from the minted session ID.
+        // Derive Baka A's exact RunOwner + storage prefix from the minted session ID.
         let run_owner: RunOwner = serde_json::from_value(json!({
             "deployment": deployment,
             "namespace": [agent_key],
         }))
         .expect("run owner");
-        let prefix = bot_a
+        let prefix = baka_a
             .rsplit_once('_')
             .map(|(head, _)| format!("{head}_"))
             .expect("session prefix");
-        let bot_helper = Bot::new(root_store.clone(), prefix);
+        let baka_helper = Baka::new(root_store.clone(), prefix);
 
-        // Append one human turn and one async session_completion turn to Bot A's history.
+        // Append one human turn and one async session_completion turn to Baka A's history.
         let empty = ContentBlob::json(&json!({})).unwrap();
         let model_binding = ModelBinding {
             host_root_id: None,
@@ -3939,7 +3946,7 @@ mod prompt_tests {
         let append_turn =
             |turn_id: &str, prompt: &str, origin: Option<MessageOrigin>, at_ms: i64| {
                 let state = state.clone();
-                let bot_a = bot_a.clone();
+                let baka_a = baka_a.clone();
                 let run_owner = run_owner.clone();
                 let empty = empty.clone();
                 let model_binding = model_binding.clone();
@@ -3970,7 +3977,7 @@ mod prompt_tests {
                     let blob = empty.reference().clone();
                     let spec = RunSpec {
                         schema_version: SCHEMA_VERSION,
-                        session_id: bot_a,
+                        session_id: baka_a,
                         owner: run_owner,
                         turn_id,
                         origin: RunOrigin::Local,
@@ -4057,15 +4064,15 @@ mod prompt_tests {
         )
         .await;
 
-        // Record a visible SendUser outbox entry + Head for t-async (matching Bot::append).
-        bot_helper
+        // Record a visible SendUser outbox entry + Head for t-async (matching Baka::append).
+        baka_helper
             .storage
             .batch(vec![
                 Mutation {
-                    key: message_key(&bot_a, 1),
+                    key: message_key(&baka_a, 1),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 1,
                             message_id: "su-1".into(),
@@ -4082,7 +4089,7 @@ mod prompt_tests {
                     ),
                 },
                 Mutation {
-                    key: head_key(&bot_a),
+                    key: head_key(&baka_a),
                     expected_revision: None,
                     data: Data::Present(
                         serde_json::to_value(Head {
@@ -4098,12 +4105,12 @@ mod prompt_tests {
             .await
             .expect("commit outbox message");
 
-        // Verify pre-cancelled token aborts Bot::landmark_labels immediately.
+        // Verify pre-cancelled token aborts Baka::landmark_labels immediately.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(
-            bot_helper
-                .landmark_labels(&bot_a, &cancelled)
+            baka_helper
+                .landmark_labels(&baka_a, &cancelled)
                 .await
                 .is_err(),
             "cancelled landmark_labels scan must abort"
@@ -4112,17 +4119,17 @@ mod prompt_tests {
         let through = maka_agent_state::session_history::SessionHistory::new(
             root_store.data_writer().expect("history writer"),
             run_owner.clone(),
-            bot_a.clone(),
+            baka_a.clone(),
         )
         .capture()
         .await
         .expect("capture history cut")
         .through_sequence;
 
-        // Active Bot A includes both human turn and async SendUser turn with sanitized preview.
+        // Active Baka A includes both human turn and async SendUser turn with sanitized preview.
         let active_landmarks = query(
             "historyLandmarks",
-            json!({ "sessionId": bot_a, "through": through }),
+            json!({ "sessionId": baka_a, "through": through }),
         )
         .await;
         let active_items = active_landmarks["landmarks"]
@@ -4135,11 +4142,11 @@ mod prompt_tests {
         assert_eq!(active_turns, vec!["t-human", "t-async"]);
         assert_eq!(active_items[1]["label"], "Async report ready");
 
-        // End-to-end RPC check: active Bot Chat history folds activity rows instead of downgrading to Conversation.
-        let bot_chat_page = query(
+        // End-to-end RPC check: active Baka Chat history folds activity rows instead of downgrading to Conversation.
+        let baka_chat_page = query(
             "history",
             json!({
-                "sessionId": bot_a,
+                "sessionId": baka_a,
                 "through": through,
                 "position": { "kind": "tail" },
                 "view": "chat",
@@ -4147,8 +4154,8 @@ mod prompt_tests {
             }),
         )
         .await;
-        let bot_chat_chunks = bot_chat_page["chunks"].as_array().expect("chat chunks");
-        let async_chunk = bot_chat_chunks
+        let baka_chat_chunks = baka_chat_page["chunks"].as_array().expect("chat chunks");
+        let async_chunk = baka_chat_chunks
             .iter()
             .find(|c| c["turnId"].as_str() == Some("t-async"))
             .expect("folded t-async chunk");
@@ -4157,8 +4164,8 @@ mod prompt_tests {
             Some("s_worker")
         );
 
-        // End-to-end RPC check: botOutbox tail paging returns latest messages and rejects conflicting cursors.
-        let tail_outbox = query("botOutbox", json!({ "sessionId": bot_a, "tail": true })).await;
+        // End-to-end RPC check: bakaOutbox tail paging returns latest messages and rejects conflicting cursors.
+        let tail_outbox = query("bakaOutbox", json!({ "sessionId": baka_a, "tail": true })).await;
         assert_eq!(tail_outbox["messages"][0]["sequence"], 1);
         assert!(tail_outbox.get("nextBefore").is_none());
         let conflict = services
@@ -4172,8 +4179,8 @@ mod prompt_tests {
             .call(
                 "agent",
                 0,
-                "botOutbox".to_string(),
-                json!({ "sessionId": bot_a, "after": 1, "tail": true }),
+                "bakaOutbox".to_string(),
+                json!({ "sessionId": baka_a, "after": 1, "tail": true }),
                 Attachments::new(),
             )
             .expect("conflict call")
@@ -4183,26 +4190,26 @@ mod prompt_tests {
             "conflicting after + tail must be rejected"
         );
 
-        // 2. Archive Bot A and open replacement Bot B.
-        let read_a = query("sessionRead", json!({ "sessionId": bot_a })).await;
+        // 2. Archive Baka A and open replacement Baka B.
+        let read_a = query("sessionRead", json!({ "sessionId": baka_a })).await;
         let archived_a = mutate(
             "changeSession",
             json!({
-                "sessionId": bot_a,
+                "sessionId": baka_a,
                 "expectedRevision": read_a["session"]["revision"],
                 "action": "archive"
             }),
         )
         .await;
         assert_eq!(archived_a["kind"], "changed", "{archived_a}");
-        let opened_b = mutate("openBot", json!({ "title": "Bot B" })).await;
+        let opened_b = mutate("openBaka", json!({ "title": "Baka B" })).await;
         assert_eq!(opened_b["kind"], "opened", "{opened_b}");
-        assert_ne!(opened_b["sessionId"].as_str(), Some(bot_a.as_str()));
+        assert_ne!(opened_b["sessionId"].as_str(), Some(baka_a.as_str()));
 
-        // Archived former Bot A still renders in Bot view and keeps its async landmark.
+        // Archived former Baka A still renders in Baka view and keeps its async landmark.
         let archived_landmarks = query(
             "historyLandmarks",
-            json!({ "sessionId": bot_a, "through": through }),
+            json!({ "sessionId": baka_a, "through": through }),
         )
         .await;
         let archived_turns: Vec<&str> = archived_landmarks["landmarks"]
@@ -4213,11 +4220,11 @@ mod prompt_tests {
             .collect();
         assert_eq!(archived_turns, vec!["t-human", "t-async"]);
 
-        // 3. Restore former Bot A back into an ordinary conversation.
+        // 3. Restore former Baka A back into an ordinary conversation.
         let restored_a = mutate(
             "changeSession",
             json!({
-                "sessionId": bot_a,
+                "sessionId": baka_a,
                 "expectedRevision": archived_a["session"]["revision"],
                 "action": "restore"
             }),
@@ -4225,10 +4232,10 @@ mod prompt_tests {
         .await;
         assert_eq!(restored_a["kind"], "changed", "{restored_a}");
 
-        // Restored former Bot A must use human-only landmark sampling (no old async replies).
+        // Restored former Baka A must use human-only landmark sampling (no old async replies).
         let restored_landmarks = query(
             "historyLandmarks",
-            json!({ "sessionId": bot_a, "through": through }),
+            json!({ "sessionId": baka_a, "through": through }),
         )
         .await;
         let restored_turns: Vec<&str> = restored_landmarks["landmarks"]
@@ -4245,7 +4252,7 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn bot_landmark_cache_hits_at_same_head_folds_deltas_and_resets_on_bot_switch() {
+    async fn baka_landmark_cache_hits_at_same_head_folds_deltas_and_resets_on_baka_switch() {
         use maka_event_log::{
             ROOT_MIGRATIONS, RootStore,
             root::{RootNamespaces, RootOwner},
@@ -4269,23 +4276,23 @@ mod prompt_tests {
                 .await
                 .expect("open root store"),
         );
-        let bot = Bot::new(root_store, "s_cache_".into());
+        let baka = Baka::new(root_store, "s_cache_".into());
         let stop = CancellationToken::new();
 
-        // Register Bot A as active.
-        bot.observe(Registration {
+        // Register Baka A as active.
+        baka.observe(Registration {
             revision: Some(1),
             session: Some("s_cache_a".into()),
         });
 
-        let head_rev = bot
+        let head_rev = baka
             .storage
             .batch(vec![
                 Mutation {
                     key: message_key("s_cache_a", 1),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -4320,23 +4327,23 @@ mod prompt_tests {
             .revision;
 
         // 1. Initial call populates cache (1 scan).
-        let first = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        let first = baka.landmark_labels("s_cache_a", &stop).await.unwrap();
         assert_eq!(first.get("t-1").map(String::as_str), Some("First report"));
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 1);
 
         // 2. Repeated call at identical Head.through hits cache with 0 additional scans.
-        let second = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        let second = baka.landmark_labels("s_cache_a", &stop).await.unwrap();
         assert_eq!(second, first);
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 1);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 1);
 
         // 3. Append message 2 and advance Head.through to 2; incremental fold preserves t-1 and adds t-2.
-        bot.storage
+        baka.storage
             .batch(vec![
                 Mutation {
                     key: message_key("s_cache_a", 2),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -4369,41 +4376,41 @@ mod prompt_tests {
             .await
             .expect("commit message 2");
 
-        let third = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        let third = baka.landmark_labels("s_cache_a", &stop).await.unwrap();
         assert_eq!(third.get("t-1").map(String::as_str), Some("First report"));
         assert_eq!(third.get("t-2").map(String::as_str), Some("Second report"));
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 2);
 
         // Repeat at Head.through == 2 -> 0 additional scans.
-        let fourth = bot.landmark_labels("s_cache_a", &stop).await.unwrap();
+        let fourth = baka.landmark_labels("s_cache_a", &stop).await.unwrap();
         assert_eq!(fourth, third);
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 2);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 2);
 
-        // 4. Switching active Bot releases old cache and rebuilds cleanly for Bot B.
-        bot.observe(Registration {
+        // 4. Switching active Baka releases old cache and rebuilds cleanly for Baka B.
+        baka.observe(Registration {
             revision: Some(2),
             session: Some("s_cache_b".into()),
         });
         assert!(
-            bot.landmark_cache
+            baka.landmark_cache
                 .read()
-                .expect("bot landmark cache")
+                .expect("baka landmark cache")
                 .is_none(),
-            "switching Bot must release previous Bot's landmark cache"
+            "switching Baka must release previous Baka's landmark cache"
         );
 
-        bot.storage
+        baka.storage
             .batch(vec![
                 Mutation {
                     key: message_key("s_cache_b", 1),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 1,
                             message_id: "mb1".into(),
                             index: 0,
-                            text: "Bot B report".into(),
+                            text: "Baka B report".into(),
                             attachments: Vec::new(),
                             choices: None,
                             at: 3_000,
@@ -4429,24 +4436,24 @@ mod prompt_tests {
                 },
             ])
             .await
-            .expect("commit bot B message");
+            .expect("commit baka B message");
 
-        let bot_b_labels = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
-        assert_eq!(bot_b_labels.len(), 1);
+        let baka_b_labels = baka.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(baka_b_labels.len(), 1);
         assert_eq!(
-            bot_b_labels.get("tb-1").map(String::as_str),
-            Some("Bot B report")
+            baka_b_labels.get("tb-1").map(String::as_str),
+            Some("Baka B report")
         );
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 3);
 
-        // Bot B repeat hits cache (still 3 total scans).
-        let bot_b_cached = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
-        assert_eq!(bot_b_cached, bot_b_labels);
-        assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+        // Baka B repeat hits cache (still 3 total scans).
+        let baka_b_cached = baka.landmark_labels("s_cache_b", &stop).await.unwrap();
+        assert_eq!(baka_b_cached, baka_b_labels);
+        assert_eq!(baka.landmark_scan_count.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
-    async fn bot_workspace_fixed_to_home_without_project_pollution_or_workspace_change() {
+    async fn baka_workspace_fixed_to_home_without_project_pollution_or_workspace_change() {
         use maka_agent_state::DriverDomain;
         use maka_capabilities::call::Identity;
         use maka_event_log::{
@@ -4613,7 +4620,7 @@ mod prompt_tests {
                             "usePackage": "host",
                             "configuration": {
                                 "values": {
-                                    "bot": true,
+                                    "baka": true,
                                     "assistant": {
                                         "home": fake_home.to_string_lossy()
                                     },
@@ -4649,7 +4656,7 @@ mod prompt_tests {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "openBot",
+                            "openBaka",
                             "observe",
                             "sessionRead",
                             "projects",
@@ -4742,40 +4749,40 @@ mod prompt_tests {
             }
         };
 
-        // 1. openBot accepts legacy workspace field for wire compat, but pins Bot to $HOME.
+        // 1. openBaka accepts legacy workspace field for wire compat, but pins Baka to $HOME.
         let opened = mutate(
-            "openBot",
+            "openBaka",
             json!({
-                "title": "Bot Home",
+                "title": "Baka Home",
                 "workspace": { "kind": "directory", "path": other_dir.to_string_lossy() }
             }),
         )
         .await;
         assert_eq!(opened["kind"], "opened", "{opened}");
-        let bot_id = opened["sessionId"].as_str().expect("bot id").to_owned();
+        let baka_id = opened["sessionId"].as_str().expect("baka id").to_owned();
 
-        let session = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        let session = query("sessionRead", json!({ "sessionId": baka_id })).await;
         assert_eq!(
             session["session"]["workspacePath"].as_str(),
             Some(expected_home.as_str()),
-            "Bot workspace must be pinned to home directory: {session}"
+            "Baka workspace must be pinned to home directory: {session}"
         );
-        let observed = query("observe", json!({ "sessionId": bot_id })).await;
+        let observed = query("observe", json!({ "sessionId": baka_id })).await;
         assert!(
             observed["session"]["workspace"]["projectId"].is_null(),
-            "Bot workspace must not attach a projectId: {observed}"
+            "Baka workspace must not attach a projectId: {observed}"
         );
 
-        // 2. Opening Bot must not register $HOME into the persisted projects table.
+        // 2. Opening Baka must not register $HOME into the persisted projects table.
         let projects = query("projects", json!({ "kind": "list", "cursor": null })).await;
         assert_eq!(
             projects["projects"].as_array().map(Vec::len),
             Some(0),
-            "Bot creation must not pollute projects table with $HOME: {projects}"
+            "Baka creation must not pollute projects table with $HOME: {projects}"
         );
 
-        // 3. Roles for Bot ($HOME) must not duplicate user roles as project scope.
-        let roles = query("roles", json!({ "sessionId": bot_id })).await;
+        // 3. Roles for Baka ($HOME) must not duplicate user roles as project scope.
+        let roles = query("roles", json!({ "sessionId": baka_id })).await;
         let role_list = roles["roles"].as_array().expect("roles array");
         assert_eq!(role_list.len(), 1, "home role must appear once: {roles}");
         assert_eq!(role_list[0]["slug"], "home-reviewer");
@@ -4792,11 +4799,11 @@ mod prompt_tests {
             "home workspace must advertise user:maka as writable: {roles}"
         );
 
-        // 4. changeSessionWorkspace rejects Bot sessions and leaves workspace untouched.
+        // 4. changeSessionWorkspace rejects Baka sessions and leaves workspace untouched.
         let changed = mutate(
             "changeSessionWorkspace",
             json!({
-                "sessionId": bot_id,
+                "sessionId": baka_id,
                 "expectedRevision": session["session"]["revision"],
                 "path": other_dir.to_string_lossy()
             }),
@@ -4804,7 +4811,7 @@ mod prompt_tests {
         .await;
         assert_eq!(changed["kind"], "rejected", "{changed}");
         assert_eq!(changed["reason"], "session_unavailable", "{changed}");
-        let after = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        let after = query("sessionRead", json!({ "sessionId": baka_id })).await;
         assert_eq!(
             after["session"]["workspacePath"].as_str(),
             Some(expected_home.as_str()),
@@ -4815,9 +4822,9 @@ mod prompt_tests {
         }
     }
 
-    async fn temp_bot_store(
+    async fn temp_baka_store(
         prefix: &str,
-    ) -> (tempfile::TempDir, Arc<maka_event_log::RootStore>, Arc<Bot>) {
+    ) -> (tempfile::TempDir, Arc<maka_event_log::RootStore>, Arc<Baka>) {
         use maka_event_log::{
             ROOT_MIGRATIONS, RootStore,
             root::{RootNamespaces, RootOwner},
@@ -4834,8 +4841,8 @@ mod prompt_tests {
             .expect("create root"),
         );
         let store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
-        let bot = Arc::new(Bot::new(store.clone(), prefix.into()));
-        (dir, store, bot)
+        let baka = Arc::new(Baka::new(store.clone(), prefix.into()));
+        (dir, store, baka)
     }
 
     #[test]
@@ -4865,18 +4872,18 @@ mod prompt_tests {
             worker_session_id: None,
             reply_to_message_id: None,
         };
-        let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
+        let prepared = prepare_baka_reply(" result-1 ".into(), vec![text("Hello")], None, false)
             .expect("valid sleep reply");
         assert_eq!(prepared.message_id, "result-1");
-        assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
-        assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
-        assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
+        assert!(prepare_baka_reply("  ".into(), vec![text("Hello")], None, false).is_err());
+        assert!(prepare_baka_reply("result-1".into(), Vec::new(), None, false).is_err());
+        assert!(prepare_baka_reply("result-1".into(), vec![text("  ")], None, false).is_err());
         let discovery = Some(DiscoveryDecision {
             record: "record-1".into(),
             reason: "test".into(),
         });
         assert!(
-            prepare_bot_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
+            prepare_baka_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
         );
         let input: SleepInput = serde_json::from_value(serde_json::json!({
             "reply": {"messageId": "final", "messages": [{"text": "Hello."}]}
@@ -4892,9 +4899,9 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn bot_tool_contracts_register_expected_nesting_semantics_and_schema() {
-        let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
-        let defs = bot.tools();
+    async fn baka_tool_contracts_register_expected_nesting_semantics_and_schema() {
+        let (_dir, _store, baka) = temp_baka_store("tool_desc_").await;
+        let defs = baka.tools();
         for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
             let tool = defs
                 .iter()
@@ -4921,19 +4928,19 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn open_choices_backfills_legacy_outbox_once_and_reads_o1() {
-        let (_dir, _store, bot) = temp_bot_store("legacy_").await;
+        let (_dir, _store, baka) = temp_baka_store("legacy_").await;
         let session = "s_legacy";
-        let mk_prompt = |id: &str, resolved: bool| BotChoicePrompt {
+        let mk_prompt = |id: &str, resolved: bool| BakaChoicePrompt {
             id: id.into(),
             prompt: format!("Prompt {id}"),
-            mode: BotChoiceMode::Single,
-            options: vec![BotChoiceOption {
+            mode: BakaChoiceMode::Single,
+            options: vec![BakaChoiceOption {
                 id: "ok".into(),
                 label: "OK".into(),
                 description: None,
             }],
             allow_other: false,
-            resolution: resolved.then(|| BotChoiceResolution {
+            resolution: resolved.then(|| BakaChoiceResolution {
                 selected_option_ids: vec!["ok".into()],
                 selected_labels: vec!["OK".into()],
                 note: None,
@@ -4943,13 +4950,13 @@ mod prompt_tests {
                 dismissed_by: None,
             }),
         };
-        bot.storage
+        baka.storage
             .batch(vec![
                 Mutation {
                     key: message_key(session, 1),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 1,
                             message_id: "m1".into(),
@@ -4969,7 +4976,7 @@ mod prompt_tests {
                     key: message_key(session, 2),
                     expected_revision: None,
                     data: Data::Present(
-                        serde_json::to_value(BotMessage {
+                        serde_json::to_value(BakaMessage {
                             discovery: None,
                             sequence: 2,
                             message_id: "m2".into(),
@@ -5000,11 +5007,11 @@ mod prompt_tests {
             .await
             .expect("seed legacy db");
 
-        let first = bot.open_choices(session).await.expect("backfill");
+        let first = baka.open_choices(session).await.expect("backfill");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].sequence, 2);
         assert_eq!(first[0].choices.id, "open_old");
-        let persisted = bot
+        let persisted = baka
             .read::<OpenChoicesIndex>(&open_choices_key(session))
             .await
             .unwrap()
@@ -5015,18 +5022,18 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn append_rejects_duplicate_open_choice_ids_and_dismiss_allows_reuse() {
-        let (_dir, store, bot) = temp_bot_store("dup_").await;
+        let (_dir, store, baka) = temp_baka_store("dup_").await;
         let writer = store.data_writer().expect("data writer");
         let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
         let session = "s_dup";
-        let mk_msg = |id: Option<&str>, prompt: &str| RecordedBotMessage {
+        let mk_msg = |id: Option<&str>, prompt: &str| RecordedBakaMessage {
             text: String::new(),
             attachments: Vec::new(),
             choices: Some(choices::NormalizedChoiceInput {
                 id: id.map(str::to_owned),
                 prompt: prompt.into(),
-                mode: BotChoiceMode::Single,
-                options: vec![BotChoiceOption {
+                mode: BakaChoiceMode::Single,
+                options: vec![BakaChoiceOption {
                     id: "done".into(),
                     label: "Done".into(),
                     description: None,
@@ -5038,7 +5045,7 @@ mod prompt_tests {
         };
 
         // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
-        let batch_err = bot
+        let batch_err = baka
             .append(
                 writer.clone(),
                 artifacts.clone(),
@@ -5055,7 +5062,7 @@ mod prompt_tests {
             .await;
         assert!(batch_err.is_err(), "same-batch collision must fail");
 
-        bot.append(
+        baka.append(
             writer.clone(),
             artifacts.clone(),
             Vec::new(),
@@ -5072,7 +5079,7 @@ mod prompt_tests {
         .expect("append initial card");
 
         // Second open card with the same id is rejected while first is still open.
-        let dup_err = bot
+        let dup_err = baka
             .append(
                 writer.clone(),
                 artifacts.clone(),
@@ -5090,7 +5097,7 @@ mod prompt_tests {
         assert!(dup_err.is_err(), "duplicate open choice id must fail");
 
         // After dismissing the first card, the id can be reused cleanly for a fresh card.
-        let dismissed = bot
+        let dismissed = baka
             .dismiss_open_choice_by_id(
                 writer.clone(),
                 session,
@@ -5103,14 +5110,14 @@ mod prompt_tests {
             .expect("dismissed");
         assert!(matches!(
             dismissed,
-            BotChoiceDismissResult::Dismissed {
+            BakaChoiceDismissResult::Dismissed {
                 choice_resolution_revision: 1,
                 ..
             }
         ));
-        assert!(bot.open_choices(session).await.unwrap().is_empty());
+        assert!(baka.open_choices(session).await.unwrap().is_empty());
 
-        bot.append(
+        baka.append(
             writer,
             artifacts,
             Vec::new(),
@@ -5125,22 +5132,22 @@ mod prompt_tests {
         )
         .await
         .expect("reused id after dismiss succeeds");
-        let open = bot.open_choices(session).await.unwrap();
+        let open = baka.open_choices(session).await.unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].sequence, 2);
         assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
     }
 
     #[tokio::test]
-    async fn bot_outbox_tail_and_before_paging_and_after_compat() {
-        let (_dir, root, bot) = temp_bot_store("bot-tail-paging-").await;
+    async fn baka_outbox_tail_and_before_paging_and_after_compat() {
+        let (_dir, root, baka) = temp_baka_store("baka-tail-paging-").await;
         let writer = root.data_writer().unwrap();
-        let storage = bot.storage.clone();
+        let storage = baka.storage.clone();
         let session = "s_outbox_tail";
 
         let mut mutations = Vec::with_capacity(251);
         for seq in 1..=250u64 {
-            let msg = BotMessage {
+            let msg = BakaMessage {
                 sequence: seq,
                 message_id: format!("m-{seq}"),
                 index: 0,
@@ -5175,42 +5182,42 @@ mod prompt_tests {
             .await
             .unwrap();
 
-        let (head1, page1, next_before1) = bot.page_before(session, None, 100).await.unwrap();
+        let (head1, page1, next_before1) = baka.page_before(session, None, 100).await.unwrap();
         assert_eq!(head1.through, 250);
         assert_eq!(page1.len(), 100);
         assert_eq!(page1.first().unwrap().sequence, 151);
         assert_eq!(page1.last().unwrap().sequence, 250);
         assert_eq!(next_before1, Some(151));
 
-        let (_, page2, next_before2) = bot.page_before(session, next_before1, 100).await.unwrap();
+        let (_, page2, next_before2) = baka.page_before(session, next_before1, 100).await.unwrap();
         assert_eq!(page2.len(), 100);
         assert_eq!(page2.first().unwrap().sequence, 51);
         assert_eq!(page2.last().unwrap().sequence, 150);
         assert_eq!(next_before2, Some(51));
 
-        let (_, page3, next_before3) = bot.page_before(session, next_before2, 100).await.unwrap();
+        let (_, page3, next_before3) = baka.page_before(session, next_before2, 100).await.unwrap();
         assert_eq!(page3.len(), 50);
         assert_eq!(page3.first().unwrap().sequence, 1);
         assert_eq!(page3.last().unwrap().sequence, 50);
         assert_eq!(next_before3, None);
 
-        let (_, empty0, nb0) = bot.page_before(session, Some(0), 100).await.unwrap();
+        let (_, empty0, nb0) = baka.page_before(session, Some(0), 100).await.unwrap();
         assert!(empty0.is_empty());
         assert_eq!(nb0, None);
-        let (_, empty1, nb1) = bot.page_before(session, Some(1), 100).await.unwrap();
+        let (_, empty1, nb1) = baka.page_before(session, Some(1), 100).await.unwrap();
         assert!(empty1.is_empty());
         assert_eq!(nb1, None);
 
         // Legacy forward paging stays identical.
-        let (_, fwd1, more1) = bot.page(session, 0, 100).await.unwrap();
+        let (_, fwd1, more1) = baka.page(session, 0, 100).await.unwrap();
         assert_eq!(fwd1.first().unwrap().sequence, 1);
         assert_eq!(fwd1.last().unwrap().sequence, 100);
         assert!(more1);
-        let (_, fwd2, more2) = bot.page(session, 100, 100).await.unwrap();
+        let (_, fwd2, more2) = baka.page(session, 100, 100).await.unwrap();
         assert_eq!(fwd2.first().unwrap().sequence, 101);
         assert_eq!(fwd2.last().unwrap().sequence, 200);
         assert!(more2);
-        let (_, fwd3, more3) = bot.page(session, 200, 100).await.unwrap();
+        let (_, fwd3, more3) = baka.page(session, 200, 100).await.unwrap();
         assert_eq!(fwd3.first().unwrap().sequence, 201);
         assert_eq!(fwd3.last().unwrap().sequence, 250);
         assert!(!more3);
@@ -5219,7 +5226,7 @@ mod prompt_tests {
         let sparse = "s_outbox_sparse";
         let mut sparse_mutations = Vec::new();
         for seq in [1u64, 50, 200] {
-            let msg = BotMessage {
+            let msg = BakaMessage {
                 sequence: seq,
                 message_id: format!("sm-{seq}"),
                 index: 0,
@@ -5257,27 +5264,27 @@ mod prompt_tests {
             )
             .await
             .unwrap();
-        let (_, sp1, sp_nb1) = bot.page_before(sparse, None, 2).await.unwrap();
+        let (_, sp1, sp_nb1) = baka.page_before(sparse, None, 2).await.unwrap();
         assert_eq!(
             sp1.iter().map(|m| m.sequence).collect::<Vec<_>>(),
             vec![50, 200]
         );
         assert_eq!(sp_nb1, Some(50));
-        let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
+        let (_, sp2, sp_nb2) = baka.page_before(sparse, sp_nb1, 2).await.unwrap();
         assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
         assert_eq!(sp_nb2, None);
     }
 
     #[tokio::test]
     async fn append_persists_distinct_worker_session_ids_in_same_turn_and_reloads_cleanly() {
-        let (_dir, root, bot) = temp_bot_store("s_multi_worker_").await;
+        let (_dir, root, baka) = temp_baka_store("s_multi_worker_").await;
         let writer = root.data_writer().expect("data writer");
         let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
-        let session = "s_bot_multi_worker";
+        let session = "s_baka_multi_worker";
         let shared_turn = "turn-shared-multi-worker";
 
         // Two separate SendUser calls in the same turn reporting two independent workers.
-        bot.append(
+        baka.append(
             writer.clone(),
             artifacts.clone(),
             Vec::new(),
@@ -5286,7 +5293,7 @@ mod prompt_tests {
             true,
             "m-worker-a",
             "fp-worker-a",
-            vec![RecordedBotMessage {
+            vec![RecordedBakaMessage {
                 text: "Worker A completed Git check.".into(),
                 attachments: Vec::new(),
                 choices: None,
@@ -5299,7 +5306,7 @@ mod prompt_tests {
         .await
         .expect("append worker A report");
 
-        bot.append(
+        baka.append(
             writer.clone(),
             artifacts.clone(),
             Vec::new(),
@@ -5309,14 +5316,14 @@ mod prompt_tests {
             "m-worker-b",
             "fp-worker-b",
             vec![
-                RecordedBotMessage {
+                RecordedBakaMessage {
                     text: "Worker B finished doc count.".into(),
                     attachments: Vec::new(),
                     choices: None,
                     worker_session_id: Some("worker-docs".into()),
                     reply_to_message_id: None,
                 },
-                RecordedBotMessage {
+                RecordedBakaMessage {
                     text: "Ordinary follow-up note without worker source.".into(),
                     attachments: Vec::new(),
                     choices: None,
@@ -5331,7 +5338,7 @@ mod prompt_tests {
         .expect("append worker B report and ordinary note");
 
         // Reload via both forward `page` and tail `page_before` and verify exact per-message attribution.
-        let (_, forward, more) = bot.page(session, 0, 20).await.unwrap();
+        let (_, forward, more) = baka.page(session, 0, 20).await.unwrap();
         assert!(!more);
         assert_eq!(forward.len(), 3);
         assert_eq!(forward[0].turn_id.as_deref(), Some(shared_turn));
@@ -5341,7 +5348,7 @@ mod prompt_tests {
         assert_eq!(forward[2].turn_id.as_deref(), Some(shared_turn));
         assert_eq!(forward[2].worker_session_id, None);
 
-        let (_, tail, next_before) = bot.page_before(session, None, 20).await.unwrap();
+        let (_, tail, next_before) = baka.page_before(session, None, 20).await.unwrap();
         assert_eq!(next_before, None);
         assert_eq!(tail, forward);
 
@@ -5350,15 +5357,15 @@ mod prompt_tests {
             "sequence": 9,
             "messageId": "m-legacy",
             "index": 0,
-            "text": "Legacy Bot reply",
+            "text": "Legacy Baka reply",
             "at": 11_000,
             "turnId": "turn-legacy"
         });
-        let legacy: BotMessage = serde_json::from_value(legacy_json).expect("legacy BotMessage");
+        let legacy: BakaMessage = serde_json::from_value(legacy_json).expect("legacy BakaMessage");
         assert_eq!(legacy.worker_session_id, None);
 
-        // prepare_bot_reply rejects blank workerSessionId and distinguishes fingerprints.
-        let blank_err = prepare_bot_reply(
+        // prepare_baka_reply rejects blank workerSessionId and distinguishes fingerprints.
+        let blank_err = prepare_baka_reply(
             "m-blank".into(),
             vec![SendUserMessage {
                 text: "Hello".into(),
@@ -5372,7 +5379,7 @@ mod prompt_tests {
         );
         assert!(blank_err.is_err());
 
-        let fp_a = prepare_bot_reply(
+        let fp_a = prepare_baka_reply(
             "m-fp".into(),
             vec![SendUserMessage {
                 text: "Done".into(),
@@ -5386,7 +5393,7 @@ mod prompt_tests {
         )
         .expect("fp_a")
         .fingerprint;
-        let fp_b = prepare_bot_reply(
+        let fp_b = prepare_baka_reply(
             "m-fp".into(),
             vec![SendUserMessage {
                 text: "Done".into(),
@@ -5405,13 +5412,13 @@ mod prompt_tests {
 
     #[tokio::test]
     async fn append_persists_reply_to_message_id_and_rejects_blank_targets() {
-        let (_dir, root, bot) = temp_bot_store("s_reply_target_").await;
+        let (_dir, root, baka) = temp_baka_store("s_reply_target_").await;
         let writer = root.data_writer().expect("data writer");
         let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
-        let session = "s_bot_reply_target";
+        let session = "s_baka_reply_target";
         let turn_id = "turn-reply-target";
 
-        bot.append(
+        baka.append(
             writer.clone(),
             artifacts.clone(),
             Vec::new(),
@@ -5421,14 +5428,14 @@ mod prompt_tests {
             "m-reply-1",
             "fp-reply-1",
             vec![
-                RecordedBotMessage {
+                RecordedBakaMessage {
                     text: "Answering your earlier question.".into(),
                     attachments: Vec::new(),
                     choices: None,
                     worker_session_id: None,
                     reply_to_message_id: Some("user-msg-1".into()),
                 },
-                RecordedBotMessage {
+                RecordedBakaMessage {
                     text: "Ordinary adjacent follow-up.".into(),
                     attachments: Vec::new(),
                     choices: None,
@@ -5442,7 +5449,7 @@ mod prompt_tests {
         .await
         .expect("append reply messages");
 
-        let (_, forward, more) = bot.page(session, 0, 20).await.unwrap();
+        let (_, forward, more) = baka.page(session, 0, 20).await.unwrap();
         assert!(!more);
         assert_eq!(forward.len(), 2);
         assert_eq!(
@@ -5451,7 +5458,7 @@ mod prompt_tests {
         );
         assert_eq!(forward[1].reply_to_message_id, None);
 
-        let (_, tail, next_before) = bot.page_before(session, None, 20).await.unwrap();
+        let (_, tail, next_before) = baka.page_before(session, None, 20).await.unwrap();
         assert_eq!(next_before, None);
         assert_eq!(tail, forward);
 
@@ -5460,15 +5467,15 @@ mod prompt_tests {
             "sequence": 9,
             "messageId": "m-legacy",
             "index": 0,
-            "text": "Legacy Bot reply",
+            "text": "Legacy Baka reply",
             "at": 11_000,
             "turnId": "turn-legacy"
         });
-        let legacy: BotMessage = serde_json::from_value(legacy_json).expect("legacy BotMessage");
+        let legacy: BakaMessage = serde_json::from_value(legacy_json).expect("legacy BakaMessage");
         assert_eq!(legacy.reply_to_message_id, None);
 
-        // prepare_bot_reply rejects blank replyToMessageId and distinguishes fingerprints.
-        let blank_reply_err = prepare_bot_reply(
+        // prepare_baka_reply rejects blank replyToMessageId and distinguishes fingerprints.
+        let blank_reply_err = prepare_baka_reply(
             "m-blank-reply".into(),
             vec![SendUserMessage {
                 text: "Hello".into(),
@@ -5482,7 +5489,7 @@ mod prompt_tests {
         );
         assert!(blank_reply_err.is_err());
 
-        let fp_plain = prepare_bot_reply(
+        let fp_plain = prepare_baka_reply(
             "m-fp".into(),
             vec![SendUserMessage {
                 text: "Done".into(),
@@ -5496,7 +5503,7 @@ mod prompt_tests {
         )
         .expect("fp_plain")
         .fingerprint;
-        let fp_reply = prepare_bot_reply(
+        let fp_reply = prepare_baka_reply(
             "m-fp".into(),
             vec![SendUserMessage {
                 text: "Done".into(),
@@ -5516,14 +5523,14 @@ mod prompt_tests {
     #[tokio::test]
     async fn sweep_expired_choices_handles_off_unexpired_expiry_shortening_and_idempotency() {
         use crate::contract::{
-            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+            BakaChoiceDismissActor, BakaChoiceMode, BakaChoiceOption, BakaChoicePrompt,
         };
-        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+        use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 
-        let (_dir, root, bot) = temp_bot_store("s_expire_").await;
-        let session = "s_expire_bot";
+        let (_dir, root, baka) = temp_baka_store("s_expire_").await;
+        let session = "s_expire_baka";
         let writer = root.data_writer().unwrap();
-        let storage = &bot.storage;
+        let storage = &baka.storage;
 
         let base_ms = 1_700_000_000_000i64;
         let hour_ms = 60 * 60 * 1_000i64;
@@ -5536,11 +5543,11 @@ mod prompt_tests {
         let mut open_items = Vec::new();
         let mut mutations = Vec::new();
         for (seq, id, at) in ages {
-            let prompt = BotChoicePrompt {
+            let prompt = BakaChoicePrompt {
                 id: id.into(),
                 prompt: format!("Prompt {id}"),
-                mode: BotChoiceMode::Single,
-                options: vec![BotChoiceOption {
+                mode: BakaChoiceMode::Single,
+                options: vec![BakaChoiceOption {
                     id: "ok".into(),
                     label: "OK".into(),
                     description: None,
@@ -5548,7 +5555,7 @@ mod prompt_tests {
                 allow_other: false,
                 resolution: None,
             };
-            open_items.push(BotOpenChoice {
+            open_items.push(BakaOpenChoice {
                 sequence: seq,
                 turn_id: Some(format!("turn-{seq}")),
                 at,
@@ -5558,7 +5565,7 @@ mod prompt_tests {
                 key: message_key(session, seq),
                 expected_revision: None,
                 data: Data::Present(
-                    serde_json::to_value(BotMessage {
+                    serde_json::to_value(BakaMessage {
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -5598,41 +5605,41 @@ mod prompt_tests {
             .await
             .unwrap();
 
-        let mut changes = bot.changed.subscribe();
+        let mut changes = baka.changed.subscribe();
         changes.borrow_and_update();
 
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::Off,
+                BakaChoiceAutoExpire::Off,
                 base_ms,
             )
             .await
             .unwrap(),
             0
         );
-        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+        assert_eq!(baka.open_choices(session).await.unwrap().len(), 3);
         assert!(!changes.has_changed().unwrap());
 
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::After7d,
+                BakaChoiceAutoExpire::After7d,
                 base_ms,
             )
             .await
             .unwrap(),
             0
         );
-        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+        assert_eq!(baka.open_choices(session).await.unwrap().len(), 3);
 
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::After3d,
+                BakaChoiceAutoExpire::After3d,
                 base_ms,
             )
             .await
@@ -5642,7 +5649,7 @@ mod prompt_tests {
         assert!(changes.has_changed().unwrap());
         changes.borrow_and_update();
 
-        let remaining_after_3d = bot.open_choices(session).await.unwrap();
+        let remaining_after_3d = baka.open_choices(session).await.unwrap();
         assert_eq!(
             remaining_after_3d
                 .iter()
@@ -5650,15 +5657,15 @@ mod prompt_tests {
                 .collect::<Vec<_>>(),
             vec![2, 3]
         );
-        let msg1 = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let msg1 = baka.outbox_message(session, 1).await.unwrap().unwrap();
         let res1 = msg1.choices.unwrap().resolution.expect("seq 1 expired");
-        assert_eq!(res1.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res1.dismissed_by, Some(BakaChoiceDismissActor::System));
         assert_eq!(res1.note.as_deref(), Some("Expired after 3d"));
         assert_eq!(res1.resolved_at, base_ms);
         assert_eq!(res1.message_id, None);
         assert_eq!(res1.turn_id, None);
 
-        let head_after_3d = bot
+        let head_after_3d = baka
             .read::<Head>(&head_key(session))
             .await
             .unwrap()
@@ -5668,10 +5675,10 @@ mod prompt_tests {
         assert_eq!(rev_after_3d, 1);
 
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::After3d,
+                BakaChoiceAutoExpire::After3d,
                 base_ms + 1_000,
             )
             .await
@@ -5679,7 +5686,7 @@ mod prompt_tests {
             0
         );
         assert!(!changes.has_changed().unwrap());
-        let head_idempotent = bot
+        let head_idempotent = baka
             .read::<Head>(&head_key(session))
             .await
             .unwrap()
@@ -5691,10 +5698,10 @@ mod prompt_tests {
         );
 
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::After24h,
+                BakaChoiceAutoExpire::After24h,
                 base_ms,
             )
             .await
@@ -5702,7 +5709,7 @@ mod prompt_tests {
             1
         );
         assert!(changes.has_changed().unwrap());
-        let remaining_after_24h = bot.open_choices(session).await.unwrap();
+        let remaining_after_24h = baka.open_choices(session).await.unwrap();
         assert_eq!(
             remaining_after_24h
                 .iter()
@@ -5710,53 +5717,53 @@ mod prompt_tests {
                 .collect::<Vec<_>>(),
             vec![3]
         );
-        let msg2 = bot.outbox_message(session, 2).await.unwrap().unwrap();
+        let msg2 = baka.outbox_message(session, 2).await.unwrap().unwrap();
         let res2 = msg2.choices.unwrap().resolution.expect("seq 2 expired");
-        assert_eq!(res2.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res2.dismissed_by, Some(BakaChoiceDismissActor::System));
         assert_eq!(res2.note.as_deref(), Some("Expired after 24h"));
 
         let seq3_created = base_ms - 2 * hour_ms;
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer.clone(),
                 session,
-                BotChoiceAutoExpire::After24h,
+                BakaChoiceAutoExpire::After24h,
                 seq3_created + day_ms - 1,
             )
             .await
             .unwrap(),
             0
         );
-        assert_eq!(bot.open_choices(session).await.unwrap().len(), 1);
+        assert_eq!(baka.open_choices(session).await.unwrap().len(), 1);
         assert_eq!(
-            bot.sweep_expired_choices_for_session(
+            baka.sweep_expired_choices_for_session(
                 writer,
                 session,
-                BotChoiceAutoExpire::After24h,
+                BakaChoiceAutoExpire::After24h,
                 seq3_created + day_ms,
             )
             .await
             .unwrap(),
             1
         );
-        assert!(bot.open_choices(session).await.unwrap().is_empty());
+        assert!(baka.open_choices(session).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn sweep_expired_choices_batches_in_single_tx_and_handles_multiple_batches() {
         use crate::contract::{
-            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+            BakaChoiceDismissActor, BakaChoiceMode, BakaChoiceOption, BakaChoicePrompt,
         };
-        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+        use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 
-        let (_dir, root, bot) = temp_bot_store("s_batch_exp_").await;
-        let session = "s_batch_exp_bot";
+        let (_dir, root, baka) = temp_baka_store("s_batch_exp_").await;
+        let session = "s_batch_exp_baka";
         let writer = root.data_writer().unwrap();
-        let storage = &bot.storage;
+        let storage = &baka.storage;
 
         let base_ms = 1_700_000_000_000i64;
         let hour_ms = 60 * 60 * 1_000i64;
-        let expired_count = choices::BOT_CHOICE_EXPIRY_BATCH_SIZE + 7;
+        let expired_count = choices::BAKA_CHOICE_EXPIRY_BATCH_SIZE + 7;
         let fresh_count = 2usize;
         let total = expired_count + fresh_count;
 
@@ -5769,11 +5776,11 @@ mod prompt_tests {
             } else {
                 base_ms - hour_ms
             };
-            let prompt = BotChoicePrompt {
+            let prompt = BakaChoicePrompt {
                 id: format!("c_{seq}"),
                 prompt: format!("Prompt {seq}"),
-                mode: BotChoiceMode::Single,
-                options: vec![BotChoiceOption {
+                mode: BakaChoiceMode::Single,
+                options: vec![BakaChoiceOption {
                     id: "ok".into(),
                     label: "OK".into(),
                     description: None,
@@ -5781,7 +5788,7 @@ mod prompt_tests {
                 allow_other: false,
                 resolution: None,
             };
-            open_items.push(BotOpenChoice {
+            open_items.push(BakaOpenChoice {
                 sequence: seq,
                 turn_id: Some(format!("turn-{seq}")),
                 at,
@@ -5791,7 +5798,7 @@ mod prompt_tests {
                 key: message_key(session, seq),
                 expected_revision: None,
                 data: Data::Present(
-                    serde_json::to_value(BotMessage {
+                    serde_json::to_value(BakaMessage {
                         discovery: None,
                         sequence: seq,
                         message_id: format!("m-{seq}"),
@@ -5831,29 +5838,30 @@ mod prompt_tests {
             .await
             .unwrap();
 
-        let (open_rev_before, _) = bot
+        let (open_rev_before, _) = baka
             .read::<OpenChoicesIndex>(&open_choices_key(session))
             .await
             .unwrap();
-        let (head_rev_before, _) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let (head_rev_before, _) = baka.read::<Head>(&head_key(session)).await.unwrap();
 
-        let swept = bot
+        let swept = baka
             .sweep_expired_choices_for_session(
                 writer,
                 session,
-                BotChoiceAutoExpire::After24h,
+                BakaChoiceAutoExpire::After24h,
                 base_ms,
             )
             .await
             .unwrap();
         assert_eq!(swept, expired_count);
 
-        let (open_rev_after, open_after) = bot
+        let (open_rev_after, open_after) = baka
             .read::<OpenChoicesIndex>(&open_choices_key(session))
             .await
             .unwrap();
-        let (head_rev_after, head_after) = bot.read::<Head>(&head_key(session)).await.unwrap();
-        let expected_batches = expired_count.div_ceil(choices::BOT_CHOICE_EXPIRY_BATCH_SIZE) as u64;
+        let (head_rev_after, head_after) = baka.read::<Head>(&head_key(session)).await.unwrap();
+        let expected_batches =
+            expired_count.div_ceil(choices::BAKA_CHOICE_EXPIRY_BATCH_SIZE) as u64;
         assert_eq!(
             open_rev_after,
             Some(open_rev_before.unwrap() + expected_batches)
@@ -5880,11 +5888,11 @@ mod prompt_tests {
             remaining_seqs,
             vec![(expired_count + 1) as u64, (expired_count + 2) as u64]
         );
-        let first_expired = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let first_expired = baka.outbox_message(session, 1).await.unwrap().unwrap();
         let first_res = first_expired.choices.unwrap().resolution.unwrap();
-        assert_eq!(first_res.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(first_res.dismissed_by, Some(BakaChoiceDismissActor::System));
         assert_eq!(first_res.note.as_deref(), Some("Expired after 24h"));
-        let last_expired = bot
+        let last_expired = baka
             .outbox_message(session, expired_count as u64)
             .await
             .unwrap()
@@ -5896,7 +5904,7 @@ mod prompt_tests {
                 .resolution
                 .unwrap()
                 .dismissed_by,
-            Some(BotChoiceDismissActor::System)
+            Some(BakaChoiceDismissActor::System)
         );
     }
 
@@ -6019,24 +6027,24 @@ mod prompt_tests {
         }
     }
 
-    async fn open_bot_on(fx: &super::settings_test_support::Boundary) -> String {
+    async fn open_baka_on(fx: &super::settings_test_support::Boundary) -> String {
         let opened = fx
             .mutate(
-                "openBot",
+                "openBaka",
                 serde_json::json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
             )
             .await;
         assert_eq!(opened["kind"], "opened", "{opened}");
-        opened["sessionId"].as_str().expect("bot session").into()
+        opened["sessionId"].as_str().expect("baka session").into()
     }
 
-    async fn send_bot(
+    async fn send_baka(
         fx: &super::settings_test_support::Boundary,
-        bot_id: &str,
+        baka_id: &str,
         message: &str,
     ) -> Value {
         fx.send(
-            bot_id,
+            baka_id,
             serde_json::json!({ "message": message, "backend": fx.backend() }),
         )
         .await
@@ -6060,10 +6068,10 @@ mod prompt_tests {
             )
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "帮我查一下日志").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我查一下日志").await;
+        fx.wait_done(&baka_id, &sent).await;
 
         assert_eq!(
             decisions
@@ -6073,13 +6081,13 @@ mod prompt_tests {
         );
         assert_eq!(
             fx.owner
-                .bot
+                .baka
                 .commitment_history_scans
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "unconfigured decision model must short-circuit before scanning durable history"
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("马上派人去查日志"));
         fx.shutdown().await;
@@ -6103,7 +6111,7 @@ mod prompt_tests {
             )
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
         // Verify generic quick judgment works even when computer_risk/recommend_* are all disabled.
         let mut policy_snap = fx.config.runtime_policy().await.unwrap();
         policy_snap.policy.decisions.recommend_tools = false;
@@ -6115,9 +6123,9 @@ mod prompt_tests {
             .await
             .unwrap();
 
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "北京今天天气怎么样").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "北京今天天气怎么样").await;
+        fx.wait_done(&baka_id, &sent).await;
 
         assert_eq!(
             decisions
@@ -6125,7 +6133,7 @@ mod prompt_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].text, "今天北京晴，22 度。");
         fx.shutdown().await;
@@ -6160,10 +6168,10 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "帮我盯一下那个 PR").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我盯一下那个 PR").await;
+        fx.wait_done(&baka_id, &sent).await;
 
         assert!(
             nudged.load(std::sync::atomic::Ordering::SeqCst),
@@ -6176,7 +6184,7 @@ mod prompt_tests {
             1,
             "second sleep must bypass decision model under max_nudge = 1"
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("派人查一下 PR 状态"));
         fx.shutdown().await;
@@ -6209,10 +6217,10 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "查一下构建报错").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "查一下构建报错").await;
+        fx.wait_done(&baka_id, &sent).await;
 
         assert_eq!(
             decisions
@@ -6220,14 +6228,14 @@ mod prompt_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("马上开个 worker"));
         fx.shutdown().await;
     }
 
     #[tokio::test]
-    async fn send_user_publish_bot_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
+    async fn send_user_publish_baka_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
      {
         use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
         let worker_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
@@ -6261,8 +6269,8 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, None).await;
-        let bot_id = open_bot_on(&fx).await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let baka_id = open_baka_on(&fx).await;
         let created = fx
             .mutate(
                 "create",
@@ -6279,10 +6287,10 @@ mod prompt_tests {
             .to_owned();
         *worker_id_slot.lock().unwrap() = worker_id.clone();
 
-        let sent = send_bot(&fx, &bot_id, "report worker and summary").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let sent = send_baka(&fx, &baka_id, "report worker and summary").await;
+        fx.wait_done(&baka_id, &sent).await;
 
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(
             msgs[0].worker_session_id.as_deref(),
@@ -6352,14 +6360,14 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, None).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "check my exact message").await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "check my exact message").await;
         let sent_id = sent["messageId"]
             .as_str()
             .expect("sent messageId")
             .to_owned();
-        fx.wait_done(&bot_id, &sent).await;
+        fx.wait_done(&baka_id, &sent).await;
 
         // Model prompt receives [userMessageId: ...] at projection time...
         let projected = seen_user_prompt.lock().unwrap().clone();
@@ -6374,7 +6382,7 @@ mod prompt_tests {
             .owner
             .durable
             .queue()
-            .message_entry(bot_id.clone(), sent_id.clone())
+            .message_entry(baka_id.clone(), sent_id.clone())
             .await
             .unwrap()
             .expect("delivered queue entry");
@@ -6382,7 +6390,7 @@ mod prompt_tests {
             .owner
             .durable
             .queue()
-            .content(bot_id.clone(), entry.request.id, entry.request.source)
+            .content(baka_id.clone(), entry.request.id, entry.request.source)
             .await
             .unwrap();
         let source: maka_agent_facts::message::RootSourceMessage =
@@ -6396,7 +6404,7 @@ mod prompt_tests {
                 .unwrap()
                 .contains("must refer to a delivered user message")
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(
             msgs[0].reply_to_message_id.as_deref(),
@@ -6479,7 +6487,7 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
         let mut policy_snap = fx.config.runtime_policy().await.unwrap();
         policy_snap.policy.decisions.recommend_tools = false;
         policy_snap.policy.decisions.recommend_skills = false;
@@ -6489,10 +6497,10 @@ mod prompt_tests {
             .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
             .await
             .unwrap();
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
 
-        let sent2 = send_bot(&fx, &bot_id, "choice-card-case").await;
-        fx.wait_done(&bot_id, &sent2).await;
+        let sent2 = send_baka(&fx, &baka_id, "choice-card-case").await;
+        fx.wait_done(&baka_id, &sent2).await;
         assert_eq!(
             decisions
                 .status_calls
@@ -6501,11 +6509,11 @@ mod prompt_tests {
             "sleep(reply) with inline choices must short-circuit before status probe"
         );
 
-        let sent1 = send_bot(&fx, &bot_id, "dispatched-case").await;
-        fx.wait_done(&bot_id, &sent1).await;
+        let sent1 = send_baka(&fx, &baka_id, "dispatched-case").await;
+        fx.wait_done(&baka_id, &sent1).await;
 
-        let sent3 = send_bot(&fx, &bot_id, "send-user-choice-case").await;
-        fx.wait_done(&bot_id, &sent3).await;
+        let sent3 = send_baka(&fx, &baka_id, "send-user-choice-case").await;
+        fx.wait_done(&baka_id, &sent3).await;
 
         assert_eq!(
             decisions
@@ -6535,17 +6543,17 @@ mod prompt_tests {
             )
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(failing.clone())).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "帮我查").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(failing.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我查").await;
+        fx.wait_done(&baka_id, &sent).await;
         assert_eq!(
             failing
                 .evaluate_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         fx.shutdown().await;
 
@@ -6567,7 +6575,7 @@ mod prompt_tests {
             )
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(slow.clone())).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(slow.clone())).await;
         // Also verify judge_yes_no directly enforces a tight custom timeout budget.
         let scope = maka_capabilities::call::Issuer::default()
             .issue(
@@ -6594,10 +6602,10 @@ mod prompt_tests {
         assert_eq!(short_verdict, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
 
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "帮我跟进").await;
-        fx.wait_done(&bot_id, &sent).await;
-        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我跟进").await;
+        fx.wait_done(&baka_id, &sent).await;
+        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
         assert_eq!(msgs.len(), 1);
         fx.shutdown().await;
 
@@ -6608,11 +6616,11 @@ mod prompt_tests {
         );
         let script = Arc::new(Script::default());
         let mock = mock_ai(script, |_script, _req, _n| async move { None }).await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(unresponsive)).await;
-        let bot_id = open_bot_on(&fx).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(unresponsive)).await;
+        let baka_id = open_baka_on(&fx).await;
         let fake_context = ToolCallContext {
             execution: maka_agent_facts::durable::ExecutionIdentity {
-                session_id: bot_id,
+                session_id: baka_id,
                 turn_id: "turn-timeout".into(),
                 run_id: maka_agent_facts::durable::RunId::new(),
             },
@@ -6705,15 +6713,15 @@ mod prompt_tests {
         })
         .await;
         let fx =
-            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+            Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
                 .await;
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
 
-        let sent1 = send_bot(&fx, &bot_id, "readonly-scheduled-list").await;
-        fx.wait_done(&bot_id, &sent1).await;
+        let sent1 = send_baka(&fx, &baka_id, "readonly-scheduled-list").await;
+        fx.wait_done(&baka_id, &sent1).await;
 
-        let sent2 = send_bot(&fx, &bot_id, "failed-dispatch-call").await;
-        fx.wait_done(&bot_id, &sent2).await;
+        let sent2 = send_baka(&fx, &baka_id, "failed-dispatch-call").await;
+        fx.wait_done(&baka_id, &sent2).await;
 
         assert_eq!(
             nudges.load(std::sync::atomic::Ordering::SeqCst),
@@ -6769,10 +6777,10 @@ mod prompt_tests {
             }
         })
         .await;
-        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
-        let bot_id = open_bot_on(&fx).await;
-        let sent = send_bot(&fx, &bot_id, "帮我看看构建失败原因").await;
-        fx.wait_done(&bot_id, &sent).await;
+        let fx = Boundary::open_baka_with_decisions(mock, Some(decisions.clone())).await;
+        let baka_id = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka_id, "帮我看看构建失败原因").await;
+        fx.wait_done(&baka_id, &sent).await;
 
         assert!(nudged.load(std::sync::atomic::Ordering::SeqCst));
         let captured = decisions
@@ -6931,12 +6939,12 @@ mod prompt_tests {
         })
         .await;
         let fx =
-            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+            Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
                 .await;
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
 
-        let sent1 = send_bot(&fx, &bot_id, "create-scheduled-task").await;
-        fx.wait_done(&bot_id, &sent1).await;
+        let sent1 = send_baka(&fx, &baka_id, "create-scheduled-task").await;
+        fx.wait_done(&baka_id, &sent1).await;
         assert_eq!(
             decisions
                 .evaluate_calls
@@ -6945,8 +6953,8 @@ mod prompt_tests {
             "real ScheduledTask(request.mode=create) success must bypass commitment evaluation"
         );
 
-        let sent_spawn = send_bot(&fx, &bot_id, "spawn-bad-model-worker").await;
-        fx.wait_done(&bot_id, &sent_spawn).await;
+        let sent_spawn = send_baka(&fx, &baka_id, "spawn-bad-model-worker").await;
+        fx.wait_done(&baka_id, &sent_spawn).await;
         let worker_id = created_worker
             .lock()
             .unwrap()
@@ -6967,13 +6975,13 @@ mod prompt_tests {
             .await
             .unwrap()
             .expect("worker finished run id");
-        let sent2 = send_bot(
+        let sent2 = send_baka(
             &fx,
-            &bot_id,
+            &baka_id,
             &format!("business-rejected-send:{worker_id}|{finished_run_id}"),
         )
         .await;
-        fx.wait_done(&bot_id, &sent2).await;
+        fx.wait_done(&baka_id, &sent2).await;
         let send_out = observed_send_output
             .lock()
             .unwrap()
@@ -7003,7 +7011,7 @@ mod prompt_tests {
             .load(std::sync::atomic::Ordering::SeqCst);
         let fake_context = ToolCallContext {
             execution: maka_agent_facts::durable::ExecutionIdentity {
-                session_id: bot_id,
+                session_id: baka_id,
                 turn_id: "turn-zero-budget".into(),
                 run_id: maka_agent_facts::durable::RunId::new(),
             },
@@ -7283,7 +7291,7 @@ mod prompt_tests {
             effort_reply("low", 0.88, 0.84, 0.02, 0.30),
             // Turn 2: complex debug turn -> raw Low overridden by high complexity score -> High.
             effort_reply("low", 0.90, 0.90, 0.15, 2.35),
-            // Notification classification for bot_id (bot_wake) -> Low.
+            // Notification classification for baka_id (baka_wake) -> Low.
             effort_reply("low", 0.92, 0.88, 0.01, 0.20),
             // Same notification identity for another recipient (background) -> High.
             effort_reply("high", 0.95, 0.95, 0.80, 2.50),
@@ -7332,7 +7340,7 @@ mod prompt_tests {
             }
             None
         };
-        let fx = Boundary::open_bot_with_decisions_and_observation(
+        let fx = Boundary::open_baka_with_decisions_and_observation(
             mock,
             Some(decisions.clone()),
             Some(observe_canonical),
@@ -7347,7 +7355,7 @@ mod prompt_tests {
         .await;
         set_dynamic_effort(&fx, true).await;
 
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
         let responses_backend = serde_json::json!({
             "kind": "model",
             "connectionId": conn_id,
@@ -7358,23 +7366,23 @@ mod prompt_tests {
         // Turn 1: trivial acknowledgement -> top-level anchor stays "high", tail inserts configuration_update(low).
         let sent1 = fx
             .send(
-                &bot_id,
+                &baka_id,
                 serde_json::json!({ "message": "OK, got it!", "backend": responses_backend }),
             )
             .await;
-        fx.wait_done(&bot_id, &sent1).await;
+        fx.wait_done(&baka_id, &sent1).await;
 
         // Turn 2: complex debug turn -> safety gate overrides raw low to High -> no configuration_update.
         let sent2 = fx
             .send(
-                &bot_id,
+                &baka_id,
                 serde_json::json!({
                     "message": "Debug why our distributed lock deadlocks across host restarts",
                     "backend": responses_backend
                 }),
             )
             .await;
-        fx.wait_done(&bot_id, &sent2).await;
+        fx.wait_done(&baka_id, &sent2).await;
 
         let bodies = captured_bodies
             .lock()
@@ -7413,7 +7421,7 @@ mod prompt_tests {
                 service_tier: None,
             },
             Some(ThinkingLevel::High),
-            bot_id.clone(),
+            baka_id.clone(),
             fx.owner.revision.clone(),
         )
         .await
@@ -7440,10 +7448,10 @@ mod prompt_tests {
             .owner
             .classify_notification_efforts(vec![
                 super::decisions::NotificationEffortRequest {
-                    recipient: bot_id.clone(),
+                    recipient: baka_id.clone(),
                     identity: "shared-notice-id".into(),
                     model: high_model,
-                    origin: MessageOrigin::BotWorker {
+                    origin: MessageOrigin::BakaWorker {
                         session_id: "worker-1".into(),
                         run_id: None,
                     },
@@ -7463,7 +7471,7 @@ mod prompt_tests {
             .await;
         assert_eq!(
             classified
-                .get(&(bot_id.clone(), "shared-notice-id".into()))
+                .get(&(baka_id.clone(), "shared-notice-id".into()))
                 .map(|c| c.level),
             Some(ThinkingLevel::Low)
         );
@@ -7480,10 +7488,10 @@ mod prompt_tests {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         assert_eq!(eval_inputs.len(), 4);
-        assert_eq!(eval_inputs[0]["input"]["surface"], "bot");
-        assert_eq!(eval_inputs[1]["input"]["surface"], "bot");
-        assert_eq!(eval_inputs[2]["input"]["surface"], "bot_wake");
-        assert_eq!(eval_inputs[2]["input"]["origin"], "bot_worker");
+        assert_eq!(eval_inputs[0]["input"]["surface"], "baka");
+        assert_eq!(eval_inputs[1]["input"]["surface"], "baka");
+        assert_eq!(eval_inputs[2]["input"]["surface"], "baka_wake");
+        assert_eq!(eval_inputs[2]["input"]["origin"], "baka_worker");
         assert_eq!(eval_inputs[3]["input"]["surface"], "background");
         assert_eq!(eval_inputs[3]["input"]["origin"], "session_completion");
 
@@ -7491,7 +7499,7 @@ mod prompt_tests {
         // dynamic effort even when ephemeral_effort is enabled on the endpoint.
         let sent_non_reasoning = fx
             .send(
-                &bot_id,
+                &baka_id,
                 serde_json::json!({
                     "message": "Hi there",
                     "backend": {
@@ -7502,12 +7510,12 @@ mod prompt_tests {
                 }),
             )
             .await;
-        fx.wait_done(&bot_id, &sent_non_reasoning).await;
+        fx.wait_done(&baka_id, &sent_non_reasoning).await;
 
         // Unpatched custom-baseUrl OpenAI model (ephemeral_effort=false) must skip dynamic effort.
         let sent_relay = fx
             .send(
-                &bot_id,
+                &baka_id,
                 serde_json::json!({
                     "message": "Ping",
                     "backend": {
@@ -7519,17 +7527,17 @@ mod prompt_tests {
                 }),
             )
             .await;
-        fx.wait_done(&bot_id, &sent_relay).await;
+        fx.wait_done(&baka_id, &sent_relay).await;
 
         // Disabling dynamic_effort emits zero additional effort evaluations and no configuration_update.
         set_dynamic_effort(&fx, false).await;
         let sent3 = fx
             .send(
-                &bot_id,
+                &baka_id,
                 serde_json::json!({ "message": "Thanks!", "backend": responses_backend }),
             )
             .await;
-        fx.wait_done(&bot_id, &sent3).await;
+        fx.wait_done(&baka_id, &sent3).await;
         assert_eq!(
             decisions
                 .effort_inputs
@@ -7614,7 +7622,7 @@ mod prompt_tests {
             }
             None
         };
-        let fx = Boundary::open_bot_with_decisions_and_observation(
+        let fx = Boundary::open_baka_with_decisions_and_observation(
             mock,
             Some(decisions.clone()),
             Some(observe_canonical),
@@ -7628,7 +7636,7 @@ mod prompt_tests {
         )
         .await;
 
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
         let gpt_high_backend = serde_json::json!({
             "kind": "model",
             "connectionId": conn_id,
@@ -7643,39 +7651,39 @@ mod prompt_tests {
         });
         let seed_turn = fx
             .send(
-                &bot_id,
-                serde_json::json!({ "message": "Seed bot route", "backend": gpt_high_backend }),
+                &baka_id,
+                serde_json::json!({ "message": "Seed baka route", "backend": gpt_high_backend }),
             )
             .await;
-        fx.wait_done(&bot_id, &seed_turn).await;
-        let bot_run = fx
+        fx.wait_done(&baka_id, &seed_turn).await;
+        let baka_run = fx
             .owner
             .durable
-            .latest_run(bot_id.clone())
+            .latest_run(baka_id.clone())
             .await
-            .expect("latest bot run")
-            .expect("bot run id");
-        let bot_view = fx
+            .expect("latest baka run")
+            .expect("baka run id");
+        let baka_view = fx
             .owner
             .durable
-            .frontier(bot_run)
+            .frontier(baka_run)
             .await
-            .expect("bot frontier");
-        let bot_session = fx.owner.session(&bot_id).await.expect("bot session");
+            .expect("baka frontier");
+        let baka_session = fx.owner.session(&baka_id).await.expect("baka session");
         let base_stored_cfg = fx
             .owner
             .store
-            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .get_session::<StoredSessionConfiguration>(&baka_id)
             .await
-            .expect("read stored bot session")
-            .expect("bot session exists")
+            .expect("read stored baka session")
+            .expect("baka session exists")
             .configuration;
 
         let spawn_child_session = |title: &str| {
             let id = format!("{}{}", fx.owner.prefix, Uuid::new_v4().simple());
             let mut cfg = base_stored_cfg.clone();
             cfg.title = title.into();
-            cfg.parent_session_id = Some(bot_id.clone());
+            cfg.parent_session_id = Some(baka_id.clone());
             let store = fx.owner.store.clone();
             async move {
                 store
@@ -7710,20 +7718,20 @@ mod prompt_tests {
             }
         };
 
-        // Subtest 1: Real background start_bot_wake classifies outside producer_gate and goals.gate.
+        // Subtest 1: Real background start_baka_wake classifies outside producer_gate and goals.gate.
         // Commit the watch and enable dynamic effort before the worker runs so RunFinished always
-        // wakes start_bot_wake (bot.storage.batch does not emit CommitTopic::BotWatches).
+        // wakes start_baka_wake (baka.storage.batch does not emit CommitTopic::BakaWatches).
         let worker_wake = spawn_child_session("Wake Worker").await;
         let healthy_watch = fx
             .owner
-            .bot
+            .baka
             .watch_mutation(&worker_wake)
             .await
             .expect("watch mutation");
         {
             let _pause_producer = fx.owner.producer_gate.lock().await;
             fx.owner
-                .bot
+                .baka
                 .storage
                 .batch(vec![healthy_watch])
                 .await
@@ -7754,22 +7762,22 @@ mod prompt_tests {
 
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
-            .expect("background bot wake entered effort evaluation");
+            .expect("background baka wake entered effort evaluation");
         {
             let _producer =
                 tokio::time::timeout(Duration::from_millis(250), fx.owner.producer_gate.lock())
                     .await
-                    .expect("producer_gate must not be held during bot wake Decision HTTP");
+                    .expect("producer_gate must not be held during baka wake Decision HTTP");
             let _goal =
                 tokio::time::timeout(Duration::from_millis(250), fx.owner.goals.gate.lock())
                     .await
-                    .expect("goals.gate must not be held during bot wake Decision HTTP");
+                    .expect("goals.gate must not be held during baka wake Decision HTTP");
         }
         release.notify_one();
 
         let wake_identity = RequestId(
             hex::encode(Sha256::digest(
-                format!("bot-worker/{worker_wake}/{worker_wake_run}").as_bytes(),
+                format!("baka-worker/{worker_wake}/{worker_wake_run}").as_bytes(),
             ))[..32]
                 .to_owned(),
         );
@@ -7778,7 +7786,7 @@ mod prompt_tests {
                 .owner
                 .durable
                 .queue()
-                .entry(bot_id.clone(), wake_identity.clone())
+                .entry(baka_id.clone(), wake_identity.clone())
                 .await
                 .expect("queue poll")
                 .is_none()
@@ -7789,10 +7797,10 @@ mod prompt_tests {
         .await
         .expect("healthy wake notification enqueued despite corrupt watch");
         assert_eq!(
-            read_queued_effort(bot_id.clone(), wake_identity).await,
+            read_queued_effort(baka_id.clone(), wake_identity).await,
             Some(ThinkingLevel::Low)
         );
-        fx.wait_idle(&bot_id).await;
+        fx.wait_idle(&baka_id).await;
         assert_eq!(
             decisions
                 .effort_inputs
@@ -7800,7 +7808,7 @@ mod prompt_tests {
                 .unwrap_or_else(|p| p.into_inner())
                 .len(),
             1,
-            "expected exactly 1 effort evaluation for bot wake"
+            "expected exactly 1 effort evaluation for baka wake"
         );
 
         // Subtest 2: Real background completion delivery classifies outside producer_gate and
@@ -7939,7 +7947,7 @@ mod prompt_tests {
             let _pause_producer = fx.owner.producer_gate.lock().await;
             set_dynamic_effort(&fx, true).await;
             armed.store(true, Ordering::SeqCst);
-            // Broken route recipient + bot_id (High -> Low) + other_recipient (Low -> High) on same run.
+            // Broken route recipient + baka_id (High -> Low) + other_recipient (Low -> High) on same run.
             fx.owner
                 .store
                 .register_message_completion(
@@ -7970,24 +7978,24 @@ mod prompt_tests {
                     &fx.owner.prefix,
                     &worker_comp,
                     comp_msg_id,
-                    &bot_id,
+                    &baka_id,
                     serde_json::json!({
                         "source": {
-                            "sessionId": bot_id,
-                            "turnId": bot_view.spec.turn_id,
-                            "runId": bot_run,
+                            "sessionId": baka_id,
+                            "turnId": baka_view.spec.turn_id,
+                            "runId": baka_run,
                         },
                         "model": {
                             "connectionId": conn_id,
                             "modelId": "gpt-5.4",
                             "thinkingLevel": "high",
                         },
-                        "workspace": bot_session.configuration.workspace,
-                        "binding": bot_session.configuration.binding,
+                        "workspace": baka_session.configuration.workspace,
+                        "binding": baka_session.configuration.binding,
                     }),
                 )
                 .await
-                .expect("register bot completion");
+                .expect("register baka completion");
             fx.owner
                 .store
                 .register_message_completion(
@@ -8035,13 +8043,13 @@ mod prompt_tests {
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let bot_ready = fx
+                let baka_ready = fx
                     .owner
                     .durable
                     .queue()
-                    .entry(bot_id.clone(), comp_identity.clone())
+                    .entry(baka_id.clone(), comp_identity.clone())
                     .await
-                    .expect("bot queue poll")
+                    .expect("baka queue poll")
                     .is_some();
                 let other_ready = fx
                     .owner
@@ -8051,7 +8059,7 @@ mod prompt_tests {
                     .await
                     .expect("other queue poll")
                     .is_some();
-                if bot_ready && other_ready {
+                if baka_ready && other_ready {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8060,7 +8068,7 @@ mod prompt_tests {
         .await
         .expect("both healthy recipients must receive completions");
         assert_eq!(
-            read_queued_effort(bot_id.clone(), comp_identity.clone()).await,
+            read_queued_effort(baka_id.clone(), comp_identity.clone()).await,
             Some(ThinkingLevel::Low)
         );
         assert_eq!(
@@ -8091,9 +8099,9 @@ mod prompt_tests {
                 .unwrap_or_else(|p| p.into_inner())
                 .len(),
             3,
-            "expected exactly 3 effort evaluations (1 bot wake + 2 healthy completion recipients)"
+            "expected exactly 3 effort evaluations (1 baka wake + 2 healthy completion recipients)"
         );
-        fx.wait_idle(&bot_id).await;
+        fx.wait_idle(&baka_id).await;
         fx.wait_idle(&other_recipient).await;
 
         // Subtest 3: Retiring a caller's completions while producer_gate is released for external
@@ -8227,7 +8235,7 @@ mod prompt_tests {
                 service_tier: None,
             },
             Some(ThinkingLevel::High),
-            bot_id.clone(),
+            baka_id.clone(),
             fx.owner.revision.clone(),
         )
         .await
@@ -8244,7 +8252,7 @@ mod prompt_tests {
                 service_tier: None,
             },
             Some(ThinkingLevel::Low),
-            bot_id.clone(),
+            baka_id.clone(),
             fx.owner.revision.clone(),
         )
         .await
@@ -8256,17 +8264,17 @@ mod prompt_tests {
         };
         let route = super::notifications::ReturnRoute::new(
             high_model,
-            bot_session.configuration.workspace.clone(),
-            bot_session.configuration.binding,
+            baka_session.configuration.workspace.clone(),
+            baka_session.configuration.binding,
         );
         let drift_id = "drift-guard-notice";
         fx.owner
             .prepare_notification_checked(
-                &bot_id,
+                &baka_id,
                 &route,
                 drift_id,
                 |_| "Route anchor drifted since classification.".into(),
-                MessageOrigin::BotWorker {
+                MessageOrigin::BakaWorker {
                     session_id: worker_wake,
                     run_id: Some(worker_wake_run),
                 },
@@ -8279,7 +8287,7 @@ mod prompt_tests {
             .expect("prepare drifted notification")
             .expect("prepared drifted request");
         assert_eq!(
-            read_queued_effort(bot_id.clone(), RequestId(drift_id.into())).await,
+            read_queued_effort(baka_id.clone(), RequestId(drift_id.into())).await,
             None,
             "stale effort classification must be discarded when anchor/model drifted"
         );
@@ -8288,7 +8296,7 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn run_bot_wake_pass_delivers_healthy_wake_when_pass1_records_unreadable_error() {
+    async fn run_baka_wake_pass_delivers_healthy_wake_when_pass1_records_unreadable_error() {
         use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
         use maka_agent_state::queue::RequestId;
         use sha2::{Digest, Sha256};
@@ -8339,7 +8347,7 @@ mod prompt_tests {
         })
         .await;
         let base_url = mock.base_url();
-        let fx = Boundary::open_bot_with_decisions_and_observation(
+        let fx = Boundary::open_baka_with_decisions_and_observation(
             mock,
             Some(decisions.clone()),
             Some(observe_unreadable_on_second),
@@ -8352,7 +8360,7 @@ mod prompt_tests {
             &["gpt-5.4"],
         )
         .await;
-        let bot_id = open_bot_on(&fx).await;
+        let baka_id = open_baka_on(&fx).await;
         let gpt_backend = serde_json::json!({
             "kind": "model",
             "connectionId": conn_id,
@@ -8361,18 +8369,18 @@ mod prompt_tests {
         });
         let seed_turn = fx
             .send(
-                &bot_id,
-                serde_json::json!({ "message": "Seed bot", "backend": gpt_backend }),
+                &baka_id,
+                serde_json::json!({ "message": "Seed baka", "backend": gpt_backend }),
             )
             .await;
-        fx.wait_done(&bot_id, &seed_turn).await;
+        fx.wait_done(&baka_id, &seed_turn).await;
         let base_stored_cfg = fx
             .owner
             .store
-            .get_session::<StoredSessionConfiguration>(&bot_id)
+            .get_session::<StoredSessionConfiguration>(&baka_id)
             .await
-            .expect("stored bot")
-            .expect("bot exists")
+            .expect("stored baka")
+            .expect("baka exists")
             .configuration;
 
         let mut workers = Vec::new();
@@ -8380,7 +8388,7 @@ mod prompt_tests {
             let id = format!("{}{:032x}", fx.owner.prefix, idx + 1);
             let mut cfg = base_stored_cfg.clone();
             cfg.title = title.into();
-            cfg.parent_session_id = Some(bot_id.clone());
+            cfg.parent_session_id = Some(baka_id.clone());
             fx.owner
                 .store
                 .create_session(&id, &id, &cfg, 1_000)
@@ -8403,22 +8411,22 @@ mod prompt_tests {
             workers.push((id, run));
         }
 
-        // Stop the background bot wake loop before driving run_bot_wake_pass() directly so it
+        // Stop the background baka wake loop before driving run_baka_wake_pass() directly so it
         // cannot contend on producer_gate or consume the injected Pass 1 route failure.
-        fx.owner.stop_bot_wake().await;
+        fx.owner.stop_baka_wake().await;
         set_dynamic_effort(&fx, true).await;
         let mut mutations = Vec::new();
         for (worker, _) in &workers {
             mutations.push(
                 fx.owner
-                    .bot
+                    .baka
                     .watch_mutation(worker)
                     .await
                     .expect("watch mutation"),
             );
         }
         fx.owner
-            .bot
+            .baka
             .storage
             .batch(mutations)
             .await
@@ -8428,7 +8436,7 @@ mod prompt_tests {
         // call #4 hits prepare_with for the second worker in Pass 1 while worker 1 succeeds.
         ROUTE_CALLS.store(0, Ordering::SeqCst);
         FAIL_ROUTE_ON_CALL.store(4, Ordering::SeqCst);
-        let result = fx.owner.run_bot_wake_pass().await;
+        let result = fx.owner.run_baka_wake_pass().await;
         let err = result.expect_err("Pass 1 unreadable backend error must be preserved");
         assert!(
             err.contains("backend for "),
@@ -8440,7 +8448,7 @@ mod prompt_tests {
         let (worker_a, run_a) = &workers[0];
         let identity_a = RequestId(
             hex::encode(Sha256::digest(
-                format!("bot-worker/{worker_a}/{run_a}").as_bytes(),
+                format!("baka-worker/{worker_a}/{run_a}").as_bytes(),
             ))[..32]
                 .to_owned(),
         );
@@ -8448,7 +8456,7 @@ mod prompt_tests {
             .owner
             .durable
             .queue()
-            .entry(bot_id.clone(), identity_a.clone())
+            .entry(baka_id.clone(), identity_a.clone())
             .await
             .expect("queue entry A")
             .expect("healthy Worker A must be enqueued despite Pass 1 unreadable error");
@@ -8456,7 +8464,7 @@ mod prompt_tests {
             .owner
             .durable
             .queue()
-            .content(bot_id.clone(), identity_a, entry_a.request.source)
+            .content(baka_id.clone(), identity_a, entry_a.request.source)
             .await
             .expect("source bytes A");
         let source_a: maka_agent_facts::message::RootSourceMessage =
@@ -8479,7 +8487,7 @@ mod prompt_tests {
             "healthy Worker A must have been classified via Decisions API"
         );
 
-        fx.wait_idle(&bot_id).await;
+        fx.wait_idle(&baka_id).await;
         fx.shutdown().await;
     }
 }

@@ -265,7 +265,7 @@ impl Owner {
                     allowed.iter().any(|name| name == super::video_view::NAME)
                 }),
                 include_user_message_ids: self
-                    .is_bot_session(&session_id)
+                    .is_baka_session(&session_id)
                     .await
                     .map_err(RunError::Internal)?,
                 preview,

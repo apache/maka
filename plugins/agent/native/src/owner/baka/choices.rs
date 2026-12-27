@@ -17,18 +17,18 @@
  * under the License.
  */
 
-//! Non-blocking inline choice prompts for MakaBot: validation, plain-text channel
+//! Non-blocking inline choice prompts for MakaBaka: validation, plain-text channel
 //! fallback formatting, explicit IM command parsing, and atomic CAS resolution
 //! paired with user message dispatch.
 
 use super::*;
 use crate::contract::{
-    BotChoiceDismiss, BotChoiceDismissActor, BotChoiceDismissResult, BotChoiceMode,
-    BotChoiceOption, BotChoicePrompt, BotChoiceResolution, BotChoiceRespond,
-    BotChoiceRespondResult, BotMessage, BotOpenChoice, Send, SendDelivery, SendResult,
+    BakaChoiceDismiss, BakaChoiceDismissActor, BakaChoiceDismissResult, BakaChoiceMode,
+    BakaChoiceOption, BakaChoicePrompt, BakaChoiceResolution, BakaChoiceRespond,
+    BakaChoiceRespondResult, BakaMessage, BakaOpenChoice, Send, SendDelivery, SendResult,
 };
 use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
-use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+use maka_agent_facts::configuration::policy::BakaChoiceAutoExpire;
 use maka_agent_facts::input::QuoteRef;
 use maka_agent_state::queue::QueueEdit;
 use maka_event_log::{
@@ -50,7 +50,7 @@ pub(super) const MAX_CHOICE_OPTION_LABEL_CHARS: usize = 120;
 pub(super) const MAX_CHOICE_OPTION_DESCRIPTION_CHARS: usize = 240;
 pub(super) const MAX_CHOICE_NOTE_CHARS: usize = 2_000;
 /// Maximum number of recent choice resolutions retained in the outbox head ring buffer.
-pub(super) const BOT_CHOICE_RESOLUTION_HISTORY_LIMIT: usize = 16;
+pub(super) const BAKA_CHOICE_RESOLUTION_HISTORY_LIMIT: usize = 16;
 
 /// Option item accepted by `SendUser` when attaching an inline choice card.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -82,7 +82,7 @@ pub(super) struct SendUserChoiceInput {
     pub prompt: String,
     /// `"single"` (default) or `"multi"`.
     #[serde(default)]
-    pub mode: BotChoiceMode,
+    pub mode: BakaChoiceMode,
     /// Between 1 and 8 distinct selectable options.
     #[schemars(length(min = 1, max = 8))]
     pub options: Vec<SendUserChoiceOptionInput>,
@@ -98,15 +98,15 @@ pub(in crate::owner) struct NormalizedChoiceInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub prompt: String,
-    pub mode: BotChoiceMode,
-    pub options: Vec<BotChoiceOption>,
+    pub mode: BakaChoiceMode,
+    pub options: Vec<BakaChoiceOption>,
     pub allow_other: bool,
 }
 
 impl NormalizedChoiceInput {
-    pub(super) fn into_prompt(self, sequence: u64) -> BotChoicePrompt {
+    pub(super) fn into_prompt(self, sequence: u64) -> BakaChoicePrompt {
         let id = self.id.unwrap_or_else(|| format!("D{sequence}"));
-        BotChoicePrompt {
+        BakaChoicePrompt {
             id,
             prompt: self.prompt,
             mode: self.mode,
@@ -117,7 +117,7 @@ impl NormalizedChoiceInput {
     }
 }
 
-/// Flat-object input for the Bot `DismissChoice` tool (root JSON Schema is `"type": "object"`).
+/// Flat-object input for the Baka `DismissChoice` tool (root JSON Schema is `"type": "object"`).
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct DismissChoiceInput {
@@ -234,7 +234,7 @@ pub(super) fn validate_and_normalize_choice(
             }
         };
 
-        options.push(BotChoiceOption {
+        options.push(BakaChoiceOption {
             id: opt_id,
             label,
             description,
@@ -250,7 +250,7 @@ pub(super) fn validate_and_normalize_choice(
     })
 }
 
-fn choice_anchor_label(sequence: u64, prompt: &BotChoicePrompt) -> String {
+fn choice_anchor_label(sequence: u64, prompt: &BakaChoicePrompt) -> String {
     let default_anchor = format!("D{sequence}");
     if prompt.id == default_anchor {
         default_anchor
@@ -263,13 +263,13 @@ fn choice_anchor_label(sequence: u64, prompt: &BotChoicePrompt) -> String {
 /// Uses explicit `D<sequence>` command syntax (never bare numbers) so IM replies never
 /// collide with pending approval or worker-question interactive prompts.
 /// When `prompt.resolution` is present, outputs the settled summary without a reply hint.
-pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
+pub(in crate::owner) fn format_baka_choice_prompt_plain_text(
     sequence: u64,
-    prompt: &BotChoicePrompt,
+    prompt: &BakaChoicePrompt,
 ) -> String {
     let mode_hint = match prompt.mode {
-        BotChoiceMode::Single => "Single choice",
-        BotChoiceMode::Multi => "Multiple choice",
+        BakaChoiceMode::Single => "Single choice",
+        BakaChoiceMode::Multi => "Multiple choice",
     };
     let anchor = choice_anchor_label(sequence, prompt);
     let mut lines = Vec::with_capacity(prompt.options.len() + 3);
@@ -312,18 +312,18 @@ pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
     } else {
         let code = format!("D{sequence}");
         let reply_hint = match (prompt.mode, prompt.allow_other) {
-            (BotChoiceMode::Single, false) => {
+            (BakaChoiceMode::Single, false) => {
                 format!("Reply \"{code} <number>\" (e.g. \"{code} 1\").")
             }
-            (BotChoiceMode::Single, true) => {
+            (BakaChoiceMode::Single, true) => {
                 format!(
                     "Reply \"{code} <number>\" (e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
                 )
             }
-            (BotChoiceMode::Multi, false) => {
+            (BakaChoiceMode::Multi, false) => {
                 format!("Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\").")
             }
-            (BotChoiceMode::Multi, true) => {
+            (BakaChoiceMode::Multi, true) => {
                 format!(
                     "Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
                 )
@@ -335,16 +335,16 @@ pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
 }
 
 /// Combine an outbox message's body text with its formatted inline choices (if any).
-pub(in crate::owner) fn combine_bot_message_text_and_choices(
+pub(in crate::owner) fn combine_baka_message_text_and_choices(
     sequence: u64,
     text: &str,
-    choices: Option<&BotChoicePrompt>,
+    choices: Option<&BakaChoicePrompt>,
 ) -> String {
     let trimmed = text.trim();
     let Some(prompt) = choices else {
         return text.to_owned();
     };
-    let formatted = format_bot_choice_prompt_plain_text(sequence, prompt);
+    let formatted = format_baka_choice_prompt_plain_text(sequence, prompt);
     if trimmed.is_empty() {
         formatted
     } else {
@@ -352,12 +352,12 @@ pub(in crate::owner) fn combine_bot_message_text_and_choices(
     }
 }
 
-/// Structured user message delivered back into the Bot session when a choice card is submitted.
+/// Structured user message delivered back into the Baka session when a choice card is submitted.
 /// Always carries both readable option labels and stable option ids (`Label (id)`) to prevent
 /// ambiguity when options share labels.
-pub(super) fn format_bot_choice_user_message(
+pub(super) fn format_baka_choice_user_message(
     sequence: u64,
-    prompt: &BotChoicePrompt,
+    prompt: &BakaChoicePrompt,
     selected_ids: &[String],
     selected_labels: &[String],
     note: Option<&str>,
@@ -382,14 +382,14 @@ pub(super) fn format_bot_choice_user_message(
 /// Disambiguation is decided per duplicate-label group: a group uses `description`
 /// only when every option in that group has a non-empty, pairwise-distinct
 /// `description`; otherwise the entire group falls back to `id`.
-pub(super) fn format_bot_choice_display_labels(
-    prompt: &BotChoicePrompt,
+pub(super) fn format_baka_choice_display_labels(
+    prompt: &BakaChoicePrompt,
     selected_ids: &[String],
     selected_labels: &[String],
 ) -> Vec<String> {
-    let mut groups: HashMap<String, Vec<&BotChoiceOption>> =
+    let mut groups: HashMap<String, Vec<&BakaChoiceOption>> =
         HashMap::with_capacity(prompt.options.len());
-    let mut by_id: HashMap<&str, &BotChoiceOption> = HashMap::with_capacity(prompt.options.len());
+    let mut by_id: HashMap<&str, &BakaChoiceOption> = HashMap::with_capacity(prompt.options.len());
 
     for option in &prompt.options {
         let norm_label = normalize_single_line(&option.label);
@@ -446,13 +446,13 @@ pub(super) fn format_bot_choice_display_labels(
 /// Multi-select options join with `" · "`; when both options and a note are present, the note
 /// starts on a new line prefixed with `"— "` so multi-line bubbles stay clean and single-line
 /// projections (Navigation Rail, queue previews) retain an explicit separator.
-pub(super) fn format_bot_choice_display_text(
-    prompt: &BotChoicePrompt,
+pub(super) fn format_baka_choice_display_text(
+    prompt: &BakaChoicePrompt,
     selected_ids: &[String],
     selected_labels: &[String],
     note: Option<&str>,
 ) -> Option<String> {
-    let labels = format_bot_choice_display_labels(prompt, selected_ids, selected_labels);
+    let labels = format_baka_choice_display_labels(prompt, selected_ids, selected_labels);
     let trimmed_note = note.map(str::trim).filter(|n| !n.is_empty());
     match (labels.is_empty(), trimmed_note) {
         (false, Some(note)) => Some(format!("{}\n— {note}", labels.join(" · "))),
@@ -464,7 +464,7 @@ pub(super) fn format_bot_choice_display_text(
 
 /// Parsed explicit IM choice card command (`D<sequence> <body>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::owner) struct BotChoiceImCommand {
+pub(in crate::owner) struct BakaChoiceImCommand {
     pub sequence: u64,
     pub raw_prefix: String,
     pub body: String,
@@ -472,7 +472,7 @@ pub(in crate::owner) struct BotChoiceImCommand {
 
 /// Three-way parse outcome for an IM message starting with `D<sequence>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::owner) enum BotChoiceImSelection {
+pub(in crate::owner) enum BakaChoiceImSelection {
     /// Valid explicit choice selection (option number(s)/id(s) + optional note, or `other <note>`).
     Valid {
         selected_option_ids: Vec<String>,
@@ -485,10 +485,10 @@ pub(in crate::owner) enum BotChoiceImSelection {
     NotAChoiceReply,
 }
 
-/// Parse a candidate explicit Bot choice card prefix (`D<positive-integer> <body>`).
+/// Parse a candidate explicit Baka choice card prefix (`D<positive-integer> <body>`).
 /// Requires a non-empty body after whitespace/colon; bare numbers (like `"1"`), bare `"D3"`,
 /// and `#hex` interactive short IDs never match.
-pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotChoiceImCommand> {
+pub(in crate::owner) fn parse_baka_choice_im_command(text: &str) -> Option<BakaChoiceImCommand> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
@@ -522,7 +522,7 @@ pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotCho
         return None;
     }
     let raw_prefix = trimmed[..first.len_utf8() + digit_end].to_ascii_lowercase();
-    Some(BotChoiceImCommand {
+    Some(BakaChoiceImCommand {
         sequence,
         raw_prefix,
         body,
@@ -530,9 +530,9 @@ pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotCho
 }
 
 fn match_explicit_option_token<'a>(
-    prompt: &'a BotChoicePrompt,
+    prompt: &'a BakaChoicePrompt,
     token: &str,
-) -> Option<&'a BotChoiceOption> {
+) -> Option<&'a BakaChoiceOption> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return None;
@@ -559,7 +559,7 @@ fn is_numeric_selector_token(token: &str) -> bool {
         })
 }
 
-fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<String>> {
+fn parse_option_list_token(prompt: &BakaChoicePrompt, token: &str) -> Option<Vec<String>> {
     let normalized = token.replace(['、', '，'], ",");
     let parts: Vec<&str> = normalized.split(',').collect();
     if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
@@ -584,13 +584,13 @@ fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<
 /// - Explicit option number(s) (`1`, `1,2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
 /// - Recognizable invalid numeric/option syntax (e.g. `99` or `1,2` on single mode) -> `InvalidSyntax`;
 /// - Any other ordinary text (e.g. `"怎么画柱状图"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
-pub(in crate::owner) fn parse_bot_choice_im_selection(
-    prompt: &BotChoicePrompt,
+pub(in crate::owner) fn parse_baka_choice_im_selection(
+    prompt: &BakaChoicePrompt,
     body: &str,
-) -> BotChoiceImSelection {
+) -> BakaChoiceImSelection {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return BotChoiceImSelection::NotAChoiceReply;
+        return BakaChoiceImSelection::NotAChoiceReply;
     }
 
     let split_at = trimmed
@@ -604,9 +604,9 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
     // 1. Explicit `other <note>` subcommand for note-only submissions.
     if head.eq_ignore_ascii_case("other") {
         if !prompt.allow_other || tail.is_empty() || tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
-            return BotChoiceImSelection::InvalidSyntax;
+            return BakaChoiceImSelection::InvalidSyntax;
         }
-        return BotChoiceImSelection::Valid {
+        return BakaChoiceImSelection::Valid {
             selected_option_ids: Vec::new(),
             note: Some(tail.to_owned()),
         };
@@ -616,33 +616,33 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
     let comma_compact = trimmed.replace(['、', '，'], ",");
     if comma_compact.contains(',') {
         if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
-            if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
-                return BotChoiceImSelection::InvalidSyntax;
+            if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
+                return BakaChoiceImSelection::InvalidSyntax;
             }
-            return BotChoiceImSelection::Valid {
+            return BakaChoiceImSelection::Valid {
                 selected_option_ids: ids,
                 note: None,
             };
         }
         if is_numeric_selector_token(&comma_compact) {
-            return BotChoiceImSelection::InvalidSyntax;
+            return BakaChoiceImSelection::InvalidSyntax;
         }
     }
 
     // 3. Leading explicit option token (number / id / comma list) + optional trailing note.
     if let Some(ids) = parse_option_list_token(prompt, head) {
-        if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
-            return BotChoiceImSelection::InvalidSyntax;
+        if matches!(prompt.mode, BakaChoiceMode::Single) && ids.len() > 1 {
+            return BakaChoiceImSelection::InvalidSyntax;
         }
         if tail.is_empty() {
-            return BotChoiceImSelection::Valid {
+            return BakaChoiceImSelection::Valid {
                 selected_option_ids: ids,
                 note: None,
             };
         }
         if !prompt.allow_other {
             // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
-            if matches!(prompt.mode, BotChoiceMode::Multi) {
+            if matches!(prompt.mode, BakaChoiceMode::Multi) {
                 let mut all_ids = ids;
                 let mut seen: HashSet<String> = all_ids.iter().cloned().collect();
                 let mut all_matched = true;
@@ -659,18 +659,18 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
                     }
                 }
                 if all_matched {
-                    return BotChoiceImSelection::Valid {
+                    return BakaChoiceImSelection::Valid {
                         selected_option_ids: all_ids,
                         note: None,
                     };
                 }
             }
-            return BotChoiceImSelection::InvalidSyntax;
+            return BakaChoiceImSelection::InvalidSyntax;
         }
         if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
-            return BotChoiceImSelection::InvalidSyntax;
+            return BakaChoiceImSelection::InvalidSyntax;
         }
-        return BotChoiceImSelection::Valid {
+        return BakaChoiceImSelection::Valid {
             selected_option_ids: ids,
             note: Some(tail.to_owned()),
         };
@@ -678,16 +678,16 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
 
     // 4. Explicit out-of-range numeric selector (e.g. "D2 99" or "D2 0").
     if is_numeric_selector_token(head) {
-        return BotChoiceImSelection::InvalidSyntax;
+        return BakaChoiceImSelection::InvalidSyntax;
     }
 
     // 5. Ordinary chat text (e.g. "D3 怎么画柱状图") — never hijack!
-    BotChoiceImSelection::NotAChoiceReply
+    BakaChoiceImSelection::NotAChoiceReply
 }
 
-pub(in crate::owner) fn format_bot_choice_im_already_resolved(
+pub(in crate::owner) fn format_baka_choice_im_already_resolved(
     sequence: u64,
-    resolution: &BotChoiceResolution,
+    resolution: &BakaChoiceResolution,
 ) -> String {
     if resolution.is_dismissed() {
         return match resolution.note.as_deref().map(str::trim) {
@@ -719,7 +719,7 @@ pub(in crate::owner) fn format_bot_choice_im_already_resolved(
 pub(in crate::owner) const OPEN_CHOICES_TRANSIENT_PREFIX: &str = "[Open user action cards";
 
 pub(in crate::owner) fn format_open_choices_transient_note(
-    open_choices: &[BotOpenChoice],
+    open_choices: &[BakaOpenChoice],
 ) -> String {
     let mut lines = Vec::with_capacity(open_choices.len() + 1);
     lines.push(format!(
@@ -740,9 +740,9 @@ pub(in crate::owner) fn format_open_choices_transient_note(
     lines.join("\n")
 }
 
-pub(in crate::owner) fn format_bot_choice_im_invalid(
+pub(in crate::owner) fn format_baka_choice_im_invalid(
     sequence: u64,
-    prompt: &BotChoicePrompt,
+    prompt: &BakaChoicePrompt,
 ) -> String {
     let code = format!("D{sequence}");
     let range = if prompt.options.len() == 1 {
@@ -751,22 +751,22 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
         format!("1-{}", prompt.options.len())
     };
     match (prompt.mode, prompt.allow_other) {
-        (BotChoiceMode::Single, false) => {
+        (BakaChoiceMode::Single, false) => {
             format!(
                 "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\")."
             )
         }
-        (BotChoiceMode::Single, true) => {
+        (BakaChoiceMode::Single, true) => {
             format!(
                 "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
             )
         }
-        (BotChoiceMode::Multi, false) => {
+        (BakaChoiceMode::Multi, false) => {
             format!(
                 "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\")."
             )
         }
-        (BotChoiceMode::Multi, true) => {
+        (BakaChoiceMode::Multi, true) => {
             format!(
                 "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
             )
@@ -776,21 +776,21 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
 
 /// Per-(session, sequence) weak mutex map serializing concurrent choice submissions
 /// without retaining entries once in-flight calls finish.
-type BotChoiceGuardMap = HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>;
+type BakaChoiceGuardMap = HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>;
 
 #[derive(Default)]
-pub(super) struct BotChoiceLocks {
-    guards: StdMutex<BotChoiceGuardMap>,
+pub(super) struct BakaChoiceLocks {
+    guards: StdMutex<BakaChoiceGuardMap>,
 }
 
-impl BotChoiceLocks {
+impl BakaChoiceLocks {
     pub(super) async fn lock(
         &self,
         session: &str,
         sequence: u64,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
-            let mut map = self.guards.lock().expect("bot choice locks");
+            let mut map = self.guards.lock().expect("baka choice locks");
             map.retain(|_, weak| weak.strong_count() > 0);
             let key = (session.to_owned(), sequence);
             if let Some(existing) = map.get(&key).and_then(StdWeak::upgrade) {
@@ -813,7 +813,7 @@ impl BotChoiceLocks {
         sorted.sort_unstable();
         sorted.dedup();
         let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
-            let mut map = self.guards.lock().expect("bot choice locks");
+            let mut map = self.guards.lock().expect("baka choice locks");
             map.retain(|_, weak| weak.strong_count() > 0);
             sorted
                 .into_iter()
@@ -844,11 +844,11 @@ struct ValidatedChoiceSelection {
 }
 
 fn validate_choice_response(
-    prompt: &BotChoicePrompt,
-    input: &BotChoiceRespond,
+    prompt: &BakaChoicePrompt,
+    input: &BakaChoiceRespond,
 ) -> Result<ValidatedChoiceSelection, String> {
     if prompt.id != input.choice_id.trim() {
-        return Err("bot_choice_id_mismatch".into());
+        return Err("baka_choice_id_mismatch".into());
     }
 
     let mut seen = HashSet::new();
@@ -857,7 +857,7 @@ fn validate_choice_response(
     for raw_id in &input.selected_option_ids {
         let id = raw_id.trim();
         if id.is_empty() {
-            return Err("bot_choice_option_invalid".into());
+            return Err("baka_choice_option_invalid".into());
         }
         if !seen.insert(id.to_owned()) {
             continue;
@@ -866,30 +866,30 @@ fn validate_choice_response(
             .options
             .iter()
             .find(|opt| opt.id == id)
-            .ok_or_else(|| "bot_choice_option_invalid".to_owned())?;
+            .ok_or_else(|| "baka_choice_option_invalid".to_owned())?;
         selected_option_ids.push(option.id.clone());
         selected_labels.push(option.label.clone());
     }
 
-    if matches!(prompt.mode, BotChoiceMode::Single) && selected_option_ids.len() > 1 {
-        return Err("bot_choice_single_mode_violation".into());
+    if matches!(prompt.mode, BakaChoiceMode::Single) && selected_option_ids.len() > 1 {
+        return Err("baka_choice_single_mode_violation".into());
     }
 
     let note = match input.note.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(value) => {
             if !prompt.allow_other {
-                return Err("bot_choice_note_not_allowed".into());
+                return Err("baka_choice_note_not_allowed".into());
             }
             if value.chars().count() > MAX_CHOICE_NOTE_CHARS {
-                return Err("bot_choice_note_too_long".into());
+                return Err("baka_choice_note_too_long".into());
             }
             Some(value.to_owned())
         }
     };
 
     if selected_option_ids.is_empty() && !(prompt.allow_other && note.is_some()) {
-        return Err("bot_choice_selection_required".into());
+        return Err("baka_choice_selection_required".into());
     }
 
     Ok(ValidatedChoiceSelection {
@@ -913,8 +913,8 @@ impl<T: Serialize> Serialize for ChoiceMutationValue<T> {
 /// Atomically enqueues the user's decision message (refreshing queue revision and active Run
 /// head inside the transaction) and CAS-updates the target outbox message's `choices.resolution`
 /// plus outbox head ring buffer in a single SQLite transaction.
-struct CommitBotChoice {
-    bot: Arc<Bot>,
+struct CommitBakaChoice {
+    baka: Arc<Baka>,
     writer: DataWriter,
     session: String,
     sequence: u64,
@@ -923,7 +923,7 @@ struct CommitBotChoice {
     selected_labels: Vec<String>,
     note: Option<String>,
     resolved_at: i64,
-    expire_policy: BotChoiceAutoExpire,
+    expire_policy: BakaChoiceAutoExpire,
     message_id: String,
     send: Box<PreparedAgentSend>,
     guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -954,7 +954,7 @@ fn write_choice_outbox_in_tx(
     session: &str,
     msg_key: String,
     msg_revision: u64,
-    message: &BotMessage,
+    message: &BakaMessage,
     head_k: String,
     head_revision: u64,
     head: &Head,
@@ -981,7 +981,7 @@ fn write_choice_outbox_in_tx(
     storage.prepare_statement(writes, writer)?.execute(db)
 }
 
-impl CommitBotChoice {
+impl CommitBakaChoice {
     fn send_turn_id(&self) -> Option<String> {
         match &self.send.queue.command.edit {
             QueueEdit::Enqueue { request, .. } => Some(request.spec.turn_id.clone()),
@@ -990,8 +990,8 @@ impl CommitBotChoice {
     }
 }
 
-impl Statement for CommitBotChoice {
-    type Value = ChoiceMutationValue<BotChoiceRespondResult>;
+impl Statement for CommitBakaChoice {
+    type Value = ChoiceMutationValue<BakaChoiceRespondResult>;
     type Output = ();
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -1006,28 +1006,28 @@ impl Statement for CommitBotChoice {
 
     fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let msg_key = message_key(&self.session, self.sequence);
-        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
-            &self.bot.storage,
+        let (msg_revision, mut message): (u64, BakaMessage) = read_required_in_tx(
+            &self.baka.storage,
             db,
             &self.writer,
             &msg_key,
-            "bot_choice_not_found",
+            "baka_choice_not_found",
         )?;
         let Some(choices) = message.choices.as_mut() else {
-            return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+            return Err(RootError::InvalidTransition("baka_choice_not_found".into()));
         };
         if choices.id != self.choice_id {
             return Err(RootError::InvalidTransition(
-                "bot_choice_id_mismatch".into(),
+                "baka_choice_id_mismatch".into(),
             ));
         }
         let head_k = head_key(&self.session);
         let (head_revision, mut head): (u64, Head) = read_required_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &head_k,
-            "bot_outbox_head_missing",
+            "baka_outbox_head_missing",
         )?;
         if let Some(existing) = choices.resolution.clone() {
             let current_rev = head
@@ -1036,7 +1036,7 @@ impl Statement for CommitBotChoice {
                 .map(|update| update.revision);
             return Ok(Prepared {
                 value: ChoiceMutationValue {
-                    result: BotChoiceRespondResult::AlreadyResolved {
+                    result: BakaChoiceRespondResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: choices.id.clone(),
                         resolution: existing,
@@ -1050,25 +1050,25 @@ impl Statement for CommitBotChoice {
         }
 
         let (open_rev, mut open_index) = read_open_choices_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &self.session,
             head.through,
         )?;
         if let Some(expired_reason) =
-            is_bot_choice_expired(message.at, self.resolved_at, self.expire_policy)
-                .then(|| format_bot_choice_expired_reason(self.expire_policy))
+            is_baka_choice_expired(message.at, self.resolved_at, self.expire_policy)
+                .then(|| format_baka_choice_expired_reason(self.expire_policy))
                 .flatten()
         {
-            let resolution = BotChoiceResolution {
+            let resolution = BakaChoiceResolution {
                 selected_option_ids: Vec::new(),
                 selected_labels: Vec::new(),
                 note: Some(expired_reason),
                 resolved_at: self.resolved_at,
                 message_id: None,
                 turn_id: None,
-                dismissed_by: Some(BotChoiceDismissActor::System),
+                dismissed_by: Some(BakaChoiceDismissActor::System),
             };
             choices.resolution = Some(resolution.clone());
             let next_revision = head.push_choice_resolution(
@@ -1081,7 +1081,7 @@ impl Statement for CommitBotChoice {
                 .items
                 .retain(|entry| entry.sequence != self.sequence);
             let outbox = write_choice_outbox_in_tx(
-                &self.bot.storage,
+                &self.baka.storage,
                 db,
                 &self.writer,
                 &self.session,
@@ -1096,13 +1096,13 @@ impl Statement for CommitBotChoice {
             )?;
             return Ok(Prepared {
                 value: ChoiceMutationValue {
-                    result: BotChoiceRespondResult::AlreadyResolved {
+                    result: BakaChoiceRespondResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: self.choice_id.clone(),
                         resolution,
                         choice_resolution_revision: Some(next_revision),
                     },
-                    changed: Some(self.bot.changed.clone()),
+                    changed: Some(self.baka.changed.clone()),
                 },
                 changed: outbox.changed,
                 notification: outbox.notification,
@@ -1111,11 +1111,11 @@ impl Statement for CommitBotChoice {
         // Execute the user send inside the same transaction first, refreshing queue revision
         // and active Run head (falling back to Followup if the target Run stopped/completed).
         // If send fails (e.g. workspace changed), the transaction rolls back and the card stays open.
-        let (queued, steered) = self.send.execute_for_bot_choice(db)?;
+        let (queued, steered) = self.send.execute_for_baka_choice(db)?;
 
         // Always record stable `message_id`; record `turn_id` only when delivered as a
         // standalone Followup/new Turn (never a nonexistent turn_id when steered into a live Run).
-        let resolution = BotChoiceResolution {
+        let resolution = BakaChoiceResolution {
             selected_option_ids: self.selected_option_ids.clone(),
             selected_labels: self.selected_labels.clone(),
             note: self.note.clone(),
@@ -1135,7 +1135,7 @@ impl Statement for CommitBotChoice {
             .items
             .retain(|entry| entry.sequence != self.sequence);
         let outbox = write_choice_outbox_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &self.session,
@@ -1151,14 +1151,14 @@ impl Statement for CommitBotChoice {
 
         Ok(Prepared {
             value: ChoiceMutationValue {
-                result: BotChoiceRespondResult::Resolved {
+                result: BakaChoiceRespondResult::Resolved {
                     sequence: self.sequence,
                     choice_id: self.choice_id.clone(),
                     resolution,
                     message_id: self.message_id.clone(),
                     choice_resolution_revision: next_revision,
                 },
-                changed: Some(self.bot.changed.clone()),
+                changed: Some(self.baka.changed.clone()),
             },
             changed: queued.changed || outbox.changed,
             notification: queued.notification.combine(outbox.notification),
@@ -1181,46 +1181,46 @@ impl Statement for CommitBotChoice {
 }
 
 impl Owner {
-    /// Atomically resolve a Bot inline choice card and enqueue the corresponding
-    /// user decision message into the Bot session.
-    pub async fn respond_bot_choice(
+    /// Atomically resolve a Baka inline choice card and enqueue the corresponding
+    /// user decision message into the Baka session.
+    pub async fn respond_baka_choice(
         self: &Arc<Self>,
-        input: BotChoiceRespond,
+        input: BakaChoiceRespond,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
-    ) -> Result<NativeMutation<BotChoiceRespondResult>, String> {
-        if !self.settings.bot {
-            return Err("bot_session_unavailable".into());
+    ) -> Result<NativeMutation<BakaChoiceRespondResult>, String> {
+        if !self.settings.baka {
+            return Err("baka_session_unavailable".into());
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        if !self.owns(&input.session_id) || !self.bot.is(&input.session_id) {
-            return Err("bot_session_unavailable".into());
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        if !self.owns(&input.session_id) || !self.baka.is(&input.session_id) {
+            return Err("baka_session_unavailable".into());
         }
 
         let guard = Arc::new(
-            self.bot
+            self.baka
                 .choice_locks
                 .lock(&input.session_id, input.sequence)
                 .await,
         );
 
         let message = self
-            .bot
+            .baka
             .outbox_message(&input.session_id, input.sequence)
             .await?
-            .ok_or_else(|| "bot_choice_not_found".to_owned())?;
+            .ok_or_else(|| "baka_choice_not_found".to_owned())?;
         let prompt = message
             .choices
             .as_ref()
-            .ok_or_else(|| "bot_choice_not_found".to_owned())?;
+            .ok_or_else(|| "baka_choice_not_found".to_owned())?;
 
         if prompt.id != input.choice_id.trim() {
-            return Err("bot_choice_id_mismatch".into());
+            return Err("baka_choice_id_mismatch".into());
         }
 
         if let Some(existing) = prompt.resolution.clone() {
             let current_rev = self
-                .bot
+                .baka
                 .read::<Head>(&head_key(&input.session_id))
                 .await
                 .map_err(|error| error.to_string())?
@@ -1228,7 +1228,7 @@ impl Owner {
                 .and_then(|head| head.choice_resolution)
                 .map(|update| update.revision);
             return Ok(NativeMutation::Returned(
-                BotChoiceRespondResult::AlreadyResolved {
+                BakaChoiceRespondResult::AlreadyResolved {
                     sequence: input.sequence,
                     choice_id: prompt.id.clone(),
                     resolution: existing,
@@ -1237,31 +1237,31 @@ impl Owner {
             ));
         }
 
-        let expire_policy = self.bot_choice_auto_expire_policy().await?;
+        let expire_policy = self.baka_choice_auto_expire_policy().await?;
         let now_ms = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
-        if let Some(expired_reason) = is_bot_choice_expired(message.at, now_ms, expire_policy)
-            .then(|| format_bot_choice_expired_reason(expire_policy))
+        if let Some(expired_reason) = is_baka_choice_expired(message.at, now_ms, expire_policy)
+            .then(|| format_baka_choice_expired_reason(expire_policy))
             .flatten()
         {
-            self.bot
+            self.baka
                 .open_choices(&input.session_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let bot = self.bot.clone();
+            let baka = self.baka.clone();
             let session = input.session_id;
             let sequence = input.sequence;
             let choice_id = prompt.id.clone();
             let change = self
                 .message_writer(parent)?
                 .prepare_result(move |writer| {
-                    Ok(RespondExpiredBotChoice {
-                        inner: DismissBotChoice {
-                            bot,
+                    Ok(RespondExpiredBakaChoice {
+                        inner: DismissBakaChoice {
+                            baka,
                             writer,
                             session,
                             sequence,
                             choice_id,
-                            actor: BotChoiceDismissActor::System,
+                            actor: BakaChoiceDismissActor::System,
                             reason: Some(expired_reason),
                             resolved_at: now_ms,
                             guard,
@@ -1272,19 +1272,19 @@ impl Owner {
             return Ok(NativeMutation::Computed { change });
         }
 
-        self.bot
+        self.baka
             .open_choices(&input.session_id)
             .await
             .map_err(|error| error.to_string())?;
         let validated = validate_choice_response(prompt, &input)?;
-        let message_text = format_bot_choice_user_message(
+        let message_text = format_baka_choice_user_message(
             input.sequence,
             prompt,
             &validated.selected_option_ids,
             &validated.selected_labels,
             validated.note.as_deref(),
         );
-        let display_text = format_bot_choice_display_text(
+        let display_text = format_baka_choice_display_text(
             prompt,
             &validated.selected_option_ids,
             &validated.selected_labels,
@@ -1293,7 +1293,7 @@ impl Owner {
         let quote_text: String = prompt.prompt.chars().take(240).collect();
         let quote = QuoteRef {
             transcript: None,
-            source_message_id: Some(format!("bot/{}", message.sequence)),
+            source_message_id: Some(format!("baka/{}", message.sequence)),
             text: quote_text,
             label: Some("Maka".to_owned()),
             source_turn_id: message.turn_id.clone(),
@@ -1327,15 +1327,13 @@ impl Owner {
             )
             .await?
         {
-            PreparedSend::Returned(SendResult::Rejected { reason, .. }) => {
-                Ok(NativeMutation::Returned(BotChoiceRespondResult::Rejected {
-                    reason,
-                }))
-            }
-            PreparedSend::Returned(_) => Err("bot_choice_send_unexpected".into()),
+            PreparedSend::Returned(SendResult::Rejected { reason, .. }) => Ok(
+                NativeMutation::Returned(BakaChoiceRespondResult::Rejected { reason }),
+            ),
+            PreparedSend::Returned(_) => Err("baka_choice_send_unexpected".into()),
             PreparedSend::Ready { value, statement } => {
                 let resolved_at = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
-                let bot = self.bot.clone();
+                let baka = self.baka.clone();
                 let session = input.session_id;
                 let sequence = input.sequence;
                 let choice_id = prompt.id.clone();
@@ -1343,8 +1341,8 @@ impl Owner {
                 let change = self
                     .message_writer(parent)?
                     .prepare_result(move |writer| {
-                        Ok(CommitBotChoice {
-                            bot,
+                        Ok(CommitBakaChoice {
+                            baka,
                             writer,
                             session,
                             sequence,
@@ -1365,45 +1363,45 @@ impl Owner {
         }
     }
 
-    /// Close an open Bot choice card on behalf of the user without waking the Bot.
-    pub async fn dismiss_bot_choice(
+    /// Close an open Baka choice card on behalf of the user without waking the Baka.
+    pub async fn dismiss_baka_choice(
         self: &Arc<Self>,
-        input: BotChoiceDismiss,
+        input: BakaChoiceDismiss,
         parent: &maka_capabilities::call::Scope,
-    ) -> Result<NativeMutation<BotChoiceDismissResult>, String> {
-        if !self.settings.bot {
-            return Err("bot_session_unavailable".into());
+    ) -> Result<NativeMutation<BakaChoiceDismissResult>, String> {
+        if !self.settings.baka {
+            return Err("baka_session_unavailable".into());
         }
-        self.bot.load().await.map_err(|error| error.to_string())?;
-        if !self.owns(&input.session_id) || !self.bot.is(&input.session_id) {
-            return Err("bot_session_unavailable".into());
+        self.baka.load().await.map_err(|error| error.to_string())?;
+        if !self.owns(&input.session_id) || !self.baka.is(&input.session_id) {
+            return Err("baka_session_unavailable".into());
         }
         let reason = validate_dismiss_reason(input.reason.as_deref())?;
         let guard = Arc::new(
-            self.bot
+            self.baka
                 .choice_locks
                 .lock(&input.session_id, input.sequence)
                 .await,
         );
-        self.bot
+        self.baka
             .open_choices(&input.session_id)
             .await
             .map_err(|error| error.to_string())?;
         let resolved_at = i64::try_from(now()).map_err(|_| "agent_clock_invalid")?;
-        let bot = self.bot.clone();
+        let baka = self.baka.clone();
         let session = input.session_id;
         let sequence = input.sequence;
         let choice_id = input.choice_id.trim().to_owned();
         let change = self
             .message_writer(parent)?
             .prepare_result(move |writer| {
-                Ok(DismissBotChoice {
-                    bot,
+                Ok(DismissBakaChoice {
+                    baka,
                     writer,
                     session,
                     sequence,
                     choice_id,
-                    actor: BotChoiceDismissActor::User,
+                    actor: BakaChoiceDismissActor::User,
                     reason,
                     resolved_at,
                     guard,
@@ -1414,14 +1412,14 @@ impl Owner {
     }
 }
 
-/// Single-transaction dismiss statement shared by User RPC (`dismissBotChoice`) and Bot tool
-/// (`DismissChoice`), returning `BotChoiceDismissResult` directly.
-struct RespondExpiredBotChoice {
-    inner: DismissBotChoice,
+/// Single-transaction dismiss statement shared by User RPC (`dismissBakaChoice`) and Baka tool
+/// (`DismissChoice`), returning `BakaChoiceDismissResult` directly.
+struct RespondExpiredBakaChoice {
+    inner: DismissBakaChoice,
 }
 
-impl Statement for RespondExpiredBotChoice {
-    type Value = ChoiceMutationValue<BotChoiceRespondResult>;
+impl Statement for RespondExpiredBakaChoice {
+    type Value = ChoiceMutationValue<BakaChoiceRespondResult>;
     type Output = ();
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -1435,23 +1433,23 @@ impl Statement for RespondExpiredBotChoice {
     fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let prepared = self.inner.execute(db)?;
         let result = match prepared.value.result {
-            BotChoiceDismissResult::Dismissed {
+            BakaChoiceDismissResult::Dismissed {
                 sequence,
                 choice_id,
                 resolution,
                 choice_resolution_revision,
-            } => BotChoiceRespondResult::AlreadyResolved {
+            } => BakaChoiceRespondResult::AlreadyResolved {
                 sequence,
                 choice_id,
                 resolution,
                 choice_resolution_revision: Some(choice_resolution_revision),
             },
-            BotChoiceDismissResult::AlreadyResolved {
+            BakaChoiceDismissResult::AlreadyResolved {
                 sequence,
                 choice_id,
                 resolution,
                 choice_resolution_revision,
-            } => BotChoiceRespondResult::AlreadyResolved {
+            } => BakaChoiceRespondResult::AlreadyResolved {
                 sequence,
                 choice_id,
                 resolution,
@@ -1475,25 +1473,25 @@ impl Statement for RespondExpiredBotChoice {
     }
 
     fn isolated_rejection(error: &RootError) -> bool {
-        DismissBotChoice::isolated_rejection(error)
+        DismissBakaChoice::isolated_rejection(error)
     }
 }
 
-struct DismissBotChoice {
-    bot: Arc<Bot>,
+struct DismissBakaChoice {
+    baka: Arc<Baka>,
     writer: DataWriter,
     session: String,
     sequence: u64,
     choice_id: String,
-    actor: BotChoiceDismissActor,
+    actor: BakaChoiceDismissActor,
     reason: Option<String>,
     resolved_at: i64,
     guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl Statement for DismissBotChoice {
-    type Value = ChoiceMutationValue<BotChoiceDismissResult>;
-    type Output = BotChoiceDismissResult;
+impl Statement for DismissBakaChoice {
+    type Value = ChoiceMutationValue<BakaChoiceDismissResult>;
+    type Output = BakaChoiceDismissResult;
 
     fn allows_optimistic_batch(&self) -> bool {
         false
@@ -1505,34 +1503,34 @@ impl Statement for DismissBotChoice {
 
     fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let msg_key = message_key(&self.session, self.sequence);
-        let (msg_revision, mut message): (u64, BotMessage) = read_required_in_tx(
-            &self.bot.storage,
+        let (msg_revision, mut message): (u64, BakaMessage) = read_required_in_tx(
+            &self.baka.storage,
             db,
             &self.writer,
             &msg_key,
-            "bot_choice_not_found",
+            "baka_choice_not_found",
         )?;
         let Some(choices) = message.choices.as_mut() else {
-            return Err(RootError::InvalidTransition("bot_choice_not_found".into()));
+            return Err(RootError::InvalidTransition("baka_choice_not_found".into()));
         };
         if choices.id != self.choice_id {
             return Err(RootError::InvalidTransition(
-                "bot_choice_id_mismatch".into(),
+                "baka_choice_id_mismatch".into(),
             ));
         }
         let head_k = head_key(&self.session);
         let (head_revision, mut head): (u64, Head) = read_required_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &head_k,
-            "bot_outbox_head_missing",
+            "baka_outbox_head_missing",
         )?;
         if let Some(existing) = choices.resolution.clone() {
             let current_rev = head.choice_resolution.as_ref().map(|u| u.revision);
             return Ok(Prepared {
                 value: ChoiceMutationValue {
-                    result: BotChoiceDismissResult::AlreadyResolved {
+                    result: BakaChoiceDismissResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: choices.id.clone(),
                         resolution: existing,
@@ -1545,13 +1543,13 @@ impl Statement for DismissBotChoice {
             });
         }
         let (open_rev, mut open_index) = read_open_choices_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &self.session,
             head.through,
         )?;
-        let resolution = BotChoiceResolution {
+        let resolution = BakaChoiceResolution {
             selected_option_ids: Vec::new(),
             selected_labels: Vec::new(),
             note: self.reason.clone(),
@@ -1571,7 +1569,7 @@ impl Statement for DismissBotChoice {
             .items
             .retain(|entry| entry.sequence != self.sequence);
         let outbox = write_choice_outbox_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &self.session,
@@ -1586,13 +1584,13 @@ impl Statement for DismissBotChoice {
         )?;
         Ok(Prepared {
             value: ChoiceMutationValue {
-                result: BotChoiceDismissResult::Dismissed {
+                result: BakaChoiceDismissResult::Dismissed {
                     sequence: self.sequence,
                     choice_id: self.choice_id.clone(),
                     resolution,
                     choice_resolution_revision: next_revision,
                 },
-                changed: Some(self.bot.changed.clone()),
+                changed: Some(self.baka.changed.clone()),
             },
             changed: outbox.changed,
             notification: outbox.notification,
@@ -1614,7 +1612,7 @@ impl Statement for DismissBotChoice {
     }
 }
 
-impl Bot {
+impl Baka {
     pub(super) async fn dismiss_open_choice_by_id(
         self: &Arc<Self>,
         writer: DataWriter,
@@ -1622,7 +1620,7 @@ impl Bot {
         choice_id: &str,
         reason: Option<String>,
         dismissed_at: u64,
-    ) -> Result<Option<BotChoiceDismissResult>, ToolError> {
+    ) -> Result<Option<BakaChoiceDismissResult>, ToolError> {
         let open = self.open_choices(session).await.map_err(storage)?;
         let matches: Vec<u64> = open
             .iter()
@@ -1646,13 +1644,13 @@ impl Bot {
         let resolved_at = i64::try_from(dismissed_at)
             .map_err(|_| ToolError::Failed("agent_clock_invalid".into()))?;
         let result = writer
-            .write(DismissBotChoice {
-                bot: self.clone(),
+            .write(DismissBakaChoice {
+                baka: self.clone(),
                 writer: writer.clone(),
                 session: session.to_owned(),
                 sequence,
                 choice_id: choice_id.to_owned(),
-                actor: BotChoiceDismissActor::Bot,
+                actor: BakaChoiceDismissActor::Baka,
                 reason,
                 resolved_at,
                 guard,
@@ -1666,16 +1664,18 @@ impl Bot {
         self: &Arc<Self>,
         writer: DataWriter,
         session: &str,
-        policy: BotChoiceAutoExpire,
+        policy: BakaChoiceAutoExpire,
         now_ms: i64,
     ) -> Result<usize, StoreError> {
-        let Some(reason) = format_bot_choice_expired_reason(policy) else {
+        let Some(reason) = format_baka_choice_expired_reason(policy) else {
             return Ok(0);
         };
         let open = self.open_choices(session).await?;
         let mut expired: Vec<(u64, String)> = open
             .into_iter()
-            .filter(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+            .filter(|item| {
+                item.choices.is_open() && is_baka_choice_expired(item.at, now_ms, policy)
+            })
             .map(|item| (item.sequence, item.choices.id))
             .collect();
         if expired.is_empty() {
@@ -1683,16 +1683,16 @@ impl Bot {
         }
         expired.sort_unstable_by_key(|(seq, _)| *seq);
         let mut dismissed = 0usize;
-        for (chunk_idx, chunk) in expired.chunks(BOT_CHOICE_EXPIRY_BATCH_SIZE).enumerate() {
+        for (chunk_idx, chunk) in expired.chunks(BAKA_CHOICE_EXPIRY_BATCH_SIZE).enumerate() {
             if chunk_idx > 0 {
                 tokio::task::yield_now().await;
             }
             let sequences: Vec<u64> = chunk.iter().map(|(seq, _)| *seq).collect();
-            for attempt in 0..BOT_CHOICE_EXPIRY_RETRY_LIMIT {
+            for attempt in 0..BAKA_CHOICE_EXPIRY_RETRY_LIMIT {
                 let guards = Arc::new(self.choice_locks.lock_many(session, &sequences).await);
                 match writer
-                    .write(DismissExpiredBotChoicesBatch {
-                        bot: self.clone(),
+                    .write(DismissExpiredBakaChoicesBatch {
+                        baka: self.clone(),
                         writer: writer.clone(),
                         session: session.to_owned(),
                         targets: chunk.to_vec(),
@@ -1709,7 +1709,7 @@ impl Bot {
                     }
                     Err(error)
                         if matches!(error.underlying(), RootError::RevisionConflict { .. })
-                            && attempt + 1 < BOT_CHOICE_EXPIRY_RETRY_LIMIT =>
+                            && attempt + 1 < BAKA_CHOICE_EXPIRY_RETRY_LIMIT =>
                     {
                         continue;
                     }
@@ -1721,18 +1721,18 @@ impl Bot {
     }
 }
 
-struct DismissExpiredBotChoicesBatch {
-    bot: Arc<Bot>,
+struct DismissExpiredBakaChoicesBatch {
+    baka: Arc<Baka>,
     writer: DataWriter,
     session: String,
     targets: Vec<(u64, String)>,
-    policy: BotChoiceAutoExpire,
+    policy: BakaChoiceAutoExpire,
     reason: String,
     resolved_at: i64,
     guards: Arc<Vec<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
-impl Statement for DismissExpiredBotChoicesBatch {
+impl Statement for DismissExpiredBakaChoicesBatch {
     type Value = ChoiceMutationValue<usize>;
     type Output = usize;
 
@@ -1747,7 +1747,7 @@ impl Statement for DismissExpiredBotChoicesBatch {
     fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, RootError> {
         let head_k = head_key(&self.session);
         let Some(head_entry) = self
-            .bot
+            .baka
             .storage
             .read_in_transaction(db, &head_k, &self.writer)?
         else {
@@ -1773,7 +1773,7 @@ impl Statement for DismissExpiredBotChoicesBatch {
         let head_revision = head_entry.revision;
         let mut head: Head = serde_json::from_value(head_value.clone())?;
         let (open_rev, mut open_index) = read_open_choices_in_tx(
-            &self.bot.storage,
+            &self.baka.storage,
             db,
             &self.writer,
             &self.session,
@@ -1786,7 +1786,7 @@ impl Statement for DismissExpiredBotChoicesBatch {
         for (sequence, choice_id) in &self.targets {
             let msg_key = message_key(&self.session, *sequence);
             let Some(msg_entry) =
-                self.bot
+                self.baka
                     .storage
                     .read_in_transaction(db, &msg_key, &self.writer)?
             else {
@@ -1795,24 +1795,24 @@ impl Statement for DismissExpiredBotChoicesBatch {
             let Some(msg_value) = msg_entry.data.value() else {
                 continue;
             };
-            let mut message: BotMessage = serde_json::from_value(msg_value.clone())?;
+            let mut message: BakaMessage = serde_json::from_value(msg_value.clone())?;
             let Some(choices) = message.choices.as_mut() else {
                 continue;
             };
             if choices.id != *choice_id || choices.resolution.is_some() {
                 continue;
             }
-            if !is_bot_choice_expired(message.at, self.resolved_at, self.policy) {
+            if !is_baka_choice_expired(message.at, self.resolved_at, self.policy) {
                 continue;
             }
-            let resolution = BotChoiceResolution {
+            let resolution = BakaChoiceResolution {
                 selected_option_ids: Vec::new(),
                 selected_labels: Vec::new(),
                 note: Some(self.reason.clone()),
                 resolved_at: self.resolved_at,
                 message_id: None,
                 turn_id: None,
-                dismissed_by: Some(BotChoiceDismissActor::System),
+                dismissed_by: Some(BakaChoiceDismissActor::System),
             };
             choices.resolution = Some(resolution.clone());
             head.push_choice_resolution(
@@ -1854,14 +1854,14 @@ impl Statement for DismissExpiredBotChoicesBatch {
             data: Data::Present(serde_json::to_value(&open_index)?),
         });
         let outbox = self
-            .bot
+            .baka
             .storage
             .prepare_statement(writes, &self.writer)?
             .execute(db)?;
         Ok(Prepared {
             value: ChoiceMutationValue {
                 result: settled_sequences.len(),
-                changed: Some(self.bot.changed.clone()),
+                changed: Some(self.baka.changed.clone()),
             },
             changed: outbox.changed,
             notification: outbox.notification,
@@ -1883,16 +1883,16 @@ impl Statement for DismissExpiredBotChoicesBatch {
     }
 }
 
-pub(super) const BOT_CHOICE_EXPIRY_BATCH_SIZE: usize = 64;
-const BOT_CHOICE_EXPIRY_MIN_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
-const BOT_CHOICE_EXPIRY_MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-const BOT_CHOICE_EXPIRY_ERROR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-const BOT_CHOICE_EXPIRY_RETRY_LIMIT: usize = 3;
+pub(super) const BAKA_CHOICE_EXPIRY_BATCH_SIZE: usize = 64;
+const BAKA_CHOICE_EXPIRY_MIN_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
+const BAKA_CHOICE_EXPIRY_MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const BAKA_CHOICE_EXPIRY_ERROR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+const BAKA_CHOICE_EXPIRY_RETRY_LIMIT: usize = 3;
 
-pub(in crate::owner) fn is_bot_choice_expired(
+pub(in crate::owner) fn is_baka_choice_expired(
     created_at_ms: i64,
     now_ms: i64,
-    policy: BotChoiceAutoExpire,
+    policy: BakaChoiceAutoExpire,
 ) -> bool {
     let Some(ttl_ms) = policy.ttl_ms() else {
         return false;
@@ -1900,17 +1900,17 @@ pub(in crate::owner) fn is_bot_choice_expired(
     now_ms.saturating_sub(created_at_ms) >= ttl_ms
 }
 
-pub(in crate::owner) fn format_bot_choice_expired_reason(
-    policy: BotChoiceAutoExpire,
+pub(in crate::owner) fn format_baka_choice_expired_reason(
+    policy: BakaChoiceAutoExpire,
 ) -> Option<String> {
     policy.ttl_ms()?;
     Some(format!("Expired after {}", policy.label()))
 }
 
-pub(in crate::owner) fn next_bot_choice_expiry_delay(
-    open_choices: &[BotOpenChoice],
+pub(in crate::owner) fn next_baka_choice_expiry_delay(
+    open_choices: &[BakaOpenChoice],
     now_ms: i64,
-    policy: BotChoiceAutoExpire,
+    policy: BakaChoiceAutoExpire,
 ) -> Option<std::time::Duration> {
     let ttl_ms = policy.ttl_ms()?;
     let earliest_remaining_ms = open_choices
@@ -1921,49 +1921,49 @@ pub(in crate::owner) fn next_bot_choice_expiry_delay(
     let clamped_ms = earliest_remaining_ms.max(0) as u64;
     Some(
         std::time::Duration::from_millis(clamped_ms)
-            .clamp(BOT_CHOICE_EXPIRY_MIN_SLEEP, BOT_CHOICE_EXPIRY_MAX_SLEEP),
+            .clamp(BAKA_CHOICE_EXPIRY_MIN_SLEEP, BAKA_CHOICE_EXPIRY_MAX_SLEEP),
     )
 }
 
 impl Owner {
-    pub(in crate::owner) async fn bot_choice_auto_expire_policy(
+    pub(in crate::owner) async fn baka_choice_auto_expire_policy(
         &self,
-    ) -> Result<BotChoiceAutoExpire, String> {
+    ) -> Result<BakaChoiceAutoExpire, String> {
         self.configuration
             .runtime_policy()
             .await
-            .map(|snapshot| snapshot.policy.bot_choice_auto_expire)
+            .map(|snapshot| snapshot.policy.baka_choice_auto_expire)
             .map_err(|error| error.to_string())
     }
 
-    pub(in crate::owner) async fn sweep_expired_bot_choices_for_session(
+    pub(in crate::owner) async fn sweep_expired_baka_choices_for_session(
         &self,
         session: &str,
     ) -> Result<usize, String> {
         let now_ms = i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
-        self.sweep_expired_bot_choices_at(session, now_ms).await
+        self.sweep_expired_baka_choices_at(session, now_ms).await
     }
 
-    pub(in crate::owner) async fn sweep_expired_bot_choices_at(
+    pub(in crate::owner) async fn sweep_expired_baka_choices_at(
         &self,
         session: &str,
         now_ms: i64,
     ) -> Result<usize, String> {
-        if !self.settings.bot || self.store.checkpoint_execution().is_some() {
+        if !self.settings.baka || self.store.checkpoint_execution().is_some() {
             return Ok(0);
         }
-        let policy = self.bot_choice_auto_expire_policy().await?;
+        let policy = self.baka_choice_auto_expire_policy().await?;
         if policy.ttl_ms().is_none() {
             return Ok(0);
         }
         let open = self
-            .bot
+            .baka
             .open_choices(session)
             .await
             .map_err(|error| error.to_string())?;
         if !open
             .iter()
-            .any(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+            .any(|item| item.choices.is_open() && is_baka_choice_expired(item.at, now_ms, policy))
         {
             return Ok(0);
         }
@@ -1971,35 +1971,35 @@ impl Owner {
             .store
             .data_writer()
             .map_err(|error| error.to_string())?;
-        self.bot
+        self.baka
             .sweep_expired_choices_for_session(writer, session, policy, now_ms)
             .await
             .map_err(|error| error.to_string())
     }
 
-    pub(in crate::owner) async fn open_bot_choices(
+    pub(in crate::owner) async fn open_baka_choices(
         &self,
         session: &str,
-    ) -> Result<Vec<BotOpenChoice>, String> {
-        let _ = self.sweep_expired_bot_choices_for_session(session).await?;
-        self.bot
+    ) -> Result<Vec<BakaOpenChoice>, String> {
+        let _ = self.sweep_expired_baka_choices_for_session(session).await?;
+        self.baka
             .open_choices(session)
             .await
             .map_err(|error| error.to_string())
     }
 
-    pub(in crate::owner) fn start_bot_choice_expiry(self: &Arc<Self>) {
-        if !self.settings.bot {
+    pub(in crate::owner) fn start_baka_choice_expiry(self: &Arc<Self>) {
+        if !self.settings.baka {
             return;
         }
         let owner = self.clone();
         self.background(move |stop| async move {
             let mut policy_changes = owner.configuration.subscribe_runtime_policy();
-            let mut bot_changes = owner.bot_changes();
+            let mut baka_changes = owner.baka_changes();
             let mut previous_error: Option<String> = None;
             loop {
                 policy_changes.borrow_and_update();
-                bot_changes.borrow_and_update();
+                baka_changes.borrow_and_update();
                 if stop.is_cancelled() {
                     return;
                 }
@@ -2007,23 +2007,25 @@ impl Owner {
                     return;
                 };
                 let pass = async {
-                    let policy = owner.bot_choice_auto_expire_policy().await?;
+                    let policy = owner.baka_choice_auto_expire_policy().await?;
                     if policy.ttl_ms().is_none() {
                         return Ok::<Option<std::time::Duration>, String>(None);
                     }
-                    owner.bot.load().await.map_err(|error| error.to_string())?;
-                    let Some(session) = owner.bot.session() else {
+                    owner.baka.load().await.map_err(|error| error.to_string())?;
+                    let Some(session) = owner.baka.session() else {
                         return Ok(None);
                     };
                     let now_ms =
                         i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
-                    let _ = owner.sweep_expired_bot_choices_at(&session, now_ms).await?;
+                    let _ = owner
+                        .sweep_expired_baka_choices_at(&session, now_ms)
+                        .await?;
                     let remaining = owner
-                        .bot
+                        .baka
                         .open_choices(&session)
                         .await
                         .map_err(|error| error.to_string())?;
-                    Ok(next_bot_choice_expiry_delay(&remaining, now_ms, policy))
+                    Ok(next_baka_choice_expiry_delay(&remaining, now_ms, policy))
                 }
                 .await;
                 drop(producer);
@@ -2035,13 +2037,13 @@ impl Owner {
                     Err(error) => {
                         if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
                             tracing::warn!(
-                                stage = "bot_choice_expiry",
+                                stage = "baka_choice_expiry",
                                 cause = %error,
-                                "Bot choice auto-expiry sweep failed"
+                                "Baka choice auto-expiry sweep failed"
                             );
                         }
                         previous_error = Some(error);
-                        Some(BOT_CHOICE_EXPIRY_ERROR_RETRY)
+                        Some(BAKA_CHOICE_EXPIRY_ERROR_RETRY)
                     }
                 };
                 match next_sleep {
@@ -2050,14 +2052,14 @@ impl Owner {
                             () = stop.cancelled() => return,
                             () = tokio::time::sleep(delay) => {},
                             result = policy_changes.changed() => if result.is_err() { return; },
-                            result = bot_changes.changed() => if result.is_err() { return; },
+                            result = baka_changes.changed() => if result.is_err() { return; },
                         }
                     }
                     None => {
                         tokio::select! {
                             () = stop.cancelled() => return,
                             result = policy_changes.changed() => if result.is_err() { return; },
-                            result = bot_changes.changed() => if result.is_err() { return; },
+                            result = baka_changes.changed() => if result.is_err() { return; },
                         }
                     }
                 }
@@ -2074,7 +2076,7 @@ mod tests {
         SendUserChoiceInput {
             id: None,
             prompt: "Deploy to production?".into(),
-            mode: BotChoiceMode::Single,
+            mode: BakaChoiceMode::Single,
             options: vec![
                 SendUserChoiceOptionInput {
                     id: "staging".into(),
@@ -2162,7 +2164,7 @@ mod tests {
             normalized_ml.options[0].description.as_deref(),
             Some("Verify migration first")
         );
-        let rendered = format_bot_choice_prompt_plain_text(3, &normalized_ml);
+        let rendered = format_baka_choice_prompt_plain_text(3, &normalized_ml);
         assert_eq!(rendered.lines().count(), 4, "{rendered}");
     }
 
@@ -2171,8 +2173,8 @@ mod tests {
         let single_prompt = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(4);
-        let mk_req = |ids: &[&str], note: Option<&str>| BotChoiceRespond {
-            session_id: "bot".into(),
+        let mk_req = |ids: &[&str], note: Option<&str>| BakaChoiceRespond {
+            session_id: "baka".into(),
             sequence: 4,
             choice_id: "D4".into(),
             selected_option_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
@@ -2183,13 +2185,13 @@ mod tests {
             validate_choice_response(&single_prompt, &mk_req(&["missing"], None))
                 .err()
                 .as_deref(),
-            Some("bot_choice_option_invalid")
+            Some("baka_choice_option_invalid")
         );
         assert_eq!(
             validate_choice_response(&single_prompt, &mk_req(&["staging", "prod"], None))
                 .err()
                 .as_deref(),
-            Some("bot_choice_single_mode_violation")
+            Some("baka_choice_single_mode_violation")
         );
         let dedup =
             validate_choice_response(&single_prompt, &mk_req(&["staging", "staging"], None))
@@ -2204,11 +2206,11 @@ mod tests {
             validate_choice_response(&single_prompt, &mk_req(&[], Some("   ")))
                 .err()
                 .as_deref(),
-            Some("bot_choice_selection_required")
+            Some("baka_choice_selection_required")
         );
 
         let mut multi_in = sample_choice_input();
-        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.mode = BakaChoiceMode::Multi;
         multi_in.allow_other = false;
         let multi_prompt = validate_and_normalize_choice(&multi_in)
             .unwrap()
@@ -2220,7 +2222,7 @@ mod tests {
             validate_choice_response(&multi_prompt, &mk_req(&["staging"], Some("extra")))
                 .err()
                 .as_deref(),
-            Some("bot_choice_note_not_allowed")
+            Some("baka_choice_note_not_allowed")
         );
     }
 
@@ -2229,7 +2231,7 @@ mod tests {
         let single = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(12);
-        let rendered = format_bot_choice_prompt_plain_text(12, &single);
+        let rendered = format_baka_choice_prompt_plain_text(12, &single);
         assert!(rendered.contains("[Decision D12] Deploy to production? (Single choice)"));
         assert!(rendered.contains("1. Staging first — Verify migration on staging"));
         assert!(rendered.contains("2. Direct to production"));
@@ -2241,15 +2243,15 @@ mod tests {
         );
 
         let combined =
-            combine_bot_message_text_and_choices(12, "Release summary ready.", Some(&single));
+            combine_baka_message_text_and_choices(12, "Release summary ready.", Some(&single));
         assert!(combined.starts_with("Release summary ready.\n\n[Decision D12]"));
 
-        let choice_only = combine_bot_message_text_and_choices(12, "   ", Some(&single));
+        let choice_only = combine_baka_message_text_and_choices(12, "   ", Some(&single));
         assert!(choice_only.starts_with("[Decision D12]"));
 
         // Resolved single-choice card with note renders Selected/Note and omits reply hint.
         let mut resolved_single = single.clone();
-        resolved_single.resolution = Some(BotChoiceResolution {
+        resolved_single.resolution = Some(BakaChoiceResolution {
             selected_option_ids: vec!["staging".into()],
             selected_labels: vec!["Staging first".into()],
             note: Some("Check p99 latency".into()),
@@ -2258,7 +2260,7 @@ mod tests {
             turn_id: Some("turn-2".into()),
             dismissed_by: None,
         });
-        let single_done = format_bot_choice_prompt_plain_text(12, &resolved_single);
+        let single_done = format_baka_choice_prompt_plain_text(12, &resolved_single);
         assert!(
             single_done.contains("Selected: Staging first"),
             "{single_done}"
@@ -2272,12 +2274,12 @@ mod tests {
         // Resolved multi-choice card renders joined labels and omits reply hint.
         let mut multi_in = sample_choice_input();
         multi_in.id = Some("qa_targets".into());
-        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.mode = BakaChoiceMode::Multi;
         multi_in.allow_other = false;
         let mut resolved_multi = validate_and_normalize_choice(&multi_in)
             .unwrap()
             .into_prompt(5);
-        resolved_multi.resolution = Some(BotChoiceResolution {
+        resolved_multi.resolution = Some(BakaChoiceResolution {
             selected_option_ids: vec!["staging".into(), "prod".into()],
             selected_labels: vec!["Staging first".into(), "Direct to production".into()],
             note: None,
@@ -2286,7 +2288,7 @@ mod tests {
             turn_id: None,
             dismissed_by: None,
         });
-        let multi_done = format_bot_choice_prompt_plain_text(5, &resolved_multi);
+        let multi_done = format_baka_choice_prompt_plain_text(5, &resolved_multi);
         assert!(
             multi_done
                 .contains("[Decision D5 / qa_targets] Deploy to production? (Multiple choice)"),
@@ -2302,17 +2304,17 @@ mod tests {
 
     #[test]
     fn user_decision_message_disambiguates_duplicate_labels_with_stable_option_ids() {
-        let prompt = BotChoicePrompt {
+        let prompt = BakaChoicePrompt {
             id: "region_approve".into(),
             prompt: "Which region should deploy?".into(),
-            mode: BotChoiceMode::Multi,
+            mode: BakaChoiceMode::Multi,
             options: vec![
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "prod_us".into(),
                     label: "Approve".into(),
                     description: Some("US East".into()),
                 },
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "prod_eu".into(),
                     label: "Approve".into(),
                     description: Some("EU West".into()),
@@ -2321,7 +2323,7 @@ mod tests {
             allow_other: true,
             resolution: None,
         };
-        let msg = format_bot_choice_user_message(
+        let msg = format_baka_choice_user_message(
             8,
             &prompt,
             &["prod_us".into(), "prod_eu".into()],
@@ -2336,7 +2338,7 @@ mod tests {
         // Human-facing display_text disambiguates duplicate labels via unique descriptions
         // and separates notes with an explicit em-dash line so single-line previews stay clear.
         assert_eq!(
-            format_bot_choice_display_text(
+            format_baka_choice_display_text(
                 &prompt,
                 &["prod_us".into(), "prod_eu".into()],
                 &["Approve".into(), "Approve".into()],
@@ -2347,27 +2349,27 @@ mod tests {
         );
 
         // Duplicate labels with identical or missing descriptions fall back to option id.
-        let colliding = BotChoicePrompt {
+        let colliding = BakaChoicePrompt {
             id: "dup_desc".into(),
             prompt: "Choose target".into(),
-            mode: BotChoiceMode::Multi,
+            mode: BakaChoiceMode::Multi,
             options: vec![
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "a".into(),
                     label: "Approve".into(),
                     description: Some("Production".into()),
                 },
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "b".into(),
                     label: "Approve".into(),
                     description: Some("Production".into()),
                 },
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "c".into(),
                     label: "Approve".into(),
                     description: None,
                 },
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "d".into(),
                     label: "Reject".into(),
                     description: Some("Abort rollout".into()),
@@ -2377,7 +2379,7 @@ mod tests {
             resolution: None,
         };
         assert_eq!(
-            format_bot_choice_display_text(
+            format_baka_choice_display_text(
                 &colliding,
                 &["a".into(), "c".into(), "d".into()],
                 &["Approve".into(), "Approve".into(), "Reject".into()],
@@ -2390,17 +2392,17 @@ mod tests {
         // Cross-field collision (item 1 has id="default" with no description, item 2 has
         // description="default" with id="custom"): group-level policy falls back to id for
         // the entire group so rendered labels stay distinct and consistent.
-        let cross_field = BotChoicePrompt {
+        let cross_field = BakaChoicePrompt {
             id: "cross_field".into(),
             prompt: "Deploy strategy".into(),
-            mode: BotChoiceMode::Multi,
+            mode: BakaChoiceMode::Multi,
             options: vec![
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "default".into(),
                     label: "Deploy".into(),
                     description: None,
                 },
-                BotChoiceOption {
+                BakaChoiceOption {
                     id: "custom".into(),
                     label: "Deploy".into(),
                     description: Some("default".into()),
@@ -2410,7 +2412,7 @@ mod tests {
             resolution: None,
         };
         assert_eq!(
-            format_bot_choice_display_text(
+            format_baka_choice_display_text(
                 &cross_field,
                 &["default".into(), "custom".into()],
                 &["Deploy".into(), "Deploy".into()],
@@ -2422,7 +2424,7 @@ mod tests {
 
         // Note-only display_text keeps the note verbatim without framing noise.
         assert_eq!(
-            format_bot_choice_display_text(
+            format_baka_choice_display_text(
                 &colliding,
                 &[],
                 &[],
@@ -2436,127 +2438,127 @@ mod tests {
     #[test]
     fn im_command_parser_isolates_explicit_card_ids_from_bare_numbers_and_hex_short_ids() {
         // Bare numbers and #hex interactive ids must NEVER match choice cards.
-        assert_eq!(parse_bot_choice_im_command("1"), None);
-        assert_eq!(parse_bot_choice_im_command("1,2"), None);
-        assert_eq!(parse_bot_choice_im_command("#d123 1"), None);
-        assert_eq!(parse_bot_choice_im_command("#a1b2 allow"), None);
-        assert_eq!(parse_bot_choice_im_command("D0 1"), None);
-        assert_eq!(parse_bot_choice_im_command("Deploy now"), None);
+        assert_eq!(parse_baka_choice_im_command("1"), None);
+        assert_eq!(parse_baka_choice_im_command("1,2"), None);
+        assert_eq!(parse_baka_choice_im_command("#d123 1"), None);
+        assert_eq!(parse_baka_choice_im_command("#a1b2 allow"), None);
+        assert_eq!(parse_baka_choice_im_command("D0 1"), None);
+        assert_eq!(parse_baka_choice_im_command("Deploy now"), None);
 
         // Valid explicit D<seq> commands parse cleanly.
         assert_eq!(
-            parse_bot_choice_im_command("D2 1"),
-            Some(BotChoiceImCommand {
+            parse_baka_choice_im_command("D2 1"),
+            Some(BakaChoiceImCommand {
                 sequence: 2,
                 raw_prefix: "d2".into(),
                 body: "1".into(),
             })
         );
         assert_eq!(
-            parse_bot_choice_im_command("d12: 1,2 watch p99"),
-            Some(BotChoiceImCommand {
+            parse_baka_choice_im_command("d12: 1,2 watch p99"),
+            Some(BakaChoiceImCommand {
                 sequence: 12,
                 raw_prefix: "d12".into(),
                 body: "1,2 watch p99".into(),
             })
         );
         assert_eq!(
-            parse_bot_choice_im_command("D7：canary"),
-            Some(BotChoiceImCommand {
+            parse_baka_choice_im_command("D7：canary"),
+            Some(BakaChoiceImCommand {
                 sequence: 7,
                 raw_prefix: "d7".into(),
                 body: "canary".into(),
             })
         );
 
-        assert_eq!(parse_bot_choice_im_command("D3"), None);
+        assert_eq!(parse_baka_choice_im_command("D3"), None);
 
         let single = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(2);
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "1"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&single, "1"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into()],
                 note: None,
             }
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "1 check metrics"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&single, "1 check metrics"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into()],
                 note: Some("check metrics".into()),
             }
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "prod"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&single, "prod"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["prod".into()],
                 note: None,
             }
         );
         // Explicit `other <note>` triggers note-only settlement when allow_other=true.
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "other 自定义方案"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&single, "other 自定义方案"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec![],
                 note: Some("自定义方案".into()),
             }
         );
         // Ordinary chat text (even on an allow_other=true card!) MUST NOT be hijacked.
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "怎么画柱状图"),
-            BotChoiceImSelection::NotAChoiceReply
+            parse_baka_choice_im_selection(&single, "怎么画柱状图"),
+            BakaChoiceImSelection::NotAChoiceReply
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "1,2"),
-            BotChoiceImSelection::InvalidSyntax
+            parse_baka_choice_im_selection(&single, "1,2"),
+            BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "other"),
-            BotChoiceImSelection::InvalidSyntax
+            parse_baka_choice_im_selection(&single, "other"),
+            BakaChoiceImSelection::InvalidSyntax
         );
 
         let mut multi_in = sample_choice_input();
-        multi_in.mode = BotChoiceMode::Multi;
+        multi_in.mode = BakaChoiceMode::Multi;
         multi_in.allow_other = false;
         let multi = validate_and_normalize_choice(&multi_in)
             .unwrap()
             .into_prompt(3);
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "1,2"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&multi, "1,2"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into(), "prod".into()],
                 note: None,
             }
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "1、2"),
-            BotChoiceImSelection::Valid {
+            parse_baka_choice_im_selection(&multi, "1、2"),
+            BakaChoiceImSelection::Valid {
                 selected_option_ids: vec!["staging".into(), "prod".into()],
                 note: None,
             }
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "1 extra note"),
-            BotChoiceImSelection::InvalidSyntax
+            parse_baka_choice_im_selection(&multi, "1 extra note"),
+            BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "99"),
-            BotChoiceImSelection::InvalidSyntax
+            parse_baka_choice_im_selection(&multi, "99"),
+            BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "other nope"),
-            BotChoiceImSelection::InvalidSyntax
+            parse_baka_choice_im_selection(&multi, "other nope"),
+            BakaChoiceImSelection::InvalidSyntax
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&multi, "怎么画柱状图"),
-            BotChoiceImSelection::NotAChoiceReply
+            parse_baka_choice_im_selection(&multi, "怎么画柱状图"),
+            BakaChoiceImSelection::NotAChoiceReply
         );
     }
 
     #[test]
-    fn bot_message_backward_compat_deserialization_and_preview_fallback() {
+    fn baka_message_backward_compat_deserialization_and_preview_fallback() {
         let legacy = serde_json::json!({
             "sequence": 1,
             "messageId": "m-legacy",
@@ -2564,14 +2566,14 @@ mod tests {
             "text": "Hello from before choices",
             "at": 1700000000000i64
         });
-        let parsed: BotMessage = serde_json::from_value(legacy).expect("legacy BotMessage");
+        let parsed: BakaMessage = serde_json::from_value(legacy).expect("legacy BakaMessage");
         assert!(parsed.choices.is_none());
         assert_eq!(preview_message(&parsed), "Hello from before choices");
 
         let prompt = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(7);
-        let choice_only = BotMessage {
+        let choice_only = BakaMessage {
             discovery: None,
             sequence: 7,
             message_id: "m-choice".into(),
@@ -2588,48 +2590,48 @@ mod tests {
     }
 
     #[test]
-    fn bot_choice_expiry_boundary_clock_and_next_delay() {
-        let ttl_24h = BotChoiceAutoExpire::After24h.ttl_ms().unwrap();
-        let ttl_3d = BotChoiceAutoExpire::After3d.ttl_ms().unwrap();
-        let ttl_7d = BotChoiceAutoExpire::After7d.ttl_ms().unwrap();
+    fn baka_choice_expiry_boundary_clock_and_next_delay() {
+        let ttl_24h = BakaChoiceAutoExpire::After24h.ttl_ms().unwrap();
+        let ttl_3d = BakaChoiceAutoExpire::After3d.ttl_ms().unwrap();
+        let ttl_7d = BakaChoiceAutoExpire::After7d.ttl_ms().unwrap();
         assert_eq!(ttl_24h, 24 * 60 * 60 * 1_000);
         assert_eq!(ttl_3d, 3 * 24 * 60 * 60 * 1_000);
         assert_eq!(ttl_7d, 7 * 24 * 60 * 60 * 1_000);
-        assert_eq!(BotChoiceAutoExpire::Off.ttl_ms(), None);
+        assert_eq!(BakaChoiceAutoExpire::Off.ttl_ms(), None);
 
         let created = 1_700_000_000_000i64;
-        assert!(!is_bot_choice_expired(
+        assert!(!is_baka_choice_expired(
             created,
             created + ttl_7d * 10,
-            BotChoiceAutoExpire::Off
+            BakaChoiceAutoExpire::Off
         ));
-        assert!(!is_bot_choice_expired(
+        assert!(!is_baka_choice_expired(
             created,
             created - 60_000,
-            BotChoiceAutoExpire::After24h
+            BakaChoiceAutoExpire::After24h
         ));
-        assert!(!is_bot_choice_expired(
+        assert!(!is_baka_choice_expired(
             created,
             created + ttl_24h - 1,
-            BotChoiceAutoExpire::After24h
+            BakaChoiceAutoExpire::After24h
         ));
-        assert!(is_bot_choice_expired(
+        assert!(is_baka_choice_expired(
             created,
             created + ttl_24h,
-            BotChoiceAutoExpire::After24h
+            BakaChoiceAutoExpire::After24h
         ));
 
         let prompt = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(1);
         let open = vec![
-            BotOpenChoice {
+            BakaOpenChoice {
                 sequence: 1,
                 turn_id: Some("t1".into()),
                 at: created,
                 choices: prompt.clone(),
             },
-            BotOpenChoice {
+            BakaOpenChoice {
                 sequence: 2,
                 turn_id: Some("t2".into()),
                 at: created + 3_600_000,
@@ -2638,32 +2640,32 @@ mod tests {
         ];
 
         assert_eq!(
-            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::Off),
+            next_baka_choice_expiry_delay(&open, created, BakaChoiceAutoExpire::Off),
             None
         );
         assert_eq!(
-            next_bot_choice_expiry_delay(&[], created, BotChoiceAutoExpire::After24h),
+            next_baka_choice_expiry_delay(&[], created, BakaChoiceAutoExpire::After24h),
             None
         );
         assert_eq!(
-            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::After24h),
-            Some(BOT_CHOICE_EXPIRY_MAX_SLEEP)
+            next_baka_choice_expiry_delay(&open, created, BakaChoiceAutoExpire::After24h),
+            Some(BAKA_CHOICE_EXPIRY_MAX_SLEEP)
         );
         assert_eq!(
-            next_bot_choice_expiry_delay(
+            next_baka_choice_expiry_delay(
                 &open,
                 created + ttl_24h - 300_000,
-                BotChoiceAutoExpire::After24h
+                BakaChoiceAutoExpire::After24h
             ),
             Some(std::time::Duration::from_secs(300))
         );
         assert_eq!(
-            next_bot_choice_expiry_delay(
+            next_baka_choice_expiry_delay(
                 &open,
                 created + ttl_24h + 10_000,
-                BotChoiceAutoExpire::After24h
+                BakaChoiceAutoExpire::After24h
             ),
-            Some(BOT_CHOICE_EXPIRY_MIN_SLEEP)
+            Some(BAKA_CHOICE_EXPIRY_MIN_SLEEP)
         );
     }
 }
