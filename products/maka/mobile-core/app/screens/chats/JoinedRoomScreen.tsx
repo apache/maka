@@ -350,19 +350,18 @@ export function JoinedRoomScreen(props: {
           paddingBottom: keyboardFrame().height || insets().bottom,
         }}
       >
-        <If when={sameComputer()} else={<BannerNotice title={tr('Unavailable')} />}>
+        <If
+          when={sameComputer()}
+          else={<BannerNotice title={tr('Go back and choose the Room again.')} />}
+        >
           <If when={generation() === undefined}>
             <If
               when={available()}
               else={
                 <BannerNotice
-                  title={
-                    sameComputer()
-                      ? tr(
-                          'This computer is connected, and Agent conversations are not enabled on it.',
-                        )
-                      : tr('Unavailable')
-                  }
+                  title={tr(
+                    'This computer is connected, and Agent conversations are not enabled on it.',
+                  )}
                 />
               }
             >
