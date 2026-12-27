@@ -231,6 +231,7 @@ export function ModelsSettingsScreen(
         <InsetGroup>
           <SettingChoice
             title={tr('Default model')}
+            multiline
             divider={!!currentModel()?.thinkingLevels.length}
             value={selected()}
             options={modelOptions()}
@@ -301,6 +302,7 @@ export function ModelsSettingsScreen(
         >
           <SettingChoice
             title={tr('Image generation')}
+            multiline
             value={imageMenu()!.selected}
             options={imageMenu()!.options}
             disabled={work.busy()}

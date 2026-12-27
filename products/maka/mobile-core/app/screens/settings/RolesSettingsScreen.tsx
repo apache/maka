@@ -769,6 +769,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       <InsetGroup>
         <SettingChoice
           title={tr('Model')}
+          multiline
           value={currentChoiceId()}
           options={[
             { id: '', label: tr('Follow default') },

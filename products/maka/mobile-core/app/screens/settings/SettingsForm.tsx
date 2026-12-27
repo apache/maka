@@ -18,6 +18,7 @@
  */
 
 import {
+  computed,
   effect,
   platform,
   safeAreaInsets,
@@ -299,14 +300,20 @@ export function SettingChoice<T extends string>(props: {
   title: string;
   value: T;
   options: readonly MenuOption<T>[];
+  multiline?: boolean;
   disabled?: boolean;
   divider?: boolean;
   change: (value: T) => void;
 }) {
+  const label = computed(() => {
+    const option = props.options.find((item) => item.id === props.value);
+    if (option?.source) return `${option.source.label} · ${option.source.name}`;
+    return option?.label ?? (props.value ? tr('Unavailable') : '');
+  });
   return (
     <MenuButton
       title={props.title}
-      accessibilityLabel={props.title}
+      accessibilityLabel={props.multiline && label() ? `${props.title}, ${label()}` : props.title}
       disabled={props.disabled}
       items={choiceMenuItems(props.options, props.value)}
       onSelect={({ id }) => {
@@ -316,10 +323,9 @@ export function SettingChoice<T extends string>(props: {
     >
       <GroupRow
         title={props.title}
-        value={
-          props.options.find((item) => item.id === props.value)?.label ??
-          (props.value ? tr('Unavailable') : '')
-        }
+        multiline={props.multiline}
+        subtitle={props.multiline ? label() : undefined}
+        value={props.multiline ? undefined : label()}
         divider={props.divider}
         chevron
         disabled={props.disabled}
