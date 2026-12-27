@@ -32,10 +32,11 @@ provisioning profile, APNs or Host connection is used.
 
 The fixture uses the production manager and widget but never connects a Host.
 It checks retained stale waiting, expired running cleanup, foreground zero,
-cleanup/refresh ordering and ending a retained ActivityKit card. It checks system
-state, not lock-screen rendering, tap routing, suspended timing, device signing or
-side-loading. iOS 16.1 lacks ActivityKit's stale-date API; newer systems receive a
-five-minute stale date, not a promise of background execution.
+cleanup/refresh ordering and replacing a system-ended activity whose last snapshot
+still shows running work. It checks system state, not lock-screen rendering, tap
+routing, suspended timing, device signing or side-loading. iOS 16.1 lacks
+ActivityKit's stale-date API; newer systems receive a five-minute stale date,
+not a promise of background execution.
 
 The fixture does not register the production `maka` URL scheme, so tapping its
 widget is not a test of Maka navigation. The optional distribution helper is

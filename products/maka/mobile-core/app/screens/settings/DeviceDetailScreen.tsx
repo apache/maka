@@ -35,6 +35,7 @@ import {
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
+  manualHostConnection,
   removeSavedHost,
   hostConnectionProgress,
   retryDisconnectedHosts,
@@ -120,7 +121,7 @@ export function DeviceDetailScreen(props: {
   const handleConnect = (withRelayToken = false) =>
     run('connection', async () => {
       if (hostConnectionProgress(props.rootId)) return;
-      if (!withRelayToken && host()?.mirrored && !conn())
+      if (!withRelayToken && host()?.mirrored && !conn() && !manualHostConnection(props.rootId))
         return retryDisconnectedHosts(props.rootId);
       const resolvedRelayUrl = relayUrl().trim() || relays()[0]?.url || '';
       const ok = await connectSavedHost(

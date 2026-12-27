@@ -19,9 +19,10 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cpSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, matchesGlob } from 'node:path';
+import { basename, join, matchesGlob } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
@@ -29,7 +30,9 @@ import {
   artifactNames,
   buildAndPackageNightly,
   compileDistributionBinaries,
+  createMacDmg,
   distributionBinaries,
+  macDmgSizeMiB,
   packageNightly,
   packagePrebuiltDistribution,
   v8FeaturesSuffix,
@@ -75,29 +78,86 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
     macBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
     'build-macos-arm64 should stage host Linux ARM64 V8 when unpinned',
   );
-  const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LLVM LTO');
+  const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LTO');
   assert.ok(swapStep && !swapStep.run.includes('/usr/share/swift'));
-  assert.equal(
-    macBuild.env.CARGO_PROFILE_DIST_LTO,
-    "${{ inputs.channel == 'release' && 'fat' || 'thin' }}",
+  assert.ok(
+    !swapStep.run.includes('/swapfile') && swapStep.run.includes('/maka-lto-swapfile'),
+    'swap step must use a dedicated swapfile path rather than colliding with runner /swapfile',
   );
-  assert.equal(
-    macBuild.env.CARGO_PROFILE_DIST_CODEGEN_UNITS,
-    "${{ inputs.channel == 'release' && '1' || '16' }}",
-  );
+  assert.equal(macBuild.env.CARGO_PROFILE_DIST_LTO, undefined);
+  assert.equal(macBuild.env.CARGO_PROFILE_DIST_CODEGEN_UNITS, undefined);
   assert.ok(
     macBuild.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
     'build-macos-arm64 should reuse install-cargo-portable action',
   );
-  assert.ok(
-    !macBuild.steps.some((step) => step.uses === './.github/actions/setup-forge'),
-    'build-macos-arm64 must use standard LLVM rustc rather than Forge',
-  );
+  const forgeStep = macBuild.steps.find((step) => step.uses === './.github/actions/setup-forge');
+  assert.ok(forgeStep, 'build-macos-arm64 must use setup-forge for macOS cross-compilation');
+  assert.equal(forgeStep.with?.targets, 'aarch64-apple-darwin,wasm32-unknown-unknown');
   assert.equal(macPackage['runs-on'], 'macos-latest');
   assert.deepEqual(macPackage.needs, ['build-macos-arm64']);
+  assert.equal(
+    macPackage.if,
+    "${{ !cancelled() && needs.build-macos-arm64.result == 'success' }}",
+    'package-macos-arm64 must explicitly guard on build-macos-arm64 so skipped v8 ancestors never skip packaging',
+  );
   const macPkgStep = macPackage.steps.find((step) => step.id === 'package');
   const macPkgUpload = macPackage.steps.find((step) => step.with?.path === 'dist-out/*');
   assert.equal(macPkgUpload.with.name, '${{ inputs.channel }}-pkg-darwin-arm64');
+
+  assert.ok(
+    !jobs.build.strategy.matrix.include.some((entry) => entry.target === 'win32-x64'),
+    'win32-x64 must be built via cross-compile jobs rather than the generic build matrix',
+  );
+  const winBuild = jobs['build-windows-x64'];
+  const winPackage = jobs['package-windows-x64'];
+  assert.equal(winBuild['runs-on'], 'ubuntu-26.04-arm');
+  assert.deepEqual(winBuild.needs, ['v8-win32-x64', 'v8-linux-arm64']);
+  assert.equal(winBuild.env.FORGE_EXPERIMENTAL_WINDOWS, '1');
+  assert.equal(winBuild.env.FORGE_NO_LLVM_FALLBACK, '1');
+  assert.ok(
+    winBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
+    'build-windows-x64 should stage host Linux ARM64 V8 when unpinned',
+  );
+  const winSwapStep = winBuild.steps.find((step) => step.name === 'Configure swap space for LTO');
+  assert.ok(
+    winSwapStep &&
+      !winSwapStep.run.includes('/swapfile') &&
+      winSwapStep.run.includes('/maka-lto-swapfile'),
+    'Windows cross-compile swap step must use /maka-lto-swapfile rather than runner /swapfile',
+  );
+  assert.ok(
+    winBuild.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
+    'build-windows-x64 should reuse install-cargo-portable action',
+  );
+  const winForgeStep = winBuild.steps.find((step) => step.uses === './.github/actions/setup-forge');
+  assert.ok(winForgeStep, 'build-windows-x64 must use setup-forge');
+  assert.equal(winForgeStep.with?.targets, 'x86_64-pc-windows-msvc,wasm32-unknown-unknown');
+  const winDepsStep = winBuild.steps.find(
+    (step) => step.name === 'Install Linux host and Windows cross-compile dependencies',
+  );
+  assert.ok(
+    winDepsStep && winDepsStep.run.includes('llvm') && winDepsStep.run.includes('nasm'),
+    'build-windows-x64 must install llvm (llvm-rc) and nasm (aws-lc-sys)',
+  );
+  const winSdkStep = winBuild.steps.find((step) => step.name === 'Fetch Windows MSVC SDK');
+  assert.ok(
+    winSdkStep && winSdkStep.run.includes('fetch-msvc-sdk --accept-license --arch x86_64'),
+    'build-windows-x64 must fetch the x86_64 MSVC SDK via cargo-portable',
+  );
+  assert.equal(winPackage['runs-on'], 'windows-latest');
+  assert.deepEqual(winPackage.needs, ['build-windows-x64']);
+  assert.equal(
+    winPackage.if,
+    "${{ !cancelled() && needs.build-windows-x64.result == 'success' }}",
+    'package-windows-x64 must explicitly guard on build-windows-x64 so skipped v8 ancestors never skip packaging',
+  );
+  assert.ok(
+    !winPackage.steps.some((step) => step.uses === './.github/actions/setup-forge'),
+    'package-windows-x64 must not install Forge or compile Rust',
+  );
+  const winPkgStep = winPackage.steps.find((step) => step.id === 'package');
+  const winPkgUpload = winPackage.steps.find((step) => step.with?.path === 'dist-out/*');
+  assert.equal(winPkgUpload.with.name, '${{ inputs.channel }}-pkg-win32-x64');
 
   const { runs } = await github('actions/build-distribution-target/action.yml');
   assert.ok(
@@ -169,6 +229,28 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
     const macArtifact = macPkgUpload.with.name.replace('${{ inputs.channel }}', channel);
     assert.ok(matchesGlob(macArtifact, collector.with.pattern), macArtifact);
     artifacts.push(macArtifact);
+
+    const winStdout = execFileSync(
+      'bash',
+      ['-ec', 'node() { printf "%s\\n" "$@"; }\n' + winPkgStep.run],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RELEASE_CHANNEL: channel,
+          RELEASE_VERSION: '1.2.3',
+          PACK_NPM: String(packNpm),
+        },
+      },
+    );
+    const winArgs = winStdout.trim().split('\n');
+    assert.equal(winArgs[1], 'package');
+    assert.equal(winArgs[winArgs.indexOf('--target') + 1], 'win32-x64');
+    assert.equal(winArgs[winArgs.indexOf('--prebuilt-dir') + 1], 'win-bins');
+    assert.equal(winArgs.includes('--npm-output'), packNpm);
+    const winArtifact = winPkgUpload.with.name.replace('${{ inputs.channel }}', channel);
+    assert.ok(matchesGlob(winArtifact, collector.with.pattern), winArtifact);
+    artifacts.push(winArtifact);
 
     const download = gate.steps.find((step) => step.with?.path === 'compat-pkg');
     assert.equal(artifacts[0], download.with.name.replace('${{ inputs.channel }}', channel));
@@ -331,6 +413,84 @@ test('compileDistributionBinaries stages a dual-target RUSTY_V8_MIRROR for cross
   assert.equal(noticedText, 'notices-for-aarch64-apple-darwin');
   assert.equal(capturedEnv.MAKA_UPDATE_CHANNEL, 'release');
   assert.equal(result.binaries.length, 4);
+  await assert.rejects(stat(capturedMirror), { code: 'ENOENT' });
+});
+
+test('compileDistributionBinaries stages Windows .lib.gz and Linux host .a.gz for win32-x64 cross-compilation', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-cross-win-v8-mirror-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cacheDir = join(root, 'v8-cache');
+  const outDir = join(root, 'bins-out');
+  const compiledDir = join(root, 'target-dist');
+  await mkdir(cacheDir, { recursive: true });
+  await mkdir(compiledDir, { recursive: true });
+  for (const name of distributionBinaries('win32-x64')) {
+    await writeFile(join(compiledDir, name), 'pe:' + name);
+  }
+  const fakeV8 = {};
+  for (const triple of ['x86_64-pc-windows-msvc', 'aarch64-unknown-linux-gnu']) {
+    const dir = join(cacheDir, triple);
+    await mkdir(dir, { recursive: true });
+    const archive = join(dir, triple.includes('windows') ? 'rusty_v8.lib' : 'librusty_v8.a');
+    const binding = join(dir, 'src_binding.rs');
+    await writeFile(archive, 'archive-for-' + triple);
+    await writeFile(binding, 'binding-for-' + triple);
+    fakeV8[triple] = {
+      environment: {
+        RUSTY_V8_ARCHIVE: archive,
+        RUSTY_V8_SRC_BINDING_PATH: binding,
+      },
+      notices: 'notices-for-' + triple,
+    };
+  }
+  let capturedMirror = null;
+  const result = await compileDistributionBinaries({
+    target: 'win32-x64',
+    version: '1.2.3',
+    channel: 'nightly',
+    output: outDir,
+    repositoryRoot: root,
+    hostTarget: 'aarch64-unknown-linux-gnu',
+    baseEnv: { PATH: '/usr/bin' },
+    loadMetadata: async () => ({
+      packages: [{ id: 'v8-id', name: 'v8', version: '150.4.0' }],
+      resolve: {
+        nodes: [{ id: 'v8-id', features: ['default', 'simdutf', 'use_custom_libcxx'] }],
+      },
+    }),
+    buildV8Fn: async ({ target }) => fakeV8[target],
+    assembleNoticesFn: async (_repo, text, dest) => {
+      await writeFile(dest, text);
+    },
+    buildCliFn: async ({ env }) => {
+      capturedMirror = env.RUSTY_V8_MIRROR;
+      assert.ok(capturedMirror);
+      assert.equal(env.RUSTY_V8_ARCHIVE, undefined);
+      assert.equal(
+        await readFile(
+          join(capturedMirror, 'v150.4.0/rusty_v8_simdutf_release_x86_64-pc-windows-msvc.lib.gz'),
+          'utf8',
+        ),
+        'archive-for-x86_64-pc-windows-msvc',
+      );
+      assert.equal(
+        await readFile(
+          join(
+            capturedMirror,
+            'v150.4.0/librusty_v8_simdutf_release_aarch64-unknown-linux-gnu.a.gz',
+          ),
+          'utf8',
+        ),
+        'archive-for-aarch64-unknown-linux-gnu',
+      );
+      return { binary: join(compiledDir, 'maka.exe') };
+    },
+  });
+
+  assert.deepEqual(
+    result.binaries.map((p) => basename(p)),
+    ['maka.exe', 'maka-desktop-shell.exe', 'maka-python-worker.exe', 'maka-service.exe'],
+  );
   await assert.rejects(stat(capturedMirror), { code: 'ENOENT' });
 });
 
@@ -920,4 +1080,55 @@ test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atom
   );
   assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
   assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
+});
+
+test('macDmgSizeMiB counts files without following symlink cycles and adds headroom', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-dmg-size-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'Maka.app/Contents/MacOS'), { recursive: true });
+  await writeFile(join(dir, 'Maka.app/Contents/MacOS/maka'), Buffer.alloc(3 * 1024 * 1024));
+  if (process.platform !== 'win32') {
+    // Symlink cycle must not cause infinite recursion or inflate content size.
+    await symlink(dir, join(dir, 'Maka.app/loop'));
+    await symlink('/Applications', join(dir, 'Applications'));
+  }
+
+  const sizeMiB = await macDmgSizeMiB(dir);
+  // ~3 MiB payload + directory/symlink blocks -> 4 MiB content + 128 MiB minimum headroom = 132 MiB.
+  assert.equal(sizeMiB, 132);
+});
+
+test('createMacDmg passes explicit -size <N>m to hdiutil create with -srcfolder and UDZO', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-create-dmg-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const appPath = join(dir, 'Maka.app');
+  const dmgPath = join(dir, 'Maka-nightly-macos-arm64.dmg');
+  await mkdir(join(appPath, 'Contents/MacOS'), { recursive: true });
+  await writeFile(join(appPath, 'Contents/MacOS/maka'), Buffer.alloc(2 * 1024 * 1024));
+
+  const calls = [];
+  await createMacDmg(appPath, dmgPath, 'Maka Nightly', {
+    exec: (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === '/usr/bin/ditto') {
+        const [, dest] = args;
+        cpSync(appPath, dest, { recursive: true });
+      }
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cmd, '/usr/bin/ditto');
+  assert.equal(calls[1].cmd, '/usr/bin/hdiutil');
+  const hdiArgs = calls[1].args;
+  const sizeIdx = hdiArgs.indexOf('-size');
+  assert.ok(sizeIdx > 0, 'expected -size flag in hdiutil args');
+  assert.match(hdiArgs[sizeIdx + 1], /^\d+m$/u);
+  const sizeMiB = Number.parseInt(hdiArgs[sizeIdx + 1], 10);
+  assert.ok(sizeMiB >= 130, `expected at least 130m for 2 MiB app, got ${sizeMiB}m`);
+  assert.equal(hdiArgs[hdiArgs.indexOf('-format') + 1], 'UDZO');
+  assert.equal(hdiArgs[hdiArgs.indexOf('-volname') + 1], 'Maka Nightly');
+  assert.equal(hdiArgs.at(-1), dmgPath);
 });

@@ -125,12 +125,12 @@ export default localizePackage({
           shortcut: 'mod+n',
           trigger: 'new',
         },
-        bot: {
+        baka: {
           kind: 'command',
           title: localizedTitle('Open Baka'),
           description: localizedTitle('Your persistent Baka conversation, created on first use'),
           order: 25,
-          trigger: 'bot',
+          trigger: 'baka',
         },
         workspace: {
           kind: 'command',

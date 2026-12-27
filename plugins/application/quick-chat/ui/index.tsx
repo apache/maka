@@ -42,36 +42,36 @@ import {
 } from '../../../../products/maka/workbench/app/roleSettingsState';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
-const botKeywords = () =>
-  localizedKeywords(['baka', 'bot', 'Baka', 'Maka Bot'], 'launcher.keywords.bot');
+const bakaKeywords = () =>
+  localizedKeywords(['baka', 'Baka', 'Maka Baka'], 'launcher.keywords.baka');
 const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
 
 function watchUnread(
   host: Host,
   fail: (reason: unknown) => void,
-  botId: (id: string | null) => void,
+  bakaId: (id: string | null) => void,
 ) {
   const unread = signal<{ preview: string; at: number } | null>(null);
   let alive = true;
   let stream:
-    | { next(): Promise<Output<'agent', 'watchBotOutbox'> | null>; close(): Promise<void> }
+    | { next(): Promise<Output<'agent', 'watchBakaOutbox'> | null>; close(): Promise<void> }
     | undefined;
   cleanup(() => {
     alive = false;
     void stream?.close().catch(fail);
   });
   void (async () => {
-    stream = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
+    stream = await host.subscribe('agent', 'watchBakaOutbox', { limit: 0 });
     if (!alive) return void (await stream.close());
     for (;;) {
       const head = await stream.next();
       if (!alive || head === null) return;
-      botId(head.sessionId ?? null);
-      if (!head.isBot || head.through <= head.readThrough) {
+      bakaId(head.sessionId ?? null);
+      if (!head.isBaka || head.through <= head.readThrough) {
         unread.set(null);
         continue;
       }
-      const page = await host.query('agent', 'botOutbox', {
+      const page = await host.query('agent', 'bakaOutbox', {
         after: head.through - 1,
         limit: 1,
       });
@@ -129,7 +129,7 @@ async function readReply(
 // Share the Host's unread cursor with the main app; rendering a suggestion is read-only.
 function unreadSessionItems(
   host: Host,
-  botId: () => string | null | undefined,
+  bakaId: () => string | null | undefined,
   visible: () => boolean,
   openSession: (id: string) => void,
 ) {
@@ -143,8 +143,8 @@ function unreadSessionItems(
       .sessions()
       .filter(
         (s) =>
-          botId() !== undefined &&
-          s.id !== botId() &&
+          bakaId() !== undefined &&
+          s.id !== bakaId() &&
           !s.parentSessionId &&
           !s.archived &&
           s.hasUnread &&
@@ -210,7 +210,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   const { input, agent, host } = props;
   const sessions = signal<AgentSession[]>([]);
   const roles = signal<RoleSummary[]>([]);
-  const botId = signal<string | null | undefined>(undefined);
+  const bakaId = signal<string | null | undefined>(undefined);
   const unread = signal<{ preview: string; at: number } | null>(null);
 
   let alive = true;
@@ -223,9 +223,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   };
 
   let busy = false;
-  const openBotSession = async (): Promise<string> => {
-    const receipt = await agent.mutation('openBot', {});
-    const result = roomResult<Output<'agent', 'openBot'>>(receipt.reply);
+  const openBakaSession = async (): Promise<string> => {
+    const receipt = await agent.mutation('openBaka', {});
+    const result = roomResult<Output<'agent', 'openBaka'>>(receipt.reply);
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
@@ -254,13 +254,13 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     if (result.kind !== 'created') throw Error(result.reason);
     return result.session.id;
   };
-  const askBot = async (text: string) => {
+  const askBaka = async (text: string) => {
     if (!alive || busy) return;
     const trimmed = text.trim();
     if (!trimmed && !input.visible()) input.open();
     busy = true;
     try {
-      const sessionId = await openBotSession();
+      const sessionId = await openBakaSession();
       if (!alive || !input.visible()) return;
       await input.openSession(sessionId, {
         target: 'launcher',
@@ -287,7 +287,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     if (!alive || busy) return;
     busy = true;
     try {
-      const source = input.currentSession() ?? (await openBotSession());
+      const source = input.currentSession() ?? (await openBakaSession());
       if (!alive || !input.visible()) return;
       const id = await createSession(source, role);
       if (!alive || !input.visible()) return;
@@ -300,17 +300,17 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     }
   };
 
-  const unreadItems = unreadSessionItems(host, botId, input.visible, (id) => {
+  const unreadItems = unreadSessionItems(host, bakaId, input.visible, (id) => {
     void openExistingSession(id);
   });
   effect(() => {
     if (!input.visible()) return;
-    const current = watchUnread(host, report, (id) => botId.set(id));
+    const current = watchUnread(host, report, (id) => bakaId.set(id));
     effect(() => unread.set(current()));
   });
 
-  const inBot = () => input.visible() && input.activeEntry() === 'bot';
-  const botQuery = () => (inBot() ? (afterKeyword(input.query(), botKeywords()) ?? '') : null);
+  const inBaka = () => input.visible() && input.activeEntry() === 'baka';
+  const bakaQuery = () => (inBaka() ? (afterKeyword(input.query(), bakaKeywords()) ?? '') : null);
   const inSessions = () => input.visible() && input.activeEntry() === 'sessions';
   const sessionQuery = () =>
     inSessions() ? (afterKeyword(input.query(), sessionKeywords()) ?? '') : null;
@@ -334,14 +334,14 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         titleQuery: text,
         position: { kind: 'start' },
       }),
-      host.query('agent', 'botOutbox', { limit: 0 }),
+      host.query('agent', 'bakaOutbox', { limit: 0 }),
       host
         .query('agent', 'roles', currentId ? { sessionId: currentId } : {})
         .catch(() => ({ roles: [] as RoleSummary[] })),
     ])
-      .then(([page, bot, rolePage]) => {
+      .then(([page, baka, rolePage]) => {
         if (!queryAlive) return;
-        sessions.set(page.sessions.filter((s) => s.id !== bot.sessionId));
+        sessions.set(page.sessions.filter((s) => s.id !== baka.sessionId));
         const q = text.trim().toLowerCase();
         roles.set(
           rolePage.roles.filter((role) => {
@@ -363,17 +363,17 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   input.attach({
     entries: () => [
       {
-        id: 'bot',
+        id: 'baka',
         title: tr('Baka'),
         icon: 'baka',
-        keywords: botKeywords(),
+        keywords: bakaKeywords(),
         placeholder: tr('Ask Baka'),
         scopeable: true,
         detail: unread()?.preview,
         unread: unread() !== null,
         recommendedAt: unread()?.at,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
-        run: () => void askBot(''),
+        run: () => void askBaka(''),
       },
       {
         id: 'sessions',
@@ -387,23 +387,23 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         id: 'ask-maka',
         title: tr('Ask Baka'),
         placement: 'row',
-        run: (text) => void askBot(text),
+        run: (text) => void askBaka(text),
       },
     ],
     items(): readonly QuickItem[] {
-      const prompt = botQuery();
+      const prompt = bakaQuery();
       if (prompt !== null) {
         const trimmed = prompt.trim();
         return [
           {
-            id: trimmed ? 'ask-bot' : 'open-bot',
+            id: trimmed ? 'ask-baka' : 'open-baka',
             title: trimmed || tr('Baka'),
             detail: trimmed ? undefined : unread()?.preview,
             icon: 'baka',
             source: '',
             action: trimmed ? tr('Ask Baka') : tr('Open'),
             match: 0,
-            run: () => void askBot(trimmed),
+            run: () => void askBaka(trimmed),
           },
         ];
       }

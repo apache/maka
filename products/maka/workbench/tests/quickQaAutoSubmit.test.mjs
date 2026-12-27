@@ -109,7 +109,7 @@ function createTestController(overrides = {}) {
     translate: (key) => key,
     formatPrompt: formatQuickQaPrompt,
     normalizeSelection: normalizeQuickQaQuote,
-    openBot: async () => 'bot-1',
+    openBaka: async () => 'baka-1',
     ...overrides,
   });
 }

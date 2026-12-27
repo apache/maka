@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { mount, signal, Text } from 'nsh';
+import { host, mount, signal, Text } from 'nsh';
 import type { AgentSession } from '../../app/bridge';
 import { ChatFamily } from '../../app/screens/chats/ChatFamily';
 import { installTheme } from '../../app/theme/tokens';
@@ -47,6 +47,7 @@ function session(id: string): AgentSession {
 
 installTheme();
 mount(() => {
+  const tasks = host.params.tasks === true;
   const open = signal(true);
   const selection = signal('');
   const children = Array.from({ length: 36 }, (_, i) => session(String(i)));
@@ -65,7 +66,15 @@ mount(() => {
         rootId="test"
         session={session('root')}
         childrenCatalog={childrenCatalog}
-        sides={sides}
+        sides={tasks ? undefined : sides}
+        tasks={
+          tasks
+            ? {
+                rows: [children[0]],
+                reference: (child) => selection.set('reference:' + child.id),
+              }
+            : undefined
+        }
         onOpen={(target) => selection.set(target.kind)}
         onOpenSide={(side) => selection.set('side:' + side.id)}
         onClose={() => open.set(false)}

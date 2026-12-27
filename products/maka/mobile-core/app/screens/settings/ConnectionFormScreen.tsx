@@ -42,6 +42,7 @@ import { credentialBasis, settingsRpc, settingsWork } from '../../state/settings
 import { type } from '../../theme/tokens';
 import {
   confirmDeleteApiKey,
+  confirmSettingAction,
   SettingField,
   SettingsForm,
   SettingSwitch,
@@ -296,6 +297,17 @@ export function ConnectionFormScreen(
     const status = credential()!;
     if ((await confirmDeleteApiKey()) && current()) await removeKey(status);
   };
+  const deleteUsageCredential = async () => {
+    const current = work.fence();
+    const connection = detail()!;
+    const status = usage()!;
+    const confirmed = await confirmSettingAction(
+      tr('Delete the usage credential for “{name}”?', { name: connection.name }),
+      tr('Delete'),
+    );
+    if (confirmed && current() && detail() === connection && usage() === status)
+      await removeKey(status);
+  };
   const interactive = () =>
     provider()?.descriptor.authentication.filter((method) => method.interactive) ?? [];
   const afterApiKey = () => interactive().length > 0 || !!progress();
@@ -482,7 +494,7 @@ export function ConnectionFormScreen(
               title={tr('Delete usage credential')}
               tone="destructive"
               disabled={!canOperate()}
-              onPress={() => void removeKey(usage()!)}
+              onPress={() => void deleteUsageCredential()}
             />
           </If>
         </InsetGroup>
