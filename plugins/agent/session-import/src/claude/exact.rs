@@ -27,9 +27,12 @@ use crate::{
     },
     jsonl,
 };
-use maka_agent_facts::history_snapshot::HistoricalRole;
+use maka_agent_facts::{
+    history_snapshot::HistoricalRole,
+    model::{ModelPart, ModelToolCall, ToolInput},
+};
 use maka_capabilities::filesystem::PinnedFile;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub async fn read(
@@ -94,6 +97,24 @@ pub async fn read(
                 };
                 for block in blocks {
                     match role {
+                        "assistant" if advisor_call(block) => {}
+                        "assistant" if block["type"] == "advisor_tool_result" => {
+                            if let Some(advice) = readable_advice(block)? {
+                                let id = content::string(block, "tool_use_id")?;
+                                crate::transcript::identity(id)?;
+                                parts.push((HistoricalRole::Assistant, advisor_part(id)));
+                                let part = content::tool_result(
+                                    views,
+                                    id,
+                                    "advisor".into(),
+                                    advice,
+                                    false,
+                                    metadata.cwd.as_deref(),
+                                )
+                                .await?;
+                                parts.push((HistoricalRole::Tool, part));
+                            }
+                        }
                         "assistant" => {
                             let part = if let Some(value) = block.as_str() {
                                 Some(content::text(value, false, content::options(message)))
@@ -188,4 +209,34 @@ pub async fn read(
             .unwrap_or_else(|| expected.into()),
         fingerprint,
     })
+}
+
+fn advisor_call(block: &Value) -> bool {
+    block["type"] == "server_tool_use" && block["name"] == "advisor"
+}
+
+/// The advisor is a second model that Claude Code asks for advice. Its call has no input, and most
+/// advisor models return encrypted advice, so the call is only kept together with advice that can
+/// be read.
+fn readable_advice(block: &Value) -> Result<Option<&Value>, Error> {
+    let advice = &block["content"];
+    match content::string(advice, "type")? {
+        "advisor_result" => Ok(Some(&advice["text"])),
+        "advisor_redacted_result" | "advisor_tool_result_error" => Ok(None),
+        kind => Err(Error::Unsupported(format!("Claude advisor result {kind}"))),
+    }
+}
+
+fn advisor_part(id: &str) -> ExactPart {
+    ExactPart::Model {
+        part: ModelPart::ToolCall {
+            call: ModelToolCall {
+                id: id.into(),
+                name: "advisor".into(),
+                input: ToolInput::Json(json!({})),
+                provider_options: None,
+                provider_executed: false,
+            },
+        },
+    }
 }
