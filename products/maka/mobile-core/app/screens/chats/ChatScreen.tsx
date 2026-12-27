@@ -4003,6 +4003,10 @@ export function ChatScreen(
         (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0);
       return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
     };
+    const shortSteerPlaceholder = () =>
+      !sideDraft &&
+      isRunning() &&
+      (compact() || (narrow() && inputMaxHeight() < type.body.lineHeight * fontScale() * 2 + 8));
     const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
@@ -5541,6 +5545,7 @@ export function ChatScreen(
                   ref={(r) => (inputRef = r)}
                   multiline
                   accessibilityLabel={tr('Message composer')}
+                  accessibilityHint={shortSteerPlaceholder() ? tr('Steer or message…') : undefined}
                   value={composerText()}
                   pasteMaxSize={drop?.pasteMaxSize}
                   onPaste={drop?.listening() ? drop.paste : undefined}
@@ -5550,11 +5555,13 @@ export function ChatScreen(
                   placeholder={
                     sideDraft
                       ? tr('Your question')
-                      : isRunning() && !compact()
-                        ? tr('Steer or message…')
-                        : props.bakaHome && savedHosts().length > 1
-                          ? tr('Message {name}…', { name: hostName() })
-                          : tr('Message…')
+                      : shortSteerPlaceholder()
+                        ? tr('Message…')
+                        : isRunning() && !compact()
+                          ? tr('Steer or message…')
+                          : props.bakaHome && savedHosts().length > 1
+                            ? tr('Message {name}…', { name: hostName() })
+                            : tr('Message…')
                   }
                   disabled={pendingSheet() || sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
