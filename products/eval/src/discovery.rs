@@ -451,6 +451,14 @@ fn read_api_key(opts: &DiscoveryCliOptions) -> Result<String, String> {
     Ok(api_key)
 }
 
+fn scratch_root() -> PathBuf {
+    #[cfg(unix)]
+    if Path::new("/tmp").is_dir() {
+        return PathBuf::from("/tmp");
+    }
+    std::env::temp_dir()
+}
+
 pub(crate) async fn run(opts: DiscoveryCliOptions) -> Result<(), String> {
     let scenario = load_scenario()?;
     let api_key = read_api_key(&opts)?;
@@ -460,7 +468,7 @@ pub(crate) async fn run(opts: DiscoveryCliOptions) -> Result<(), String> {
         NonZeroU64::new(DEFAULT_TIMEOUT_MS).expect("default timeout is non-zero")
     });
     let budget = Budget::from_timeout_ms(Some(timeout))?;
-    let run_dir = std::env::temp_dir().join(format!("md-{}", Uuid::new_v4().simple()));
+    let run_dir = scratch_root().join(format!("md-{}", Uuid::new_v4().simple()));
     tokio::fs::create_dir_all(&run_dir)
         .await
         .map_err(|error| format!("failed to create {}: {error}", run_dir.display()))?;
