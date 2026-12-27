@@ -215,6 +215,7 @@
   "Delete": "刪除",
   "Delete API key": "刪除 API 金鑰",
   "Delete conversation?": "刪除此對話？",
+  "Delete the usage credential for “{name}”?": "刪除「{name}」的用量憑證？",
   "Delete usage credential": "刪除用量憑證",
   "Delete {name}?": "刪除 {name}？",
   "Denied": "已拒絕",

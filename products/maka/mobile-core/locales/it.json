@@ -215,6 +215,7 @@
   "Delete": "Elimina",
   "Delete API key": "Elimina chiave API",
   "Delete conversation?": "Eliminare la conversazione?",
+  "Delete the usage credential for “{name}”?": "Eliminare la credenziale per l’utilizzo di “{name}”?",
   "Delete usage credential": "Elimina credenziale per l’utilizzo",
   "Delete {name}?": "Eliminare {name}?",
   "Denied": "Negato",

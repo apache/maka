@@ -215,6 +215,7 @@
   "Delete": "Удалить",
   "Delete API key": "Удалить ключ API",
   "Delete conversation?": "Удалить диалог?",
+  "Delete the usage credential for “{name}”?": "Удалить данные доступа к статистике «{name}»?",
   "Delete usage credential": "Удалить данные доступа к статистике",
   "Delete {name}?": "Удалить {name}?",
   "Denied": "Отклонено",
