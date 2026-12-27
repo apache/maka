@@ -19,7 +19,7 @@
 
 import { safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
-import { isAvailable } from 'nsh/mobile';
+
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
 import {
@@ -38,7 +38,9 @@ import { ActionButton, BannerNotice, Icon, InsetGroup, ScreenHeader } from '../.
 export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirmed: () => void }) {
   const insets = safeAreaInsets();
   const copy = createTextCopy();
-  const ticket = () => currentPendingTicket();
+  const ticket = currentPendingTicket;
+  const originalDeviceName = currentDeviceLabel();
+  const deviceName = signal(originalDeviceName);
   const editedName = signal<string | null>(null);
   const computerName = () => editedName() ?? ticket()?.hostName ?? '';
   const nameInputStyle = {
@@ -49,15 +51,16 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
     backgroundColor: 'transparent',
   } as const;
 
-  const handleCancel = async () => {
-    if (isPairingBusy()) return;
-    await cancelActivePairing();
-    props.onCancelled();
+  const cancel = () => {
+    if (ticket() && !isPairingBusy()) void cancelActivePairing();
   };
 
   const handleConfirm = async () => {
+    if (isPairingBusy()) return;
+    setDeviceLabel(deviceName());
     const ok = await confirmPendingPairing(editedName());
     if (ok) props.onConfirmed();
+    else setDeviceLabel(originalDeviceName);
   };
 
   return (
@@ -65,38 +68,19 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
       style={{ flex: 1 }}
       title={tr('Confirm Computer')}
       headerShadowVisible={false}
-      headerBackVisible={false}
-      headerRight={
-        isAvailable ? (
-          <View
-            role="button"
-            accessibilityLabel={tr('Close')}
-            disabled={isPairingBusy()}
-            onPress={() => void handleCancel()}
-            class="active:opacity-60"
-            style={{ minHeight: 44, paddingHorizontal: 8, justifyContent: 'center' }}
-          >
-            <Text style={{ ...type.body, color: token('primary') }}>{tr('Cancel')}</Text>
-          </View>
-        ) : undefined
-      }
+      popOnBack={!isPairingBusy()}
+      headerBackVisible={!isPairingBusy()}
+      onDismiss={cancel}
       header={
-        isAvailable ? undefined : (
-          <ScreenHeader
-            title={tr('Confirm Computer')}
-            trailing={
-              <View
-                role="button"
-                accessibilityLabel={tr('Close')}
-                disabled={isPairingBusy()}
-                onPress={() => void handleCancel()}
-                style={{ minHeight: 44, paddingHorizontal: 8, justifyContent: 'center' }}
-              >
-                <Text style={{ ...type.body, color: token('primary') }}>{tr('Cancel')}</Text>
-              </View>
-            }
-          />
-        )
+        <ScreenHeader
+          title={tr('Confirm Computer')}
+          backLabel={tr('Cancel')}
+          onBack={() => {
+            if (isPairingBusy()) return;
+            cancel();
+            props.onCancelled();
+          }}
+        />
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
@@ -105,62 +89,43 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
           keyboardDismissMode="interactive"
           keyboardShouldPersistTaps="handled"
           contentStyle={{
-            paddingTop: 24,
-            paddingBottom: Math.max(insets().bottom, 20) + 24,
+            paddingTop: 16,
+            paddingLeft: insets().left,
+            paddingRight: insets().right,
+            paddingBottom: 16,
           }}
         >
           <If when={ticket()}>
-            {/* Computer Identity Hero */}
             <View
               style={{
+                paddingHorizontal: spacing.pageX,
+                marginBottom: 16,
+                flexDirection: 'row',
                 alignItems: 'center',
-                paddingHorizontal: 24,
-                marginBottom: 24,
-                gap: 8,
+                gap: 12,
               }}
             >
-              <View
-                style={{
-                  width: 58,
-                  height: 58,
-                  borderRadius: 16,
-                  borderCurve: 'continuous',
-                  backgroundColor: token('primary-tint'),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  marginBottom: 4,
-                }}
-              >
-                <Icon name="laptop" color={token('primary')} size={28} />
+              <Icon name="laptop" color={token('primary')} size={28} />
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ ...type.headline, color: token('foreground') }}>
+                  {ticket()!.hostName || tr('Computer')}
+                </Text>
+                <Text style={{ ...type.subheadline, color: token('muted-foreground') }}>
+                  {[ticket()!.platform, pathLabel(ticket()!.pathSummary)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
               </View>
-              <Text
-                style={{
-                  ...type.title2,
-                  color: token('foreground'),
-                  textAlign: 'center',
-                }}
-              >
-                {computerName().trim() || tr('Computer')}
-              </Text>
-              <Text
-                style={{
-                  ...type.subheadline,
-                  color: token('muted-foreground'),
-                  textAlign: 'center',
-                }}
-              >
-                {[ticket()!.platform, pathLabel(ticket()!.pathSummary)].filter(Boolean).join(' · ')}
-              </Text>
             </View>
-
-            {/* Verification Code (SAS) */}
             <InsetGroup
               header={tr('Verification code')}
               footer={tr('Continue only if this code matches the one displayed on your computer.')}
             >
               <View
                 role="button"
-                accessibilityLabel={[tr('Copy'), tr('Verification code')].join(' · ')}
+                accessibilityLabel={[tr('Copy'), tr('Verification code'), ticket()?.sasCode].join(
+                  ' · ',
+                )}
                 onPress={() => {
                   const code = ticket()?.sasCode;
                   if (!code) return;
@@ -168,7 +133,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 }}
                 class="active:bg-row-pressed"
                 style={{
-                  paddingVertical: 22,
+                  paddingVertical: 14,
                   paddingHorizontal: 16,
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -202,14 +167,13 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
               />
             </InsetGroup>
 
-            {/* Editable iPhone Label */}
             <InsetGroup header={tr('This iPhone')}>
               <Input
                 accessibilityLabel={tr('Device name')}
-                value={currentDeviceLabel()}
+                value={deviceName()}
                 placeholder={tr('iPhone')}
                 disabled={isPairingBusy()}
-                onChange={({ value }) => setDeviceLabel(value)}
+                onChange={({ value }) => deviceName.set(value)}
                 style={nameInputStyle}
               />
             </InsetGroup>
@@ -217,24 +181,24 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
             <If when={currentPairingError()}>
               <BannerNotice tone="destructive" title={currentPairingError()!} />
             </If>
-
-            {/* Confirm & Cancel CTAs */}
-            <View style={{ paddingHorizontal: spacing.pageX, gap: 10, marginTop: 4 }}>
-              <ActionButton
-                title={isPairingBusy() ? tr('Connecting…') : tr('Confirm & Connect')}
-                accessibilityLabel={tr('Confirm & Connect')}
-                disabled={isPairingBusy()}
-                onPress={() => void handleConfirm()}
-              />
-              <ActionButton
-                title={tr('Cancel')}
-                disabled={isPairingBusy()}
-                variant="quiet"
-                onPress={() => void handleCancel()}
-              />
-            </View>
           </If>
         </Scroll>
+        <If when={ticket()}>
+          <View
+            style={{
+              paddingLeft: Math.max(spacing.pageX, insets().left),
+              paddingRight: Math.max(spacing.pageX, insets().right),
+              paddingTop: 10,
+              paddingBottom: Math.max(insets().bottom, 12),
+            }}
+          >
+            <ActionButton
+              title={isPairingBusy() ? tr('Connecting…') : tr('Confirm & Connect')}
+              disabled={isPairingBusy()}
+              onPress={() => void handleConfirm()}
+            />
+          </View>
+        </If>
       </View>
     </NavPage>
   );
