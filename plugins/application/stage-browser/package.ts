@@ -37,7 +37,7 @@ export default localizePackage({
       implementation: {
         kind: 'javascript',
         module: 'host.js',
-        realm: 'dedicated',
+        realm: 'shared',
       },
       configuration: empty,
       imports: {},

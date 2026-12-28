@@ -17,6 +17,12 @@
  * under the License.
  */
 
+import remarkGfm from 'remark-gfm';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
+import { openingFence } from './markdownFence.ts';
+import { splitFrontmatter } from './noteFrontmatter.ts';
+
 const DAILY_NOTE_FOLDER = 'daily';
 const ISO_LOCAL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -156,6 +162,12 @@ export async function ensureDailyNote(
   }
 }
 
+const markdownParser = unified().use(remarkParse).use(remarkGfm);
+
+export function parseTaskMarkdown(body: string) {
+  return markdownParser.parse(body);
+}
+
 export function normalizeTaskText(raw: string): string {
   return raw.replace(/\r\n|\r|\n/g, ' ').trim();
 }
@@ -165,15 +177,18 @@ export function appendTaskToMarkdown(markdown: string, rawTaskText: string): str
   if (!clean) return markdown;
 
   const eol = markdown.includes('\r\n') ? '\r\n' : '\n';
-  const taskLine = `- [ ] ${clean}`;
+  const prefix = !markdown || markdown.endsWith('\n') ? markdown : markdown + eol;
+  const task = `- [ ] ${clean}${eol}`;
+  const appended = prefix + task;
+  if (!markdown.includes('```') && !markdown.includes('~~~')) return appended;
 
-  if (markdown.length === 0) {
-    return `${taskLine}${eol}`;
-  }
-  if (markdown.endsWith('\r\n') || markdown.endsWith('\n')) {
-    return `${markdown}${taskLine}${eol}`;
-  }
-  return `${markdown}${eol}${taskLine}${eol}`;
+  const { body } = splitFrontmatter(appended);
+  const last = parseTaskMarkdown(body).children.at(-1);
+  const start = last?.position?.start.offset;
+  if (last?.type !== 'code' || start === undefined) return appended;
+
+  const marker = openingFence(body.slice(start).split(/[\r\n]/, 1)[0]!);
+  return marker ? prefix + marker + eol + task : appended;
 }
 
 export async function appendDailyTask(

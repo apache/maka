@@ -449,6 +449,14 @@
       "plugins/agent/state/migrations/0112_recall_user_origin.sql": {
         "version": 112,
         "sha384": "503d82683b17b7053f17c2995f4205325f949e6c23a6dcbe085f3c96b8c6f0c579ce8b584dfd5c11f267e0924c556f62"
+      },
+      "plugins/agent/state/migrations/0114_baka_memory_v2.sql": {
+        "version": 114,
+        "sha384": "ba410a66da7e768652fac8c9931bae49351f4b43daec98ff452b4ca5e5d9c414f809831164b0fb18abb8697af5b078d3"
+      },
+      "plugins/agent/state/migrations/0115_rename_bot_to_baka.sql": {
+        "version": 115,
+        "sha384": "f8799be2ff080c75cbc4893853c4a1128a8763f8d5238b7d3c3380f208c8ca6ece0040b3087ef101edbdcbf89c90f639"
       }
     },
     "checkpoint-repository": {
@@ -541,6 +549,14 @@
       "plugins/settings/store/migrations/0018_host_admin.sql": {
         "version": 18,
         "sha384": "d55b4341323beae1c126720348c08594cd1fedc4f3c50ffe700bf8606a88cb67b7bd052c47d5fa473a6af1d4d0e54bd3"
+      },
+      "plugins/settings/store/migrations/0019_dynamic_effort.sql": {
+        "version": 19,
+        "sha384": "09b74166eb27bf9940c927688f2c3d4c2f4aeafd25c752fdf14f922836d4634bde02788bf11e9ff4330eb338830b33b5"
+      },
+      "plugins/settings/store/migrations/0020_rename_bot_to_baka.sql": {
+        "version": 20,
+        "sha384": "0dce89406545a21e125396bd80b6b9a9683814be5ef71d7d5e720e45a156b142a899297ad1a93f76d86aea84b106824a"
       }
     },
     "deployment": {

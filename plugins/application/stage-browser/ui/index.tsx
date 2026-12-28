@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, type JSX, type Signal, signal } from 'nsh';
+import { cleanup, type JSX, platform, type Signal, signal, WebView } from 'nsh';
 import type {
   StageSearchContext,
   StageSearchItem,
@@ -25,13 +25,15 @@ import type {
   UiActivation,
   UiContext,
   UiHost,
+  UiSubscription,
   UiToolProps,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { BrowserOpenRequest, BrowserPollOutput, BrowserSnapshotOutput } from '../contract';
+import type { BrowserOpenEvent, BrowserOpenRequest } from '../contract';
 import {
   type BrowserControlClientLike,
   BrowserOpenSyncState,
   browserScopeKey,
+  probeWebViewAvailability,
   resolveStageTarget,
   ScopedBrowserStore,
 } from '../sessionStore';
@@ -46,9 +48,8 @@ import {
 import { BrowserToolCard } from './BrowserToolCard';
 import { createBrowserTranslator } from './i18n';
 
-const POLL_TIMEOUT_MS = 20_000;
-const POLL_RETRY_DELAY_MS = 1_500;
-const FAST_EMPTY_POLL_THRESHOLD_MS = 250;
+const SUBSCRIBE_RETRY_DELAY_MS = 1_500;
+const FAST_RECONNECT_THRESHOLD_MS = 250;
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const t = createBrowserTranslator(() => context.locale());
@@ -82,10 +83,11 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const currentStageTarget = () =>
     resolveStageTarget(context.runtime.stages(), context.instance, context.package.id, 'browser');
 
-  // Background long-poll bridge for Agent BrowserOpen tool requests.
+  // Passive Host subscription bridge for Agent BrowserOpen tool requests (desktop WebView only).
   const control = context.services.control?.[0];
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeStream: UiSubscription<BrowserOpenEvent> | null = null;
   let localRequestSeq = 0;
 
   const sleepRetry = () =>
@@ -97,7 +99,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       retryTimer = setTimeout(() => {
         retryTimer = null;
         resolve();
-      }, POLL_RETRY_DELAY_MS);
+      }, SUBSCRIBE_RETRY_DELAY_MS);
     });
 
   const dispatchOpenBatch = (bootId: string, requests: readonly BrowserOpenRequest[]) => {
@@ -124,47 +126,59 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    const stream = activeStream;
+    activeStream = null;
+    if (stream) {
+      void stream.close().catch(() => {});
+    }
     scopeSignals.clear();
   });
 
   if (control) {
     const controlClient: BrowserControlClientLike = {
-      query(method: string, input: unknown) {
-        return control.query(method, input) as Promise<
-          BrowserSnapshotOutput | BrowserPollOutput | null
-        >;
+      subscribe(method, input) {
+        return control.subscribe(method, input) as Promise<UiSubscription<BrowserOpenEvent>>;
       },
     };
     const syncState = new BrowserOpenSyncState();
 
     void (async () => {
-      try {
-        // Deliver pending requests queued before UI activation (deduplicated per bootId:seq).
-        await syncState.syncInitial(controlClient, dispatchOpenBatch);
-      } catch {
-        // Fallback to initial poll if snapshot fails temporarily.
+      const availability = await probeWebViewAvailability(platform.idiom === 'terminal', () =>
+        WebView.available(),
+      );
+      if (disposed || availability !== 'available') {
+        return;
       }
 
       while (!disposed) {
         const startedAt = Date.now();
+        let eventsReceived = 0;
         try {
-          const outcome = await syncState.pollOnce(
-            controlClient,
-            POLL_TIMEOUT_MS,
-            dispatchOpenBatch,
-          );
-          if (disposed) break;
-
-          // Guard against tight spin-loops if host closed its queue and returns immediately.
-          if (
-            outcome.receivedCount === 0 &&
-            !outcome.restarted &&
-            Date.now() - startedAt < FAST_EMPTY_POLL_THRESHOLD_MS
-          ) {
-            await sleepRetry();
+          const stream = await syncState.openSubscription(controlClient);
+          if (disposed) {
+            void stream.close().catch(() => {});
+            break;
           }
+          activeStream = stream;
+          while (!disposed) {
+            const event = await stream.next();
+            if (disposed || event === null) break;
+            eventsReceived += 1;
+            syncState.consumeEvent(event, dispatchOpenBatch);
+          }
+          if (activeStream === stream) {
+            activeStream = null;
+          }
+          void stream.close().catch(() => {});
         } catch {
-          if (disposed) break;
+          const stream = activeStream;
+          activeStream = null;
+          if (stream) {
+            void stream.close().catch(() => {});
+          }
+        }
+        if (disposed) break;
+        if (eventsReceived === 0 || Date.now() - startedAt < FAST_RECONNECT_THRESHOLD_MS) {
           await sleepRetry();
         }
       }

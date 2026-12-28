@@ -61,6 +61,7 @@ import {
   InsetGroup,
   ScreenHeader,
 } from '../../ui';
+import { ListSkeleton } from '../../ui/Skeleton';
 import { chatDrag } from './chatDrag';
 import { fileStroke } from './fileStroke';
 
@@ -154,7 +155,14 @@ export function ProjectFilesScreen(props: {
     selected.set(next);
     hapticSelection();
   };
-  const stroke = fileStroke(() => available() && !full(), editing, add);
+  const stroke = fileStroke(
+    () => available() && !full(),
+    (paths) => {
+      const starting = !editing();
+      add(paths);
+      if (starting && editing()) return () => selected.set(null);
+    },
+  );
   const cancel = () => {
     stroke.cancel();
     selected.set(null);
@@ -209,8 +217,8 @@ export function ProjectFilesScreen(props: {
   });
   const loadDirectory = async (path: string) => {
     const request = ++directoryRequest;
-    dirEntries.set([]);
     dirLoading.set(true);
+    dirEntries.set([]);
     dirError.set(null);
     let after:
       | import('../../../../../../packages/plugin-sdk/src/generated/runtime').AgentFileCursor
@@ -244,11 +252,16 @@ export function ProjectFilesScreen(props: {
 
   void loadDiff();
 
-  effect(() => {
-    if (segment() === 1) {
-      void loadDirectory(currentDir());
-    }
-  });
+  const selectSegment = (index: number) => {
+    if (segment() === index) return;
+    if (index === 1) void loadDirectory(currentDir());
+    segment.set(index);
+  };
+
+  const openDirectory = (path: string) => {
+    void loadDirectory(path);
+    currentDir.set(path);
+  };
 
   const changesLabel = () =>
     diffFiles().length > 0 ? tr('Changes ({count})', { count: diffFiles().length }) : tr('Changes');
@@ -268,7 +281,7 @@ export function ProjectFilesScreen(props: {
     }
     hapticSelection();
     dirStack.update((s) => [...s, currentDir()]);
-    currentDir.set(entry.path);
+    openDirectory(entry.path);
   };
 
   const goUpDir = () => {
@@ -277,7 +290,7 @@ export function ProjectFilesScreen(props: {
     hapticSelection();
     const prev = stack[stack.length - 1];
     dirStack.set(stack.slice(0, -1));
-    currentDir.set(prev);
+    openDirectory(prev);
   };
 
   const copyItems = computed(() => [
@@ -339,9 +352,9 @@ export function ProjectFilesScreen(props: {
     effect(() => {
       const view = mounted();
       const path = row.path;
-      if (!view || !row.selectable || !path) return;
+      if (!view) return;
       const index = row.index;
-      stroke.rows.set(index, { view, path });
+      stroke.rows.set(index, { view, path: row.selectable && path ? path : undefined });
       cleanup(() => {
         if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
       });
@@ -353,17 +366,16 @@ export function ProjectFilesScreen(props: {
           row.drag?.(view);
           mounted.set(view);
         }}
-        onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
-        onTouchEndCapture={stroke.touchEnd}
-        onTouchCancelCapture={stroke.cancel}
-        onMoveShouldSetResponderCapture={stroke.move}
-        onResponderGrant={stroke.grant}
-        onResponderMove={stroke.extend}
-        onResponderStart={stroke.cancel}
+        onStartShouldSetResponderCapture={(event) => stroke.capture(row.index, event)}
+        onResponderGrant={() => true}
+        onResponderMove={stroke.move}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) stroke.cancel();
+        }}
         onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
         onResponderTerminate={stroke.cancel}
-        onResponderTerminationRequest={stroke.canTerminate}
+        onResponderTerminationRequest={() => false}
       >
         <ContextMenu
           disabled={editing()}
@@ -400,9 +412,22 @@ export function ProjectFilesScreen(props: {
 
   function ProjectContent() {
     const insets = safeAreaInsets();
+    const strokeInsets = computed(() => ({
+      top: insets().top,
+      bottom: editing() ? 0 : insets().bottom,
+    }));
+    effect(() => {
+      strokeInsets();
+      if (segment() === 1) dirEntries();
+      stroke.layout();
+    });
+    cleanup(stroke.cancel);
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(view) => stroke.attach(view, strokeInsets)}
+          onLayout={stroke.layout}
+          onScroll={({ offset }) => stroke.scroll(offset.y)}
           onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}
           contentStyle={{
@@ -436,7 +461,7 @@ export function ProjectFilesScreen(props: {
                   <View
                     role="button"
                     accessibilityLabel={changesLabel()}
-                    onPress={() => segment.set(0)}
+                    onPress={() => selectSegment(0)}
                     style={{
                       flex: 1,
                       minHeight: spacing.rowMinHeight,
@@ -453,7 +478,7 @@ export function ProjectFilesScreen(props: {
                   <View
                     role="button"
                     accessibilityLabel={tr('Files')}
-                    onPress={() => segment.set(1)}
+                    onPress={() => selectSegment(1)}
                     style={{
                       flex: 1,
                       minHeight: spacing.rowMinHeight,
@@ -475,7 +500,7 @@ export function ProjectFilesScreen(props: {
                 selectedIndex={segment()}
                 onChange={({ index }) => {
                   hapticSelection(segment(), index);
-                  segment.set(index);
+                  selectSegment(index);
                 }}
                 style={{ minHeight: spacing.rowMinHeight }}
               />
@@ -495,13 +520,11 @@ export function ProjectFilesScreen(props: {
               when={diffFiles().length > 0}
               else={
                 <If when={!diffError() && !diffTruncated()}>
-                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                    <EmptyState
-                      icon="diff"
-                      tint="muted"
-                      title={diffLoading() ? tr('Loading changes…') : tr('No uncommitted changes')}
-                    />
-                  </View>
+                  <If when={!diffLoading()} else={<ListSkeleton />}>
+                    <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                      <EmptyState icon="diff" tint="muted" title={tr('No uncommitted changes')} />
+                    </View>
+                  </If>
                 </If>
               }
             >
@@ -633,18 +656,20 @@ export function ProjectFilesScreen(props: {
               when={dirEntries().length > 0}
               else={
                 <If when={!dirError()}>
-                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                    <EmptyState
-                      icon="folder"
-                      tint="muted"
-                      title={dirLoading() ? tr('Loading files…') : tr('Folder is empty')}
-                      subtitle={
-                        currentDir()
-                          ? currentDirName()
-                          : rootPath || tr('No workspace path configured for this chat.')
-                      }
-                    />
-                  </View>
+                  <If when={!dirLoading()} else={<ListSkeleton compact />}>
+                    <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                      <EmptyState
+                        icon="folder"
+                        tint="muted"
+                        title={tr('Folder is empty')}
+                        subtitle={
+                          currentDir()
+                            ? currentDirName()
+                            : rootPath || tr('No workspace path configured for this chat.')
+                        }
+                      />
+                    </View>
+                  </If>
                 </If>
               }
             >

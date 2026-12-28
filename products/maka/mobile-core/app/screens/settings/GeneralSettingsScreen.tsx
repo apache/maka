@@ -168,21 +168,23 @@ export function GeneralSettingsScreen(props: SettingsPageProps) {
           />
         </If>
       </InsetGroup>
-      <InsetGroup>
-        <SettingField
-          label={tr('Compaction prompt')}
-          multiline
-          value={useDefaultPrompt() ? preferences().defaultCompactionPrompt : prompt()}
-          edit={prompt.set}
-          disabled={work.busy() || useDefaultPrompt()}
-          divider
-        />
+      <InsetGroup header={tr('Compaction prompt')}>
         <SettingSwitch
           title={tr('Use Host default')}
           checked={useDefaultPrompt()}
           disabled={work.busy()}
+          divider={!useDefaultPrompt()}
           change={useDefaultPrompt.set}
         />
+        <If when={!useDefaultPrompt()}>
+          <SettingField
+            label={tr('Compaction prompt')}
+            multiline
+            value={prompt()}
+            edit={prompt.set}
+            disabled={work.busy()}
+          />
+        </If>
       </InsetGroup>
     </SettingsForm>
   );

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { sessionMentions } from './sessionMentions';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -59,7 +60,6 @@ import {
   type AgentHistoryPage,
   type AgentInteractionRecord,
   type AgentInteractionResult,
-  type AgentModelChoice,
   type AgentMetadataResult,
   type AgentQueueAction,
   type AgentQueueEntry,
@@ -86,7 +86,7 @@ import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
-  isHostBotSession,
+  isHostBakaSession,
   listHostModels,
   manageRoom,
   readRoom,
@@ -147,7 +147,8 @@ import {
   type ReadyAttachment,
 } from './attachments';
 
-import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import { isActiveBakaOutboxHead } from '../screens/chats/chatWorkspaceChrome';
+import type { ModelChoice } from './modelMenu';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
 export { compareHistoryRows, conversationKey, historyAddressKey };
@@ -157,6 +158,7 @@ export const backendKey = (backend: AgentBackendPreference) =>
     backend.kind === 'model'
       ? [
           'model',
+          backend.hostRootId ?? null,
           backend.connectionId,
           backend.modelId,
           backend.serviceTier ?? null,
@@ -164,22 +166,13 @@ export const backendKey = (backend: AgentBackendPreference) =>
         ]
       : [
           'executor',
+          backend.selection.hostRootId ?? null,
           backend.selection.executor,
           backend.selection.settings?.runtime ?? null,
           backend.selection.settings?.model ?? null,
           backend.selection.settings?.thinkingLevel ?? null,
         ],
   );
-
-export const displayModelKey = (backend: AgentBackendPreference) =>
-  backend.kind === 'model'
-    ? JSON.stringify(['model', backend.connectionId, backend.modelId])
-    : JSON.stringify([
-        'executor',
-        backend.selection.executor,
-        backend.selection.settings.runtime ?? null,
-        backend.selection.settings.model ?? null,
-      ]);
 
 export interface HistoryRow {
   key: string;
@@ -709,14 +702,14 @@ function deliverDraft(
 
 function sendRejection(
   result: Extract<AgentSendResult, { kind: 'rejected' }>,
-  isBot: () => boolean,
+  isBaka: () => boolean,
 ) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot()
+        isBaka()
           ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
@@ -833,12 +826,12 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot: () => boolean,
+  isBaka: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
   if (result.kind === 'rejected')
-    return { ...send, state: 'failed', detail: sendRejection(result, isBot) };
+    return { ...send, state: 'failed', detail: sendRejection(result, isBaka) };
   const { messageId } = result;
   return result.kind === 'queued'
     ? { ...send, state: 'queued', messageId, startsRun, revision: result.revision }
@@ -860,7 +853,7 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      () => isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBakaSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -868,7 +861,7 @@ onRecoveredSend((receipt) => {
 
 export function sendPreview(draft: DraftContent) {
   return (
-    trimHostWhitespace(draft.input.text) ||
+    trimHostWhitespace(sessionMentions(draft.input.text).text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
     ''
@@ -1070,7 +1063,7 @@ export function createConversationController(
     responding: null,
   });
   const pendingInteractions = computed(() => interactions().rows);
-  const models = signal<AgentModelChoice[]>([]);
+  const models = signal<ModelChoice[]>([]);
   const responding = () => interactions().responding;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {
@@ -1877,20 +1870,20 @@ export function createConversationController(
     }
   });
 
-  // A Bot is also an agent. The host-wide outbox may still be cold and only
-  // names the current Bot; a session-scoped head also identifies former Bots.
-  const nonBotGeneration = signal<number>();
-  const botGeneration = signal<number>();
-  const nonBotSession = () => {
+  // A Baka is also an agent. The host-wide outbox may still be cold and only
+  // names the current Baka; a session-scoped head also identifies former Bakas.
+  const nonBakaGeneration = signal<number>();
+  const bakaGeneration = signal<number>();
+  const nonBakaSession = () => {
     const snapshot = observed();
-    if (snapshot && snapshot.generation === nonBotGeneration() && isCurrent(snapshot.generation))
+    if (snapshot && snapshot.generation === nonBakaGeneration() && isCurrent(snapshot.generation))
       return snapshot.value.session;
   };
-  const isBot = () => {
-    const generation = botGeneration();
+  const isBaka = () => {
+    const generation = bakaGeneration();
     return generation !== undefined && isCurrent(generation);
   };
-  const checkBotIdentity = async () => {
+  const checkBakaIdentity = async () => {
     const generation = activeHostInfo(rootId)?.generation;
     if (
       generation === undefined ||
@@ -1900,19 +1893,19 @@ export function createConversationController(
     )
       return;
     try {
-      const head = await hostQuery<AgentOutput<'botOutbox'>>(
+      const head = await hostQuery<AgentOutput<'bakaOutbox'>>(
         'agent',
-        'botOutbox',
+        'bakaOutbox',
         { sessionId, limit: 0 },
         rootId,
         generation,
       );
       if (!isCurrent(generation)) return;
-      if (isActiveBotOutboxHead(head, sessionId)) botGeneration.set(generation);
-      else if (botGeneration() === generation) botGeneration.set(undefined);
-      if (head.isBot === false) nonBotGeneration.set(generation);
+      if (isActiveBakaOutboxHead(head, sessionId)) bakaGeneration.set(generation);
+      else if (bakaGeneration() === generation) bakaGeneration.set(undefined);
+      if (head.isBaka === false) nonBakaGeneration.set(generation);
     } catch (cause) {
-      if (isCurrent(generation)) console.warn('Could not check Bot identity', cause);
+      if (isCurrent(generation)) console.warn('Could not check Baka identity', cause);
     }
   };
 
@@ -1920,7 +1913,7 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
-    void checkBotIdentity();
+    void checkBakaIdentity();
     void refreshQueue();
     try {
       const [snapshot] = await Promise.all([
@@ -2207,7 +2200,7 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        () => isBot() || isHostBotSession(rootId, sessionId),
+        () => isBaka() || isHostBakaSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
         if (settle(terminal)) notifyFailure(terminal.detail);
@@ -2936,7 +2929,7 @@ export function createConversationController(
   const forking = signal(false);
   const fork = async (position: AgentFork['position'], open: (session: AgentSession) => void) => {
     const generation = activeHostInfo(rootId)?.generation;
-    const source = nonBotSession();
+    const source = nonBakaSession();
     if (
       !enabled ||
       !active() ||
@@ -3059,8 +3052,8 @@ export function createConversationController(
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
-    isBot,
-    nonBotSession,
+    isBaka,
+    nonBakaSession,
     isRoom,
     hasMoreBefore: () => visibleEarlier() !== null,
     loading,

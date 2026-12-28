@@ -224,6 +224,7 @@ export type DictationBlockedMessageKey =
   | 'Turn on "Allow local connections" to use this endpoint.'
   | 'Add an API key for this connection in Models settings.'
   | 'Enter a transcription model name and save.'
+  | 'The selected model is not supported for batch dictation. Choose a batch-compatible model.'
   | 'The selected connection is disabled. Re-enable it in Models or choose another.'
   | 'The selected connection was removed. Choose another connection.'
   | 'The selected connection no longer supports transcription. Choose another connection.'
@@ -239,6 +240,8 @@ export function blockedReasonMessageKey(
       return 'Add an API key for this connection in Models settings.';
     case 'missing_model':
       return 'Enter a transcription model name and save.';
+    case 'incompatible_model':
+      return 'The selected model is not supported for batch dictation. Choose a batch-compatible model.';
     case 'connection_disabled':
       return 'The selected connection is disabled. Re-enable it in Models or choose another.';
     case 'connection_missing':
@@ -258,12 +261,11 @@ export function blockedReasonMessageKey(
 export function savedTextDraft(status: DictationStatus | null): DictationTextDraft {
   const policy = normalizeDictationPolicy(status?.policy);
   const resolved = status?.resolved ?? null;
-  const model =
-    policy.target?.protocol === 'openai_audio_transcriptions'
-      ? (policy.target.model ?? resolved?.model ?? '')
-      : resolved?.protocol === 'openai_audio_transcriptions'
-        ? (resolved.model ?? '')
-        : '';
+  const model = protocolSupportsModelAndHints(policy.target?.protocol)
+    ? (policy.target?.model ?? resolved?.model ?? '')
+    : protocolSupportsModelAndHints(resolved?.protocol)
+      ? (resolved?.model ?? '')
+      : '';
   return {
     model,
     language: policy.language ?? '',
@@ -669,20 +671,21 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       const basePolicy = normalizeDictationPolicy(currentRaw.policy);
       let nextTarget = basePolicy.target;
       if (fields.model !== undefined) {
-        if (nextTarget && nextTarget.protocol === 'openai_audio_transcriptions') {
+        if (nextTarget && protocolSupportsModelAndHints(nextTarget.protocol)) {
           nextTarget = {
             ...nextTarget,
             model: normalizeOptionalText(fields.model),
           };
         } else if (
           !nextTarget &&
-          currentEffective.resolved?.protocol === 'openai_audio_transcriptions' &&
+          currentEffective.resolved &&
+          protocolSupportsModelAndHints(currentEffective.resolved.protocol) &&
           currentEffective.resolved.basis !== null
         ) {
           nextTarget = {
             kind: 'connection',
             connectionId: currentEffective.resolved.connectionId,
-            protocol: 'openai_audio_transcriptions',
+            protocol: currentEffective.resolved.protocol,
             model: normalizeOptionalText(fields.model),
           };
         }
@@ -789,3 +792,43 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
 
 export const supportsDictationOnPlatform = (os: string, idiom: string): boolean =>
   (os === 'macos' || os === 'windows') && idiom !== 'terminal';
+
+export function protocolSupportsModelAndHints(
+  protocol: DictationProtocol | null | undefined,
+): boolean {
+  return protocol !== null && protocol !== undefined && protocol !== 'deepseek_tools_asr';
+}
+
+export function defaultModelPlaceholder(protocol: DictationProtocol | null | undefined): string {
+  switch (protocol) {
+    case 'deepgram_listen_v1':
+      return 'nova-3';
+    case 'dashscope_asr':
+      return 'qwen3-asr-flash';
+    case 'volcengine_asr_flash':
+      return 'volc.bigasr.auc_turbo';
+    default:
+      return 'whisper-1';
+  }
+}
+
+export function defaultLanguagePlaceholder(protocol: DictationProtocol | null | undefined): string {
+  return protocol === 'volcengine_asr_flash' ? 'zh-CN' : 'en';
+}
+
+export type DictationProtocolLabelKey = 'Deepgram' | 'DashScope' | 'Volcengine Doubao';
+
+export function proprietaryProtocolLabelKey(
+  protocol: DictationProtocol | null | undefined,
+): DictationProtocolLabelKey | null {
+  switch (protocol) {
+    case 'deepgram_listen_v1':
+      return 'Deepgram';
+    case 'dashscope_asr':
+      return 'DashScope';
+    case 'volcengine_asr_flash':
+      return 'Volcengine Doubao';
+    default:
+      return null;
+  }
+}

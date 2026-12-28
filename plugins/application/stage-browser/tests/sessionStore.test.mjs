@@ -158,14 +158,59 @@ test('BrowserOpenSyncState delivers pre-activation queued requests, recovers aft
   });
 
   const control = {
-    async query(method, input) {
-      if (method === 'snapshot') return activeQueue.snapshot();
-      return activeQueue.poll(input.afterSeq, input.timeoutMs ?? 0, input.bootId);
+    async subscribe(_method, input) {
+      const queue = activeQueue;
+      let sentInitial = false;
+      let closed = false;
+      let wake = null;
+      const notify = () => {
+        const resolve = wake;
+        wake = null;
+        resolve?.();
+      };
+      const sub = queue.subscribe({
+        afterSeq: input.afterSeq,
+        bootId: input.bootId,
+        wake: notify,
+        onClose() {
+          closed = true;
+          notify();
+        },
+      });
+      return {
+        async next() {
+          if (!sentInitial) {
+            sentInitial = true;
+            const initial = sub.nextEvent();
+            sub.acknowledge(initial);
+            return initial;
+          }
+          while (!closed && sub.active) {
+            if (sub.hasPending()) {
+              const event = sub.nextEvent();
+              sub.acknowledge(event);
+              return event;
+            }
+            await new Promise((resolve) => {
+              wake = resolve;
+            });
+          }
+          return null;
+        },
+        async close() {
+          closed = true;
+          sub.unsubscribe();
+          notify();
+        },
+      };
     },
   };
 
   const sync = new BrowserOpenSyncState();
-  await sync.syncInitial(control, onBatch);
+  const streamA = await sync.openSubscription(control);
+  const initialEvent = await streamA.next();
+  assert.ok(initialEvent);
+  sync.consumeEvent(initialEvent, onBatch);
 
   // All 3 items in the batch were applied without overwriting tab.params, and openStage only needed once!
   const tabsAfterInitial = store.getState('sess-1').tabs.filter((t) => t.url !== null);
@@ -177,13 +222,16 @@ test('BrowserOpenSyncState delivers pre-activation queued requests, recovers aft
   assert.equal(sync.cursor, 3);
   assert.equal(sync.bootId, 'boot-A');
 
-  // Re-syncing the same bootId snapshot must not duplicate tabs
+  // Re-consuming the same bootId event must not duplicate tabs
   const countBeforeResync = store.getState('sess-1').tabs.length;
-  await sync.syncInitial(control, onBatch);
+  sync.consumeEvent(initialEvent, onBatch);
   assert.equal(store.getState('sess-1').tabs.length, countBeforeResync);
 
   // 2. Host restarts with a new bootId and receives 3 new requests (so post-restart seq === cursor === 3!)
   activeQueue.close();
+  assert.equal(await streamA.next(), null);
+  await streamA.close();
+
   activeQueue = new BrowserOpenQueue({ bootId: 'boot-B' });
   activeQueue.enqueue({
     url: 'https://after-restart.example.com/1',
@@ -201,9 +249,13 @@ test('BrowserOpenSyncState delivers pre-activation queued requests, recovers aft
     sessionId: 'sess-2',
   });
 
-  const outcome = await sync.pollOnce(control, 0, onBatch);
+  const streamB = await sync.openSubscription(control);
+  const restartEvent = await streamB.next();
+  assert.ok(restartEvent);
+  const outcome = sync.consumeEvent(restartEvent, onBatch);
   assert.equal(outcome.restarted, true);
   assert.equal(outcome.receivedCount, 3);
+  await streamB.close();
   assert.equal(sync.bootId, 'boot-B');
   assert.equal(sync.cursor, 3);
   assert.deepEqual(

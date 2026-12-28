@@ -369,6 +369,40 @@ mod tests {
         nsh_testing::Headless::start(config).unwrap()
     }
 
+    #[test]
+    fn dictation_sends_only_if_the_draft_quotes_are_unchanged() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+        for add_quote in [true, false] {
+            let mut app = start_export_fixture(
+                "inline-dictation.tsx",
+                (800.0, 640.0),
+                None,
+                Environment {
+                    os: Os::MacOs,
+                    idiom: Idiom::Desktop,
+                    ..Environment::default()
+                },
+            );
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.press("role:button[Microphone]").unwrap();
+            app.wait_for("role:button[Transcribe and send]").unwrap();
+            app.press("role:button[Transcribe and send]").unwrap();
+            app.wait_for("text:Transcribing…").unwrap();
+            if add_quote {
+                app.press("role:button[Add forwarded quote]").unwrap();
+            }
+            app.press("role:button[Complete transcription]").unwrap();
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.wait_for("text:周五下午开会").unwrap();
+            app.wait_for(if add_quote {
+                "text:Unsent"
+            } else {
+                "text:Sent: 周五下午开会"
+            })
+            .unwrap();
+        }
+    }
+
     fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
         use nsh_core::platform::{Environment, Os};
         use std::time::{Duration, SystemTime};
@@ -396,11 +430,11 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_export_submenu_completes_after_popup_unmount_across_chat_room_and_bot() {
+    fn context_menu_export_submenu_completes_after_popup_unmount_across_chat_room_and_baka() {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
         app.wait_for("text:export-state:idle|toast:none").unwrap();
 
         // Standard MessageRow: right-click submenu triggers async readOriginal + exportMessageText
@@ -420,18 +454,18 @@ mod tests {
         )
         .unwrap();
 
-        // BotReply: truncated copy & save image exports both surface warning toasts.
-        app.right_click("text:/Bot apple banana/").unwrap();
+        // BakaReply: truncated copy & save image exports both surface warning toasts.
+        app.right_click("text:/Baka apple banana/").unwrap();
         select_export_action(&mut app, "Copy as image");
         app.wait_for(
-            "text:export-state:image:copy:bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+            "text:export-state:image:copy:baka:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
 
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         select_export_action(&mut app, "Save as image");
         app.wait_for(
-            "text:export-state:image:save:bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+            "text:export-state:image:save:baka:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
     }
@@ -441,7 +475,7 @@ mod tests {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Terminal);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
 
         assert!(
             !app.screen().matches("role:button[Export]").unwrap(),
@@ -452,7 +486,7 @@ mod tests {
             "terminal UI must not expose message export menu items"
         );
 
-        // Even if text is selected and a context menu opens on Room or Bot messages in terminal mode,
+        // Even if text is selected and a context menu opens on Room or Baka messages in terminal mode,
         // Export and Quick Q&A must stay absent.
         app.drag(
             "text:/Room one two three/",
@@ -472,19 +506,19 @@ mod tests {
         app.press_key("escape").unwrap();
 
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(nsh_core::prelude::px(120.0), nsh_core::prelude::px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Export]").unwrap(),
-            "terminal Bot context menu must not expose Export"
+            "terminal Baka context menu must not expose Export"
         );
         assert!(
             !app.screen().matches("role:menuitem[Quick Q&A]").unwrap(),
-            "terminal Bot context menu must not expose Quick Q&A even with text selected"
+            "terminal Baka context menu must not expose Quick Q&A even with text selected"
         );
         assert!(
             !app.screen()
@@ -504,7 +538,7 @@ mod tests {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
         app.wait_for(
             "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
         )
@@ -598,12 +632,12 @@ mod tests {
         // selection system prompt language instruction dynamically.
         app.press("role:button[Switch locale zh-CN]").unwrap();
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[快问快答]").unwrap();
         app.press("role:menuitem[快问快答]").unwrap();
         app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
@@ -638,7 +672,7 @@ mod tests {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
             .unwrap();
 
@@ -663,12 +697,12 @@ mod tests {
         //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
         assert!(
@@ -686,12 +720,12 @@ mod tests {
         //       auto-submits the fresh selection cleanly, and drops any late chunks from the superseded stream.
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
         app.wait_for("text:/staleCancelled=true/").unwrap();
@@ -722,12 +756,107 @@ mod tests {
     }
 
     #[test]
+    fn multi_select_forward_preserves_selection_on_cancel_and_appends_a_whole_batch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.wait_for("role:button[Preview 2 messages]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:dialog[Forward to conversation] >> text:/Alpha beta gamma/")
+                .unwrap()
+        );
+        app.press("role:button[Preview 2 messages]").unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/Alpha beta gamma/")
+            .unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/User first second/")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("role:button[Preview 2 messages]").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Almost full]")
+            .unwrap();
+        app.wait_for("text:You can attach up to 16 quotes.")
+            .unwrap();
+        app.press("role:button[Add to draft · Implementation]")
+            .unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/a1,s1/u1|toast:none")
+            .unwrap();
+        app.press("role:button[Expand 2 messages]").unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/Alpha beta gamma/")
+            .unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/User first second/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:dialog[Fixture Thread] >> role:button[Show message source]")
+                .unwrap()
+        );
+        app.press("role:dialog[Fixture Thread] >> role:button[Close]")
+            .unwrap();
+        app.wait_for("role:button[Expand 2 messages]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Forward to conversation]")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn retry_forward_to_new_conversation_saves_to_the_already_created_draft() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[New conversation]").unwrap();
+        app.press("text:Current workspace").unwrap();
+        app.press("role:button[New conversation in Current workspace]")
+            .unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.press("role:button[Retry]").unwrap();
+        app.wait_for("text:export-state:Created 1:s1/u1|toast:none")
+            .unwrap();
+        app.wait_for("role:button[Expand 1 message]").unwrap();
+    }
+
+    #[test]
+    fn multi_select_forward_keeps_selection_when_saving_the_draft_fails() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Offline]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.wait_for("role:button[Preview 1 message]").unwrap();
+        app.press("role:button[Close]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Offline]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.press("role:button[Add to draft · Implementation]")
+            .unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/u1|toast:none")
+            .unwrap();
+        app.wait_for("role:button[Expand 1 message]").unwrap();
+    }
+
+    #[test]
     fn multi_select_batch_export_orders_chronologically_handles_cancel_and_escape() {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:/User first second/").unwrap();
         app.wait_for("text:/Room one two three/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
 
         // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
         app.right_click("text:/User first second/").unwrap();
@@ -792,8 +921,8 @@ mod tests {
             "exiting multi-select must unmount checkboxes"
         );
 
-        // BotReply entrypoint enters multi-select and Cancel exits cleanly.
-        app.right_click("text:/Bot apple banana/").unwrap();
+        // BakaReply entrypoint enters multi-select and Cancel exits cleanly.
+        app.right_click("text:/Baka apple banana/").unwrap();
         select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Cancel]").unwrap();
@@ -807,7 +936,7 @@ mod tests {
     fn multi_select_covers_button_entry_clear_zero_state_batch_images_and_session_switch() {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
         app.wait_for("text:export-state:idle|toast:none").unwrap();
 
         // Enter multi-select via the message action bar Export button menu (not context menu).
@@ -843,14 +972,14 @@ mod tests {
             "disabled export buttons must not trigger export"
         );
 
-        // Select assistantRow (nth=0) and BotReply (nth=3 of remaining 4) and run batch Copy image.
+        // Select assistantRow (nth=0) and BakaReply (nth=3 of remaining 4) and run batch Copy image.
         app.press("role:button[Select message] >> nth=0").unwrap();
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Select message] >> nth=3").unwrap();
         app.wait_for("text:2 messages selected").unwrap();
         app.press("role:button[Copy as image]").unwrap();
         app.wait_for(
-            "text:export-state:batch:image:copy:assistant,bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
+            "text:export-state:batch:image:copy:assistant,baka:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
         assert!(
@@ -866,7 +995,7 @@ mod tests {
         app.wait_for("text:2 messages selected").unwrap();
         app.press("role:button[Save as image]").unwrap();
         app.wait_for(
-            "text:export-state:batch:image:save:assistant,bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
+            "text:export-state:batch:image:save:assistant,baka:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
         assert!(
@@ -978,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
+    fn link_context_menu_copies_and_opens_links_across_chat_room_baka_and_sources() {
         use nsh_core::{
             platform::{Environment, Idiom, Os},
             prelude::px,
@@ -1004,7 +1133,7 @@ mod tests {
 
         app.wait_for("Apache Maka").unwrap();
         app.wait_for("Room Guide").unwrap();
-        app.wait_for("Bot Docs").unwrap();
+        app.wait_for("Baka Docs").unwrap();
         app.wait_for("Apache Source Link").unwrap();
 
         // 1. Ordinary link in Chat MessageRow: Copy link copies exact URL + toast; Open link triggers openLink.
@@ -1075,7 +1204,7 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        // 5. RoomMessageRow and BotReply links both offer localized Copy link.
+        // 5. RoomMessageRow and BakaReply links both offer localized Copy link.
         app.right_click("Room Guide").unwrap();
         assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
         app.choose_menu_item("Copy link").unwrap();
@@ -1084,12 +1213,12 @@ mod tests {
             Some("https://example.com/room-guide")
         );
 
-        app.right_click("Bot Docs").unwrap();
+        app.right_click("Baka Docs").unwrap();
         assert_eq!(menu_labels(&app), ["Open link", "Copy link"]);
         app.choose_menu_item("Copy link").unwrap();
         assert_eq!(
             app.screen().clipboard(),
-            Some("https://example.com/bot-docs")
+            Some("https://example.com/baka-docs")
         );
 
         // 6. Non-TextView AnswerSourceList link opens Maka ContextMenu with Copy link & Open link,
@@ -1116,35 +1245,35 @@ mod tests {
     }
 
     #[test]
-    fn bot_reply_selection_toolbar_context_menu_footer_marks_and_active_turn_guard() {
+    fn baka_reply_selection_toolbar_context_menu_footer_marks_and_active_turn_guard() {
         use nsh_core::prelude::px;
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
-        app.wait_for("text:/Bot apple banana/").unwrap();
-        app.wait_for("text:bot-side:idle|opened=none|active=false")
+        app.wait_for("text:/Baka apple banana/").unwrap();
+        app.wait_for("text:baka-side:idle|opened=none|active=false")
             .unwrap();
 
-        // 1. SideNotes under BotReply: unmatched & unread side questions show; idle matched mark
+        // 1. SideNotes under BakaReply: unmatched & unread side questions show; idle matched mark
         //    is underlined in TextView and omitted from SideNotes.
-        app.press("role:button[Toggle bot side notes]").unwrap();
-        app.wait_for("role:button[Side question: Whole Bot side]")
+        app.press("role:button[Toggle baka side notes]").unwrap();
+        app.wait_for("role:button[Side question: Whole Baka side]")
             .unwrap();
-        app.wait_for("role:button[Side question: Unread Bot side]")
+        app.wait_for("role:button[Side question: Unread Baka side]")
             .unwrap();
         assert!(
             !app.screen()
-                .matches("role:button[Side question: Matched Bot side]")
+                .matches("role:button[Side question: Matched Baka side]")
                 .unwrap(),
             "idle side question whose quote matched in TextView should be underlined rather than duplicated in SideNotes"
         );
-        app.press("role:button[Side question: Whole Bot side]")
+        app.press("role:button[Side question: Whole Baka side]")
             .unwrap();
-        app.wait_for("text:bot-side:idle|opened=side-unmatched|active=false")
+        app.wait_for("text:baka-side:idle|opened=side-unmatched|active=false")
             .unwrap();
 
-        // 2. Selecting text in BotReply reveals floating SelectionToolbar (Quote / Comment / Ask beside)
+        // 2. Selecting text in BakaReply reveals floating SelectionToolbar (Quote / Comment / Ask beside)
         //    and scrollTick dismisses the floating overlay.
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
@@ -1153,35 +1282,35 @@ mod tests {
         app.wait_for("role:button[Comment]").unwrap();
         assert!(
             app.screen().matches("role:button[Ask beside]").unwrap(),
-            "SelectionToolbar must show Ask beside for finished Bot turns"
+            "SelectionToolbar must show Ask beside for finished Baka turns"
         );
-        app.press("role:button[Bump bot scroll tick]").unwrap();
+        app.press("role:button[Bump baka scroll tick]").unwrap();
         assert!(
             !app.screen().matches("role:button[Comment]").unwrap(),
-            "scrollTick must dismiss floating SelectionToolbar on BotReply"
+            "scrollTick must dismiss floating SelectionToolbar on BakaReply"
         );
 
         // 3. SelectionToolbar actions: Comment and Ask beside.
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
         app.wait_for("role:button[Comment]").unwrap();
         app.press("role:button[Comment]").unwrap();
-        app.wait_for(r"text:/bot-side:comment:[^|]+\|opened=side-unmatched/")
+        app.wait_for(r"text:/baka-side:comment:[^|]+\|opened=side-unmatched/")
             .unwrap();
 
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
         .unwrap();
         app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
         // Verify context menu coexistence with Quick Q&A, Comment on selection…, and Ask about the selection beside.
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[Copy selection]").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.wait_for("role:menuitem[Quote selection]").unwrap();
@@ -1191,17 +1320,17 @@ mod tests {
             .unwrap();
         app.press("role:menuitem[Ask about the selection beside]")
             .unwrap();
-        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+        app.wait_for(r"text:/baka-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
             .unwrap();
         assert!(
             !app.screen()
-                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .matches("text:baka-side:ask:whole|opened=side-unmatched|active=false")
                 .unwrap(),
             "context menu Ask about the selection beside must pass the selected passage, not whole"
         );
 
         // 4. Right-click without selection offers Quote message & Ask beside (no Comment on selection…).
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[Quote message]").unwrap();
         app.wait_for("role:menuitem[Ask beside]").unwrap();
         assert!(
@@ -1211,16 +1340,16 @@ mod tests {
             "Comment on selection… must only appear when text is selected"
         );
         app.press("role:menuitem[Ask beside]").unwrap();
-        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+        app.wait_for("text:baka-side:ask:whole|opened=side-unmatched|active=false")
             .unwrap();
 
         // 5. Bottom hover bar buttons: Quote message and Ask beside (plus bindPress preserving selection).
         app.press("role:button[Ask beside]").unwrap();
-        app.wait_for("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+        app.wait_for("text:baka-side:ask:whole|opened=side-unmatched|active=false")
             .unwrap();
 
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
@@ -1229,32 +1358,32 @@ mod tests {
             .unwrap();
         app.press("role:button[Ask about the selection beside]")
             .unwrap();
-        app.wait_for(r"text:/bot-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
+        app.wait_for(r"text:/baka-side:ask:[A-Za-z][^|]*\|opened=side-unmatched/")
             .unwrap();
         assert!(
             !app.screen()
-                .matches("text:bot-side:ask:whole|opened=side-unmatched|active=false")
+                .matches("text:baka-side:ask:whole|opened=side-unmatched|active=false")
                 .unwrap(),
             "bottom Ask about the selection beside button must preserve selected passage via bindPress"
         );
 
         // 6. Active Turn guard: while active, Ask beside disappears from footer, context menu, and toolbar.
-        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.press("role:button[Toggle baka active turn]").unwrap();
         app.wait_for("text:/active=true/").unwrap();
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "bottom Ask beside button must be hidden during an active Bot turn"
+            "bottom Ask beside button must be hidden during an active Baka turn"
         );
-        app.right_click("text:/Bot apple banana/").unwrap();
+        app.right_click("text:/Baka apple banana/").unwrap();
         app.wait_for("role:menuitem[Quote message]").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Ask beside]").unwrap(),
-            "context menu Ask beside must be hidden during an active Bot turn"
+            "context menu Ask beside must be hidden during an active Baka turn"
         );
         app.press_key("escape").unwrap();
 
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
@@ -1263,17 +1392,17 @@ mod tests {
         app.wait_for("role:button[Comment]").unwrap();
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "SelectionToolbar must omit Ask beside during an active Bot turn"
+            "SelectionToolbar must omit Ask beside during an active Baka turn"
         );
 
         app.press("role:button[Quote]").unwrap();
         app.wait_for("role:button[Remove quote]").unwrap();
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "Ask beside must stay hidden while quoting from an active Bot turn"
+            "Ask beside must stay hidden while quoting from an active Baka turn"
         );
 
-        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.press("role:button[Toggle baka active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
         app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
         assert!(
@@ -1294,7 +1423,7 @@ mod tests {
         use nsh_core::prelude::px;
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("text:/Bot apple banana/").unwrap();
+        app.wait_for("text:/Baka apple banana/").unwrap();
 
         // Enable side questions on assistantRow (FinalActions + MessageRow SelectionToolbar).
         app.press("role:button[Toggle assistant side]").unwrap();
@@ -1319,10 +1448,10 @@ mod tests {
             .unwrap();
         app.press_key("escape").unwrap();
 
-        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.press("role:button[Toggle baka active turn]").unwrap();
         app.wait_for("text:/active=true/").unwrap();
         app.drag(
-            "text:/Bot apple banana/",
+            "text:/Baka apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
             nsh_testing::DragOptions::default(),
         )
@@ -1333,7 +1462,7 @@ mod tests {
 
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "running draft quote must hide Ask beside across FinalActions and BotReply"
+            "running draft quote must hide Ask beside across FinalActions and BakaReply"
         );
         app.right_click("text:/Alpha beta gamma/").unwrap();
         assert!(
@@ -1354,7 +1483,7 @@ mod tests {
             "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
         );
 
-        app.press("role:button[Toggle bot active turn]").unwrap();
+        app.press("role:button[Toggle baka active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
         app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
         assert!(
@@ -1509,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn reply_footer_timestamps_render_for_assistant_and_bot_without_duplicates() {
+    fn reply_footer_timestamps_render_for_assistant_and_baka_without_duplicates() {
         use nsh_core::platform::{Environment, HourCycle, Idiom, LocaleSettings, Os, TimeZone};
         use std::time::{Duration, SystemTime};
 
@@ -1571,79 +1700,79 @@ mod tests {
             "localQuickReply must not render duplicate timestamps"
         );
 
-        app.wait_for("id:bot-text >> text:19:34").unwrap();
-        app.wait_for("id:bot-text >> role:button[Copy message]")
+        app.wait_for("id:baka-text >> text:19:34").unwrap();
+        app.wait_for("id:baka-text >> role:button[Copy message]")
             .unwrap();
-        app.wait_for("id:bot-text >> role:button[Quote message]")
+        app.wait_for("id:baka-text >> role:button[Quote message]")
             .unwrap();
-        app.wait_for("id:bot-text >> role:button[Ask beside]")
+        app.wait_for("id:baka-text >> role:button[Ask beside]")
             .unwrap();
 
-        app.wait_for("id:bot-attachment >> text:19:35").unwrap();
+        app.wait_for("id:baka-attachment >> text:19:35").unwrap();
         for action in ["Copy message", "Quote message", "Ask beside"] {
             assert!(
                 !app.screen()
-                    .matches(&format!("id:bot-attachment >> role:button[{action}]"))
+                    .matches(&format!("id:baka-attachment >> role:button[{action}]"))
                     .unwrap(),
-                "attachment-only BotReply must not expose {action}"
+                "attachment-only BakaReply must not expose {action}"
             );
         }
 
-        app.wait_for("id:bot-choice >> text:19:36").unwrap();
-        app.wait_for("id:bot-choice >> role:button[Copy message]")
+        app.wait_for("id:baka-choice >> text:19:36").unwrap();
+        app.wait_for("id:baka-choice >> role:button[Copy message]")
             .unwrap();
-        app.wait_for("id:bot-choice >> role:button[Quote message]")
+        app.wait_for("id:baka-choice >> role:button[Quote message]")
             .unwrap();
-        app.wait_for("id:bot-choice >> role:button[Ask beside]")
+        app.wait_for("id:baka-choice >> role:button[Ask beside]")
             .unwrap();
 
-        app.wait_for("id:bot-discovery >> text:Proactive discovery")
+        app.wait_for("id:baka-discovery >> text:Proactive discovery")
             .unwrap();
-        app.wait_for("id:bot-discovery >> text:19:40").unwrap();
+        app.wait_for("id:baka-discovery >> text:19:40").unwrap();
         for action in ["Copy message", "Quote message", "Ask beside"] {
             assert!(
                 !app.screen()
-                    .matches(&format!("id:bot-discovery >> role:button[{action}]"))
+                    .matches(&format!("id:baka-discovery >> role:button[{action}]"))
                     .unwrap(),
-                "discovery-only BotReply must not expose {action}"
+                "discovery-only BakaReply must not expose {action}"
             );
         }
 
         assert!(
-            !app.screen().matches("id:bot-empty >> text:19:37").unwrap(),
-            "empty BotReply must not render a footer timestamp"
+            !app.screen().matches("id:baka-empty >> text:19:37").unwrap(),
+            "empty BakaReply must not render a footer timestamp"
         );
         for action in ["Copy message", "Quote message", "Ask beside"] {
             assert!(
                 !app.screen()
-                    .matches(&format!("id:bot-empty >> role:button[{action}]"))
+                    .matches(&format!("id:baka-empty >> role:button[{action}]"))
                     .unwrap(),
-                "empty BotReply must not expose {action}"
+                "empty BakaReply must not expose {action}"
             );
         }
 
-        app.wait_for("id:bot-invalid-ts >> text:Bot invalid timestamp reply")
+        app.wait_for("id:baka-invalid-ts >> text:Baka invalid timestamp reply")
             .unwrap();
-        app.wait_for("id:bot-invalid-ts >> role:button[Copy message]")
+        app.wait_for("id:baka-invalid-ts >> role:button[Copy message]")
             .unwrap();
-        app.wait_for("id:bot-invalid-ts >> role:button[Quote message]")
+        app.wait_for("id:baka-invalid-ts >> role:button[Quote message]")
             .unwrap();
-        app.wait_for("id:bot-invalid-ts >> role:button[Ask beside]")
+        app.wait_for("id:baka-invalid-ts >> role:button[Ask beside]")
             .unwrap();
         assert!(
             !app.screen()
-                .matches("id:bot-invalid-ts >> text:/NaN|Invalid Date/")
+                .matches("id:baka-invalid-ts >> text:/NaN|Invalid Date/")
                 .unwrap(),
-            "invalid BotReply timestamp must not render NaN or Invalid Date"
+            "invalid BakaReply timestamp must not render NaN or Invalid Date"
         );
 
-        app.wait_for("id:bot-compact >> text:19:38 · 0.5s · bot-model")
+        app.wait_for("id:baka-compact >> text:19:38 · 0.5s · baka-model")
             .unwrap();
         assert!(
             !app.screen()
-                .matches("id:bot-compact >> text:/19:38/ >> nth=1")
+                .matches("id:baka-compact >> text:/19:38/ >> nth=1")
                 .unwrap(),
-            "compact BotReply must not render duplicate timestamps"
+            "compact BakaReply must not render duplicate timestamps"
         );
     }
 }

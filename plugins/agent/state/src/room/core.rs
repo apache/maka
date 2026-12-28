@@ -47,6 +47,34 @@ pub struct SelfAgentBinding {
     pub session_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_session_hints: Vec<String>,
+}
+
+pub(super) fn load_self_agent_binding(
+    db: &Connection,
+    membership_id: &str,
+    chat_only: bool,
+    session_hint: Option<String>,
+    title: Option<String>,
+) -> Result<Option<SelfAgentBinding>, StoreError> {
+    if chat_only {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT session_hint
+         FROM agent_room_actors
+         WHERE membership_id = ?1 AND is_default = 0 AND session_hint IS NOT NULL
+         ORDER BY session_hint ASC",
+    )?;
+    let attached_session_hints = stmt
+        .query_map([membership_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(SelfAgentBinding {
+        session_hint,
+        title,
+        attached_session_hints,
+    }))
 }
 
 pub(super) fn has_chat(db: &Connection, owner: &str, room: &str) -> Result<bool, StoreError> {
@@ -319,10 +347,13 @@ impl RoomStore {
         self.data
             .query(Read(move |db: &Connection| {
                 let member = authorize(db, &owner, &peer, &id)?;
-                Ok((!member.chat_only).then_some(SelfAgentBinding {
-                    session_hint: member.agent_session_hint,
-                    title: member.agent,
-                }))
+                load_self_agent_binding(
+                    db,
+                    &id,
+                    member.chat_only,
+                    member.agent_session_hint,
+                    member.agent,
+                )
             }))
             .await
     }
@@ -437,7 +468,7 @@ pub(super) fn home_roster(
                 COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(s.configuration->>'title'), '')),
                 m.avatar_id
          FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
-         WHERE m.owner=?1 AND m.session=?2 AND NOT EXISTS(
+         WHERE m.owner=?1 AND m.session=?2 AND s.archived=0 AND NOT EXISTS(
              SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          UNION ALL
          SELECT 'maka://root/'||member_root||'/session/'||member_session,

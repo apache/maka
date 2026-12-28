@@ -92,13 +92,13 @@ import {
   showingArchivedSessions,
   togglePinSession,
   filteredSessions,
-  scopedBots,
+  scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
   scopedCatalogComplete,
   scopedSessionLoad,
-  openHostBot,
-  markHostBotRead,
+  openHostBaka,
+  markHostBakaRead,
   readRoom,
   previewGeneration,
   readPreview,
@@ -129,11 +129,12 @@ import { createChatProjects, type ProjectDisclosure } from '../../state/chatProj
 import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
-import { selectionStroke } from './selectionStroke';
+import { nearbyRows, scrollingSelectionStroke, type StrokeViewport } from './selectionStroke';
+import { catalogInsets, catalogKeyWindow, scrollOffset } from './selectionStrokeModel';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
 import {
   adjacentChatKey,
-  botReadTarget,
+  bakaReadTarget,
   selectableChats,
   type Selection,
 } from './chatListSelection';
@@ -158,6 +159,7 @@ type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
   scroll: AnimatedValue;
+  onHeight: (height: number) => void;
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
@@ -188,7 +190,10 @@ function ChatTabs(props: {
   };
   return (
     <View
-      onLayout={({ bounds }) => origin.set(bounds.origin.y)}
+      onLayout={({ bounds }) => {
+        origin.set(bounds.origin.y);
+        props.onHeight(bounds.size.height);
+      }}
       style={{
         position: 'sticky',
         top: insets().top,
@@ -446,7 +451,8 @@ const swipeThreshold = 12;
 
 function rowGestures(
   selection: ChatSelection,
-  visible: () => Iterable<ScopedSession>,
+  viewport: () => StrokeViewport | undefined,
+  visible: () => readonly string[],
   begin: (keys: string[]) => void,
 ) {
   const refs = new Map<string, ViewRef>();
@@ -457,22 +463,25 @@ function rowGestures(
   // A pointer press can trail the last touch; assistive activation has clickCount zero.
   let suppressPress = false;
   let firstDown: { timestamp: number; x: number } | undefined;
-  let stroke: ReturnType<typeof selectionStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   const cancelStroke = () => {
     if (mode() === 'starting' && selection.editing()) animateEditing();
+    stroke?.cancel();
     stroke = undefined;
     mode.set(null);
   };
   const reset = () => {
+    stroke?.cancel();
     stroke = undefined;
     mode.set(null);
     suppressPress = false;
     firstDown = undefined;
     rows.dismiss();
   };
-  const apply = () => {
-    const keys = stroke?.crossed();
-    if (!keys?.length || selection.busy()) return;
+  effect(() => {
+    if (!selection.editing() || selection.busy()) untracked(reset);
+  });
+  const apply = (keys: string[]) => {
     if (!selection.editing()) return begin(keys);
     for (const key of keys) {
       if (selection.selectable(key) && !selection.checked(key)) selection.toggle(key);
@@ -484,6 +493,8 @@ function rowGestures(
     editingLayout,
     multi: () => mode() !== null,
     resetGestures: reset,
+    scroll: (y: number) => stroke?.scroll(y),
+    layout: () => stroke?.layout(),
     cancelStroke,
     suppressPress: ({ clickCount, pagePosition }: PressEvent) =>
       clickCount > 0 &&
@@ -506,42 +517,33 @@ function rowGestures(
         return false;
       firstDown = undefined;
       const size = windowSize();
-      const next = selectionStroke(touches, size.width);
-      if (!next || selection.busy()) return false;
-      // Bound measurement to the possible viewport, even for a deep catalog.
+      const target = viewport();
+      if (touches.length !== 2 || !target || selection.busy()) return false;
       const radius = Math.ceil(size.height / rowMinHeight) + 1;
-      const keys: string[] = [];
-      let at = -1;
-      for (const item of visible()) {
-        if (item.key === key) at = keys.length;
-        keys.push(item.key);
-        if (at >= 0 && keys.length > at + radius) break;
-      }
+      const at = visible().indexOf(key);
       if (at < 0) return false;
-      mode.set(selection.editing() ? 'extending' : 'starting');
-      stroke = next;
-      const nearby = keys.slice(Math.max(0, at - radius));
-      void Promise.all(
-        nearby.map(async (key) => {
-          const frame = await refs.get(key)?.measure();
-          return (
-            frame && {
-              key,
-              top: frame.pagePosition.y,
-              bottom: frame.pagePosition.y + frame.bounds.size.height,
-            }
-          );
-        }),
-      ).then((frames) => {
-        if (stroke !== next) return;
-        next.layout(frames.filter((frame) => !!frame));
-        apply();
+      const keys = catalogKeyWindow(at, visible);
+      const nearby = nearbyRows(at, radius, (index) => {
+        const key = keys.key(index);
+        const view = key === undefined ? undefined : refs.get(key);
+        if (view) return { key, view };
       });
+      const next = scrollingSelectionStroke(
+        touches,
+        size.width,
+        target,
+        (center) => nearby(keys.center(center)),
+        () => !selection.busy(),
+        apply,
+      );
+      if (!next) return false;
+      stroke?.cancel();
+      stroke = next;
+      mode.set(selection.editing() ? 'extending' : 'starting');
       return true;
     },
     move({ touches }: GestureResponderEvent) {
       stroke?.move(touches);
-      apply();
     },
   };
 }
@@ -1037,18 +1039,21 @@ function SessionRow(props: {
   );
 }
 
-function BotReadMenu(props: { bot: ReturnType<typeof scopedBots>[number]; children: JSX.Element }) {
-  const target = computed(() => botReadTarget(props.bot));
+function BakaReadMenu(props: {
+  baka: ReturnType<typeof scopedBakas>[number];
+  children: JSX.Element;
+}) {
+  const target = computed(() => bakaReadTarget(props.baka));
   const busy = signal(false);
   const markRead = async (id: string) => {
     if (busy()) return;
-    const current = scopedBots().find(({ host }) => host.rootId === props.bot.host.rootId);
-    const read = current && botReadTarget(current);
-    // A native menu can outlive a reconnect, Bot replacement or either unread tail.
+    const current = scopedBakas().find(({ host }) => host.rootId === props.baka.host.rootId);
+    const read = current && bakaReadTarget(current);
+    // A native menu can outlive a reconnect, Baka replacement or either unread tail.
     if (!read || id !== JSON.stringify(read)) return showToast(tr('Refresh and try again.'));
     busy.set(true);
     try {
-      await markHostBotRead(read);
+      await markHostBakaRead(read);
     } catch (cause) {
       console.warn('Could not mark Baka as read', cause);
       showToast(tr('Could not mark conversations as read.'));
@@ -1223,6 +1228,7 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 }
 
 export function ChatListScreen(props: {
+  onBaka?: (rootId: string) => void;
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
@@ -1233,7 +1239,6 @@ export function ChatListScreen(props: {
   onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
-  const insets = safeAreaInsets();
   const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
@@ -1244,7 +1249,7 @@ export function ChatListScreen(props: {
   // NavPage can report its header inset before UIKit sends the first offset.
   // Start below every sticky threshold with a value that stays finite in f32.
   const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
-  let catalog: ScrollRef | undefined;
+  let viewport: StrokeViewport | undefined;
   let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
@@ -1277,21 +1282,6 @@ export function ChatListScreen(props: {
     listScope();
     positions.clear();
   });
-  // Restore only after the new content extent has been applied. Otherwise the
-  // native shrink clamp and scrollTo can both subtract the old offset.
-  const restorePosition = () => {
-    const top = -insets().top;
-    // UIKit clamps scrollTo against the actual adjustedContentInset, including
-    // the current tab bar and accessory. A JS content-height cap loses that range.
-    const saved = positions.get(category()) ?? top;
-    const y =
-      platform.os === 'ios'
-        ? saved
-        : Math.max(top, Math.min(saved, catalogEnd() + bottomPadding() - viewportHeight()));
-    positions.set(category(), y);
-    catalog?.scrollTo({ y, animated: false });
-    setCatalogBrowsing(y > 1);
-  };
   cleanup(() => {
     selectionEpoch++;
     setCatalogBrowsing(false);
@@ -1300,22 +1290,12 @@ export function ChatListScreen(props: {
     const epoch = selectionEpoch;
     props.onOpenSession(item, () => selectionEpoch === epoch);
   };
-  const viewportHeight = signal(0);
-  const catalogEnd = signal(0);
-  const barHeight = signal(spacing.rowMinHeight + 8);
-  const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const searchAvailable = () =>
     platform.os === 'ios' &&
     !selection.editingLayout() &&
     !props.covered &&
     !renamingItem() &&
     !confirmingDelete();
-  const bottomPadding = () =>
-    selection.editingLayout()
-      ? selectionBarBottom() + barHeight() + spacing.pageX
-      : props.active() && searchAvailable()
-        ? Math.max(props.bottomPadding, keyboardFrame().height)
-        : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -1372,6 +1352,7 @@ export function ChatListScreen(props: {
     yield* recent;
   }
   cleanup(props.registerRows(visibleRows));
+  const visibleKeys = computed(() => Array.from(visibleRows(), ({ key }) => key));
   const choices = (limit?: number) => {
     const generations = new Map(
       connectedHosts()
@@ -1389,8 +1370,16 @@ export function ChatListScreen(props: {
   const begin = (keys?: string[]) => {
     if (batch.begin(keys)) selectionEpoch++;
   };
-  const selection = { ...batch, ...rowGestures(batch, visibleRows, begin) };
+  const selection = {
+    ...batch,
+    ...rowGestures(batch, () => viewport, visibleKeys, begin),
+  };
   cleanup(selection.resetGestures);
+  effect(() => {
+    if (!selection.multi()) return;
+    visibleKeys();
+    untracked(selection.layout);
+  });
   effect(() => {
     catalogScope();
     selection.resetGestures();
@@ -1484,13 +1473,14 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
-  const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
+  const bakaStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
-  const openBot = async (rootId: string, hostName: string) => {
+  const openBaka = async (rootId: string, hostName: string) => {
     selection.dismiss();
+    if (props.onBaka) return props.onBaka(rootId);
     try {
-      props.onOpenSession(await openHostBot(rootId, hostName));
+      props.onOpenSession(await openHostBaka(rootId, hostName));
     } catch (cause) {
       showToast(cause instanceof Error ? cause.message : String(cause));
     }
@@ -1793,25 +1783,90 @@ export function ChatListScreen(props: {
         />
       }
     >
+      <CatalogContent />
+    </NavPage>
+  );
+
+  function CatalogContent() {
+    // Only descendants of NavPage see UIKit's header, tab bar and accessory insets.
+    const insets = safeAreaInsets();
+    const tabsHeight = signal(0);
+    let marker: ViewRef;
+    let viewportHeight = 0;
+    const catalogEnd = signal(0);
+    const barHeight = signal(spacing.rowMinHeight + 8);
+    const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
+    const bottomPadding = (): number =>
+      selection.editingLayout()
+        ? selectionBarBottom() + barHeight() + spacing.pageX
+        : props.active() && searchAvailable()
+          ? Math.max(props.bottomPadding, keyboardFrame().height)
+          : props.bottomPadding;
+    // Restore only after the new content extent has been applied. Otherwise the
+    // native shrink clamp and scrollTo can both subtract the old offset.
+    const restorePosition = () => {
+      const top = -insets().top;
+      // UIKit clamps scrollTo against the actual adjustedContentInset, including
+      // the current tab bar and accessory. A JS content-height cap loses that range.
+      const saved = positions.get(category()) ?? top;
+      const y =
+        platform.os === 'ios'
+          ? saved
+          : Math.max(top, Math.min(saved, catalogEnd() + bottomPadding() - viewportHeight));
+      positions.set(category(), y);
+      viewport?.ref.scrollTo({ y, animated: false });
+      setCatalogBrowsing(y > 1);
+    };
+
+    const strokeInsets = computed(() => catalogInsets(insets(), tabsHeight(), bottomPadding()));
+    effect(() => {
+      strokeInsets();
+      catalogEnd();
+      untracked(selection.layout);
+    });
+    cleanup(() => {
+      viewport = undefined;
+      selection.resetGestures();
+    });
+
+    function attach(ref: ScrollRef) {
+      viewport = {
+        ref,
+        insets: strokeInsets,
+        async measure() {
+          const [box, end] = await Promise.all([ref.measure(), marker.measure()]);
+          if (!box || !end) return;
+          const top = box.pagePosition.y;
+          return { top, bottom: top + box.bounds.size.height, offset: scrollOffset(top, end) };
+        },
+      };
+    }
+
+    return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <If when={searchAvailable()}>
           <CatalogSearchControl onRef={(ref) => (catalogSearch = ref)} />
         </If>
         <Scroll
-          ref={(ref) => (catalog = ref)}
+          ref={attach}
           testID="chat-catalog"
           keyboardDismissMode="interactive"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
-          onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
+          onLayout={({ bounds }) => {
+            viewportHeight = bounds.size.height;
+            selection.layout();
+          }}
           onScrollDragStart={(event) => {
+            selection.cancelStroke();
             selection.dismiss();
             pager.start(event);
           }}
           onScroll={(event) => {
             positions.set(category(), event.offset.y);
+            selection.scroll(event.offset.y);
             setCatalogBrowsing(event.offset.y > 1);
             pager.scroll(event);
           }}
@@ -1832,6 +1887,7 @@ export function ChatListScreen(props: {
 
           <ChatTabs
             scroll={catalogOffset}
+            onHeight={tabsHeight.set}
             selected={category()}
             counts={sections().counts}
             onNextPage={nextPage}
@@ -1859,12 +1915,14 @@ export function ChatListScreen(props: {
               !selection.editingLayout() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
-              scopedBots().length > 0 &&
+              (props.onBaka
+                ? scopedBakas().some((baka) => !!bakaReadTarget(baka))
+                : scopedBakas().length > 0) &&
               (category() === 'all' || category() === 'agent')
             }
           >
             <If
-              when={botStrip()}
+              when={bakaStrip()}
               else={
                 <View
                   style={{
@@ -1876,21 +1934,21 @@ export function ChatListScreen(props: {
                     overflow: 'hidden',
                   }}
                 >
-                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
-                    {(bot) => (
-                      <BotReadMenu bot={bot()}>
+                  <Each of={scopedBakas()} key={(baka) => baka.host.rootId}>
+                    {(baka) => (
+                      <BakaReadMenu baka={baka()}>
                         <GroupRow
                           title="Baka"
-                          subtitle={bot().outbox?.preview || undefined}
+                          subtitle={baka().outbox?.preview || undefined}
                           chevron
                           leading={
-                            bot().session?.session.activity === 'working' ||
-                            bot().session?.session.activity === 'waiting' ? (
+                            baka().session?.session.activity === 'working' ||
+                            baka().session?.session.activity === 'waiting' ? (
                               <ThinkingMark
                                 size={18}
                                 surface="surface"
                                 state={() =>
-                                  bot().session?.session.activity === 'waiting'
+                                  baka().session?.session.activity === 'waiting'
                                     ? 'waiting'
                                     : 'working'
                                 }
@@ -1900,20 +1958,20 @@ export function ChatListScreen(props: {
                             )
                           }
                           trailing={
-                            bot().session?.session.activity === 'working' ? (
+                            baka().session?.session.activity === 'working' ? (
                               <ShimmerText
                                 text={tr('Running')}
                                 style={type.caption}
                                 surface="surface"
                               />
-                            ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                              bot().session?.session.hasUnread ? (
+                            ) : (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
+                              baka().session?.session.hasUnread ? (
                               <StatusDot kind="unread" size={7} />
                             ) : undefined
                           }
-                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                          onPress={() => void openBaka(baka().host.rootId, baka().host.hostName)}
                         />
-                      </BotReadMenu>
+                      </BakaReadMenu>
                     )}
                   </Each>
                 </View>
@@ -1926,13 +1984,13 @@ export function ChatListScreen(props: {
                 contentStyle={{ paddingHorizontal: spacing.pageX }}
               >
                 <View style={{ flexDirection: 'row', gap: 8 }}>
-                  <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
-                    {(bot) => (
-                      <BotReadMenu bot={bot()}>
+                  <Each of={scopedBakas()} key={(baka) => baka.host.rootId}>
+                    {(baka) => (
+                      <BakaReadMenu baka={baka()}>
                         <View
                           role="button"
-                          accessibilityLabel={tr('{name} Baka', { name: bot().host.hostName })}
-                          onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
+                          accessibilityLabel={tr('{name} Baka', { name: baka().host.hostName })}
+                          onPress={() => void openBaka(baka().host.rootId, baka().host.hostName)}
                           class="active:bg-row-pressed"
                           style={{
                             flexDirection: 'row',
@@ -1948,12 +2006,12 @@ export function ChatListScreen(props: {
                         >
                           <If
                             when={
-                              bot().session?.session.activity === 'working' ||
-                              bot().session?.session.activity === 'waiting'
+                              baka().session?.session.activity === 'working' ||
+                              baka().session?.session.activity === 'waiting'
                             }
                             else={
-                              (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
-                              bot().session?.session.hasUnread ? (
+                              (baka().outbox?.through ?? 0) > (baka().outbox?.readThrough ?? 0) ||
+                              baka().session?.session.hasUnread ? (
                                 <StatusDot kind="unread" size={7} />
                               ) : (
                                 <Icon name="baka" color={token('muted-foreground')} size={14} />
@@ -1964,7 +2022,7 @@ export function ChatListScreen(props: {
                               size={14}
                               surface="surface"
                               state={() =>
-                                bot().session?.session.activity === 'waiting'
+                                baka().session?.session.activity === 'waiting'
                                   ? 'waiting'
                                   : 'working'
                               }
@@ -1979,10 +2037,10 @@ export function ChatListScreen(props: {
                               flexShrink: 1,
                             }}
                           >
-                            {tr('{name} Baka', { name: bot().host.hostName })}
+                            {tr('{name} Baka', { name: baka().host.hostName })}
                           </Text>
                         </View>
-                      </BotReadMenu>
+                      </BakaReadMenu>
                     )}
                   </Each>
                 </View>
@@ -2214,6 +2272,7 @@ export function ChatListScreen(props: {
               let first = true;
               return (
                 <View
+                  ref={(ref) => (marker = ref)}
                   onLayout={({ bounds }) => {
                     catalogEnd.set(bounds.origin.y);
                     if (first) restorePosition();
@@ -2309,6 +2368,6 @@ export function ChatListScreen(props: {
           </Scroll>
         </Sheet>
       </View>
-    </NavPage>
-  );
+    );
+  }
 }

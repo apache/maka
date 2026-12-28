@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, Text, View, token } from 'nsh';
+import { platform, safeAreaInsets, Text, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { tr } from '../../locale';
@@ -27,12 +27,9 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Icon, ScreenHeader } from '../../ui';
 import { LanguageHeaderButton } from './LanguageMenuTrigger';
 
-export function WelcomeScreen(props: {
-  onStartScan: () => void;
-  onServer: () => void;
-  onCloseModal?: () => void;
-}) {
+export function WelcomeScreen(props: { onStartScan: () => void; onCloseModal?: () => void }) {
   const insets = safeAreaInsets();
+  const introduceBaka = platform.os === 'ios' && !props.onCloseModal;
 
   const closeButton = () =>
     props.onCloseModal ? (
@@ -101,28 +98,37 @@ export function WelcomeScreen(props: {
               marginBottom: 6,
             }}
           >
-            <Icon name="maka" color={token('primary')} size={34} strokeWidth={2.1} />
+            <Icon
+              name={introduceBaka ? 'baka' : 'maka'}
+              color={token('primary')}
+              size={34}
+              strokeWidth={2.1}
+            />
           </View>
 
           <If when={!props.onCloseModal}>
             <Text style={{ ...type.title2, color: token('foreground'), textAlign: 'center' }}>
-              {tr('Add Computer')}
+              {introduceBaka ? 'Baka' : tr('Add Computer')}
             </Text>
+            <If when={introduceBaka}>
+              <Text style={{ ...type.body, textAlign: 'center', color: token('muted-foreground') }}>
+                {tr('Connect your computer to chat and track tasks.')}
+              </Text>
+            </If>
           </If>
         </View>
 
         <View style={{ gap: 10 }}>
           <ActionButton
-            title={tr('Scan QR code on computer')}
+            title={tr('Scan QR code to connect computer')}
             icon="qr"
             onPress={() => {
               hapticSelection();
               props.onStartScan();
             }}
           />
-          <ActionButton title={tr('Join Maka Server')} variant="quiet" onPress={props.onServer} />
           <ActionButton
-            title={tr('Paste pairing link or connect manually')}
+            title={tr('Paste link or connect manually')}
             variant="quiet"
             onPress={() => {
               hapticSelection();
