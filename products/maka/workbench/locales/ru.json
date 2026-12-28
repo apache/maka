@@ -5203,6 +5203,7 @@
   "Return to previous position": "Вернуться к предыдущей позиции",
   "Clear search to clear finished automations": "Очистите поиск, чтобы удалить завершённые автоматизации",
   "Could not copy to the clipboard. Select the link manually.": "Не удалось скопировать в буфер обмена. Выделите ссылку вручную.",
+  "Single-file mode": "Режим одного файла",
   "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "Встроенный Maka Server включён. Отключите его в разделе «{advanced}» → «{server}».",
   "Server membership is invalid. Select {disconnect} under {computer}.": "Членство на сервере недействительно. В разделе «{computer}» выберите «{disconnect}».",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Этот компьютер уже подключён к серверу. В разделе «{computer}» выберите «{disconnect}».",

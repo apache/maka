@@ -5203,6 +5203,7 @@
   "Return to previous position": "이전 위치로 돌아가기",
   "Clear search to clear finished automations": "완료된 자동화를 지우려면 검색어를 지우세요",
   "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요.",
+  "Single-file mode": "단일 파일 모드",
   "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "내장 Maka Server가 켜져 있습니다. 먼저 「{advanced}」 → 「{server}」에서 꺼 주세요.",
   "Server membership is invalid. Select {disconnect} under {computer}.": "서버 멤버십이 유효하지 않습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "이 컴퓨터는 이미 서버에 가입되어 있습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",

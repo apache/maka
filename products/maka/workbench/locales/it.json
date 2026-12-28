@@ -5203,6 +5203,7 @@
   "Return to previous position": "Torna alla posizione precedente",
   "Clear search to clear finished automations": "Cancella la ricerca per rimuovere le automazioni completate",
   "Could not copy to the clipboard. Select the link manually.": "Impossibile copiare negli appunti. Seleziona il link manualmente.",
+  "Single-file mode": "Modalità file singolo",
   "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "Maka Server integrato è attivo. Disattivalo in «{advanced}» → «{server}».",
   "Server membership is invalid. Select {disconnect} under {computer}.": "L’appartenenza al server non è valida. Seleziona «{disconnect}» in «{computer}».",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Questo computer appartiene già a un server. Seleziona «{disconnect}» in «{computer}».",

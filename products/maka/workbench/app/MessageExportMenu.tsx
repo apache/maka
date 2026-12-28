@@ -229,9 +229,11 @@ export function createMessageExporter(
 ) {
   const host = useHost();
   const busy = signal(false);
+  const menuOpen = signal(false);
   let alive = true;
   cleanup(() => {
     alive = false;
+    menuOpen.set(false);
   });
 
   const run = async (format: MessageExportFormat): Promise<MessageExportOutcome> => {
@@ -403,7 +405,13 @@ export function createMessageExporter(
     }
   };
 
-  return { busy, run, selectMultiple: options?.selectMultiple };
+  return {
+    busy,
+    run,
+    menuOpen,
+    setMenuOpen: (open: boolean) => menuOpen.set(open),
+    selectMultiple: options?.selectMultiple,
+  };
 }
 
 export type MessageExporter = ReturnType<typeof createMessageExporter>;
@@ -542,10 +550,12 @@ export function MessageExportButton(props: {
   const label = () => (props.exporter.busy() ? tr('Exporting…') : tr('Export'));
   const compactIcon = () =>
     Boolean(props.compact) && platform.idiom !== 'terminal' && !isTouchIdiom();
+  cleanup(() => props.exporter.setMenuOpen(false));
   return (
     <Menu
       offset={4}
       margin={8}
+      onOpenChange={({ open }) => props.exporter.setMenuOpen(open)}
       {...dropdownMotionProps()}
       popupStyle={floatingStyle()}
       trigger={

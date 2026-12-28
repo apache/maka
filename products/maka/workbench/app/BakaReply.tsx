@@ -94,6 +94,7 @@ import {
   fontWeights,
   motion,
   floatingStyle,
+  hoverRevealClass,
   isTouchIdiom,
   layered,
   menuDetailTextStyle,
@@ -998,13 +999,7 @@ export function BakaReply(props: {
                 else={
                   <If when={showFooter()}>
                     <View
-                      class={
-                        useBakaHeader()
-                          ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                          : platform.idiom === 'terminal' || isTouchIdiom()
-                            ? undefined
-                            : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                      }
+                      class={hoverRevealClass({ keepVisible: exporter.menuOpen() })}
                       style={
                         useBakaHeader()
                           ? {
@@ -1077,7 +1072,7 @@ export function BakaReply(props: {
                 }
               >
                 <View
-                  class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                  class={hoverRevealClass({ keepVisible: exporter.menuOpen() })}
                   style={{ marginLeft: compactCopyInset }}
                 >
                   <CompactReplyFooter

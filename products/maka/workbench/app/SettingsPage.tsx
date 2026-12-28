@@ -79,6 +79,10 @@ import {
   controlShadow,
   SearchClearButton,
   stateLayer,
+  SWITCH_THUMB_CLASS,
+  SWITCH_TRACK_CLASS,
+  switchThumbStyle,
+  switchTrackStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -822,19 +826,10 @@ export function SettingsSwitchControl(props: {
         justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center"
-      trackStyle={{
-        borderRadius: radius(PILL),
-        backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
-        ...(terminal ? {} : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
-      }}
-      thumbClass="size-[10px] checked:translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none"
-      thumbStyle={{
-        // Inside the track's 3pt padding, so the two corners stay concentric.
-        borderRadius: Math.max(0, radius(PILL) - 3),
-        backgroundColor:
-          props.checked && !props.disabled ? C.onAccent : isDark() ? C.secondary : C.background,
-      }}
+      trackClass={SWITCH_TRACK_CLASS}
+      trackStyle={switchTrackStyle(props.checked, props.disabled)}
+      thumbClass={SWITCH_THUMB_CLASS}
+      thumbStyle={switchThumbStyle(props.checked, props.disabled)}
       hoverStyle={terminal || props.disabled ? undefined : { opacity: 0.85 }}
       activeStyle={terminal || props.disabled ? undefined : { opacity: 0.72 }}
       focusVisibleStyle={
