@@ -17,7 +17,10 @@
  * under the License.
  */
 
-import type { AgentInteractionRejection } from '../../../../packages/plugin-sdk/src/generated/runtime';
+import type {
+  AgentInteractionRejection,
+  PermissionScope,
+} from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentInteractionRequest } from './bridge';
 import { type MessageKey, tr } from './locale';
 
@@ -115,6 +118,12 @@ function scopeLabel(scope: 'once' | 'run' | 'session' | 'always'): string {
     case 'always':
       return tr('Always');
   }
+}
+
+export function permissionActionLabel(scope: PermissionScope): string {
+  if (scope === 'once') return tr('Allow once');
+  if (scope === 'session') return tr('Allow for this conversation');
+  return scopeLabel(scope);
 }
 
 export function describeChildDecision(value: unknown): string | null {
@@ -226,9 +235,9 @@ export function approvalControls(request: AgentInteractionRequest | undefined) {
         decision: { decision: 'allow', scope, permissions: request.request.permissions },
       });
       return request.toolUseId == null
-        ? { primary: allow(tr('This session'), answer('session')), deny: denied }
+        ? { primary: allow(permissionActionLabel('session'), answer('session')), deny: denied }
         : {
-            primary: allow(tr('Allow once'), answer('once')),
+            primary: allow(permissionActionLabel('once'), answer('once')),
             session: answer('session'),
             deny: denied,
           };
@@ -239,7 +248,7 @@ export function approvalControls(request: AgentInteractionRequest | undefined) {
         request.answer as import('../../../../packages/plugin-sdk/src/generated/runtime').SessionApprovalAnswer;
       const scope = answer.kind === 'permissions' ? answer.decision.scope : 'once';
       return {
-        primary: allow(scope === 'once' ? tr('Allow once') : scopeLabel(scope), {
+        primary: allow(permissionActionLabel(scope), {
           kind: request.kind,
           decision: 'allow',
         }),
