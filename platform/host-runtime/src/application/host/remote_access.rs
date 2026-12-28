@@ -24,7 +24,8 @@ pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
-use maka_remote_pairing::{RelayEndpoint, directory::ServerDeviceRole};
+use maka_remote_pairing::RelayEndpoint;
+pub use maka_remote_pairing::directory::ServerDeviceRole;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -327,6 +328,34 @@ impl BuiltinServerStatus {
         self.config.relay_auth_token = None;
         self.config.relay_auth_token_clear = false;
         self
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct HostManagementReader(Arc<std::sync::OnceLock<std::sync::Weak<super::Host>>>);
+
+impl HostManagementReader {
+    pub(super) fn bind(&self, host: &Arc<super::Host>) {
+        let _ = self.0.set(Arc::downgrade(host));
+    }
+
+    /// Evaluate live Host management authority consistent with `Host::can_manage_host`.
+    pub async fn can_manage_host(
+        &self,
+        authority: &crate::application::HostCallerAuthority,
+    ) -> Result<bool> {
+        let Some(host) = self.0.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(false);
+        };
+        let host_authority = match authority {
+            crate::application::HostCallerAuthority::Local => super::Authority::Local,
+            crate::application::HostCallerAuthority::AuthenticatedPeer(peer_id) => {
+                super::Authority::AuthenticatedPeer {
+                    peer_id: peer_id.clone(),
+                }
+            }
+        };
+        host.can_manage_host(&host_authority).await
     }
 }
 

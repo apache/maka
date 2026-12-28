@@ -33,7 +33,7 @@ mod provider_journal;
 mod resource_ingress;
 mod sql_completion;
 pub mod transport;
-pub use caller::Caller;
+pub use caller::{Caller, HostCallerAuthority};
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
@@ -230,6 +230,7 @@ pub struct NativeRegistry {
     root_router: Option<Arc<dyn RootRouter>>,
     root_streams: Option<Arc<RootStreamRegistry>>,
     builtin_server: host::remote_access::BuiltinServerReader,
+    host_management: host::remote_access::HostManagementReader,
 }
 impl NativeRegistry {
     /// Installs an embedding-owned route to already authenticated Host peers.

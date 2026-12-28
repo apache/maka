@@ -151,6 +151,7 @@ impl Owner {
         input: QueueMutation,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<QueueMutationResult>, String> {
         let mut admission = Some(self.runs.session(&input.session_id).await);
         let runs = admission.as_ref().expect("admission").state().await;
@@ -432,6 +433,17 @@ impl Owner {
                     ));
                 }
                 admission = Some(reacquired);
+                let eligible_host_caller =
+                    if source.message.origin.is_none() && !source.from_channel {
+                        caller
+                    } else {
+                        None
+                    };
+                self.record_message_host_authority(
+                    &source.message.message_id,
+                    eligible_host_caller,
+                )
+                .await;
                 source.message.content = message;
                 let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
                 let input_bytes = self

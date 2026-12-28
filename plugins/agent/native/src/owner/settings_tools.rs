@@ -123,7 +123,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read Maka settings and revision for optimistic concurrency before advising on configuration. Only the eight settings groups (personalization, language, memory, workspace instructions, predictions, compaction prompt, shell titles and decision toggles) are eligible for SettingsUpdate. channelsSummary (IM counts by kind) and readOnlySettings (redacted dictation, model providers, sharing, image generation, storage, templates, external agents and agent settings, plus host networkProxy, remoteAccess, builtinServer and shell/permission defaults in local primary interactive conversations only) are read-only. For MCP servers and tools use McpList, for plugin deployments and instances use PluginInstances, and for desktop Quick Tools settings use QuickToolsSettingsGet. Null or omitted summaries mean unavailable or restricted for this caller, not disabled. Desktop-only appearance and OS grants are not reported. For IM credentials or QR sign-in direct users to Settings → Channels.",
+            "Read Maka settings and revision for optimistic concurrency before advising on configuration. Only the eight settings groups (personalization, language, memory, workspace instructions, predictions, compaction prompt, shell titles and decision toggles) are eligible for SettingsUpdate. channelsSummary (IM counts by kind) and readOnlySettings (redacted dictation, model providers, sharing, image generation, storage, templates, external agents and agent settings, plus host networkProxy, remoteAccess, builtinServer and shell/permission defaults in host-management-authorized primary interactive conversations only) are read-only. For MCP servers and tools use McpList, for plugin deployments and instances use PluginInstances, and for desktop Quick Tools settings use QuickToolsSettingsGet. Null or omitted summaries mean unavailable or restricted for this caller, not disabled. Desktop-only appearance and OS grants are not reported. For IM credentials or QR sign-in direct users to Settings → Channels.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
@@ -238,6 +238,75 @@ impl ToolPreparer for SettingsTools {
                 _ => Err(ToolRejection::Unavailable),
             }
         })
+    }
+}
+
+const MAX_TRUSTED_MESSAGE_AUTHORITIES: usize = 4096;
+
+#[derive(Default)]
+pub(in crate::owner) struct TrustedMessageAuthorities {
+    entries: std::collections::HashMap<String, maka_host_runtime::application::HostCallerAuthority>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl TrustedMessageAuthorities {
+    pub(in crate::owner) fn record(
+        &mut self,
+        message_id: String,
+        authority: maka_host_runtime::application::HostCallerAuthority,
+    ) {
+        if let Some(existing) = self.entries.get_mut(&message_id) {
+            *existing = authority;
+            return;
+        }
+        while self.entries.len() >= MAX_TRUSTED_MESSAGE_AUTHORITIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(message_id.clone());
+        self.entries.insert(message_id, authority);
+    }
+
+    pub(in crate::owner) fn remove(&mut self, message_id: &str) {
+        if self.entries.remove(message_id).is_some() {
+            self.order.retain(|id| id != message_id);
+        }
+    }
+
+    pub(in crate::owner) fn get(
+        &self,
+        message_id: &str,
+    ) -> Option<maka_host_runtime::application::HostCallerAuthority> {
+        self.entries.get(message_id).cloned()
+    }
+}
+
+impl Owner {
+    pub(in crate::owner) async fn record_message_host_authority(
+        &self,
+        message_id: &str,
+        caller: Option<&maka_host_runtime::application::Caller>,
+    ) {
+        let authorized =
+            match caller.and_then(maka_host_runtime::application::Caller::host_authority) {
+                Some(authority)
+                    if self
+                        .host_management
+                        .can_manage_host(authority)
+                        .await
+                        .unwrap_or(false) =>
+                {
+                    Some(authority.clone())
+                }
+                _ => None,
+            };
+        let mut guard = self.trusted_message_authorities.lock().unwrap();
+        match authorized {
+            Some(authority) => guard.record(message_id.to_owned(), authority),
+            None => guard.remove(message_id),
+        }
     }
 }
 
@@ -826,7 +895,44 @@ async fn evaluate_read_scope(
     };
     source_messages.extend(steering_chronological);
     let provenances = classify_source_provenances(&source_messages);
-    Ok(classify_read_scope(&provenances))
+    if classify_read_scope(&provenances) != ReadOnlyScope::Full {
+        return Ok(ReadOnlyScope::Restricted);
+    }
+    if verify_messages_host_management(owner, &source_messages).await {
+        Ok(ReadOnlyScope::Full)
+    } else {
+        Ok(ReadOnlyScope::Restricted)
+    }
+}
+
+async fn verify_messages_host_management(
+    owner: &Owner,
+    source_messages: &[RootSourceMessage],
+) -> bool {
+    if source_messages.is_empty() {
+        return false;
+    }
+    let mut authorities = Vec::with_capacity(source_messages.len());
+    {
+        let guard = owner.trusted_message_authorities.lock().unwrap();
+        for source in source_messages {
+            let Some(authority) = guard.get(&source.message.message_id) else {
+                return false;
+            };
+            authorities.push(authority);
+        }
+    }
+    let mut checked = Vec::with_capacity(authorities.len());
+    for authority in authorities {
+        if checked.contains(&authority) {
+            continue;
+        }
+        match owner.host_management.can_manage_host(&authority).await {
+            Ok(true) => checked.push(authority),
+            Ok(false) | Err(_) => return false,
+        }
+    }
+    true
 }
 
 pub(in crate::owner) async fn execute_get(
@@ -1865,13 +1971,145 @@ mod tests {
         tool_call(format!("trust-get-{n}"), GET, json!({}))
     }
 
+    #[test]
+    fn trusted_message_authorities_evict_oldest_and_remove_cleanly() {
+        use maka_host_runtime::application::{HostCallerAuthority, host::PeerId};
+        let mut table = TrustedMessageAuthorities::default();
+        let peer = PeerId::new("peer-admin".into()).unwrap();
+        for i in 0..=MAX_TRUSTED_MESSAGE_AUTHORITIES {
+            table.record(format!("msg-{i}"), HostCallerAuthority::Local);
+        }
+        assert!(table.get("msg-0").is_none());
+        assert_eq!(
+            table.get(&format!("msg-{MAX_TRUSTED_MESSAGE_AUTHORITIES}")),
+            Some(HostCallerAuthority::Local)
+        );
+        table.record(
+            "msg-1".into(),
+            HostCallerAuthority::AuthenticatedPeer(peer.clone()),
+        );
+        assert_eq!(
+            table.get("msg-1"),
+            Some(HostCallerAuthority::AuthenticatedPeer(peer))
+        );
+        table.remove("msg-1");
+        assert!(table.get("msg-1").is_none());
+    }
+
     #[tokio::test]
     async fn settings_get_gates_host_topology_by_caller_trust() {
-        tokio::time::timeout(Duration::from_secs(45), async {
-            use maka_host_runtime::application::host::remote_access::{
-                BuiltinServerConfig, BuiltinServerStatus,
+        tokio::time::timeout(Duration::from_secs(60), async {
+            use maka_host_runtime::{
+                application::{
+                    host::{
+                        AuthenticatedPeerStream, Client, OpenChannel, PeerId,
+                        protocol::{Request as HostRequest, Response as HostResponse},
+                        remote_access::{
+                            BuiltinServerConfig, BuiltinServerStatus, ServerDeviceRole,
+                        },
+                    },
+                    transport::Reply as HostReply,
+                },
+                ipc::LocalListener,
             };
+            use std::collections::BTreeMap;
             const PROVIDER: &str = "community.channel.trust_boundary";
+
+            fn local_listener(dir: &std::path::Path) -> (std::path::PathBuf, LocalListener) {
+                #[cfg(unix)]
+                let socket = {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .expect("chmod socket dir 0700");
+                    dir.join("host.sock")
+                };
+                #[cfg(windows)]
+                let socket = {
+                    let _ = dir;
+                    std::path::PathBuf::from(format!(
+                        r"\.pipemaka-settings-trust-{}",
+                        Uuid::new_v4()
+                    ))
+                };
+                let listener = LocalListener::bind(&socket).expect("bind local listener");
+                (socket, listener)
+            }
+
+            fn peer_opener(
+                sender: &tokio::sync::mpsc::Sender<AuthenticatedPeerStream>,
+                peer: &PeerId,
+            ) -> OpenChannel {
+                let sender = sender.downgrade();
+                let peer = peer.clone();
+                Arc::new(move || {
+                    let sender = sender.upgrade();
+                    let peer = peer.clone();
+                    Box::pin(async move {
+                        let sender = sender.ok_or(std::io::ErrorKind::BrokenPipe)?;
+                        let (client, stream) = tokio::io::duplex(64 * 1024);
+                        sender
+                            .send(AuthenticatedPeerStream {
+                                peer_id: peer,
+                                stream: Box::new(stream),
+                            })
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        Ok(Box::new(client) as maka_host_runtime::application::host::Channel)
+                    })
+                })
+            }
+
+            async fn host_call(client: &Client, method: &str, input: Value) -> Value {
+                let mut call = client
+                    .call("agent", method.into(), input, Default::default())
+                    .await
+                    .expect("host call");
+                call.start().await.expect("start host call");
+                let mut reply = call.receive().await.expect("host reply");
+                loop {
+                    match reply {
+                        HostReply::Finished { result, cleanup } => {
+                            cleanup.expect("host cleanup");
+                            return result.expect("host query reply");
+                        }
+                        HostReply::Mutation { reply, cleanup } => {
+                            cleanup.expect("host mutation cleanup");
+                            return returned_result(&reply).expect("host mutation result");
+                        }
+                        HostReply::Prepared { .. } => {
+                            reply = call
+                                .confirm(json!({}))
+                                .await
+                                .expect("confirm host mutation");
+                        }
+                        HostReply::Ready | HostReply::Progress { .. } => {
+                            reply = call.receive().await.expect("next host reply");
+                        }
+                        other => panic!("unexpected host reply for {method}: {other:?}"),
+                    }
+                }
+            }
+
+            async fn host_send(
+                client: &Client,
+                session: &str,
+                message: &str,
+                backend: Value,
+            ) -> Value {
+                let value = host_call(
+                    client,
+                    "send",
+                    json!({
+                        "sessionId": session,
+                        "message": message,
+                        "backend": backend,
+                    }),
+                )
+                .await;
+                assert_eq!(value["kind"], "queued", "{value}");
+                value
+            }
+
             let (script, paused, release) = Script::new();
             let fx = Boundary::open(mock_ai(script.clone(), trust_boundary_plan).await, true).await;
             fx.host.set_builtin_server_status(BuiltinServerStatus {
@@ -1884,6 +2122,79 @@ mod tests {
                 ..Default::default()
             });
 
+            let ipc_dir = tempfile::tempdir().expect("ipc tempdir");
+            let (socket, listener) = local_listener(ipc_dir.path());
+            let (peer_tx, peer_rx) = tokio::sync::mpsc::channel(16);
+            let serve_cancel = CancellationToken::new();
+            let serve_task = {
+                let host = fx.host.clone();
+                let cancel = serve_cancel.clone();
+                tokio::spawn(async move {
+                    let _ = host
+                        .serve_with_peers(listener, None, Some(peer_rx), cancel)
+                        .await;
+                })
+            };
+
+            let remote_peer = PeerId::new("paired-remote-device".into()).unwrap();
+            let web_peer = PeerId::new("web-peer".into()).unwrap();
+            let roster_id = Uuid::new_v4();
+            fx.host
+                .grant_peer_access(remote_peer.clone())
+                .await
+                .expect("grant peer access");
+            assert!(
+                fx.host
+                    .apply_server_directory(
+                        roster_id,
+                        fx.host.server_directory_generation(),
+                        [(
+                            remote_peer.clone(),
+                            ("Remote Desktop".into(), ServerDeviceRole::Control),
+                        )]
+                        .into(),
+                        Some(web_peer),
+                        BTreeMap::new(),
+                        Vec::new(),
+                    )
+                    .await
+                    .expect("apply server directory")
+            );
+
+            let mut local_client = Client::connect(&socket, None).await.expect("local client");
+            let mut remote_client =
+                Client::connect_authenticated_peer(peer_opener(&peer_tx, &remote_peer), None)
+                    .await
+                    .expect("remote peer client");
+
+            let can_manage_remote = || async {
+                match remote_client
+                    .host_control(HostRequest::CanManageHost)
+                    .await
+                    .expect("can_manage_host query")
+                {
+                    HostResponse::CanManageHost(allowed) => allowed,
+                    _ => panic!("expected CanManageHost response"),
+                }
+            };
+            let set_remote_admin = |enabled: bool| {
+                let local_client = &local_client;
+                let remote_peer = remote_peer.clone();
+                async move {
+                    assert!(matches!(
+                        local_client
+                            .host_control(HostRequest::SetHostAdmin {
+                                roster_id,
+                                peer_id: remote_peer.as_str().into(),
+                                enabled,
+                            })
+                            .await
+                            .expect("set host admin"),
+                        HostResponse::ServerDeviceAccessSet(Ok(()))
+                    ));
+                }
+            };
+
             let last_settings_get = |outputs: Vec<String>| -> Value {
                 outputs
                     .into_iter()
@@ -1891,6 +2202,28 @@ mod tests {
                     .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .find(|v| v.get("readOnlySettings").is_some())
                     .expect("SettingsGet output")
+            };
+            let assert_host_topology_present = |label: &str, payload: &Value| {
+                let read = &payload["readOnlySettings"];
+                assert_eq!(
+                    read["builtinServer"]["advertiseHost"], "maka.example.org",
+                    "{label}: expected builtinServer"
+                );
+                assert!(
+                    read["networkProxy"].is_object(),
+                    "{label}: expected networkProxy"
+                );
+                assert!(
+                    read["remoteAccess"].is_object(),
+                    "{label}: expected remoteAccess"
+                );
+                assert!(read["shell"].is_object(), "{label}: expected shell");
+                for removed in ["quickTools", "mcp", "plugins"] {
+                    assert!(
+                        read.get(removed).is_none(),
+                        "{label}: {removed} must be absent"
+                    );
+                }
             };
             let assert_host_topology_omitted = |label: &str, payload: &Value| {
                 let read = &payload["readOnlySettings"];
@@ -1911,23 +2244,72 @@ mod tests {
                 assert!(read["agent"].is_object(), "{label}: agent summary expected");
             };
 
-            // 1. Local primary interactive conversation receives host topology summaries.
             let primary = create_settings_session(&fx, "Primary Local").await;
-            let turn = fx.send(&primary, json!("trust-primary")).await;
-            fx.wait_done(&primary, &turn).await;
-            let primary_out = last_settings_get(script.all().await);
-            assert_eq!(
-                primary_out["readOnlySettings"]["builtinServer"]["advertiseHost"],
-                "maka.example.org"
-            );
-            assert!(primary_out["readOnlySettings"]["networkProxy"].is_object());
-            assert!(primary_out["readOnlySettings"]["remoteAccess"].is_object());
-            assert!(primary_out["readOnlySettings"]["shell"].is_object());
-            for removed in ["quickTools", "mcp", "plugins"] {
-                assert!(primary_out["readOnlySettings"].get(removed).is_none());
-            }
 
-            // 2. Read-only conversation (read-only sandbox & access) omits host topology summaries.
+            // 1. Authorized local Host session (Authority::Local) receives all 13 groups.
+            let before = script.all().await.len();
+            let turn = host_send(&local_client, &primary, "trust-local", fx.backend()).await;
+            fx.wait_done(&primary, &turn).await;
+            assert_host_topology_present(
+                "local-host",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
+
+            // 2. Ordinary paired remote device (can_manage_host == false) omits the 4 Host groups.
+            assert!(!can_manage_remote().await);
+            let before = script.all().await.len();
+            let turn = host_send(
+                &remote_client,
+                &primary,
+                "trust-remote-ordinary",
+                fx.backend(),
+            )
+            .await;
+            fx.wait_done(&primary, &turn).await;
+            assert_host_topology_omitted(
+                "ordinary-paired-remote",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
+
+            // 3. Promoted Host-admin remote device (can_manage_host == true) receives all 13 groups.
+            set_remote_admin(true).await;
+            assert!(can_manage_remote().await);
+            let before = script.all().await.len();
+            let turn =
+                host_send(&remote_client, &primary, "trust-remote-admin", fx.backend()).await;
+            fx.wait_done(&primary, &turn).await;
+            assert_host_topology_present(
+                "host-admin-remote",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
+
+            // 4. Revoked Host-admin remote device (can_manage_host == false) omits the 4 Host groups.
+            set_remote_admin(false).await;
+            assert!(!can_manage_remote().await);
+            let before = script.all().await.len();
+            let turn = host_send(
+                &remote_client,
+                &primary,
+                "trust-remote-revoked",
+                fx.backend(),
+            )
+            .await;
+            fx.wait_done(&primary, &turn).await;
+            assert_host_topology_omitted(
+                "revoked-admin-remote",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
+
+            // 5. Unattributed Identity::Remote without Host Caller fails closed.
+            let before = script.all().await.len();
+            let turn = fx.send(&primary, json!("trust-unattributed")).await;
+            fx.wait_done(&primary, &turn).await;
+            assert_host_topology_omitted(
+                "unattributed-remote",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
+
+            // 6. Read-only conversation omits Host groups even over an authorized Local client.
             let (ro_script, _, _) = Script::new();
             let ro_fx = Boundary::open_with(
                 mock_ai(ro_script.clone(), trust_boundary_plan).await,
@@ -1945,13 +2327,35 @@ mod tests {
                 },
                 ..Default::default()
             });
+            let ro_dir = tempfile::tempdir().expect("ro ipc tempdir");
+            let (ro_socket, ro_listener) = local_listener(ro_dir.path());
+            let ro_cancel = CancellationToken::new();
+            let ro_serve = {
+                let host = ro_fx.host.clone();
+                let cancel = ro_cancel.clone();
+                tokio::spawn(async move {
+                    let _ = host.serve_local(ro_listener, cancel).await;
+                })
+            };
+            let mut ro_local = Client::connect(&ro_socket, None)
+                .await
+                .expect("ro local client");
             let readonly_session = create_settings_session(&ro_fx, "ReadOnly Local").await;
-            let ro_turn = ro_fx.send(&readonly_session, json!("trust-readonly")).await;
+            let ro_turn = host_send(
+                &ro_local,
+                &readonly_session,
+                "trust-readonly",
+                ro_fx.backend(),
+            )
+            .await;
             ro_fx.wait_done(&readonly_session, &ro_turn).await;
             assert_host_topology_omitted("read-only", &last_settings_get(ro_script.all().await));
+            let _ = ro_local.close().await;
+            ro_cancel.cancel();
+            let _ = ro_serve.await;
             ro_fx.shutdown().await;
 
-            // 3. Child session omits host topology summaries (even under full access).
+            // 7. Child session omits Host groups even over an authorized Local client under full access.
             assert!(matches!(
                 fx.config
                     .set_chat_defaults(
@@ -1965,7 +2369,13 @@ mod tests {
                 RuntimePolicyMutationResult::Committed { revision: 1 }
             ));
             let full_session = create_settings_session(&fx, "Full Access Primary").await;
-            let spawn = fx.send(&full_session, json!("trust-spawn-child")).await;
+            let spawn = host_send(
+                &local_client,
+                &full_session,
+                "trust-spawn-child",
+                fx.backend(),
+            )
+            .await;
             fx.wait_done(&full_session, &spawn).await;
             let child = script
                 .all()
@@ -1975,16 +2385,26 @@ mod tests {
                 .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .find_map(|output| output["session"]["id"].as_str().map(str::to_owned))
                 .expect("child session id");
-            let child_turn = fx.send(&child, json!("trust-child")).await;
+            let before = script.all().await.len();
+            let child_turn = host_send(&local_client, &child, "trust-child", fx.backend()).await;
             fx.wait_done(&child, &child_turn).await;
-            assert_host_topology_omitted("child", &last_settings_get(script.all().await));
+            assert_host_topology_omitted(
+                "child",
+                &last_settings_get(script.all().await[before..].to_vec()),
+            );
 
-            // 4. Mixed turn (local human + untrusted inter-session steer) omits host topology.
+            // 8. Mixed turn (authorized Local primary turn + untrusted child steer) omits Host groups.
             *script.target.lock().await = Some(full_session.clone());
             let before_mixed = script.all().await.len();
-            let mixed = fx.send(&full_session, json!("trust-mixed-pause")).await;
+            let mixed = host_send(
+                &local_client,
+                &full_session,
+                "trust-mixed-pause",
+                fx.backend(),
+            )
+            .await;
             paused.await.expect("mixed turn paused");
-            let steer = fx.send(&child, json!("trust-steer-parent")).await;
+            let steer = host_send(&local_client, &child, "trust-steer-parent", fx.backend()).await;
             fx.wait_done(&child, &steer).await;
             let _ = release.send(());
             fx.wait_done(&full_session, &mixed).await;
@@ -1997,7 +2417,7 @@ mod tests {
             );
             assert_host_topology_omitted("mixed-turn", &last_settings_get(mixed_outputs));
 
-            // 5. Room message delivery omits host topology summaries.
+            // 9. Room message delivery omits Host groups.
             let room_id = create_settings_session(&fx, "Trust Room").await;
             let room_member = create_settings_session(&fx, "Room Member").await;
             let rooms = fx.owner.rooms().expect("rooms store");
@@ -2015,16 +2435,16 @@ mod tests {
                 .await
                 .expect("add room member");
             let before_room = script.all().await.len();
-            let posted = fx
-                .mutate(
-                    "send",
-                    json!({
-                        "sessionId": room_id,
-                        "message": "trust-room",
-                        "mentions": [room_member],
-                    }),
-                )
-                .await;
+            let posted = host_call(
+                &local_client,
+                "send",
+                json!({
+                    "sessionId": room_id,
+                    "message": "trust-room",
+                    "mentions": [room_member],
+                }),
+            )
+            .await;
             assert_eq!(posted["kind"], "posted", "{posted}");
             loop {
                 let all = script.all().await;
@@ -2040,7 +2460,7 @@ mod tests {
             fx.wait_idle(&room_member).await;
             assert_host_topology_omitted("room", &last_settings_get(script.all().await));
 
-            // 6. External IM channel turn omits host topology summaries.
+            // 10. External IM channel turn omits Host groups.
             let opened = fx
                 .mutate(
                     "openBaka",
@@ -2129,6 +2549,95 @@ mod tests {
             fx.wait_idle(&baka).await;
             assert_host_topology_omitted("channel", &last_settings_get(script.all().await));
 
+            // 11. Editing a queued local-admin message from an ordinary paired device strips Host authority.
+            let (q_script, q_paused, q_release) = Script::new();
+            let q_fx =
+                Boundary::open(mock_ai(q_script.clone(), trust_boundary_plan).await, false).await;
+            q_fx.host.set_builtin_server_status(BuiltinServerStatus {
+                config: BuiltinServerConfig {
+                    enabled: true,
+                    api_port: 4242,
+                    advertise_host: Some("maka.example.org".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let q_dir = tempfile::tempdir().expect("q ipc tempdir");
+            let (q_socket, q_listener) = local_listener(q_dir.path());
+            let (q_peer_tx, q_peer_rx) = tokio::sync::mpsc::channel(16);
+            let q_cancel = CancellationToken::new();
+            let q_serve = {
+                let host = q_fx.host.clone();
+                let cancel = q_cancel.clone();
+                tokio::spawn(async move {
+                    let _ = host
+                        .serve_with_peers(q_listener, None, Some(q_peer_rx), cancel)
+                        .await;
+                })
+            };
+            q_fx.host
+                .grant_peer_access(remote_peer.clone())
+                .await
+                .expect("grant q peer access");
+            let mut q_local = Client::connect(&q_socket, None).await.expect("q local");
+            let mut q_remote =
+                Client::connect_authenticated_peer(peer_opener(&q_peer_tx, &remote_peer), None)
+                    .await
+                    .expect("q remote");
+            let q_session = create_settings_session(&q_fx, "Queued Edit").await;
+            let first = host_send(&q_local, &q_session, "trust-mixed-pause", q_fx.backend()).await;
+            q_paused.await.expect("first turn paused");
+            let queued = host_call(
+                &q_local,
+                "send",
+                json!({
+                    "sessionId": q_session,
+                    "message": "trust-queued-admin",
+                    "delivery": "queue",
+                    "backend": q_fx.backend(),
+                }),
+            )
+            .await;
+            assert_eq!(queued["kind"], "queued", "{queued}");
+            let queued_id = queued["messageId"].as_str().expect("queued messageId");
+            let queue_state = host_call(&q_local, "queue", json!({ "sessionId": q_session })).await;
+            let queue_rev = queue_state["revision"].as_u64().expect("queue revision");
+            let edited = host_call(
+                &q_remote,
+                "editQueue",
+                json!({
+                    "sessionId": q_session,
+                    "expectedRevision": queue_rev,
+                    "edit": {
+                        "kind": "update",
+                        "messageId": queued_id,
+                        "message": "trust-edited-by-ordinary-peer"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(edited["kind"], "committed", "{edited}");
+            let before_release = q_script.all().await.len();
+            let _ = q_release.send(());
+            q_fx.wait_done(&q_session, &first).await;
+            q_fx.wait_done(&q_session, &queued).await;
+            let q_outputs = q_script.all().await[before_release..].to_vec();
+            assert_host_topology_omitted(
+                "remote-edited-queued-message",
+                &last_settings_get(q_outputs),
+            );
+            let _ = q_remote.close().await;
+            let _ = q_local.close().await;
+            drop(q_peer_tx);
+            q_cancel.cancel();
+            let _ = q_serve.await;
+            q_fx.shutdown().await;
+
+            let _ = remote_client.close().await;
+            let _ = local_client.close().await;
+            drop(peer_tx);
+            serve_cancel.cancel();
+            let _ = serve_task.await;
             fx.shutdown().await;
         })
         .await

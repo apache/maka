@@ -1188,6 +1188,7 @@ impl Owner {
         input: BakaChoiceRespond,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<BakaChoiceRespondResult>, String> {
         if !self.settings.baka {
             return Err("baka_session_unavailable".into());
@@ -1324,6 +1325,7 @@ impl Owner {
                 &send_key,
                 operation,
                 parent,
+                caller,
             )
             .await?
         {

@@ -296,6 +296,7 @@ pub struct NativeContext {
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
     pub(super) builtin_server: super::host::remote_access::BuiltinServerReader,
+    pub(super) host_management: super::host::remote_access::HostManagementReader,
     pub(super) root_router: Option<Arc<dyn RootRouter>>,
     pub(super) root_streams: Option<Arc<RootStreamRegistry>>,
     pub(super) active_packages:
@@ -317,6 +318,9 @@ impl NativeContext {
     }
     pub fn builtin_server(&self) -> super::host::remote_access::BuiltinServerReader {
         self.builtin_server.clone()
+    }
+    pub fn host_management(&self) -> super::host::remote_access::HostManagementReader {
+        self.host_management.clone()
     }
 
     /// An embedding may supply routes to other admitted Roots.

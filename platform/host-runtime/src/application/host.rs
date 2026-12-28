@@ -291,7 +291,9 @@ impl Host {
             let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
             let root_streams = Arc::new(RootStreamRegistry::default());
             let remote_access = remote_access::Runtime::default();
+            let host_management = remote_access::HostManagementReader::default();
             native.builtin_server = remote_access.builtin_server_reader();
+            native.host_management = host_management.clone();
             native.root_streams = Some(root_streams.clone());
             if let Some(inner) = native.root_router.take() {
                 native.root_router = Some(local_peers::CombinedRootRouter::new(
@@ -422,6 +424,7 @@ impl Host {
                 shutdown: tokio::sync::OnceCell::new(),
                 residency: Mutex::new(lifecycle::Residency::default()),
             });
+            host_management.bind(&host);
             host.watch_execution();
             Ok(host)
         }
@@ -1512,6 +1515,15 @@ impl Host {
                 let peer = match root {
                     Some(root) => peer.with_authenticated_root(root.clone()),
                     None => peer,
+                };
+                let peer = match &principal {
+                    Principal::Local => {
+                        peer.with_host_authority(crate::application::HostCallerAuthority::Local)
+                    }
+                    Principal::AuthenticatedPeer { id, .. } => peer.with_host_authority(
+                        crate::application::HostCallerAuthority::AuthenticatedPeer(id.clone()),
+                    ),
+                    Principal::Credential(_) | Principal::CoLocatedRoot { .. } => peer,
                 };
                 let id = Uuid::new_v4();
                 let session = Arc::new(Session {

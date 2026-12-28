@@ -1218,7 +1218,15 @@ impl Owner {
         });
         let target_session_id = input.session_id.clone();
         let mut prepared = self
-            .prepare_agent_send(input, message.clone(), origin.clone(), &key, request, scope)
+            .prepare_agent_send(
+                input,
+                message.clone(),
+                origin.clone(),
+                &key,
+                request,
+                scope,
+                None,
+            )
             .await?;
         if let Some(queued) = retry_send
             && matches!(
@@ -1236,7 +1244,7 @@ impl Owner {
                 .is_none_or(|view| view.terminal.is_some())
         {
             prepared = self
-                .prepare_agent_send(queued, message, origin, &key, request, scope)
+                .prepare_agent_send(queued, message, origin, &key, request, scope, None)
                 .await?;
         }
         if let PreparedSend::Ready { statement, .. } = &mut prepared {

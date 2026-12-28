@@ -87,6 +87,7 @@ impl Owner {
         input: SubmitMessage,
         operation: &RecoveryRef,
         scope: &Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<MessageSubmissionResult>, String> {
         self.require_submission_session(scope, &input.session_id)
             .await?;
@@ -121,7 +122,7 @@ impl Owner {
                 stage_context: None,
             };
             match self
-                .prepare_user_send(send, &attempt, operation, scope)
+                .prepare_user_send(send, &attempt, operation, scope, caller)
                 .await?
             {
                 PreparedSend::Ready {

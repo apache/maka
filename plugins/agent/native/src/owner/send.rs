@@ -575,6 +575,7 @@ impl Owner {
         input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<SendResult>, String> {
         if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
@@ -604,7 +605,7 @@ impl Owner {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent, caller)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -627,8 +628,9 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
-        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent, caller)
             .await
     }
 
@@ -639,6 +641,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.display_text = display_text.filter(|text| !text.trim().is_empty());
@@ -675,9 +678,10 @@ impl Owner {
             }),
             None => None,
         };
-        let mut prepared =
-            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
-                .await?;
+        let mut prepared = box_future(|| {
+            self.prepare_agent_send(input, message, origin, key, operation, parent, caller)
+        })
+        .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
         }
@@ -692,6 +696,10 @@ impl Owner {
         maka_operation_id::agent_send_key(&self.operation_id(operation), target)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Agent send preparation needs input, unprepared message, origin, key, operation ref, scope, and Host caller authority"
+    )]
     pub(super) async fn prepare_agent_send(
         self: &Arc<Self>,
         input: Send,
@@ -700,6 +708,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         self.require_execution(&input.session_id).await?;
         let completion_request = self
@@ -1012,9 +1021,14 @@ impl Owner {
                 None => None,
             };
         }
+        let eligible_host_caller = if origin.is_none() && !from_channel {
+            caller
+        } else {
+            None
+        };
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
-            return self
+            let prepared = self
                 .steer_message(
                     unprepared,
                     Some((message, required_tools)),
@@ -1027,7 +1041,12 @@ impl Owner {
                     parent,
                     completion_request,
                 )
-                .await;
+                .await?;
+            if let PreparedSend::Ready { value, .. } = &prepared {
+                self.record_message_host_authority(&value.message_id, eligible_host_caller)
+                    .await;
+            }
+            return Ok(prepared);
         }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
@@ -1111,6 +1130,8 @@ impl Owner {
             completion: completion_statement,
             order,
         };
+        self.record_message_host_authority(&message_id, eligible_host_caller)
+            .await;
         Ok(PreparedSend::Ready {
             value: QueuedSend {
                 completion,
