@@ -24,7 +24,7 @@ use futures_util::{
 };
 use maka_agent_api::contract::{
     InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomLink, RoomLinkKind,
-    RoomWatermark,
+    RoomSpaceObserveOutput, RoomWatermark,
 };
 use maka_agent_native::room_space::NetworkSeat;
 use maka_agent_native::{RoomJoinSource, WakeOutcome};
@@ -2197,6 +2197,64 @@ impl SpaceClient {
     }
 }
 
+fn decode_agent_observation(
+    mut response: serde_json::Value,
+    room_id: String,
+    resolved_space: &str,
+) -> StdResult<RoomSpaceObserveOutput, String> {
+    use serde_json::Value;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("RoomSpaceObserve rejected by Home")
+            .to_owned());
+    }
+    let dropped_event_count = match response.get("droppedEventCount") {
+        None | Some(Value::Null) => None,
+        Some(count) => Some(
+            count
+                .as_u64()
+                .ok_or("Invalid RoomSpaceObserve droppedEventCount")?,
+        ),
+    };
+    let events = match response.get_mut("events").map(Value::take) {
+        Some(Value::Array(events)) => events,
+        _ if dropped_event_count.is_some() => {
+            return Err(
+                "RoomSpaceObserve events must be an array when droppedEventCount is present".into(),
+            );
+        }
+        _ => Vec::new(),
+    };
+    Ok(RoomSpaceObserveOutput {
+        audience_count: response.get("audienceCount").and_then(Value::as_u64),
+        room_id,
+        space_id: response
+            .get("spaceId")
+            .and_then(Value::as_str)
+            .unwrap_or(resolved_space)
+            .to_owned(),
+        seat_id: response
+            .get("seatId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        turn: response
+            .get("turn")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        view: response["view"].take(),
+        legal_actions: match response.get_mut("legalActions").map(Value::take) {
+            Some(Value::Array(actions)) => actions,
+            _ => Vec::new(),
+        },
+        events,
+        dropped_event_count,
+    })
+}
+
 impl maka_agent_native::RoomNetwork for GuestRooms {
     fn bind(&self, receiver: RoomReceiver) {
         *self.guest.receiver.write().unwrap() = Some(receiver);
@@ -2615,7 +2673,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         &'a self,
         target: NetworkSeat,
         caller_session: &'a str,
-    ) -> BoxFuture<'a, StdResult<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
+    ) -> BoxFuture<'a, StdResult<RoomSpaceObserveOutput, String>> {
         Box::pin(async move {
             let (id, resolved_space, reliable) = self
                 .agent_lane(target, caller_session)
@@ -2648,43 +2706,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 {
                     continue;
                 }
-                if val.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-                    return Err(val
-                        .get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("RoomSpaceObserve rejected by Home")
-                        .to_owned());
-                }
-                return Ok(maka_agent_api::contract::RoomSpaceObserveOutput {
-                    audience_count: val.get("audienceCount").and_then(serde_json::Value::as_u64),
-                    room_id: id.to_owned(),
-                    space_id: val
-                        .get("spaceId")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&resolved_space)
-                        .to_owned(),
-                    seat_id: val
-                        .get("seatId")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    turn: val
-                        .get("turn")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    view: val.get("view").cloned().unwrap_or(serde_json::Value::Null),
-                    legal_actions: val
-                        .get("legalActions")
-                        .and_then(serde_json::Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    events: val
-                        .get("events")
-                        .and_then(serde_json::Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                });
+                return decode_agent_observation(val, id, &resolved_space);
             }
         })
     }
@@ -2861,6 +2883,64 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::AsyncWriteExt as _;
+
+    #[test]
+    fn agent_observation_distinguishes_unknown_overflow_from_zero_and_invalid_frames() {
+        use serde_json::{Value, json};
+
+        let decode = |response| decode_agent_observation(response, "room".into(), "space");
+        let mut frame = json!({
+            "ok": true, "seatId": "player", "turn": "t1", "legalActions": [{"action":"bet"}],
+            "view": {"droppedEventCount": 99},
+            "events": [{"kind":"bet","payload":{"droppedEventCount": 42}}]
+        });
+        for count in [
+            None,
+            Some(Value::Null),
+            Some(json!(0)),
+            Some(json!(16)),
+            Some(json!(u64::MAX)),
+        ] {
+            if let Some(value) = &count {
+                frame["droppedEventCount"] = value.clone();
+            }
+            let observed = decode(frame.clone()).unwrap();
+            assert_eq!(observed.space_id, "space");
+            assert_eq!(
+                observed.dropped_event_count,
+                count.as_ref().and_then(Value::as_u64)
+            );
+            let wire = serde_json::to_value(observed).unwrap();
+            assert_eq!(
+                wire.get("droppedEventCount"),
+                count.as_ref().filter(|v| !v.is_null())
+            );
+            for field in ["view", "legalActions", "events", "seatId", "turn"] {
+                assert_eq!(wire[field], frame[field]);
+            }
+        }
+        for invalid in [
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(false),
+            serde_json::from_str("18446744073709551616").unwrap(),
+        ] {
+            frame["droppedEventCount"] = invalid;
+            assert!(decode(frame.clone()).is_err());
+        }
+        for invalid in [
+            json!({"ok":true, "droppedEventCount":0}),
+            json!({"ok":true, "droppedEventCount":1, "events":null}),
+            json!({"ok":true, "droppedEventCount":1, "events":{}}),
+        ] {
+            assert!(decode(invalid).is_err());
+        }
+        assert_eq!(
+            decode(json!({"ok":false, "error":"Seat is not joined"})).unwrap_err(),
+            "Seat is not joined"
+        );
+    }
 
     #[tokio::test]
     async fn watch_stream_preserves_fragmented_frames_across_link_ticks_and_clears_link() {

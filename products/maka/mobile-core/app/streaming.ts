@@ -387,14 +387,15 @@ export class LivePreviewAccumulator {
   }
 
   publish(): LivePreviewSnapshot {
+    const runId = this.run?.id ?? null;
     const attempts = new Map<string, BytePart[]>();
     for (const [key, part] of this.parts) {
       const end = this.canonical.get(key);
-      if (
+      const covered =
         end === undefined
           ? part.closedAt !== undefined && part.closedAt <= this.through
-          : end >= part.endBytes
-      ) {
+          : end >= part.endBytes;
+      if (covered || (runId !== null && part.runId !== runId)) {
         this.parts.delete(key);
         continue;
       }
@@ -437,7 +438,7 @@ export class LivePreviewAccumulator {
       }
     }
     return {
-      runId: this.run?.id ?? null,
+      runId,
       thinking: thinkingChunks.join('\n\n'),
       body: bodyChunks.join('\n\n'),
       tools,

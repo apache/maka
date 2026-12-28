@@ -74,6 +74,7 @@ type CreateInput = Omit<Parameters<typeof createHostSession>[0], 'generation' | 
 let lastUsedRootId: string | undefined;
 
 export function NewChatSheet(props: {
+  preferredRootId?: string;
   open: boolean;
   onClose: () => void;
   onCreated: (session: ScopedSession) => void;
@@ -129,6 +130,7 @@ export function NewChatSheet(props: {
     const scope = untracked(selectedScopeRootId);
     const hosts = eligibleHosts();
     const preferred =
+      hosts.find(({ host }) => host.rootId === props.preferredRootId) ??
       hosts.find(({ host }) => host.rootId === scope) ??
       hosts.find(({ host }) => host.rootId === lastUsedRootId) ??
       hosts[0];

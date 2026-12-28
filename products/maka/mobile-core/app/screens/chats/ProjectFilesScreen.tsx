@@ -680,25 +680,26 @@ export function ProjectFilesScreen(props: {
               >
                 <Each of={dirEntries()} key={(e) => e.path}>
                   {(entry, index) => {
-                    const isFile = () => entry().kind !== 'directory';
+                    const directory = () => entry().kind === 'directory';
+                    const regularFile = () => entry().kind === 'file';
                     return (
                       <FileRow
                         index={index()}
                         path={entry().displayPath}
-                        selectable={entry().kind === 'file'}
+                        selectable={regularFile()}
                       >
                         <GroupRow
                           leading={
                             <Icon
-                              name={isFile() ? 'file' : 'folder'}
-                              color={isFile() ? token('muted-foreground') : token('primary')}
+                              name={directory() ? 'folder' : 'file'}
+                              color={directory() ? token('primary') : token('muted-foreground')}
                               size={18}
                             />
                           }
                           title={entry().displayPath.split('/').at(-1)!}
-                          accessibilityActions={fileActions(entry().displayPath, isFile())}
+                          accessibilityActions={fileActions(entry().displayPath, regularFile())}
                           onAccessibilityAction={({ actionName }) =>
-                            performFileAction(entry().displayPath, isFile(), actionName)
+                            performFileAction(entry().displayPath, regularFile(), actionName)
                           }
                           selected={checked(entry().displayPath)}
                           trailing={
@@ -706,12 +707,16 @@ export function ProjectFilesScreen(props: {
                               <Icon name="checkCircle" color={token('primary')} size={20} />
                             </If>
                           }
-                          chevron={!isFile()}
+                          chevron={directory()}
                           divider={index() < dirEntries().length - 1}
-                          onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
+                          onPress={
+                            directory() || (regularFile() && canQuote)
+                              ? () => enterDir(entry())
+                              : undefined
+                          }
                           disabled={
-                            isFile() &&
-                            (entry().kind !== 'file' ||
+                            !directory() &&
+                            (!regularFile() ||
                               (!editing() && canQuote && (!available() || limitReached())))
                           }
                         />

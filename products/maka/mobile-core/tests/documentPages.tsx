@@ -19,6 +19,7 @@
 
 /// <reference lib="es2024.promise" />
 
+import { AttachmentPreviewModal } from '../app/screens/chats/AttachmentPreviewModal';
 import { iosAttachments } from 'maka/host';
 import { Button } from '../app/ui';
 import { effect, mount, signal, Text, View } from 'nsh';
@@ -127,12 +128,37 @@ mount(() => {
     await retried.promise;
     if (preview.documentGallery(supported, supply)?.index !== 1 || supplied.join(',') !== '2')
       throw new Error('wrong page delivered');
+    // Replace only the native presenter: the first attempt fails, then the user
+    // retries from the viewer and swipes back to the first history document.
+    let attempts = 0;
+    const dismissed = Promise.withResolvers<void>();
+    iosAttachments.documentPreview = () => ({
+      async present() {
+        throw new Error('gallery lost on retry');
+      },
+      async presentGallery(_url, index, count, request) {
+        if (index !== 1 || count !== 2) throw new Error('wrong gallery');
+        if (++attempts === 1) throw new Error('presentation rejected');
+        request(0);
+        return dismissed.promise;
+      },
+      async supply(index) {
+        if (index !== 0) throw new Error('wrong retry page');
+        dismissed.resolve();
+      },
+      dispose() {},
+    });
     status.set('verified');
+    await dismissed.promise;
+    status.set('paged');
   }
   void run().catch((error) => status.set(String(error)));
   return (
     <View>
       <Text>{status()}</Text>
+      <If when={status() === 'verified'}>
+        <AttachmentPreviewModal preview={preview} />
+      </If>
       <Button accessibilityLabel="Reconnect" onPress={() => reconnect.resolve()}>
         <Text>Reconnect</Text>
       </Button>

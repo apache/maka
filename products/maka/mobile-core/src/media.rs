@@ -120,10 +120,12 @@ pub fn document_name(mime: &str, name: &str) -> Option<String> {
 }
 
 pub struct DocumentGallery {
+    pub loading: String,
     pub index: u32,
     pub count: u32,
     pub request: nsh_core::element::Callback<Option<u32>>,
     pub pages: tokio::sync::mpsc::Receiver<DocumentPage>,
+    pub closed: CancellationToken,
 }
 
 pub struct DocumentPage {

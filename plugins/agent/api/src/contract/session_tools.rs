@@ -816,6 +816,8 @@ pub struct RoomSpaceObserveOutput {
     pub legal_actions: Vec<serde_json::Value>,
     #[serde(default)]
     pub events: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_event_count: Option<u64>,
 }
 
 fn default_empty_object() -> serde_json::Value {
