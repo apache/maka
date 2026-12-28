@@ -459,6 +459,26 @@ impl RecallStore {
     fn catalog(&self) -> Result<SessionCatalog, StoreError> {
         SessionCatalog::new(self.data.clone(), self.owner.clone(), self.prefix.clone())
     }
+    #[cfg(feature = "turso-amax")]
+    pub(crate) fn data_writer(&self) -> &DataWriter {
+        &self.data
+    }
+    #[cfg(feature = "turso-amax")]
+    pub(crate) fn session_prefix(&self) -> &str {
+        &self.prefix
+    }
+    #[cfg(feature = "turso-amax")]
+    pub(crate) fn owner_key(&self) -> Result<String, StoreError> {
+        self.key()
+    }
+    #[cfg(feature = "turso-amax")]
+    pub(crate) fn catalog_store(&self) -> Result<SessionCatalog, StoreError> {
+        self.catalog()
+    }
+    #[cfg(feature = "turso-amax")]
+    pub(crate) fn validate_session(&self, id: &str) -> Result<(), StoreError> {
+        self.session(id)
+    }
 }
 struct VerifyExecution(RecallStore, ExecutionIdentity);
 impl Query for VerifyExecution {

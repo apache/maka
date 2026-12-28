@@ -29,7 +29,7 @@
 //! - sub-millisecond incremental commits via Tier-0 WAL hot buffering or
 //!   Turso MVCC logical logging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
@@ -41,18 +41,30 @@ use maka_agent_facts::{
     history::RowPosition,
     message::MessageOrigin,
 };
-use maka_event_log::{StoreError, connection::Query, root_store::DataWriter};
+use maka_event_log::{
+    StoreError,
+    connection::Query,
+    root_store::DataWriter,
+    writeback::{Notification, Prepared, Statement as WriteStatement},
+};
 use rusqlite::Connection as SqliteConnection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 use turso_core::storage::{AmaxStats, take_amax_stats};
 use turso_core::{ConnectOpts, Connection, Database, PlatformIO, SessionRole, Statement, Value};
 use turso_sqlite::SqliteDialect;
 
-use crate::recall::{self, FieldSpan, Message, Role, SearchQuery};
+use crate::recall::{
+    self, Batch, Context, ContextWindow, ExcludedTail, FieldSpan, Hit, Message, RecallStore, Role,
+    SearchQuery,
+};
+use crate::session_catalog::Record;
+use crate::session_history::HistoryCut;
 use crate::store::invalid;
 
 const TABLE_NAME: &str = "maka_recall_messages";
+const ROUTING_TABLE_NAME: &str = "maka_amax_sessions";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AmaxTierMode {
@@ -332,6 +344,16 @@ impl AmaxRecallStore {
             usize::from(config.bg_flush),
         );
         conn.execute(ddl).map_err(map_turso)?;
+        let routing_ddl = format!(
+            "CREATE TABLE IF NOT EXISTS {ROUTING_TABLE_NAME} (
+                owner TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                migrated_from_sqlite INTEGER NOT NULL DEFAULT 0,
+                registered_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (owner, session_id)
+            )"
+        );
+        conn.execute(routing_ddl).map_err(map_turso)?;
 
         Ok(Self { path, config, conn })
     }
@@ -757,6 +779,560 @@ impl AmaxRecallStore {
     /// Take and reset thread-local Turso AMAX execution statistics (`.inv` tier hits, `.flt` pruning).
     pub fn take_stats() -> AmaxStats {
         take_amax_stats()
+    }
+
+    /// Register `(owner, session_id)` as owned by Turso AMAX in the lightweight routing registry.
+    pub fn register_session(
+        &self,
+        owner: &str,
+        session_id: &str,
+        migrated_from_sqlite: bool,
+        registered_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let ts =
+            i64::try_from(registered_at_ms).map_err(|_| invalid("registered_at_ms exceeds i64"))?;
+        self.conn
+            .execute(begin_sql(self.config.journal))
+            .map_err(map_turso)?;
+        let res = query_rows(
+            &self.conn,
+            &format!(
+                "INSERT OR REPLACE INTO {ROUTING_TABLE_NAME}
+                 (owner, session_id, migrated_from_sqlite, registered_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)"
+            ),
+            vec![
+                Value::build_text(owner.to_owned()),
+                Value::build_text(session_id.to_owned()),
+                Value::from_i64(i64::from(migrated_from_sqlite)),
+                Value::from_i64(ts),
+            ],
+        );
+        match res {
+            Ok(_) => {
+                self.conn.execute("COMMIT").map_err(map_turso)?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Remove `(owner, session_id)` from the AMAX routing registry (e.g. during rollback to SQLite).
+    pub fn unregister_session(&self, owner: &str, session_id: &str) -> Result<bool, StoreError> {
+        let existed = self.is_session_registered(owner, session_id)?;
+        if !existed {
+            return Ok(false);
+        }
+        self.conn
+            .execute(begin_sql(self.config.journal))
+            .map_err(map_turso)?;
+        let res = query_rows(
+            &self.conn,
+            &format!("DELETE FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 AND session_id = ?2"),
+            vec![
+                Value::build_text(owner.to_owned()),
+                Value::build_text(session_id.to_owned()),
+            ],
+        );
+        match res {
+            Ok(_) => {
+                self.conn.execute("COMMIT").map_err(map_turso)?;
+                Ok(true)
+            }
+            Err(err) => {
+                let _ = self.conn.execute("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Check whether `(owner, session_id)` is currently routed to Turso AMAX.
+    pub fn is_session_registered(&self, owner: &str, session_id: &str) -> Result<bool, StoreError> {
+        let rows = query_rows(
+            &self.conn,
+            &format!(
+                "SELECT 1 FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 AND session_id = ?2 LIMIT 1"
+            ),
+            vec![
+                Value::build_text(owner.to_owned()),
+                Value::build_text(session_id.to_owned()),
+            ],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    /// List all session IDs routed to Turso AMAX for `owner`.
+    pub fn registered_sessions(&self, owner: &str) -> Result<BTreeSet<String>, StoreError> {
+        let rows = query_rows(
+            &self.conn,
+            &format!(
+                "SELECT session_id FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 ORDER BY session_id"
+            ),
+            vec![Value::build_text(owner.to_owned())],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.first().and_then(Value::to_text).map(str::to_owned))
+            .collect())
+    }
+
+    /// Fetch the ordered `before`/`after` context window around `anchor_message_id` inside one session.
+    pub fn context_window(
+        &self,
+        owner: &str,
+        session_id: &str,
+        anchor_message_id: &str,
+        before: usize,
+        after: usize,
+        exclude: Option<&ExcludedTail>,
+    ) -> Result<AmaxContextWindow, StoreError> {
+        let s_key = session_key(owner, session_id);
+        let rows = query_rows(
+            &self.conn,
+            &format!("SELECT doc FROM {TABLE_NAME} WHERE session_key = ?1 ORDER BY msg_key"),
+            vec![Value::from_i64(s_key)],
+        )?;
+        let mut visible = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(cell) = row.first() else {
+                continue;
+            };
+            let record = parse_record_row(cell)?;
+            if record.owner != owner || record.session_id != session_id || record.internal {
+                continue;
+            }
+            if let Some(ex) = exclude
+                && record.session_id == ex.session_id
+                && record.turn_id == ex.turn_id
+                && record.sequence > ex.covered_through
+            {
+                continue;
+            }
+            visible.push(record);
+        }
+        visible.sort_by_key(|r| (r.sequence, r.ordinal));
+        let Some(anchor_idx) = visible
+            .iter()
+            .position(|r| r.message_id == anchor_message_id)
+        else {
+            return Err(invalid(
+                "Recall anchor not found in Turso AMAX session store",
+            ));
+        };
+        let start = anchor_idx.saturating_sub(before);
+        let end = (anchor_idx + after + 1).min(visible.len());
+        let anchor = visible[anchor_idx].to_message();
+        let messages = visible[start..end]
+            .iter()
+            .map(AmaxRecallRecord::to_message)
+            .collect();
+        Ok(AmaxContextWindow {
+            anchor,
+            messages,
+            has_more_before: start > 0,
+            has_more_after: end < visible.len(),
+        })
+    }
+}
+
+/// Ordered neighbor window returned by [`AmaxRecallStore::context_window`].
+#[derive(Clone, Debug)]
+pub struct AmaxContextWindow {
+    pub anchor: Message,
+    pub messages: Vec<Message>,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+}
+
+/// Active storage backend selected for a given session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallRoute {
+    /// Existing legacy session served verbatim by Maka's stock SQLite `RecallStore`.
+    LegacySqlite,
+    /// New or migrated session served by Turso AMAX (`USING amax`).
+    TursoAmax,
+}
+
+/// Dual-engine Recall router enabling zero-migration compatibility:
+/// - **Legacy sessions** stay on stock SQLite [`RecallStore`] untouched.
+/// - **New sessions** (and explicitly migrated sessions) route to [`AmaxRecallStore`].
+/// - **Cross-session `search()`** transparently queries both engines, deduplicates by
+///   `(session_id, message_id)`, attaches canonical `session_catalog::Record` / `HistoryCut`
+///   metadata and `before`/`after` context windows, and returns a unified [`recall::Batch`].
+/// - **Lossless rollback**: because `agent_facts` remains the sole authoritative source of
+///   truth, any AMAX session can be rolled back to SQLite via `RecallStore::rebuild`.
+#[derive(Clone)]
+pub struct HybridRecallStore {
+    legacy: RecallStore,
+    amax: Arc<AmaxRecallStore>,
+    owner_key: String,
+}
+
+struct PruneSessionDerivedRecall {
+    owner: String,
+    session: String,
+}
+
+impl WriteStatement for PruneSessionDerivedRecall {
+    type Value = usize;
+    type Output = usize;
+
+    fn execute(&self, c: &SqliteConnection) -> Result<Prepared<usize>, StoreError> {
+        let deleted = recall::query::prune_session_derived_recall(c, &self.owner, &self.session)?;
+        Ok(Prepared {
+            value: deleted,
+            changed: deleted > 0,
+            notification: Notification::METADATA.with_sessions([self.session.clone()]),
+        })
+    }
+
+    fn committed(value: usize) -> usize {
+        value
+    }
+
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
+    }
+}
+
+impl HybridRecallStore {
+    pub fn new(legacy: RecallStore, amax: Arc<AmaxRecallStore>) -> Result<Self, StoreError> {
+        let owner_key = legacy.owner_key()?;
+        Ok(Self {
+            legacy,
+            amax,
+            owner_key,
+        })
+    }
+
+    pub fn legacy(&self) -> &RecallStore {
+        &self.legacy
+    }
+
+    pub fn amax(&self) -> &Arc<AmaxRecallStore> {
+        &self.amax
+    }
+
+    /// Return which backend currently serves `session_id`.
+    pub fn route_for(&self, session_id: &str) -> Result<RecallRoute, StoreError> {
+        self.legacy.validate_session(session_id)?;
+        if self
+            .amax
+            .is_session_registered(&self.owner_key, session_id)?
+        {
+            Ok(RecallRoute::TursoAmax)
+        } else {
+            Ok(RecallRoute::LegacySqlite)
+        }
+    }
+
+    /// Route a newly created session to Turso AMAX without writing heavy SQLite recall rows.
+    pub fn enable_session_on_amax(&self, session_id: &str, now_ms: u64) -> Result<(), StoreError> {
+        self.legacy.validate_session(session_id)?;
+        self.amax
+            .register_session(&self.owner_key, session_id, false, now_ms)
+    }
+
+    /// Register a new session on Turso AMAX and ingest its Recall records atomically.
+    pub fn ingest_session_messages(
+        &self,
+        session_id: &str,
+        records: &[AmaxRecallRecord],
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        self.legacy.validate_session(session_id)?;
+        let normalized: Vec<_> = records
+            .iter()
+            .cloned()
+            .map(|mut rec| {
+                rec.owner = self.owner_key.clone();
+                rec.session_id = session_id.to_owned();
+                rec
+            })
+            .collect();
+        let count = self.amax.upsert_records(&normalized)?;
+        self.amax
+            .register_session(&self.owner_key, session_id, false, now_ms)?;
+        Ok(count)
+    }
+
+    /// Gradually migrate one legacy SQLite session into Turso AMAX.
+    ///
+    /// When `prune_sqlite_recall` is `true`, heavy derived SQLite rows (`agent_recall_messages`,
+    /// FTS5 postings via delete triggers, `agent_recall_blocks`, external segments) are deleted
+    /// while `agent_facts`, `agent_session_history`, and the tiny `agent_recall_heads` watermark
+    /// remain intact so legacy cross-session search never re-hydrates pruned rows and rollback
+    /// stays 100% lossless.
+    pub async fn migrate_legacy_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+        prune_sqlite_recall: bool,
+        stop: CancellationToken,
+    ) -> Result<usize, StoreError> {
+        self.legacy.validate_session(session_id)?;
+        // Ensure legacy SQLite recall has caught up through the latest authoritative history cut.
+        let cut = self.legacy.capture(session_id.to_owned(), None).await?;
+        if cut.through_sequence > 0 {
+            let _ = self
+                .legacy
+                .positions(cut, None, false, true, 1, stop)
+                .await?;
+        }
+        struct ExportOne {
+            owner: String,
+            session: String,
+        }
+        impl Query for ExportOne {
+            type Output = Vec<AmaxRecallRecord>;
+            fn execute(self, c: &SqliteConnection) -> Result<Self::Output, StoreError> {
+                let rows = recall::query::export_session_messages(c, &self.owner, &self.session)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        AmaxRecallRecord::from_message(
+                            row.owner,
+                            row.session,
+                            row.internal,
+                            row.transcript_visible,
+                            &row.message,
+                        )
+                    })
+                    .collect())
+            }
+        }
+        let records = self
+            .legacy
+            .data_writer()
+            .query(ExportOne {
+                owner: self.owner_key.clone(),
+                session: session_id.to_owned(),
+            })
+            .await?;
+        let count = self.amax.upsert_records(&records)?;
+        self.amax
+            .register_session(&self.owner_key, session_id, true, now_ms)?;
+        if prune_sqlite_recall {
+            self.legacy
+                .data_writer()
+                .write(PruneSessionDerivedRecall {
+                    owner: self.owner_key.clone(),
+                    session: session_id.to_owned(),
+                })
+                .await?;
+        }
+        Ok(count)
+    }
+
+    /// Roll back an AMAX-routed session back to stock SQLite by rebuilding derived recall
+    /// directly from authoritative `agent_facts`.
+    pub async fn rollback_session_to_legacy(&self, session_id: &str) -> Result<(), StoreError> {
+        self.legacy.validate_session(session_id)?;
+        self.amax.unregister_session(&self.owner_key, session_id)?;
+        let _ = self.amax.delete_session(&self.owner_key, session_id)?;
+        self.legacy.rebuild(session_id.to_owned()).await
+    }
+
+    /// Compatible search across legacy SQLite sessions and Turso AMAX sessions.
+    pub async fn search(
+        &self,
+        query: SearchQuery,
+        before: usize,
+        after: usize,
+        stop: CancellationToken,
+    ) -> Result<Batch, StoreError> {
+        if let Some(session_id) = query.session_id.as_deref() {
+            if self.route_for(session_id)? == RecallRoute::LegacySqlite {
+                return self.legacy.search(query, before, after, stop).await;
+            }
+            return self.search_amax_only(&query, before, after).await;
+        }
+
+        let registered = self.amax.registered_sessions(&self.owner_key)?;
+        if registered.is_empty() {
+            return self.legacy.search(query, before, after, stop).await;
+        }
+
+        // Query legacy SQLite for unmigrated sessions and filter out AMAX-owned sessions
+        // so migrated sessions are never duplicated.
+        let mut legacy_query = query.clone();
+        legacy_query.limit = None;
+        let mut batch = self
+            .legacy
+            .search(legacy_query, before, after, stop)
+            .await?;
+        batch
+            .hits
+            .retain(|hit| !registered.contains(&hit.session.metadata.id));
+
+        // Query Turso AMAX for all new/migrated sessions under this store's prefix.
+        let amax_batch = self.search_amax_only(&query, before, after).await?;
+
+        let mut seen_titles: BTreeSet<String> =
+            batch.titles.iter().map(|r| r.metadata.id.clone()).collect();
+        for title in amax_batch.titles {
+            if seen_titles.insert(title.metadata.id.clone()) {
+                batch.titles.push(title);
+            }
+        }
+
+        let mut seen_hits: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut merged_hits = Vec::with_capacity(amax_batch.hits.len() + batch.hits.len());
+        // AMAX hits take precedence when both stores contain the same message.
+        for hit in amax_batch.hits.into_iter().chain(batch.hits) {
+            let key = (
+                hit.session.metadata.id.clone(),
+                hit.anchor.message_id.clone(),
+            );
+            if seen_hits.insert(key) {
+                merged_hits.push(hit);
+            }
+        }
+        merged_hits.sort_by(|a, b| {
+            b.anchor
+                .timestamp
+                .cmp(&a.anchor.timestamp)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.session.metadata.id.cmp(&b.session.metadata.id))
+                .then_with(|| a.anchor.position.cmp(&b.anchor.position))
+        });
+        if let Some(limit) = query.limit {
+            merged_hits.truncate(limit);
+        }
+        batch.hits = merged_hits;
+        Ok(batch)
+    }
+
+    /// Compatible context read routing transparently to SQLite or Turso AMAX.
+    pub async fn context(
+        &self,
+        session: String,
+        anchor: String,
+        window: ContextWindow,
+        cut: Option<HistoryCut>,
+        exclude: Option<ExcludedTail>,
+        stop: CancellationToken,
+    ) -> Result<Context, StoreError> {
+        if self.route_for(&session)? == RecallRoute::LegacySqlite {
+            return self
+                .legacy
+                .context(session, anchor, window, cut, exclude, stop)
+                .await;
+        }
+        let catalog = self.legacy.catalog_store()?;
+        let record = catalog
+            .record(&session)
+            .await?
+            .ok_or(StoreError::SessionNotFound)?;
+        let cut = match cut {
+            Some(c) => {
+                if c.session != session {
+                    return Err(StoreError::EventConflict);
+                }
+                c
+            }
+            None => self.legacy.capture(session.clone(), None).await?,
+        };
+        let win = self.amax.context_window(
+            &self.owner_key,
+            &session,
+            &anchor,
+            window.before,
+            window.after,
+            exclude.as_ref(),
+        )?;
+        Ok(Context {
+            session: record,
+            cut,
+            anchor: win.anchor,
+            messages: win.messages,
+            has_more_before: win.has_more_before,
+            has_more_after: win.has_more_after,
+        })
+    }
+
+    async fn search_amax_only(
+        &self,
+        query: &SearchQuery,
+        before: usize,
+        after: usize,
+    ) -> Result<Batch, StoreError> {
+        let prefix = self.legacy.session_prefix();
+        let registered = self.amax.registered_sessions(&self.owner_key)?;
+        let raw_hits = self.amax.search(query)?;
+        let catalog = self.legacy.catalog_store()?;
+        let folded_terms: Vec<String> = query.terms.iter().map(|t| fold_term(t.trim())).collect();
+
+        let mut records_cache: BTreeMap<String, Option<Record>> = BTreeMap::new();
+        let mut cuts_cache: BTreeMap<String, HistoryCut> = BTreeMap::new();
+        let mut hits = Vec::new();
+        let mut titles = Vec::new();
+        let mut seen_titles = BTreeSet::new();
+
+        for raw in raw_hits {
+            if !raw.session_id.starts_with(prefix) || !registered.contains(&raw.session_id) {
+                continue;
+            }
+            if !records_cache.contains_key(&raw.session_id) {
+                let rec = catalog.record(&raw.session_id).await?;
+                records_cache.insert(raw.session_id.clone(), rec);
+            }
+            let Some(session_record) = records_cache.get(&raw.session_id).and_then(Clone::clone)
+            else {
+                continue;
+            };
+            if !cuts_cache.contains_key(&raw.session_id) {
+                let cut = self.legacy.capture(raw.session_id.clone(), None).await?;
+                cuts_cache.insert(raw.session_id.clone(), cut);
+            }
+            let cut = cuts_cache[&raw.session_id].clone();
+            let win = self.amax.context_window(
+                &self.owner_key,
+                &raw.session_id,
+                &raw.message.message_id,
+                before,
+                after,
+                query.exclude.as_ref(),
+            )?;
+            let folded_body = fold_term(&raw.message.body);
+            let mut matched_terms = Vec::new();
+            let mut first_byte = usize::MAX;
+            for term in &folded_terms {
+                if let Some(pos) = folded_body.find(term) {
+                    matched_terms.push(term.clone());
+                    first_byte = first_byte.min(pos);
+                }
+            }
+            if first_byte == usize::MAX {
+                first_byte = 0;
+            }
+            if seen_titles.insert(session_record.metadata.id.clone()) {
+                titles.push(session_record.clone());
+            }
+            hits.push(Hit {
+                session: session_record,
+                cut,
+                anchor: win.anchor,
+                messages: win.messages,
+                matched_terms,
+                first_match_folded_byte: first_byte,
+                score: raw.score,
+                has_more_before: win.has_more_before,
+                has_more_after: win.has_more_after,
+            });
+        }
+        Ok(Batch {
+            titles,
+            hits,
+            next_tool_before: None,
+            gaps: Vec::new(),
+        })
     }
 }
 

@@ -30,13 +30,19 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     Change, ContentBlob, Head,
-    recall::{ExcludedTail, Field, FieldSpan, Message, RecallStore, Role, SearchQuery},
+    recall::{
+        ContextWindow, ExcludedTail, Field, FieldSpan, Message, RecallStore, Role, SearchQuery,
+    },
     turso_amax::{
         AmaxJournalMode, AmaxRecallRecord, AmaxRecallStore, AmaxStoreConfig, AmaxTierMode,
+        HybridRecallStore, RecallRoute,
     },
 };
+use maka_event_log::{StoreError, connection::Query};
 use maka_plugin_core::operation::OperationCleanup;
+use rusqlite::Connection as SqliteConnection;
 use serde_json::json;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::recall_corpus::{Fixture, step_spec};
@@ -491,4 +497,373 @@ fn amax_recall_bloom_snarf_pruning_and_unindexed_json_path() {
     assert_eq!(sparse.len(), 1);
     assert_eq!(sparse[0].session_id, "ma_prune_s5");
     assert_eq!(sparse[0].sequence, 17);
+}
+
+async fn count_sqlite_recall_rows(fixture: &Fixture, session: &str) -> i64 {
+    struct CountRows {
+        owner: String,
+        session: String,
+    }
+    impl Query for CountRows {
+        type Output = i64;
+        fn execute(self, c: &SqliteConnection) -> Result<Self::Output, StoreError> {
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM agent_recall_messages m
+                 JOIN agent_namespaces ns ON ns.id = m.namespace_id
+                 WHERE ns.owner = ?1 AND ns.session = ?2",
+                rusqlite::params![self.owner, self.session],
+                |row| row.get(0),
+            )?;
+            Ok(count)
+        }
+    }
+    fixture
+        .root
+        .data_writer()
+        .unwrap()
+        .query(CountRows {
+            owner: serde_json::to_string(&fixture.owner).unwrap(),
+            session: session.to_owned(),
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hybrid_recall_routes_legacy_sqlite_and_new_amax_sessions_compatibly() {
+    let fixture = Fixture::open().await;
+
+    // 1. Old session lives exclusively in stock SQLite RecallStore.
+    seed_session_turn(
+        &fixture,
+        "ma_legacy_1",
+        "turn_old",
+        "Legacy session discussing 兼容路由 and hybrid_storage_engine",
+        "Old SQLite reply referencing 兼容路由.",
+        1_000,
+    )
+    .await;
+
+    // 2. New session exists in session_control (RootStore) for canonical metadata,
+    //    but its Recall rows are written exclusively to Turso AMAX (zero SQLite recall rows).
+    fixture
+        .root
+        .create_session(
+            "ma_amax_new_1",
+            "fp-ma_amax_new_1",
+            &json!({ "title": "New AMAX Session", "labels": [], "pinned": false }),
+            2_000,
+        )
+        .await
+        .unwrap();
+
+    let legacy = RecallStore::new(
+        fixture.root.data_writer().unwrap(),
+        fixture.owner.clone(),
+        PREFIX.into(),
+    )
+    .unwrap();
+    let amax_dir = tempfile::tempdir().unwrap();
+    let amax = Arc::new(
+        AmaxRecallStore::open(
+            amax_dir.path().join("hybrid.db"),
+            AmaxStoreConfig {
+                tier: AmaxTierMode::Warm,
+                journal: AmaxJournalMode::Mvcc,
+                hot_bytes: 256 * 1024,
+                leaf_bytes: 32 * 1024,
+                spill_bytes: 4096,
+                compact_runs: 4,
+                bg_flush: false,
+            },
+        )
+        .unwrap(),
+    );
+    let hybrid = HybridRecallStore::new(legacy, amax).unwrap();
+
+    let new_records = vec![
+        synthetic_record(
+            "ma_amax_new_1",
+            1,
+            2_100,
+            Role::User,
+            "Opening context message before target".into(),
+            None,
+        ),
+        synthetic_record(
+            "ma_amax_new_1",
+            2,
+            2_200,
+            Role::Assistant,
+            "New session stored in Turso AMAX discussing 兼容路由 and hybrid_storage_engine".into(),
+            Some("high"),
+        ),
+        synthetic_record(
+            "ma_amax_new_1",
+            3,
+            2_300,
+            Role::User,
+            "Follow-up context message after target".into(),
+            None,
+        ),
+    ];
+    let target_msg_id = new_records[1].message_id.clone();
+    hybrid
+        .ingest_session_messages("ma_amax_new_1", &new_records, 2_300)
+        .unwrap();
+
+    // Verify per-session routing and zero SQLite bloat for the new AMAX session.
+    assert_eq!(
+        hybrid.route_for("ma_legacy_1").unwrap(),
+        RecallRoute::LegacySqlite
+    );
+    assert_eq!(
+        hybrid.route_for("ma_amax_new_1").unwrap(),
+        RecallRoute::TursoAmax
+    );
+    assert_eq!(count_sqlite_recall_rows(&fixture, "ma_amax_new_1").await, 0);
+
+    let stop = CancellationToken::new();
+
+    // Single-session read: legacy goes to SQLite, new goes to Turso AMAX with context window.
+    let legacy_only = hybrid
+        .search(
+            SearchQuery {
+                terms: vec!["兼容路由".into()],
+                session_id: Some("ma_legacy_1".into()),
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: false,
+                tool_before: None,
+            },
+            1,
+            1,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!legacy_only.hits.is_empty());
+    assert!(
+        legacy_only
+            .hits
+            .iter()
+            .all(|h| h.session.metadata.id == "ma_legacy_1")
+    );
+
+    let amax_only = hybrid
+        .search(
+            SearchQuery {
+                terms: vec!["兼容路由".into()],
+                session_id: Some("ma_amax_new_1".into()),
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: false,
+                tool_before: None,
+            },
+            1,
+            1,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(amax_only.hits.len(), 1);
+    assert_eq!(amax_only.hits[0].session.metadata.id, "ma_amax_new_1");
+    assert_eq!(
+        amax_only.hits[0].session.metadata.configuration["title"],
+        "New AMAX Session"
+    );
+    assert_eq!(amax_only.hits[0].messages.len(), 3);
+    assert!(!amax_only.hits[0].has_more_before);
+    assert!(!amax_only.hits[0].has_more_after);
+
+    // Cross-session compatible read transparently merges BOTH old SQLite and new AMAX hits.
+    let combined = hybrid
+        .search(
+            SearchQuery {
+                terms: vec!["hybrid_storage_engine".into()],
+                session_id: None,
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(20),
+                transcript_only: false,
+                tool_before: None,
+            },
+            1,
+            1,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    let sessions: BTreeSet<_> = combined
+        .hits
+        .iter()
+        .map(|h| h.session.metadata.id.clone())
+        .collect();
+    assert!(
+        sessions.contains("ma_legacy_1"),
+        "missing legacy SQLite hit"
+    );
+    assert!(sessions.contains("ma_amax_new_1"), "missing new AMAX hit");
+
+    // Context read routes cleanly to both engines.
+    let amax_ctx = hybrid
+        .context(
+            "ma_amax_new_1".into(),
+            target_msg_id,
+            ContextWindow {
+                before: 1,
+                after: 1,
+            },
+            None,
+            None,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(amax_ctx.messages.len(), 3);
+    assert_eq!(
+        amax_ctx.session.metadata.configuration["title"],
+        "New AMAX Session"
+    );
+
+    let legacy_anchor = legacy_only.hits[0].anchor.message_id.clone();
+    let legacy_ctx = hybrid
+        .context(
+            "ma_legacy_1".into(),
+            legacy_anchor,
+            ContextWindow {
+                before: 1,
+                after: 1,
+            },
+            None,
+            None,
+            stop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_ctx.session.metadata.id, "ma_legacy_1");
+
+    fixture.root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_recall_gradual_session_migration_and_lossless_rollback() {
+    let fixture = Fixture::open().await;
+    seed_session_turn(
+        &fixture,
+        "ma_migrate_1",
+        "turn_m1",
+        "渐进迁移测试 progressive_migration_token",
+        "Answer verifying lossless rollback from AMAX back to SQLite.",
+        3_000,
+    )
+    .await;
+
+    let legacy = RecallStore::new(
+        fixture.root.data_writer().unwrap(),
+        fixture.owner.clone(),
+        PREFIX.into(),
+    )
+    .unwrap();
+    let amax_dir = tempfile::tempdir().unwrap();
+    let amax = Arc::new(
+        AmaxRecallStore::open(
+            amax_dir.path().join("migrate.db"),
+            AmaxStoreConfig {
+                tier: AmaxTierMode::Cold,
+                journal: AmaxJournalMode::WalTier0,
+                hot_bytes: 256 * 1024,
+                leaf_bytes: 32 * 1024,
+                spill_bytes: 4096,
+                compact_runs: 4,
+                bg_flush: false,
+            },
+        )
+        .unwrap(),
+    );
+    let hybrid = HybridRecallStore::new(legacy, amax).unwrap();
+    let stop = CancellationToken::new();
+
+    // Migrate the legacy session into Cold AMAX and reclaim heavy SQLite recall rows.
+    let migrated = hybrid
+        .migrate_legacy_session("ma_migrate_1", 4_000, true, stop.clone())
+        .await
+        .unwrap();
+    assert!(migrated >= 2);
+    assert_eq!(
+        hybrid.route_for("ma_migrate_1").unwrap(),
+        RecallRoute::TursoAmax
+    );
+    assert_eq!(
+        count_sqlite_recall_rows(&fixture, "ma_migrate_1").await,
+        0,
+        "migrated session's derived SQLite recall rows should be reclaimed"
+    );
+
+    // Cross-session search still returns the migrated session from AMAX AND does not
+    // trigger spurious SQLite re-hydration.
+    let after_migrate = hybrid
+        .search(
+            SearchQuery {
+                terms: vec!["progressive_migration_token".into()],
+                session_id: None,
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: false,
+                tool_before: None,
+            },
+            0,
+            1,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_migrate.hits.len(), 1);
+    assert_eq!(after_migrate.hits[0].session.metadata.id, "ma_migrate_1");
+    assert_eq!(
+        count_sqlite_recall_rows(&fixture, "ma_migrate_1").await,
+        0,
+        "watermark should prevent legacy search from re-indexing migrated session"
+    );
+
+    // Lossless rollback restores derived SQLite recall directly from authoritative agent_facts.
+    hybrid
+        .rollback_session_to_legacy("ma_migrate_1")
+        .await
+        .unwrap();
+    assert_eq!(
+        hybrid.route_for("ma_migrate_1").unwrap(),
+        RecallRoute::LegacySqlite
+    );
+    assert!(count_sqlite_recall_rows(&fixture, "ma_migrate_1").await >= 2);
+
+    let after_rollback = hybrid
+        .search(
+            SearchQuery {
+                terms: vec!["progressive_migration_token".into()],
+                session_id: None,
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: false,
+                tool_before: None,
+            },
+            0,
+            1,
+            stop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_rollback.hits.len(), 1);
+    assert_eq!(after_rollback.hits[0].session.metadata.id, "ma_migrate_1");
+
+    fixture.root.shutdown().await.unwrap();
 }
