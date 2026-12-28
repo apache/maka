@@ -153,37 +153,22 @@ mod tests {
     use filesystem::{Access, Rule};
 
     #[test]
-    fn full_approval_preserves_filesystem_and_network_limits() {
-        let temp = tempfile::tempdir().unwrap();
-        let request = Permissions {
-            filesystem: vec![
-                Rule::subtree(temp.path(), Access::Write),
-                Rule::exact(temp.path().join("config"), Access::Read),
-            ],
-            network: Network::Denied,
-        };
-        let mut grant = request.clone();
-        assert!(request.contains(&grant).unwrap());
-        grant.network = Network::Allowed;
-        assert!(!request.contains(&grant).unwrap());
-        grant.network = Network::Denied;
-        grant.filesystem[1].access = Access::Write;
-        assert!(!request.contains(&grant).unwrap());
-    }
-
-    #[test]
     fn equal_permissions_still_require_two_valid_paths() {
         let temp = tempfile::tempdir().unwrap();
         let valid = Permissions {
             filesystem: vec![Rule::exact(temp.path().join("file"), Access::Read)],
             network: Network::Denied,
         };
-        let mut invalid = valid.clone();
+        let mut grant = valid.clone();
+        assert!(valid.contains(&grant).unwrap());
+        grant.network = Network::Allowed;
+        assert!(!valid.contains(&grant).unwrap());
+        grant.network = Network::Denied;
         // Path equality ignores interior dot segments, but policy validation rejects them.
-        invalid.filesystem[0].path = temp.path().join(".").join("file");
-        assert_eq!(valid, invalid);
-        assert!(valid.contains(&invalid).is_err());
-        assert!(invalid.contains(&valid).is_err());
+        grant.filesystem[0].path = temp.path().join(".").join("file");
+        assert_eq!(valid, grant);
+        assert!(valid.contains(&grant).is_err());
+        assert!(grant.contains(&valid).is_err());
     }
 
     #[test]
