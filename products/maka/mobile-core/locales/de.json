@@ -1181,5 +1181,18 @@
   "Pin memory": "Eintrag anheften",
   "Optional. Leave blank to keep this memory indefinitely.": "Optional. Leer lassen, um diese Erinnerung dauerhaft zu behalten.",
   "Expiration date": "Ablaufdatum",
-  "Delete memory": "Eintrag löschen"
+  "Delete memory": "Eintrag löschen",
+  "New template": "Neue Vorlage",
+  "Edit template": "Vorlage bearbeiten",
+  "Shortcut": "Kurzbefehl",
+  "Prompt": "Prompt",
+  "Pin to Baka bar": "An Baka-Leiste anheften",
+  "Use lowercase letters, numbers, dots, underscores, or hyphens, starting with a letter or number.": "Kleinbuchstaben, Ziffern, Punkte, Unterstriche oder Bindestriche verwenden; muss mit einem Buchstaben oder einer Ziffer beginnen.",
+  "/{name} is reserved by a built-in command.": "/{name} ist für einen integrierten Befehl reserviert.",
+  "A template named /{name} already exists.": "Eine Vorlage namens /{name} existiert bereits.",
+  "Delete /{name}? This cannot be undone.": "/{name} löschen? Dies kann nicht rückgängig gemacht werden.",
+  "These settings changed elsewhere. Reload before saving again.": "Diese Einstellungen wurden anderweitig geändert. Vor erneutem Speichern neu laden.",
+  "Could not load or save prompt templates.": "Prompt-Vorlagen konnten nicht geladen oder gespeichert werden.",
+  "Pinned · Send": "Angeheftet · Senden",
+  "Pinned · Insert": "Angeheftet · Einfügen"
 }

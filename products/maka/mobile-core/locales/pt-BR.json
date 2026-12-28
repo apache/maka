@@ -1181,5 +1181,18 @@
   "Pin memory": "Fixar memória",
   "Optional. Leave blank to keep this memory indefinitely.": "Opcional. Deixe em branco para manter esta memória indefinidamente.",
   "Expiration date": "Data de expiração",
-  "Delete memory": "Excluir memória"
+  "Delete memory": "Excluir memória",
+  "New template": "Novo modelo",
+  "Edit template": "Editar modelo",
+  "Shortcut": "Atalho",
+  "Prompt": "Prompt",
+  "Pin to Baka bar": "Fixar na barra do Baka",
+  "Use lowercase letters, numbers, dots, underscores, or hyphens, starting with a letter or number.": "Use letras minúsculas, números, pontos, sublinhados ou hífens, começando com uma letra ou número.",
+  "/{name} is reserved by a built-in command.": "/{name} é reservado por um comando integrado.",
+  "A template named /{name} already exists.": "Já existe um modelo chamado /{name}.",
+  "Delete /{name}? This cannot be undone.": "Excluir /{name}? Esta ação não pode ser desfeita.",
+  "These settings changed elsewhere. Reload before saving again.": "Estas configurações foram alteradas em outro lugar. Recarregue antes de salvar novamente.",
+  "Could not load or save prompt templates.": "Não foi possível carregar ou salvar os modelos de prompt.",
+  "Pinned · Send": "Fixado · Enviar",
+  "Pinned · Insert": "Fixado · Inserir"
 }

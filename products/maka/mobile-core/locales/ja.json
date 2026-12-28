@@ -1181,5 +1181,18 @@
   "Pin memory": "メモリを固定",
   "Optional. Leave blank to keep this memory indefinitely.": "任意。空欄のままにすると無期限で保持されます。",
   "Expiration date": "有効期限",
-  "Delete memory": "メモリを削除"
+  "Delete memory": "メモリを削除",
+  "New template": "新規テンプレート",
+  "Edit template": "テンプレートを編集",
+  "Shortcut": "ショートカット",
+  "Prompt": "プロンプト",
+  "Pin to Baka bar": "Baka ステータスバーに固定",
+  "Use lowercase letters, numbers, dots, underscores, or hyphens, starting with a letter or number.": "半角小文字または数字で始め、半角小文字、数字、ドット、アンダースコア、ハイフンのみ使用できます。",
+  "/{name} is reserved by a built-in command.": "/{name} は組み込みコマンドで予約されています。",
+  "A template named /{name} already exists.": "/{name} という名前のテンプレートは既に存在します。",
+  "Delete /{name}? This cannot be undone.": "/{name} を削除しますか？この操作は元に戻せません。",
+  "These settings changed elsewhere. Reload before saving again.": "これらの設定は別の場所で変更されました。再度保存する前に再読み込みしてください。",
+  "Could not load or save prompt templates.": "プロンプトテンプレートを読み込みまたは保存できませんでした。",
+  "Pinned · Send": "固定 · 送信",
+  "Pinned · Insert": "固定 · 挿入"
 }

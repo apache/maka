@@ -21,6 +21,7 @@ import { cleanup, effect, Scroll, signal, Text, token, View, windowSize } from '
 import { MenuButton } from 'nsh/base';
 import { pinnedPromptTemplates } from '../../../../workbench/app/promptTemplatesCore';
 import { tr } from '../../locale';
+import { onPromptTemplatesChanged } from '../../state/settings/promptTemplates';
 import { type PromptTemplate, templateLabel, templatePreview } from '../../state/promptTemplates';
 import { spacing, type } from '../../theme/tokens';
 import { Icon } from '../../ui';
@@ -47,7 +48,18 @@ export function BakaPrompts(props: {
         const pinned = signal<readonly PromptTemplate[]>([]);
         const preview = signal<PromptTemplate | null>(null);
         let disposed = false;
-        let requested = false;
+        let state: 'idle' | 'reading' | 'ready' = 'idle';
+        const publish = (items: PromptTemplate[]) => {
+          state = 'ready';
+          pinned.set(pinnedPromptTemplates(items));
+        };
+        cleanup(
+          onPromptTemplatesChanged((root, connection, items) => {
+            if (root !== rootId || connection !== generation) return;
+            preview.set(null);
+            publish(items);
+          }),
+        );
         cleanup(() => {
           disposed = true;
         });
@@ -58,15 +70,16 @@ export function BakaPrompts(props: {
             preview.set(null);
             return;
           }
-          if (requested) return;
-          requested = true;
+          if (state !== 'idle') return;
+          state = 'reading';
           void loadPromptTemplates(rootId, generation).then(
             (items) => {
-              if (!disposed) pinned.set(pinnedPromptTemplates(items));
+              if (!disposed && state === 'reading') publish(items);
             },
             (cause) => {
-              if (!disposed)
-                console.warn('Could not load pinned prompts', rootId, generation, cause);
+              if (disposed || state !== 'reading') return;
+              state = 'idle';
+              console.warn('Could not load pinned prompts', rootId, generation, cause);
             },
           );
         });
