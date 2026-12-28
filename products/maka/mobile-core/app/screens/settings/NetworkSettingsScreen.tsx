@@ -17,14 +17,15 @@
  * under the License.
  */
 
-import { cleanup, signal } from 'nsh';
+import { cleanup, effect, signal } from 'nsh';
 import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../../locale';
 import { InsetGroup } from '../../ui';
-import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import { isHostConnected } from '../../state/hostPool';
+import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { saveNetwork } from '../../state/settings/network';
 import {
   SettingChoice,
@@ -36,7 +37,7 @@ import {
 
 export function NetworkSettingsScreen(props: SettingsPageProps) {
   const work = settingsWork(props.rootId, props.active);
-  const rpc = settingsRpc(props.rootId, work.writeGeneration);
+  const rpc = settingsRpc(props.rootId, work.writeGeneration, work.writeGeneration);
   const basis = signal<SettingsNetworkSnapshot | null>(null);
   const draft = signal<NetworkProxy | null>(null);
   const port = signal('');
@@ -49,9 +50,23 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     port.set(value.proxy.port ? String(value.proxy.port) : '');
     bypass.set(value.proxy.bypassList.join('\n'));
   };
-  const reload = () =>
-    void work.run(async () => accept(await rpc.query('settings', 'network', {})));
-  reload();
+  const load = async () => {
+    const value = await rpc.query('settings', 'network', {});
+    if (work.canWrite()) accept(value);
+  };
+  const reload = () => void work.run(load);
+  effect(() => {
+    if (!(props.active?.() ?? true) || draft() || work.busy() || work.error()) return;
+    if (!isHostConnected(props.rootId)) return;
+    // Let settingsWork advance its activation fence before starting the read.
+    let current = true;
+    queueMicrotask(() => {
+      if (current) reload();
+    });
+    cleanup(() => {
+      current = false;
+    });
+  });
   const proxy = () => draft()!;
   const edit = (changes: Partial<NetworkProxy>) => draft.set({ ...proxy(), ...changes });
   const dirty = () =>
@@ -74,7 +89,7 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
     const secret = password();
     void work.run(
       async () => {
-        const value = await saveNetwork(
+        await saveNetwork(
           rpc,
           basis()!,
           {
@@ -89,7 +104,13 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
           secret,
         );
         password.set('');
-        accept(value);
+        basis.set(null);
+        draft.set(null);
+        try {
+          await load();
+        } catch (cause) {
+          throw new LocalizedSettingsError('Could not read or update settings.', { cause });
+        }
       },
       secret ? tr('Could not save the proxy password.') : undefined,
     );

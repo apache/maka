@@ -5202,5 +5202,6 @@
   "Original message is unavailable": "元のメッセージを表示できません",
   "Return to previous position": "元の位置に戻る",
   "Clear search to clear finished automations": "完了した自動化を一括削除するには検索をクリアしてください",
-  "Could not copy to the clipboard. Select the link manually.": "クリップボードにコピーできませんでした。リンクを手動で選択してください。"
+  "Could not copy to the clipboard. Select the link manually.": "クリップボードにコピーできませんでした。リンクを手動で選択してください。",
+  "Single-file mode": "単一ファイル表示"
 }
