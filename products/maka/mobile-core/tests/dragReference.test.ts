@@ -30,9 +30,8 @@ test('references cannot cross a host, chat or reconnect boundary', () => {
   assert.notEqual(scope, dragScope('a:b', 'c', 1));
 });
 
-test('only known, non-empty local drag keys route to a quote', () => {
-  assert.deepEqual(dragReference('file:YQ=='), { kind: 'file', path: 'YQ==' });
+test('only non-empty message drag keys route to a quote', () => {
   assert.deepEqual(dragReference('message:turn:3'), { kind: 'message', id: 'turn:3' });
-  for (const key of ['', 'file:', 'message:', 'unknown:turn:3'])
+  for (const key of ['', 'file:', 'file:YQ==', 'message:', 'unknown:turn:3'])
     assert.equal(dragReference(key), undefined);
 });
