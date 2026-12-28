@@ -83,6 +83,84 @@ export const sidePaneRoomWidth = (availableWidth: number, browser: boolean, prev
     ) - 1,
   );
 
+export function sidePaneVisible(index: number, slots: number, preferred: number): boolean {
+  if (index < 0) return false;
+  if (preferred < slots) return index < slots;
+  return index === preferred || index < slots - 1;
+}
+
+/**
+ * Promotes a hidden side pane to index 0 so it enters a visible slot without
+ * closing or resetting other open side panes. Returns `null` when the pane is
+ * already visible, out of bounds, or no slot is available (for example when a
+ * docked preview pins the only slot to a different conversation).
+ */
+export function promoteSidePane<T>(
+  sides: readonly T[],
+  targetIndex: number,
+  visibleSlots: number,
+  preferred: number,
+): T[] | null {
+  if (visibleSlots <= 0 || targetIndex < 0 || targetIndex >= sides.length) return null;
+  if (sidePaneVisible(targetIndex, visibleSlots, preferred)) return null;
+  const target = sides[targetIndex]!;
+  const next = [target, ...sides.slice(0, targetIndex), ...sides.slice(targetIndex + 1)];
+  const nextPreferred =
+    preferred < 0
+      ? -1
+      : preferred === targetIndex
+        ? 0
+        : preferred < targetIndex
+          ? preferred + 1
+          : preferred;
+  if (!sidePaneVisible(0, visibleSlots, nextPreferred)) return null;
+  return next;
+}
+
+export type ExistingSideRevealPlan<T> =
+  | { readonly kind: 'blocked' }
+  | {
+      readonly kind: 'reveal';
+      readonly promoted: T[] | null;
+      readonly exitPreviewFullscreen: boolean;
+    };
+
+/**
+ * Computes whether an already-open side pane at `targetIndex` can actually be
+ * shown in the target (post-fullscreen) workbench layout without mutating hidden
+ * state or exiting fullscreen preview when another surface would still cover it.
+ */
+export function planExistingSideReveal<T>(
+  sides: readonly T[],
+  targetIndex: number,
+  options: {
+    readonly visibleSlots: number;
+    readonly preferred: number;
+    readonly previewFullscreen: boolean;
+    readonly previewOverlay: boolean;
+  },
+): ExistingSideRevealPlan<T> {
+  if (options.previewOverlay || targetIndex < 0 || targetIndex >= sides.length) {
+    return { kind: 'blocked' };
+  }
+  if (sidePaneVisible(targetIndex, options.visibleSlots, options.preferred)) {
+    return {
+      kind: 'reveal',
+      promoted: null,
+      exitPreviewFullscreen: options.previewFullscreen,
+    };
+  }
+  const promoted = promoteSidePane(sides, targetIndex, options.visibleSlots, options.preferred);
+  if (!promoted) {
+    return { kind: 'blocked' };
+  }
+  return {
+    kind: 'reveal',
+    promoted,
+    exitPreviewFullscreen: options.previewFullscreen,
+  };
+}
+
 export function terminalWorkbenchLayout(width: number, sidebar: number, preview: boolean) {
   const canDock = canDockBrowserWidth(width, preview, WORKBENCH_CELL);
   const previewDocked = preview && canDockPreviewWidth(width, WORKBENCH_CELL);

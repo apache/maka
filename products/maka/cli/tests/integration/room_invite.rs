@@ -467,12 +467,12 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
         )
         .await
         .unwrap();
-    for (session, private) in [("s_bot", false), ("s_secret", true)] {
+    for (session, private) in [("s_baka", false), ("s_secret", true)] {
         guest_store
             .create_session(
                 session,
                 session,
-                &json!({"title":"Ada’s bot","incognito":private}),
+                &json!({"title":"Ada’s baka","incognito":private}),
                 1000,
             )
             .await
@@ -485,7 +485,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
             .is_err()
     );
     let other = guest
-        .join(&second, "Ada", Some("s_bot".into()))
+        .join(&second, "Ada", Some("s_baka".into()))
         .await
         .unwrap();
     let live = guest.connection(&other).await.unwrap();
@@ -495,12 +495,12 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
         projection
             .members
             .iter()
-            .any(|m| m.name == "Ada’s bot" && m.id == format!("guest_agent_{other}"))
+            .any(|m| m.name == "Ada’s baka" && m.id == format!("guest_agent_{other}"))
     );
     assert!(
         !serde_json::to_string(&projection)
             .unwrap()
-            .contains("s_bot")
+            .contains("s_baka")
     );
     let mut active = peer.subscribe(&id).await.unwrap();
     assert_eq!(active.next().await.unwrap().through, 2);
@@ -550,7 +550,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
         .request(
             &other,
             RoomRequest::Post {
-                text: format!("[@bot](maka://session/guest_agent_{other})"),
+                text: format!("[@baka](maka://session/guest_agent_{other})"),
                 mentions: vec![format!("guest_agent_{other}")],
                 reply_to: None,
             },
@@ -724,7 +724,7 @@ async fn agent(
     method: &str,
     input: serde_json::Value,
 ) -> serde_json::Value {
-    crate::bot_watch::call(client, "agent", method, input, Default::default()).await
+    crate::baka_watch::call(client, "agent", method, input, Default::default()).await
 }
 
 async fn room_output(sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
@@ -801,7 +801,7 @@ async fn room_cli_invite_join_leave() {
 
     for args in [
         &["join", uri, "--new-role", "reader"][..],
-        &["join", uri, "--bot"],
+        &["join", uri, "--baka"],
     ] {
         let rejected = room_output(&b, args).await;
         assert_eq!(rejected.status.code(), Some(1));
@@ -811,7 +811,7 @@ async fn room_cli_invite_join_leave() {
         agent(&guest, "sessionList", json!({})).await["sessions"],
         json!([])
     );
-    assert!(agent(&guest, "botOutbox", json!({"limit":0})).await["sessionId"].is_null());
+    assert!(agent(&guest, "bakaOutbox", json!({"limit":0})).await["sessionId"].is_null());
 
     let visit = async |uri: &str, binding: &[&str], key: &str| {
         let mut args = vec!["join", uri, "--name", "Ada"];
@@ -849,9 +849,9 @@ async fn room_cli_invite_join_leave() {
     assert_eq!(read["session"]["roleSlug"], "reader");
     let existing = visit(uri, &["--session", local], "sessionId").await;
     assert_eq!(existing["localSessionId"], local);
-    let bound = visit(uri, &["--bot"], "membershipId").await;
-    let bot = agent(&guest, "botOutbox", json!({"limit":0})).await;
-    assert_eq!(bound["localSessionId"].as_str().unwrap(), bot["sessionId"]);
+    let bound = visit(uri, &["--baka"], "membershipId").await;
+    let baka = agent(&guest, "bakaOutbox", json!({"limit":0})).await;
+    assert_eq!(bound["localSessionId"].as_str().unwrap(), baka["sessionId"]);
 
     let ticket = room_cli(&a, &["invite", room]).await;
     let link = ticket["uri"].as_str().unwrap();
@@ -870,7 +870,7 @@ async fn room_cli_invite_join_leave() {
 
     // Home renames a local Agent member and itself ("human") via roomManage; Guest sees updates
     // in joined roomState and is rejected if it tries to call rename_member.
-    let home_bot = agent(
+    let home_baka = agent(
         &home,
         "create",
         json!({
@@ -881,28 +881,28 @@ async fn room_cli_invite_join_leave() {
         }),
     )
     .await;
-    let home_bot_id = home_bot["session"]["id"].as_str().unwrap().to_owned();
-    let original_bot_title = "Baka".to_owned();
+    let home_baka_id = home_baka["session"]["id"].as_str().unwrap().to_owned();
+    let original_baka_title = "Baka".to_owned();
     agent(
         &home,
         "roomManage",
-        json!({"sessionId": room, "action": {"kind": "add_members", "memberSessionIds": [&home_bot_id]}}),
+        json!({"sessionId": room, "action": {"kind": "add_members", "memberSessionIds": [&home_baka_id]}}),
     )
     .await;
-    let renamed_bot = agent(
+    let renamed_baka = agent(
         &home,
         "roomManage",
         json!({
             "sessionId": room,
-            "action": {"kind": "rename_member", "sessionId": &home_bot_id, "displayName": "Room Baka"}
+            "action": {"kind": "rename_member", "sessionId": &home_baka_id, "displayName": "Room Baka"}
         }),
     )
     .await;
-    assert_eq!(renamed_bot["kind"], "member_renamed");
-    assert_eq!(renamed_bot["title"], "Room Baka");
+    assert_eq!(renamed_baka["kind"], "member_renamed");
+    assert_eq!(renamed_baka["title"], "Room Baka");
     assert_eq!(
-        agent(&home, "sessionRead", json!({"sessionId": &home_bot_id})).await["session"]["title"],
-        original_bot_title,
+        agent(&home, "sessionRead", json!({"sessionId": &home_baka_id})).await["session"]["title"],
+        original_baka_title,
         "rename_member must not mutate underlying session title"
     );
     let renamed_owner = agent(
@@ -923,7 +923,7 @@ async fn room_cli_invite_join_leave() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["sessionId"] == home_bot_id && m["title"] == "Room Baka")
+            .any(|m| m["sessionId"] == home_baka_id && m["title"] == "Room Baka")
     );
     let joined_room_uri = joined["sessionId"].as_str().unwrap();
     let guest_after = agent(&guest, "roomState", json!({"sessionId": joined_room_uri})).await;
@@ -943,7 +943,7 @@ async fn room_cli_invite_join_leave() {
             .any(|m| m["title"] == "Room Baka")
     );
     // Guest must be rejected when attempting rename_member on either "human" or any agent.
-    for target in ["human", home_bot_id.as_str()] {
+    for target in ["human", home_baka_id.as_str()] {
         let mut call = guest
             .call(
                 "agent",
@@ -971,7 +971,7 @@ async fn room_cli_invite_join_leave() {
     agent(
         &home,
         "roomManage",
-        json!({"sessionId": room, "action": {"kind": "rename_member", "sessionId": &home_bot_id, "displayName": "   "}}),
+        json!({"sessionId": room, "action": {"kind": "rename_member", "sessionId": &home_baka_id, "displayName": "   "}}),
     )
     .await;
     agent(
@@ -987,7 +987,7 @@ async fn room_cli_invite_join_leave() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["sessionId"] == home_bot_id && m["title"] == original_bot_title)
+            .any(|m| m["sessionId"] == home_baka_id && m["title"] == original_baka_title)
     );
     let guest_cleared = agent(&guest, "roomState", json!({"sessionId": joined_room_uri})).await;
     assert!(guest_cleared.get("ownerDisplayName").is_none());
@@ -1012,9 +1012,9 @@ async fn room_cli_invite_join_leave() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bound_agent_and_bot_reply_from_real_hosts() {
+async fn bound_agent_and_baka_reply_from_real_hosts() {
     use crate::{
-        bot_watch::{save_connection, upload_bytes, wait_completed},
+        baka_watch::{save_connection, upload_bytes, wait_completed},
         host_support::Host as Process,
     };
     use maka_mock_ai::{
@@ -1113,7 +1113,7 @@ async fn bound_agent_and_bot_reply_from_real_hosts() {
     let connection = save_connection(&guest, &server.base_url()).await;
     let model =
         json!({"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null});
-    for bot in [true, false] {
+    for baka in [true, false] {
         let created = agent(
             &home,
             "create",
@@ -1136,17 +1136,17 @@ async fn bound_agent_and_bot_reply_from_real_hosts() {
             json!({"sessionId":room,"action":{"kind":"pin","messageId":pin["messageId"]}}),
         )
         .await;
-        let local = if bot {
-            let opened = agent(&guest, "openBot", json!({"title":"Room Bot"})).await;
-            let bot = opened["sessionId"].as_str().unwrap();
+        let local = if baka {
+            let opened = agent(&guest, "openBaka", json!({"title":"Room Baka"})).await;
+            let baka = opened["sessionId"].as_str().unwrap();
             let start = agent(
                 &guest,
                 "send",
-                json!({"sessionId":bot,"message":"start","backend":model}),
+                json!({"sessionId":baka,"message":"start","backend":model}),
             )
             .await;
-            wait_completed(&guest, bot, &start["messageId"]).await;
-            bot.to_owned()
+            wait_completed(&guest, baka, &start["messageId"]).await;
+            baka.to_owned()
         } else {
             let created = agent(
                 &guest,
@@ -1254,7 +1254,7 @@ async fn bound_agent_and_bot_reply_from_real_hosts() {
         )
         .await;
         assert_eq!(found["transcript"]["items"][0]["id"], items[2]["id"]);
-        if bot {
+        if baka {
             second.quit(&mut guest).await.unwrap();
             let withdrawn=agent(&home,"send",json!({"sessionId":room,"message":"withdrawn-secret","mentions":[target],"attachments":[file]})).await;
             agent(&home,"roomManage",json!({"sessionId":room,"action":{"kind":"delete_message","messageId":withdrawn["messageId"]}})).await;
@@ -2742,7 +2742,7 @@ async fn room_join_custom_agent_name_and_live_rename() {
             .await
             .unwrap();
 
-        for (guest_store, sid) in [(&alice_store, "s_alice_bot"), (&bob_store, "s_bob_bot")] {
+        for (guest_store, sid) in [(&alice_store, "s_alice_baka"), (&bob_store, "s_bob_baka")] {
             guest_store
                 .create_session(
                     sid,
@@ -2776,14 +2776,14 @@ async fn room_join_custom_agent_name_and_live_rename() {
         // Custom agent display name without a bound session must be rejected explicitly.
         assert!(
             alice_guest
-                .join_with_agent_name(&uri, "Alice", None, Some("Orphan Bot".into()))
+                .join_with_agent_name(&uri, "Alice", None, Some("Orphan Baka".into()))
                 .await
                 .is_err()
         );
 
         // Alice joins without custom agent name -> falls back to bound session title "Baka".
         let alice_id = alice_guest
-            .join_with_agent_name(&uri, "Alice", Some("s_alice_bot".into()), None)
+            .join_with_agent_name(&uri, "Alice", Some("s_alice_baka".into()), None)
             .await
             .unwrap();
         // Bob joins with a custom agent display name (trimmed).
@@ -2791,7 +2791,7 @@ async fn room_join_custom_agent_name_and_live_rename() {
             .join_with_agent_name(
                 &uri,
                 "Bob",
-                Some("s_bob_bot".into()),
+                Some("s_bob_baka".into()),
                 Some("  Code Reviewer  ".into()),
             )
             .await
@@ -2979,12 +2979,12 @@ async fn room_join_custom_agent_name_and_live_rename() {
             "uri": "maka://room/x",
             "name": "Alice",
             "sessionId": "s_1",
-            "agentDisplayName": "Custom Bot"
+            "agentDisplayName": "Custom Baka"
         }))
         .unwrap();
         assert_eq!(
             with_custom.agent_display_name.as_deref(),
-            Some("Custom Bot")
+            Some("Custom Baka")
         );
 
         stop.cancel();
@@ -3261,7 +3261,7 @@ async fn room_member_avatars_end_to_end_permissions_and_delivery() {
         &alice,
         "create",
         json!({
-            "kind": "agent", "title": "Alice Bot", "labels": [],
+            "kind": "agent", "title": "Alice Baka", "labels": [],
             "workspace": {"kind": "directory", "path": alice_box.workspace}
         }),
     )
@@ -3274,7 +3274,7 @@ async fn room_member_avatars_end_to_end_permissions_and_delivery() {
         &bob,
         "create",
         json!({
-            "kind": "agent", "title": "Bob Bot", "labels": [],
+            "kind": "agent", "title": "Bob Baka", "labels": [],
             "workspace": {"kind": "directory", "path": bob_box.workspace}
         }),
     )
@@ -3845,7 +3845,7 @@ async fn agent_reply(
 
 #[tokio::test]
 async fn guest_post_join_bind_replace_unbind_and_custom_invite_uses_end_to_end() {
-    use crate::{bot_watch::save_connection, host_support::Host as Process};
+    use crate::{baka_watch::save_connection, host_support::Host as Process};
     use maka_mock_ai::{
         ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
         NormalizedRole, TurnContext, TurnPlan, Usage,
@@ -4355,7 +4355,7 @@ async fn setup_guest_agent_room_and_invite(
 
 #[tokio::test]
 async fn guest_agent_concurrent_updates_leave_rejection_and_inflight_switch_settlement() {
-    use crate::{bot_watch::save_connection, host_support::Host as Process};
+    use crate::{baka_watch::save_connection, host_support::Host as Process};
     use maka_mock_ai::{
         ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
         NormalizedRole, TurnContext, TurnPlan, Usage,
@@ -4651,7 +4651,7 @@ async fn guest_agent_concurrent_updates_leave_rejection_and_inflight_switch_sett
 
 #[tokio::test]
 async fn stale_reads_never_overwrite_guest_binding_and_immediate_post_join_bind_settles_wake() {
-    use crate::{bot_watch::save_connection, host_support::Host as Process};
+    use crate::{baka_watch::save_connection, host_support::Host as Process};
     use maka_mock_ai::{
         ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
         NormalizedRole, TurnContext, TurnPlan, Usage,
@@ -4804,7 +4804,7 @@ async fn stale_reads_never_overwrite_guest_binding_and_immediate_post_join_bind_
 
 #[tokio::test]
 async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_livelock() {
-    use crate::{bot_watch::save_connection, host_support::Host as Process};
+    use crate::{baka_watch::save_connection, host_support::Host as Process};
     use maka_agent_facts::durable::Terminal;
     use maka_agent_state::room::invite::{AgentHint, Redemption};
     use maka_cli::room_protocol::{JoinResponse, RoomMemberEvent};
@@ -6123,7 +6123,7 @@ async fn concurrent_rejoin_with_two_invites_supersedes_leaving_and_leaves_single
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn custom_room_core_roundtrips_two_guest_actors_across_hosts() {
     use crate::{
-        bot_watch::{save_connection, wait_completed},
+        baka_watch::{save_connection, wait_completed},
         host_support::Host as Process,
     };
     use maka_mock_ai::{

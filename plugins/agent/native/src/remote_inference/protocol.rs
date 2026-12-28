@@ -71,6 +71,10 @@ pub(crate) struct RemotePreparedModel {
     pub model_override: Option<ModelOverride>,
     /// Stable route digest computed on the provider Host from (adapter, protocol, base_url).
     pub route_fingerprint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral_effort: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_levels: Vec<ThinkingLevel>,
 }
 
 #[derive(Serialize, Deserialize)]

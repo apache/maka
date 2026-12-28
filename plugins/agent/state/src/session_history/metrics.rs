@@ -242,6 +242,24 @@ impl HistoryDataSource {
             Self::Snapshot(snapshot) => snapshot.query_request_traces(query, stop).await,
         }
     }
+
+    pub async fn model_request_trace_by_attempt(
+        &self,
+        run: RunId,
+        attempt: ModelAttemptId,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Option<ModelRequestTrace>, StoreError> {
+        let query = ReadRequestTraceByAttempt(self.clone(), run, attempt);
+        match self {
+            Self::Live { history, .. } => match history.query_hot(query).await? {
+                IndexedRead::Ready(trace) => Ok(trace),
+                IndexedRead::NeedsRebuild(_) => Err(invalid(
+                    "live request trace lookup unexpectedly requested snapshot rebuild",
+                )),
+            },
+            Self::Snapshot(snapshot) => snapshot.query_request_trace_by_attempt(query, stop).await,
+        }
+    }
 }
 
 struct MainModelUsageAccumulator {
@@ -713,10 +731,224 @@ impl Query for ReadRequestTraces {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ReadRequestTraceByAttempt(HistoryDataSource, RunId, ModelAttemptId);
+impl Query for ReadRequestTraceByAttempt {
+    type Output = IndexedRead<Option<ModelRequestTrace>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(source, run, target_attempt) = self;
+        let through = match &source {
+            HistoryDataSource::Live { history, cut } => {
+                sql::validate_cut(c, &history.namespace.owner, &history.namespace.session, cut)?;
+                cut.through_sequence
+            }
+            HistoryDataSource::Snapshot(snapshot) => match snapshot_bound(c, snapshot) {
+                Ok(bound) => bound,
+                Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                    return Ok(IndexedRead::NeedsRebuild(snapshots));
+                }
+                Err(IndexedReadError::Store(error)) => return Err(error),
+            },
+        };
+        let end = request_outcome::run_end(c, &source, run, through)?;
+        let trace = match &source {
+            HistoryDataSource::Live { history, cut } => {
+                let Some(namespace_id) = crate::namespace::find_owner_id(
+                    c,
+                    &history.namespace.owner,
+                    &history.namespace.session,
+                )?
+                else {
+                    return Ok(IndexedRead::Ready(None));
+                };
+                let mut statement = c.prepare_cached(
+                    "SELECT h.sequence,h.step,h.attempt,u.request,u.model_id,u.purpose
+                     FROM agent_session_history h INDEXED BY agent_session_history_run
+                     JOIN agent_usage_calls u ON u.request='model:'||h.run||':'||h.attempt
+                          AND u.source='fact' AND u.namespace_id=h.namespace_id
+                          AND u.run=h.run AND u.admission_sequence=h.sequence
+                     WHERE h.namespace_id=?1 AND h.run=?2 AND h.attempt=?3
+                       AND h.kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                       AND h.sequence<=?4 ORDER BY h.sequence LIMIT 1",
+                )?;
+                let mut rows = statement.query(params![
+                    namespace_id,
+                    run.to_string(),
+                    target_attempt.to_string(),
+                    sql::bind_u64(cut.through_sequence)?,
+                ])?;
+                if let Some(row) = rows.next()? {
+                    let step = sql::identity(row.get(1)?)?;
+                    let attempt = sql::identity(row.get(2)?)?;
+                    let request: String = row.get(3)?;
+                    let (spec, _) =
+                        sql::request_preparation(c, &history.namespace, cut, run, step)?;
+                    let context = metadata(c, &source, run, &spec.provenance)?;
+                    let finished = live_closed(c, history, cut, run, step, attempt, &request)?
+                        .map(|closed| {
+                            let diagnostic = if closed.outcome == Outcome::Success {
+                                None
+                            } else {
+                                let item = sql::item(c, &history.namespace, cut, closed.sequence)?
+                                    .ok_or_else(|| invalid("request trace closure is absent"))?;
+                                trace_diagnostic(item.recorded, attempt)?
+                            };
+                            Ok::<_, StoreError>(ModelRequestTraceFinished {
+                                at: closed.at,
+                                outcome: closed.outcome,
+                                usage: closed.usage,
+                                model_time_ms: closed.model_time_ms,
+                                diagnostic,
+                            })
+                        })
+                        .transpose()?;
+                    let (finished, retry) =
+                        request_outcome::read(c, &source, run, step, attempt, finished, &end)?;
+                    Some(ModelRequestTrace {
+                        sequence: sql::read_u64(row, 0)?,
+                        step,
+                        attempt,
+                        model_id: row.get(4)?,
+                        purpose: serde_json::from_str(&row.get::<_, String>(5)?)?,
+                        started_at: live_time(c, history, cut, run, step, attempt)?,
+                        first_token_at: live_model_time(
+                            c,
+                            history,
+                            cut,
+                            run,
+                            step,
+                            attempt,
+                            "model_first_token_observed",
+                        )?,
+                        finished,
+                        retry,
+                        context,
+                    })
+                } else {
+                    None
+                }
+            }
+            HistoryDataSource::Snapshot(snapshot) => {
+                let bound = through;
+                let mut statement = c.prepare_cached(
+                    "SELECT entry_json FROM agent_history_snapshot_entries
+                     WHERE snapshot=? AND kind='fact' AND run=?
+                       AND fact_kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND json_extract(entry_json,'$.attempt')=?
+                       AND sequence<=? ORDER BY sequence LIMIT 1",
+                )?;
+                let mut rows = statement.query(params![
+                    snapshot.id().to_string(),
+                    run.to_string(),
+                    target_attempt.to_string(),
+                    sql::bind_u64(bound)?,
+                ])?;
+                if let Some(row) = rows.next()? {
+                    let original = copied_fact(c, snapshot, &row.get::<_, String>(0)?, bound)?;
+                    let step = original
+                        .step
+                        .ok_or_else(|| invalid("request trace missing Step"))?;
+                    let attempt = original
+                        .attempt
+                        .ok_or_else(|| invalid("request trace missing attempt"))?;
+                    let raw: String = c.query_row(
+                        "SELECT model_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_step
+                         WHERE snapshot=? AND kind='fact' AND run=? AND json_extract(entry_json,'$.step')=?
+                           AND fact_kind IN ('step_prepared','proactive_summary_prepared')
+                           AND sequence<=? ORDER BY sequence LIMIT 1",
+                        params![
+                            snapshot.id().to_string(),
+                            run.to_string(),
+                            step.to_string(),
+                            sql::bind_u64(original.sequence)?
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    let ModelMetadata::Prepared {
+                        accounting,
+                        provenance,
+                    } = serde_json::from_str(&raw)?
+                    else {
+                        return Err(invalid("request trace missing copied preparation"));
+                    };
+                    let context = metadata(c, &source, run, &provenance)?;
+                    let started_at =
+                        copied_closed(c, snapshot, bound, &original, "model_attempt_admitted")?
+                            .map(|(_, metadata)| match metadata {
+                                ModelMetadata::Admitted { at } => Ok(at),
+                                _ => Err(invalid("request trace invalid copied admission")),
+                            })
+                            .transpose()?;
+                    let first_token_at =
+                        copied_closed(c, snapshot, bound, &original, "model_first_token_observed")?
+                            .map(|(_, metadata)| match metadata {
+                                ModelMetadata::FirstToken { at } => Ok(at),
+                                _ => Err(invalid("request trace invalid copied first token")),
+                            })
+                            .transpose()?;
+                    let finished = copied_closed(c, snapshot, bound, &original, "model_closed")?
+                        .map(|(closed, evidence)| {
+                            let ModelMetadata::Closed {
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
+                                ..
+                            } = evidence
+                            else {
+                                return Err(invalid("request trace invalid copied closure"));
+                            };
+                            let diagnostic = if outcome == Outcome::Success {
+                                None
+                            } else {
+                                trace_diagnostic(metadata(c, &source, run, &closed.body)?, attempt)?
+                            };
+                            Ok(ModelRequestTraceFinished {
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
+                                diagnostic,
+                            })
+                        })
+                        .transpose()?;
+                    let (finished, retry) =
+                        request_outcome::read(c, &source, run, step, attempt, finished, &end)?;
+                    Some(ModelRequestTrace {
+                        sequence: original.sequence,
+                        step,
+                        attempt,
+                        model_id: accounting.model_id,
+                        purpose: accounting.purpose,
+                        started_at,
+                        first_token_at,
+                        finished,
+                        retry,
+                        context,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        Ok(IndexedRead::Ready(trace))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Selection {
     LatestSuccess,
     LatestRequest,
+    BeforeStep(u64),
+}
+impl Selection {
+    fn through(self, bound: u64) -> u64 {
+        match self {
+            Self::BeforeStep(sequence) => sequence - 1,
+            _ => bound,
+        }
+    }
 }
 struct ReadMetrics(SessionHistory, HistoryCut);
 struct ReadCalibration(SessionHistory, HistoryCut);
@@ -736,13 +968,6 @@ struct Sample {
     provenance: ContentRef,
     requested_at: Option<UnixMillis>,
     closed: Option<Closed>,
-    context: Option<Provenance>,
-    changed: bool,
-    reset: bool,
-}
-struct Provenance {
-    context: RequestContextEvidence,
-    route_identity: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -763,42 +988,48 @@ fn read_metrics(
     history: &SessionHistory,
     cut: &HistoryCut,
 ) -> Result<Option<SessionModelMetrics>, IndexedReadError> {
-    let Some(sample) = select(c, history, cut, Selection::LatestSuccess)? else {
-        return Ok(None);
-    };
-    let closed = sample
-        .closed
-        .ok_or_else(|| invalid("successful metrics have no original closure"))?;
-    let context = sample
-        .context
-        .ok_or_else(|| invalid("successful metrics have no original provenance"))?;
-    let context_tokens = if sample.reset {
-        None
-    } else {
-        closed
-            .usage
-            .input_tokens
-            .zip(closed.usage.output_tokens)
-            .and_then(|(input, output)| input.checked_add(output))
-    };
-    Ok(Some(SessionModelMetrics {
-        run: sample.run,
-        step: sample.step,
-        attempt: sample.attempt,
-        model_id: sample.accounting.model_id,
-        binding: sample.accounting.binding,
-        requested_at: sample.requested_at,
-        finished_at: Some(closed.at),
-        model_time_ms: closed.model_time_ms,
-        usage: closed.usage,
-        context_tokens,
-        context_window: context
-            .context
-            .model_context
-            .and_then(|context| context.model_context_window),
-        context_last_known: sample.changed,
-        provenance: sample.provenance,
-    }))
+    let tree = history_tree(c, history, cut)?;
+    let mut changed = false;
+    let mut reset = false;
+    for segment in tree.sections().iter().rev() {
+        let sample = latest(c, segment, Selection::LatestSuccess)?;
+        let additions = changes(c, segment, sample.as_ref())?;
+        changed |= additions.0;
+        reset |= additions.1;
+        let Some(sample) = sample else { continue };
+        let context = request_context(c, segment, &sample)?
+            .ok_or_else(|| invalid("metrics original request context breakdown is missing"))?;
+        let closed = sample
+            .closed
+            .ok_or_else(|| invalid("successful metrics have no original closure"))?;
+        let context_tokens = if reset {
+            None
+        } else {
+            closed
+                .usage
+                .input_tokens
+                .zip(closed.usage.output_tokens)
+                .and_then(|(input, output)| input.checked_add(output))
+        };
+        return Ok(Some(SessionModelMetrics {
+            run: sample.run,
+            step: sample.step,
+            attempt: sample.attempt,
+            model_id: sample.accounting.model_id,
+            binding: sample.accounting.binding,
+            requested_at: sample.requested_at,
+            finished_at: Some(closed.at),
+            model_time_ms: closed.model_time_ms,
+            usage: closed.usage,
+            context_tokens,
+            context_window: context
+                .model_context
+                .and_then(|context| context.model_context_window),
+            context_last_known: changed,
+            provenance: sample.provenance,
+        }));
+    }
+    Ok(None)
 }
 impl Query for ReadCalibration {
     type Output = IndexedRead<Option<ModelCalibrationSample>>;
@@ -811,107 +1042,101 @@ pub(crate) fn read_calibration(
     history: &SessionHistory,
     cut: &HistoryCut,
 ) -> Result<Option<ModelCalibrationSample>, IndexedReadError> {
-    let Some(sample) = select(c, history, cut, Selection::LatestRequest)? else {
-        return Ok(None);
-    };
-    let Some(closed) = sample
-        .closed
-        .filter(|closed| closed.outcome == Outcome::Success)
-    else {
-        return Ok(None);
-    };
-    let Some(input_tokens) = closed.usage.input_tokens.filter(|input| *input > 0) else {
-        return Ok(None);
-    };
-    let Some(context) = sample.context else {
-        return Ok(None);
-    };
-    let Some(route_identity) = context.route_identity else {
-        return Ok(None);
-    };
-    Ok(Some(ModelCalibrationSample {
-        binding: sample.accounting.binding,
-        model_id: sample.accounting.model_id,
-        input_tokens,
-        original_estimate: context.context.breakdown.estimated_tokens(),
-        route_identity,
-        previous_checkpoint_id: context.context.previous_checkpoint_id,
-    }))
+    let tree = history_tree(c, history, cut)?;
+    let mut boundary = None;
+    for (index, segment) in tree.sections().iter().enumerate().rev() {
+        let mut selection = Selection::LatestRequest;
+        loop {
+            let sample = latest(c, segment, selection)?;
+            if sample.is_none() && index == 0 {
+                return Ok(None);
+            }
+            if latest_checkpoint(c, segment, sample.as_ref(), selection)?.is_some() {
+                return Ok(None);
+            }
+            let Some(sample) = sample else { break };
+            let Some(context) = request_context(c, segment, &sample)? else {
+                return Ok(None);
+            };
+            let Some(route_identity) = context.route_identity else {
+                return Ok(None);
+            };
+            let route = (
+                sample.accounting.binding,
+                sample.accounting.model_id,
+                route_identity,
+                context.previous_checkpoint_id,
+            );
+            if boundary.as_ref().is_some_and(|newer| newer != &route) {
+                return Ok(None);
+            }
+            if let Some(closed) = sample.closed
+                && closed.outcome == Outcome::Success
+                && let Some(input_tokens) = closed.usage.input_tokens.filter(|input| *input > 0)
+            {
+                let (binding, model_id, route_identity, previous_checkpoint_id) = route;
+                return Ok(Some(ModelCalibrationSample {
+                    binding,
+                    model_id,
+                    input_tokens,
+                    original_estimate: context.breakdown.estimated_tokens(),
+                    route_identity,
+                    previous_checkpoint_id,
+                }));
+            }
+            boundary = Some(route);
+            // Retries share StepPrepared and cannot supply a prior successful attempt.
+            selection = Selection::BeforeStep(sample.prepared);
+        }
+    }
+    Ok(None)
 }
-fn select(
+fn history_tree(
     c: &Connection,
     history: &SessionHistory,
     cut: &HistoryCut,
-    selection: Selection,
-) -> Result<Option<Sample>, IndexedReadError> {
+) -> Result<SourceTree, StoreError> {
     sql::validate_cut(c, &history.namespace.owner, &history.namespace.session, cut)?;
-    let tree = SourceTree::build_in_snapshot(
+    SourceTree::build_in_snapshot(
         c,
         HistoryDataSource::Live {
             history: history.clone(),
             cut: cut.clone(),
         },
-    )?;
-    let mut changed = false;
-    let mut reset = false;
-    for segment in tree.sections().iter().rev() {
-        let selected = match &segment.source {
-            HistoryDataSource::Live { history, cut } => {
-                live(c, history, cut, segment.after_admission, selection)?
-            }
-            HistoryDataSource::Snapshot(snapshot) => {
-                copied(c, snapshot, segment.after_admission, selection)?
-            }
-        };
-        if let Some(mut sample) = selected {
-            if sample
-                .closed
-                .as_ref()
-                .is_some_and(|closed| closed.outcome == Outcome::Success)
-            {
-                let raw: serde_json::Value =
-                    metadata(c, &segment.source, sample.run, &sample.provenance)?;
-                if raw.get("breakdown").is_none_or(|value| value.is_null()) {
-                    if matches!(selection, Selection::LatestRequest) {
-                        return Ok(Some(sample));
-                    }
-                    return Err(
-                        invalid("metrics original request context breakdown is missing").into(),
-                    );
-                }
-                let route_identity = raw
-                    .get("routeIdentity")
-                    .filter(|value| !value.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?;
-                let context: RequestContextEvidence = serde_json::from_value(raw)?;
-                context.breakdown.validate().map_err(invalid)?;
-                if let Some(model) = &context.model_context {
-                    model.validate().map_err(invalid)?;
-                }
-                sample.context = Some(Provenance {
-                    context,
-                    route_identity,
-                });
-            }
-            if matches!(selection, Selection::LatestSuccess) {
-                let additions = changes(c, segment, Some(&sample))?;
-                sample.changed = changed || additions.0;
-                sample.reset = reset || additions.1;
-            }
-            return Ok(Some(sample));
+    )
+}
+fn latest(
+    c: &Connection,
+    segment: &Segment,
+    selection: Selection,
+) -> Result<Option<Sample>, IndexedReadError> {
+    match &segment.source {
+        HistoryDataSource::Live { history, cut } => {
+            Ok(live(c, history, cut, segment.after_admission, selection)?)
         }
-        if matches!(selection, Selection::LatestSuccess) {
-            let additions = changes(c, segment, None)?;
-            changed |= additions.0;
-            reset |= additions.1;
+        HistoryDataSource::Snapshot(snapshot) => {
+            copied(c, snapshot, segment.after_admission, selection)
         }
     }
-    Ok(None)
+}
+fn request_context(
+    c: &Connection,
+    segment: &Segment,
+    sample: &Sample,
+) -> Result<Option<RequestContextEvidence>, StoreError> {
+    let raw: serde_json::Value = metadata(c, &segment.source, sample.run, &sample.provenance)?;
+    if raw.get("breakdown").is_none_or(|value| value.is_null()) {
+        return Ok(None);
+    }
+    let context: RequestContextEvidence = serde_json::from_value(raw)?;
+    context.breakdown.validate().map_err(invalid)?;
+    if let Some(model) = &context.model_context {
+        model.validate().map_err(invalid)?;
+    }
+    Ok(Some(context))
 }
 fn accepted(selection: Selection, closed: &Option<Closed>) -> bool {
-    matches!(selection, Selection::LatestRequest)
+    !matches!(selection, Selection::LatestSuccess)
         || closed
             .as_ref()
             .is_some_and(|closed| closed.outcome == Outcome::Success)
@@ -931,13 +1156,13 @@ fn live(
     };
     let kind = match selection {
         Selection::LatestSuccess => "model_closed",
-        Selection::LatestRequest => "model_attempt_prepared",
+        Selection::LatestRequest | Selection::BeforeStep(_) => "model_attempt_prepared",
     };
     let mut statement = c.prepare_cached("SELECT c.admission_sequence,h.run,h.step,h.attempt,(SELECT p.fact_id FROM agent_session_history p WHERE p.namespace_id=h.namespace_id AND p.sequence=c.admission_sequence AND p.run=h.run AND p.step=h.step AND p.attempt=h.attempt AND p.kind IN ('model_attempt_prepared','proactive_summary_prepared')),c.request,c.source,c.kind,c.namespace_id,c.run,c.purpose,maka_content_text(c.origin_json,c.origin_encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind LEFT JOIN agent_usage_calls c ON c.request='model:'||h.run||':'||h.attempt WHERE h.namespace_id=? AND h.kind=? AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=? AND h.admission_sequence>? ORDER BY h.sequence DESC")?;
     let mut rows = statement.query(params![
         namespace_id,
         kind,
-        sql::bind_u64(cut.through_sequence)?,
+        sql::bind_u64(selection.through(cut.through_sequence))?,
         sql::bind_u64(floor)?
     ])?;
     while let Some(row) = rows.next()? {
@@ -1049,9 +1274,6 @@ fn live(
             provenance: request.provenance,
             requested_at,
             closed,
-            context: None,
-            changed: false,
-            reset: false,
         }));
     }
     Ok(None)
@@ -1291,7 +1513,7 @@ fn copied(
 ) -> Result<Option<Sample>, IndexedReadError> {
     let bound = snapshot_bound(c, snapshot)?;
     let query = match selection {
-        Selection::LatestRequest => {
+        Selection::LatestRequest | Selection::BeforeStep(_) => {
             "SELECT entry_json,model_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_metrics_prepared WHERE snapshot=? AND kind='fact' AND fact_kind='model_attempt_prepared' AND sequence<=? AND json_extract(entry_json,'$.admission_sequence')>? ORDER BY sequence DESC"
         }
         Selection::LatestSuccess => {
@@ -1301,7 +1523,7 @@ fn copied(
     let mut statement = c.prepare_cached(query)?;
     let mut rows = statement.query(params![
         snapshot.id().to_string(),
-        sql::bind_u64(bound)?,
+        sql::bind_u64(selection.through(bound))?,
         sql::bind_u64(floor)?
     ])?;
     while let Some(row) = rows.next()? {
@@ -1403,9 +1625,6 @@ fn copied(
             provenance,
             requested_at,
             closed,
-            context: None,
-            changed: false,
-            reset: false,
         }));
     }
     Ok(None)
@@ -1506,26 +1725,9 @@ fn read_current_context(
     use maka_agent_facts::context::{CheckpointContent, CompactedContext};
     let tree = SourceTree::build_in_snapshot(c, HistoryDataSource::Live { history, cut })?;
     for segment in tree.sections().iter().rev() {
-        let main = match &segment.source {
-            HistoryDataSource::Live { history, cut } => live(
-                c,
-                history,
-                cut,
-                segment.after_admission,
-                Selection::LatestRequest,
-            )?,
-            HistoryDataSource::Snapshot(snapshot) => copied(
-                c,
-                snapshot,
-                segment.after_admission,
-                Selection::LatestRequest,
-            )?,
-        };
-        let checkpoint = latest_checkpoint(c, segment)?;
-        if let Some(item) = checkpoint.filter(|item| {
-            main.as_ref()
-                .is_none_or(|main| item.sequence > main.prepared)
-        }) {
+        let main = latest(c, segment, Selection::LatestRequest)?;
+        if let Some(item) = latest_checkpoint(c, segment, main.as_ref(), Selection::LatestRequest)?
+        {
             let Fact::ContextCompacted { baseline } = item.recorded.fact else {
                 return Err(invalid("context marker kind").into());
             };
@@ -1573,8 +1775,13 @@ fn read_current_context(
 
 fn latest_checkpoint(
     c: &Connection,
-    segment: &super::source_tree::Segment,
+    segment: &Segment,
+    sample: Option<&Sample>,
+    selection: Selection,
 ) -> Result<Option<HistoryItem>, IndexedReadError> {
+    // Snapshot facts are indexed by sequence, not fact kind. Search only the gap
+    // between successive candidates, including the tail before an inherited segment.
+    let after = sample.map_or(segment.after_admission, |sample| sample.prepared);
     match &segment.source {
         HistoryDataSource::Live { history, cut } => {
             let Some(namespace_id) = crate::namespace::find_owner_id(
@@ -1585,7 +1792,23 @@ fn latest_checkpoint(
             else {
                 return Ok(None);
             };
-            let sequence: Option<u64> = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? AND admission_sequence>? ORDER BY sequence DESC LIMIT 1", params![namespace_id, sql::bind_u64(cut.through_sequence)?, sql::bind_u64(segment.after_admission)?], |row| sql::read_u64(row, 0)).optional()?;
+            let sequence: Option<u64> = c
+                .query_row(
+                    "SELECT sequence FROM agent_session_history
+                     INDEXED BY agent_session_history_kind
+                     WHERE namespace_id=? AND kind='context_compacted'
+                       AND kind NOT IN ('cell','external_task_observed','external_effect')
+                       AND sequence>? AND sequence<=? AND admission_sequence>?
+                     ORDER BY sequence DESC LIMIT 1",
+                    params![
+                        namespace_id,
+                        sql::bind_u64(after)?,
+                        sql::bind_u64(selection.through(cut.through_sequence))?,
+                        sql::bind_u64(segment.after_admission)?,
+                    ],
+                    |row| sql::read_u64(row, 0),
+                )
+                .optional()?;
             sequence
                 .map(|sequence| sql::item(c, &history.namespace, cut, sequence))
                 .transpose()
@@ -1593,7 +1816,23 @@ fn latest_checkpoint(
                 .map_err(Into::into)
         }
         HistoryDataSource::Snapshot(snapshot) => {
-            let raw: Option<String> = c.query_row("SELECT entry_json FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND fact_kind='context_compacted' AND json_extract(entry_json,'$.admission_sequence')>? AND sequence<=? ORDER BY sequence DESC LIMIT 1", params![snapshot.id().to_string(),sql::bind_u64(segment.after_admission)?,sql::bind_u64(snapshot_bound(c, snapshot)?)?], |row| row.get(0)).optional()?;
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT entry_json FROM agent_history_snapshot_entries
+                     INDEXED BY agent_history_snapshot_fact
+                     WHERE snapshot=? AND kind='fact' AND fact_kind='context_compacted'
+                       AND json_extract(entry_json,'$.admission_sequence')>?
+                       AND sequence>? AND sequence<=?
+                     ORDER BY sequence DESC LIMIT 1",
+                    params![
+                        snapshot.id().to_string(),
+                        sql::bind_u64(segment.after_admission)?,
+                        sql::bind_u64(after)?,
+                        sql::bind_u64(selection.through(snapshot_bound(c, snapshot)?))?,
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let Some(raw) = raw else { return Ok(None) };
             let maka_agent_facts::history_snapshot::Entry::Fact {
                 run,

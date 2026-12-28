@@ -64,7 +64,8 @@ interface InboxStatus {
   watchError?: string;
 }
 const statusByHost = signal<Record<string, InboxStatus>>({});
-const busyKeys = signal<Record<string, boolean>>({});
+type InboxResponse = Promise<AgentInteractionRecord | null>;
+const responses = signal<Partial<Record<string, InboxResponse>>>({});
 let initialized = false;
 
 export function hostInboxSync(rootId: string) {
@@ -110,8 +111,15 @@ export function pendingCountForHost(rootId: string): number {
   return (itemsByHost()[rootId] ?? []).length;
 }
 
+export const inboxRequestKey = (rootId: string, sessionId: string, requestId: string) =>
+  rootId + '::' + sessionId + '::' + requestId;
+
+export function pendingInboxResponse(key: string) {
+  return responses()[key];
+}
+
 export function isInboxItemBusy(key: string): boolean {
-  return !!busyKeys()[key];
+  return !!responses()[key];
 }
 
 interface InboxHost {
@@ -264,7 +272,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             continue;
           }
           items.push({
-            key: rootId + '::' + session.id + '::' + summary.requestId,
+            key: inboxRequestKey(rootId, session.id, summary.requestId),
             rootId,
             hostName,
             sessionId: session.id,
@@ -290,7 +298,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
 }
 
 export function dismissInboxRequest(rootId: string, sessionId: string, requestId: string) {
-  const key = rootId + '::' + sessionId + '::' + requestId;
+  const key = inboxRequestKey(rootId, sessionId, requestId);
   inboxHosts.get(rootId)?.flight?.dismissed.add(key);
   itemsByHost.update((prev) => {
     const items = prev[rootId];
@@ -298,13 +306,38 @@ export function dismissInboxRequest(rootId: string, sessionId: string, requestId
   });
 }
 
-export async function respondInboxItem(
+export async function withInboxResponse(
+  key: string,
+  send: () => Promise<AgentInteractionRecord | null>,
+) {
+  if (isInboxItemBusy(key)) return null;
+  const response = send();
+  responses.update((prev) => ({ ...prev, [key]: response }));
+  try {
+    return await response;
+  } finally {
+    responses.update((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+}
+
+export function respondInboxItem(
   item: InboxItem,
   answer: Record<string, unknown>,
   active: () => boolean,
 ) {
-  if (!active() || isInboxItemBusy(item.key)) return null;
-  busyKeys.update((prev) => ({ ...prev, [item.key]: true }));
+  if (!active()) return Promise.resolve(null);
+  return withInboxResponse(item.key, () => sendInboxResponse(item, answer, active));
+}
+
+async function sendInboxResponse(
+  item: InboxItem,
+  answer: Record<string, unknown>,
+  active: () => boolean,
+) {
   const generation = activeHostInfo(item.rootId)?.generation;
   const current = () =>
     generation !== undefined && activeHostInfo(item.rootId)?.generation === generation;
@@ -335,12 +368,6 @@ export async function respondInboxItem(
     if (active() && current()) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return null;
-  } finally {
-    busyKeys.update((prev) => {
-      const next = { ...prev };
-      delete next[item.key];
-      return next;
-    });
   }
 }
 

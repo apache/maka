@@ -32,6 +32,7 @@ use tokio_tungstenite::{
 // Keep a finite buffer for malformed/unterminated native output, with room beyond that workload.
 pub(super) const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const FINISH_TURN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub(super) struct Observation {
@@ -63,14 +64,19 @@ impl Observation {
         done: CancellationToken,
     ) {
         let mut classified = false;
-        let finish = bridge.finish_turn();
-        tokio::pin!(finish);
+        // Returning the HTTP response from the handler does not mean the ACP
+        // peer has recorded the tool result. Let it close the prompt itself.
+        let finish_timeout = async {
+            bridge.finish.cancelled().await;
+            tokio::time::sleep(FINISH_TURN_TIMEOUT).await;
+        };
+        tokio::pin!(finish_timeout);
         loop {
             tokio::select! {
                 biased;
                 () = done.cancelled() => return,
                 () = self.retired.cancelled() => return,
-                () = &mut finish, if !stop.is_cancelled() => stop.cancel(),
+                () = &mut finish_timeout, if !stop.is_cancelled() && !self.closed.is_cancelled() => stop.cancel(),
                 () = self.raw.cancelled(), if !classified => {
                     classified = true;
                     let stopped = tokio::select! {
@@ -379,6 +385,19 @@ pub(super) fn configured_env(
 
 fn configured_search_path(config: &NativeCommand) -> Option<OsString> {
     configured_env(config, &["PATH"], |name| std::env::var_os(name))
+}
+
+pub(crate) fn uses_relative_command_context(config: &NativeCommand) -> bool {
+    let executable = std::path::Path::new(&config.executable);
+    if executable.is_absolute() {
+        return false;
+    }
+    if executable.components().count() > 1 {
+        return true;
+    }
+    configured_search_path(config).is_some_and(|raw| {
+        std::env::split_paths(&raw).any(|dir| !dir.as_os_str().is_empty() && !dir.is_absolute())
+    })
 }
 
 fn candidate_paths(config: &NativeCommand, cwd: &str) -> Vec<Candidate> {

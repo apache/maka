@@ -57,11 +57,13 @@ import {
   applyDraftTimeZoneChange,
   buildDraftSchedule,
   countAutomations,
+  canBulkClearFinishedAutomations,
   createEditorDraft,
   deriveAutomationTitle,
   filterAutomations,
   formatDateValue,
   formatTimeValue,
+  hasActiveAutomationSearch,
   intervalToUnit,
   isAutomationTargetSession,
   isDraftDirty,
@@ -69,6 +71,7 @@ import {
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
   workspaceLabel,
@@ -2898,15 +2901,21 @@ export function Automations(props: AutomationsProps) {
     }
   });
 
-  // Reset clear-finished confirmation whenever scope changes, loading starts, count drops to 0, or tab switches.
+  const searchActive = () => hasActiveAutomationSearch(search());
+
+  // Reset clear-finished confirmation whenever scope, search, loading, count, or tab changes.
   effect(() => {
     const sid = props.sessionFilter();
     const current = confirmClearFinished();
     if (
-      loading() ||
-      counts().clearableFinished === 0 ||
-      tab() === 'active' ||
-      (current !== null && current.sessionId !== sid)
+      shouldResetClearFinishedConfirmation({
+        current,
+        sessionId: sid,
+        loading: loading(),
+        tab: tab(),
+        clearableFinished: counts().clearableFinished,
+        search: search(),
+      })
     ) {
       confirmClearFinished.set(null);
     }
@@ -3104,7 +3113,18 @@ export function Automations(props: AutomationsProps) {
   const handleClearFinished = async () => {
     const confirmed = confirmClearFinished();
     confirmClearFinished.set(null);
-    if (!confirmed || confirmed.sessionId !== props.sessionFilter() || loading()) return;
+    if (
+      !confirmed ||
+      confirmed.sessionId !== props.sessionFilter() ||
+      !canBulkClearFinishedAutomations({
+        loading: loading(),
+        pending: pending(),
+        tab: tab(),
+        clearableFinished: counts().clearableFinished,
+        search: search(),
+      })
+    )
+      return;
     const res = await runChange({
       kind: 'clear_finished',
       sessionId: confirmed.sessionId,
@@ -3276,6 +3296,7 @@ export function Automations(props: AutomationsProps) {
               <If when={!loading() && counts().clearableFinished > 0 && tab() !== 'active'}>
                 <If
                   when={
+                    !searchActive() &&
                     confirmClearFinished() !== null &&
                     confirmClearFinished()!.sessionId === props.sessionFilter()
                   }
@@ -3294,17 +3315,28 @@ export function Automations(props: AutomationsProps) {
                         borderColor: C.lineSoft,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                        {tr('{count} finished', { count: counts().clearableFinished })}
+                      <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                        {searchActive()
+                          ? tr('Clear search to clear finished automations')
+                          : counts().exact
+                            ? tr('{count} finished', { count: counts().clearableFinished })
+                            : tr('Finished tab')}
                       </Text>
                       <ActionButton
                         label={tr('Clear finished')}
                         icon="trash"
                         tone="danger"
-                        disabled={pending() || loading()}
-                        onPress={() =>
-                          confirmClearFinished.set({ sessionId: props.sessionFilter() })
+                        disabled={pending() || loading() || searchActive()}
+                        tooltip={
+                          searchActive()
+                            ? textTooltip(() => tr('Clear search to clear finished automations'))
+                            : undefined
                         }
+                        onPress={() => {
+                          if (!searchActive()) {
+                            confirmClearFinished.set({ sessionId: props.sessionFilter() });
+                          }
+                        }}
                       />
                     </View>
                   }

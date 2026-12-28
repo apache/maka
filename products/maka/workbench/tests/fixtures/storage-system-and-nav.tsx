@@ -234,7 +234,12 @@ function Fixture() {
           defaultSandboxMode: 'workspace-write',
           shell: { preference: 'auto', executable: '', titles: true },
           gitBashCandidates: [],
-          decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
+          decisions: {
+            recommendTools: true,
+            recommendSkills: true,
+            computerRisk: false,
+            dynamicEffort: false,
+          },
           promptTemplates: [],
           imageGeneration: { mode: 'auto' },
           imageGenerationChoices: [],

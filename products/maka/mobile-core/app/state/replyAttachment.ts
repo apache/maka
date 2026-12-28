@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { reportedImageSession } from '../../../workbench/app/botTranscriptCore.ts';
+import { reportedImageSession } from '../../../workbench/app/bakaTranscriptCore.ts';
 import type { AgentHistoryChunk } from '../bridge';
 import type { HistoryRow } from './chat';
 

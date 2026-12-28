@@ -271,8 +271,6 @@ export const exclusionRules = [
     justification:
       'Bundled skills and runtime API documentation are embedded verbatim and delivered to the model as instructions or tool output. Skill bytes also participate in catalog and installation digests. A header would become agent prompt text and change those digests. Each payload is listed, so new content is reviewed rather than inheriting this reason from its directory.',
     matches: isOneOf(
-      'plugins/agent/native/src/owner/memory/extraction-relations.md',
-      'plugins/agent/native/src/owner/memory/resolution-prompt.md',
       'plugins/agent/tools/src/cell/python.md',
       'skills/maka-generative-ui/SKILL.md',
       'skills/maka-generative-ui/references/charts-and-overlays.md',

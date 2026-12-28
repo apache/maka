@@ -197,11 +197,8 @@ impl Decoder {
     fn terminal_usage(&self, batch: &[Event]) -> Option<ModelUsage> {
         use maka_provider_protocol::output::Stop;
 
-        // Chat emits its Finish at the end of the stream. A Messages batch can
-        // contain several messages, of which the adapter consumes only the first.
-        if matches!(self, Self::Chat(stream) if !stream.terminal()) {
-            return None;
-        }
+        // A Messages batch can contain several messages, of which the adapter
+        // consumes only the first.
         for event in batch {
             match event {
                 Event::Error(_) => return None,
@@ -209,7 +206,11 @@ impl Decoder {
                     return usage.as_deref().map(events::model_usage);
                 }
                 Event::Finish(finish) => {
-                    if matches!(finish.reason, Stop::Interrupted | Stop::Error) {
+                    // A failure the provider reported has a final count. A response that
+                    // was cut off has no finish reason, and its last count can be short.
+                    if finish.raw_reason.is_none()
+                        && matches!(finish.reason, Stop::Interrupted | Stop::Error)
+                    {
                         return None;
                     }
                     return finish.usage.as_ref().map(events::model_usage);

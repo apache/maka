@@ -1213,11 +1213,10 @@ impl Query for InspectAgentStorageFull {
             &session_accounting,
             &archive_bytes,
         );
-        let memory_entry_count: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? as u64;
+        let memory_entry_count: u64 =
+            conn.query_row("SELECT COUNT(*) FROM baka_memories", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64;
         let worktree_usage = load_worktree_usage(conn)?;
 
         let summary = AgentStorageSummary {
@@ -1664,11 +1663,10 @@ impl Query for RefreshAgentStorageDelta {
             &tracker.session_accounting,
             &archive_bytes,
         );
-        let memory_entry_count: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? as u64;
+        let memory_entry_count: u64 =
+            conn.query_row("SELECT COUNT(*) FROM baka_memories", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64;
         let worktree_usage = load_worktree_usage(conn)?;
 
         let summary = AgentStorageSummary {

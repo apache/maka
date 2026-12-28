@@ -63,7 +63,7 @@ export interface DiscordChannelAccount {
   readonly pairings: readonly DiscordPairingRecord[];
 }
 
-export interface BotInstallationOption {
+export interface BakaInstallationOption {
   readonly id: string[];
   readonly name: string;
 }
@@ -79,7 +79,7 @@ export type TestFeedbackState =
 
 interface ChannelQuerySnapshot {
   readonly channels: readonly DiscordChannelAccount[];
-  readonly installations: readonly BotInstallationOption[];
+  readonly installations: readonly BakaInstallationOption[];
 }
 
 type ChannelUpdated =
@@ -95,7 +95,7 @@ export interface FlattenedPairing {
 
 export interface DiscordSettingsStore {
   readonly accounts: () => readonly DiscordChannelAccount[];
-  readonly installations: () => readonly BotInstallationOption[];
+  readonly installations: () => readonly BakaInstallationOption[];
   readonly profiles: () => Readonly<Record<string, BotProfileMeta>>;
   readonly loading: () => boolean;
   readonly busy: () => boolean;
@@ -194,7 +194,7 @@ export function createDiscordSettingsStore(
   host?: Pick<UiHost, 'settingsMutation'> | undefined,
 ): DiscordSettingsStore {
   const accounts = signal<readonly DiscordChannelAccount[]>([]);
-  const installations = signal<readonly BotInstallationOption[]>([]);
+  const installations = signal<readonly BakaInstallationOption[]>([]);
   const profiles = signal<Readonly<Record<string, BotProfileMeta>>>({});
   const loading = signal(true);
   const busy = signal(false);

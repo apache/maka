@@ -19,13 +19,18 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { botOutlineSources } from '../app/botTranscriptCore.ts';
+import {
+  bakaOutlineSources,
+  bakaRowOutputSources,
+  bakaTurnRowKey,
+  parseBakaTurnRowKey,
+} from '../app/bakaTranscriptCore.ts';
 import { HistoryRows, hasCompleteBody } from '../app/history.ts';
 import {
   applyLandmarkResponse,
   beginLandmarkRequest,
-  botNavigationCardReply,
-  botReplyNavigationLabel,
+  bakaNavigationCardReply,
+  bakaReplyNavigationLabel,
   buildTurnNavigationItems,
   createLandmarkRefreshState,
   failLandmarkRequest,
@@ -71,10 +76,10 @@ function makeRow({
   };
 }
 
-function makeBotMsg({ sequence, turnId, text = '', attachments, at = 1_700_000_000_000 }) {
+function makeBakaMsg({ sequence, turnId, text = '', attachments, at = 1_700_000_000_000 }) {
   return {
     sequence,
-    messageId: `bot-msg-${sequence}`,
+    messageId: `baka-msg-${sequence}`,
     index: 0,
     text,
     ...(attachments ? { attachments } : {}),
@@ -120,8 +125,8 @@ test('synchronous human turn with SendUser reply produces a single non-duplicate
       text: 'internal reasoning',
     }),
   ]);
-  const botTurns = new Map([
-    ['t-human', [makeBotMsg({ sequence: 1, turnId: 't-human', text: '今天的进度如下……' })]],
+  const bakaTurns = new Map([
+    ['t-human', [makeBakaMsg({ sequence: 1, turnId: 't-human', text: '今天的进度如下……' })]],
   ]);
 
   const items = buildTurnNavigationItems({
@@ -131,15 +136,15 @@ test('synchronous human turn with SendUser reply produces a single non-duplicate
     },
     userRows: history.userRows.values(),
     rowsByTurn: history.byTurn,
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.equal(items.length, 1);
   assert.equal(items[0].turnKey, 't-human');
   assert.equal(items[0].label, '帮我总结一下今天的进度');
-  assert.equal(items[0].botReply, undefined);
-  assert.equal(botNavigationCardReply(items[0], botTurns.get('t-human')), '今天的进度如下……');
+  assert.equal(items[0].bakaReply, undefined);
+  assert.equal(bakaNavigationCardReply(items[0], bakaTurns.get('t-human')), '今天的进度如下……');
 });
 
 test('async session_completion turn with visible SendUser enters rail without exposing host prompt', () => {
@@ -156,14 +161,14 @@ test('async session_completion turn with visible SendUser enters rail without ex
     }),
   ]);
   const asyncMessages = [
-    makeBotMsg({
+    makeBakaMsg({
       sequence: 2,
       turnId: 't-async',
       text: '## 调研结论\n\n已完成三项核心指标排查并整理了建议。',
     }),
   ];
-  const botTurns = new Map([
-    ['t-human', [makeBotMsg({ sequence: 1, turnId: 't-human', text: '已派工，稍后汇报。' })]],
+  const bakaTurns = new Map([
+    ['t-human', [makeBakaMsg({ sequence: 1, turnId: 't-human', text: '已派工，稍后汇报。' })]],
     ['t-async', asyncMessages],
   ]);
 
@@ -171,8 +176,8 @@ test('async session_completion turn with visible SendUser enters rail without ex
     landmarks: { through: 20, items: [] },
     userRows: history.userRows.values(),
     rowsByTurn: history.byTurn,
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.deepEqual(
@@ -180,7 +185,7 @@ test('async session_completion turn with visible SendUser enters rail without ex
     ['t-human', 't-async'],
   );
   const asyncItem = items[1];
-  assert.equal(asyncItem.botReply, true);
+  assert.equal(asyncItem.bakaReply, true);
   assert.equal(asyncItem.label, '## 调研结论 已完成三项核心指标排查并整理了建议。');
   assert.ok(!asyncItem.label.includes('消息来源'));
   assert.ok(!asyncItem.label.includes('session_completion'));
@@ -188,10 +193,10 @@ test('async session_completion turn with visible SendUser enters rail without ex
   // Hover preview must never leak the raw wake-up prompt from userRows.
   const loadedOriginRow = [...history.userRows.values()].find((row) => row.turnId === 't-async');
   assert.equal(resolveNavigationPreviewSync(asyncItem, loadedOriginRow), asyncItem.label);
-  // Hover secondary reply is omitted for standalone bot report items to prevent duplicate copy.
-  assert.equal(botNavigationCardReply(asyncItem, asyncMessages), undefined);
+  // Hover secondary reply is omitted for standalone baka report items to prevent duplicate copy.
+  assert.equal(bakaNavigationCardReply(asyncItem, asyncMessages), undefined);
   // Outline sources stay wired for Markdown chapter extraction.
-  assert.deepEqual(botOutlineSources(asyncMessages), [
+  assert.deepEqual(bakaOutlineSources(asyncMessages), [
     {
       keyPrefix: '2:',
       text: '## 调研结论\n\n已完成三项核心指标排查并整理了建议。',
@@ -220,7 +225,7 @@ test('silent system wake-up turns without SendUser are strictly filtered out', (
       sequence: 40,
       turnId: 't-silent-worker',
       text: 'worker ping',
-      origin: { kind: 'bot_worker', sessionId: 'worker-3' },
+      origin: { kind: 'baka_worker', sessionId: 'worker-3' },
     }),
   ]);
 
@@ -228,8 +233,8 @@ test('silent system wake-up turns without SendUser are strictly filtered out', (
     landmarks: { through: 40, items: [] },
     userRows: history.userRows.values(),
     rowsByTurn: history.byTurn,
-    botView: 'bot',
-    botMessagesForTurn: () => [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: () => [],
   });
 
   assert.deepEqual(
@@ -270,19 +275,19 @@ test('scheduled automation and interleaved turns preserve strict chronological H
     makeRow({ sequence: 70, turnId: 't-7-human', text: '太好了，谢谢' }),
   ]);
 
-  const botTurns = new Map([
-    ['t-1-human', [makeBotMsg({ sequence: 1, turnId: 't-1-human', text: '好的，已启动。' })]],
+  const bakaTurns = new Map([
+    ['t-1-human', [makeBakaMsg({ sequence: 1, turnId: 't-1-human', text: '好的，已启动。' })]],
     [
       't-3-automation',
-      [makeBotMsg({ sequence: 2, turnId: 't-3-automation', text: '每日晨报：一切正常' })],
+      [makeBakaMsg({ sequence: 2, turnId: 't-3-automation', text: '每日晨报：一切正常' })],
     ],
     [
       't-5-completion',
-      [makeBotMsg({ sequence: 3, turnId: 't-5-completion', text: '构建已全部通过' })],
+      [makeBakaMsg({ sequence: 3, turnId: 't-5-completion', text: '构建已全部通过' })],
     ],
     [
       't-6-discovery',
-      [makeBotMsg({ sequence: 4, turnId: 't-6-discovery', text: '发现一条新告警' })],
+      [makeBakaMsg({ sequence: 4, turnId: 't-6-discovery', text: '发现一条新告警' })],
     ],
   ]);
 
@@ -297,29 +302,29 @@ test('scheduled automation and interleaved turns preserve strict chronological H
     },
     userRows: history.userRows.values(),
     rowsByTurn: history.byTurn,
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.deepEqual(
     items.map((item) => ({
       turnKey: item.turnKey,
-      botReply: Boolean(item.botReply),
+      bakaReply: Boolean(item.bakaReply),
       label: item.label,
     })),
     [
-      { turnKey: 't-0-old-landmark', botReply: false, label: '最早的历史提问' },
-      { turnKey: 't-1-human', botReply: false, label: '启动两个异步任务' },
-      { turnKey: 't-3-automation', botReply: true, label: '每日晨报：一切正常' },
-      { turnKey: 't-4-human', botReply: false, label: '收到，继续盯一下构建' },
-      { turnKey: 't-5-completion', botReply: true, label: '构建已全部通过' },
-      { turnKey: 't-6-discovery', botReply: true, label: '发现一条新告警' },
-      { turnKey: 't-7-human', botReply: false, label: '太好了，谢谢' },
+      { turnKey: 't-0-old-landmark', bakaReply: false, label: '最早的历史提问' },
+      { turnKey: 't-1-human', bakaReply: false, label: '启动两个异步任务' },
+      { turnKey: 't-3-automation', bakaReply: true, label: '每日晨报：一切正常' },
+      { turnKey: 't-4-human', bakaReply: false, label: '收到，继续盯一下构建' },
+      { turnKey: 't-5-completion', bakaReply: true, label: '构建已全部通过' },
+      { turnKey: 't-6-discovery', bakaReply: true, label: '发现一条新告警' },
+      { turnKey: 't-7-human', bakaReply: false, label: '太好了，谢谢' },
     ],
   );
 });
 
-test('non-Bot views (ordinary and unknown) have zero behavior change and ignore bot turns', () => {
+test('non-Baka views (ordinary and unknown) have zero behavior change and ignore baka turns', () => {
   const history = new HistoryRows();
   history.put([
     makeRow({ sequence: 10, turnId: 't-human', text: '普通会话提问' }),
@@ -330,28 +335,28 @@ test('non-Bot views (ordinary and unknown) have zero behavior change and ignore 
       origin: { kind: 'automation', automationId: 'a-1', title: '任务' },
     }),
   ]);
-  let queriedBot = false;
+  let queriedBaka = false;
   for (const view of ['ordinary', 'unknown']) {
     const items = buildTurnNavigationItems({
       landmarks: { through: 20, items: [] },
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
-      botView: view,
-      botMessagesForTurn: () => {
-        queriedBot = true;
-        return [makeBotMsg({ sequence: 1, turnId: 't-async', text: '不应出现' })];
+      bakaView: view,
+      bakaMessagesForTurn: () => {
+        queriedBaka = true;
+        return [makeBakaMsg({ sequence: 1, turnId: 't-async', text: '不应出现' })];
       },
     });
     assert.deepEqual(
       items.map((item) => item.turnKey),
       ['t-human'],
     );
-    assert.equal(items[0].botReply, undefined);
+    assert.equal(items[0].bakaReply, undefined);
   }
-  assert.equal(queriedBot, false);
+  assert.equal(queriedBaka, false);
 });
 
-test('handles unattached BotMessages, off-page outbox turns, partial turns, and attachment-only replies safely', () => {
+test('handles unattached BakaMessages, off-page outbox turns, partial turns, and attachment-only replies safely', () => {
   const history = new HistoryRows();
   // Partial turn at a page boundary: no user row loaded, only assistant body row.
   history.put([
@@ -364,14 +369,14 @@ test('handles unattached BotMessages, off-page outbox turns, partial turns, and 
     }),
   ]);
 
-  const botTurns = new Map([
-    ['', [makeBotMsg({ sequence: 1, text: 'unattached without turnId' })]],
-    ['t-offpage', [makeBotMsg({ sequence: 2, turnId: 't-offpage', text: 'older page reply' })]],
+  const bakaTurns = new Map([
+    ['', [makeBakaMsg({ sequence: 1, text: 'unattached without turnId' })]],
+    ['t-offpage', [makeBakaMsg({ sequence: 2, turnId: 't-offpage', text: 'older page reply' })]],
     [
       't-partial',
       [
-        makeBotMsg({ sequence: 3, turnId: 't-partial', text: '早期进度' }),
-        makeBotMsg({
+        makeBakaMsg({ sequence: 3, turnId: 't-partial', text: '早期进度' }),
+        makeBakaMsg({
           sequence: 4,
           turnId: 't-partial',
           text: '   ',
@@ -386,8 +391,8 @@ test('handles unattached BotMessages, off-page outbox turns, partial turns, and 
   rowsByTurn.set('t-unanchored', [
     { role: 'user', field: 'body', text: 'live only', turnId: 't-unanchored' },
   ]);
-  botTurns.set('t-unanchored', [
-    makeBotMsg({ sequence: 5, turnId: 't-unanchored', text: 'unanchored reply' }),
+  bakaTurns.set('t-unanchored', [
+    makeBakaMsg({ sequence: 5, turnId: 't-unanchored', text: 'unanchored reply' }),
   ]);
 
   const items = buildTurnNavigationItems({
@@ -397,44 +402,44 @@ test('handles unattached BotMessages, off-page outbox turns, partial turns, and 
     },
     userRows: history.userRows.values(),
     rowsByTurn,
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.deepEqual(
     items.map((item) => ({
       turnKey: item.turnKey,
       label: item.label,
-      botReply: Boolean(item.botReply),
+      bakaReply: Boolean(item.bakaReply),
     })),
     [
-      { turnKey: 't-landmark', label: '首页提问', botReply: false },
-      { turnKey: 't-partial', label: '[report.pdf +1]', botReply: true },
+      { turnKey: 't-landmark', label: '首页提问', bakaReply: false },
+      { turnKey: 't-partial', label: '[report.pdf +1]', bakaReply: true },
     ],
   );
 });
 
-test('botReplyNavigationLabel falls back to earlier non-empty SendUser message and bounds length', () => {
+test('bakaReplyNavigationLabel falls back to earlier non-empty SendUser message and bounds length', () => {
   const longText = '第一行摘要\n\n' + '细节内容'.repeat(100);
-  const bounded = botReplyNavigationLabel([
-    makeBotMsg({ sequence: 1, turnId: 't1', text: longText }),
+  const bounded = bakaReplyNavigationLabel([
+    makeBakaMsg({ sequence: 1, turnId: 't1', text: longText }),
   ]);
   assert.ok(bounded.length <= 240);
   assert.ok(bounded.startsWith('第一行摘要 细节内容'));
 
-  const fallback = botReplyNavigationLabel([
-    makeBotMsg({ sequence: 1, turnId: 't2', text: '有效汇报内容' }),
-    makeBotMsg({ sequence: 2, turnId: 't2', text: '   \n  ' }),
+  const fallback = bakaReplyNavigationLabel([
+    makeBakaMsg({ sequence: 1, turnId: 't2', text: '有效汇报内容' }),
+    makeBakaMsg({ sequence: 2, turnId: 't2', text: '   \n  ' }),
   ]);
   assert.equal(fallback, '有效汇报内容');
 
-  assert.equal(botReplyNavigationLabel([]), '');
+  assert.equal(bakaReplyNavigationLabel([]), '');
 });
 
-test('resolveLoadedNavigationAnchorKey anchors Bot report items directly to bot/<turnKey> bubble', () => {
+test('resolveLoadedNavigationAnchorKey anchors Baka report items directly to baka/<turnKey> bubble', () => {
   const entries = new Map([
     ['msg-10/body', { kind: 'row', key: 'msg-10/body' }],
-    ['bot/t-async', { kind: 'bot', key: 'bot/t-async' }],
+    ['baka/t-async', { kind: 'baka', key: 'baka/t-async' }],
   ]);
 
   const humanItem = {
@@ -447,30 +452,30 @@ test('resolveLoadedNavigationAnchorKey anchors Bot report items directly to bot/
     turnKey: 't-async',
     label: '异步汇报完成',
     order: orderOf(20),
-    botReply: true,
+    bakaReply: true,
     anchor: { kind: 'loaded', position: livePos(20) },
   };
 
-  // In Bot Chat, standalone Bot report jumps directly to BotReply bubble key.
+  // In Baka Chat, standalone Baka report jumps directly to BakaReply bubble key.
   assert.equal(
     resolveLoadedNavigationAnchorKey({
       item: asyncItem,
       reading: 'chat',
-      botView: 'bot',
+      bakaView: 'baka',
       resolveTrajectoryKey: () => null,
       lookupDisplayEntry: (key) => entries.get(key),
       // Hidden wake-up user row has no visible row entry in chat.
       lookupUserRowKey: () => 'msg-20/body',
     }),
-    'bot/t-async',
+    'baka/t-async',
   );
 
-  // In Bot Chat, human turn still jumps to the human message row.
+  // In Baka Chat, human turn still jumps to the human message row.
   assert.equal(
     resolveLoadedNavigationAnchorKey({
       item: humanItem,
       reading: 'chat',
-      botView: 'bot',
+      bakaView: 'baka',
       resolveTrajectoryKey: () => null,
       lookupDisplayEntry: (key) => entries.get(key),
       lookupUserRowKey: () => 'msg-10/body',
@@ -483,7 +488,7 @@ test('resolveLoadedNavigationAnchorKey anchors Bot report items directly to bot/
     resolveLoadedNavigationAnchorKey({
       item: asyncItem,
       reading: 'trajectory',
-      botView: 'bot',
+      bakaView: 'baka',
       resolveTrajectoryKey: (turnKey) => `trajectory/turn/${turnKey}`,
       lookupDisplayEntry: (key) => entries.get(key),
       lookupUserRowKey: () => null,
@@ -492,7 +497,7 @@ test('resolveLoadedNavigationAnchorKey anchors Bot report items directly to bot/
   );
 });
 
-test('landmarks with origin in Bot view keep backend sanitized label before bot.turns() catches up and upgrade once loaded', () => {
+test('landmarks with origin in Baka view keep backend sanitized label before baka.turns() catches up and upgrade once loaded', () => {
   const landmarks = {
     through: 30,
     items: [
@@ -511,24 +516,24 @@ test('landmarks with origin in Bot view keep backend sanitized label before bot.
     ],
   };
 
-  // Before bot.turns() catches up (empty map), cold-history Bot landmarks stay in the rail
+  // Before baka.turns() catches up (empty map), cold-history Baka landmarks stay in the rail
   // using the backend-sanitized item.label instead of disappearing.
   const beforeCatchUp = buildTurnNavigationItems({
     landmarks,
     userRows: [],
     rowsByTurn: new Map(),
-    botView: 'bot',
-    botMessagesForTurn: () => [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: () => [],
   });
   assert.deepEqual(
     beforeCatchUp.map((item) => ({
       turnKey: item.turnKey,
-      botReply: Boolean(item.botReply),
+      bakaReply: Boolean(item.bakaReply),
       label: item.label,
     })),
     [
-      { turnKey: 't-cold-auto', botReply: true, label: '后端清洗摘要（<=96B）' },
-      { turnKey: 't-cold-blank', botReply: true, label: '' },
+      { turnKey: 't-cold-auto', bakaReply: true, label: '后端清洗摘要（<=96B）' },
+      { turnKey: 't-cold-blank', bakaReply: true, label: '' },
     ],
   );
   assert.equal(resolveNavigationPreviewSync(beforeCatchUp[0], undefined), '后端清洗摘要（<=96B）');
@@ -539,19 +544,19 @@ test('landmarks with origin in Bot view keep backend sanitized label before bot.
     field: 'body',
   });
 
-  // Once bot.turns() catches up, the label upgrades seamlessly to the full SendUser summary.
-  const botTurns = new Map([
+  // Once baka.turns() catches up, the label upgrades seamlessly to the full SendUser summary.
+  const bakaTurns = new Map([
     [
       't-cold-auto',
-      [makeBotMsg({ sequence: 1, turnId: 't-cold-auto', text: '定时汇报完整正文摘要' })],
+      [makeBakaMsg({ sequence: 1, turnId: 't-cold-auto', text: '定时汇报完整正文摘要' })],
     ],
   ]);
   const afterCatchUp = buildTurnNavigationItems({
     landmarks,
     userRows: [],
     rowsByTurn: new Map(),
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
   assert.equal(afterCatchUp[0].label, '定时汇报完整正文摘要');
   assert.equal(afterCatchUp[1].label, '');
@@ -577,29 +582,29 @@ test('landmarks with origin are unconditionally blocked in unknown and ordinary 
     ],
   };
 
-  for (const botView of ['unknown', 'ordinary']) {
+  for (const bakaView of ['unknown', 'ordinary']) {
     const items = buildTurnNavigationItems({
       landmarks,
       userRows: [],
       rowsByTurn: new Map(),
-      botView,
-      botMessagesForTurn: () => [makeBotMsg({ sequence: 1, turnId: 't-auto', text: '汇报' })],
+      bakaView,
+      bakaMessagesForTurn: () => [makeBakaMsg({ sequence: 1, turnId: 't-auto', text: '汇报' })],
     });
     assert.deepEqual(
       items.map((item) => item.turnKey),
       ['t-human'],
-      `botView=${botView} must drop origin landmarks`,
+      `bakaView=${bakaView} must drop origin landmarks`,
     );
   }
 });
 
-test('bot turn anchor prefers body and preserves thinking field for Position::Row', () => {
-  const botTurns = new Map([
+test('baka turn anchor prefers body and preserves thinking field for Position::Row', () => {
+  const bakaTurns = new Map([
     [
       't-thinking-only',
-      [makeBotMsg({ sequence: 1, turnId: 't-thinking-only', text: '仅思考截断页汇报' })],
+      [makeBakaMsg({ sequence: 1, turnId: 't-thinking-only', text: '仅思考截断页汇报' })],
     ],
-    ['t-mixed', [makeBotMsg({ sequence: 2, turnId: 't-mixed', text: '混合行汇报' })]],
+    ['t-mixed', [makeBakaMsg({ sequence: 2, turnId: 't-mixed', text: '混合行汇报' })]],
   ]);
 
   const rowsByTurn = new Map([
@@ -640,8 +645,8 @@ test('bot turn anchor prefers body and preserves thinking field for Position::Ro
     landmarks: { through: 40, items: [] },
     userRows: [],
     rowsByTurn,
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.deepEqual(
@@ -662,11 +667,11 @@ test('bot turn anchor prefers body and preserves thinking field for Position::Ro
   );
 });
 
-test('cold-history Bot report landmark stays navigable when historyRows resets to another window', () => {
-  const botTurns = new Map([
+test('cold-history Baka report landmark stays navigable when historyRows resets to another window', () => {
+  const bakaTurns = new Map([
     [
       't-old-async',
-      [makeBotMsg({ sequence: 1, turnId: 't-old-async', text: '## 历史异步汇报\n\n详细结论' })],
+      [makeBakaMsg({ sequence: 1, turnId: 't-old-async', text: '## 历史异步汇报\n\n详细结论' })],
     ],
   ]);
 
@@ -686,28 +691,28 @@ test('cold-history Bot report landmark stays navigable when historyRows resets t
     },
     userRows: [],
     rowsByTurn: new Map(),
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaTurns.get(turnKey) ?? [],
   });
 
   assert.deepEqual(
     items.map((item) => ({
       turnKey: item.turnKey,
       anchorKind: item.anchor.kind,
-      botReply: Boolean(item.botReply),
+      bakaReply: Boolean(item.bakaReply),
       label: item.label,
     })),
     [
       {
         turnKey: 't-old-async',
         anchorKind: 'landmark',
-        botReply: true,
+        bakaReply: true,
         label: '## 历史异步汇报 详细结论',
       },
       {
         turnKey: 't-recent-human',
         anchorKind: 'landmark',
-        botReply: false,
+        bakaReply: false,
         label: '最近的提问',
       },
     ],
@@ -719,24 +724,24 @@ test('cold-history Bot report landmark stays navigable when historyRows resets t
   });
 });
 
-test('landmark refresh allows same-through refetch on Bot eligibility change and rejects stale in-flight responses', () => {
-  const state = createLandmarkRefreshState('bot');
+test('landmark refresh allows same-through refetch on Baka eligibility change and rejects stale in-flight responses', () => {
+  const state = createLandmarkRefreshState('baka');
 
-  // Initial fetch at through=200 under archived former-Bot view ('bot').
-  const botTicket = beginLandmarkRequest(state, 200, 'bot');
-  assert.deepEqual(botTicket, { generation: 0, eligibility: 'bot', through: 200 });
+  // Initial fetch at through=200 under archived former-Baka view ('baka').
+  const bakaTicket = beginLandmarkRequest(state, 200, 'baka');
+  assert.deepEqual(bakaTicket, { generation: 0, eligibility: 'baka', through: 200 });
   // Duplicate request at the same through and eligibility is suppressed.
-  assert.equal(beginLandmarkRequest(state, 200, 'bot'), null);
+  assert.equal(beginLandmarkRequest(state, 200, 'baka'), null);
 
-  // User restores archived former Bot A in place -> eligibility flips 'bot' -> 'ordinary'
+  // User restores archived former Baka A in place -> eligibility flips 'baka' -> 'ordinary'
   // without advancing through (still 200). Must issue a fresh request with bumped generation.
   const restoredTicket = beginLandmarkRequest(state, 200, 'ordinary');
   assert.deepEqual(restoredTicket, { generation: 1, eligibility: 'ordinary', through: 200 });
 
-  // Stale in-flight response from the old 'bot' generation must NOT overwrite restored landmarks.
-  assert.equal(applyLandmarkResponse(state, botTicket), false);
+  // Stale in-flight response from the old 'baka' generation must NOT overwrite restored landmarks.
+  assert.equal(applyLandmarkResponse(state, bakaTicket), false);
   // Stale failure from the old generation must NOT reset freshness or report an error.
-  assert.equal(failLandmarkRequest(state, botTicket), false);
+  assert.equal(failLandmarkRequest(state, bakaTicket), false);
 
   // Fresh human-only response for generation 1 applies cleanly.
   assert.equal(applyLandmarkResponse(state, restoredTicket), true);
@@ -751,7 +756,7 @@ test('landmark refresh allows same-through refetch on Bot eligibility change and
   assert.equal(applyLandmarkResponse(state, retryTicket), true);
 });
 
-test('buildTurnNavigationItems omits Room-only roomReply landmarks in Bot Chat while preserving SendUser and Trajectory jumps', () => {
+test('buildTurnNavigationItems omits Room-only roomReply landmarks in Baka Chat while preserving SendUser and Trajectory jumps', () => {
   const roomOnlyLandmark = {
     turnId: 't-room-only',
     importedTurn: null,
@@ -781,7 +786,7 @@ test('buildTurnNavigationItems omits Room-only roomReply landmarks in Bot Chat w
     label: 'Direct prompt',
     origin: null,
   };
-  const botMessages = new Map([
+  const bakaMessages = new Map([
     [
       't-room-escalated',
       [
@@ -804,8 +809,8 @@ test('buildTurnNavigationItems omits Room-only roomReply landmarks in Bot Chat w
     },
     userRows: [],
     reading: 'chat',
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botMessages.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaMessages.get(turnKey) ?? [],
   });
   assert.deepEqual(
     chatItems.map((item) => ({ turnKey: item.turnKey, label: item.label })),
@@ -822,11 +827,49 @@ test('buildTurnNavigationItems omits Room-only roomReply landmarks in Bot Chat w
     },
     userRows: [],
     reading: 'trajectory',
-    botView: 'bot',
-    botMessagesForTurn: (turnKey) => botMessages.get(turnKey) ?? [],
+    bakaView: 'baka',
+    bakaMessagesForTurn: (turnKey) => bakaMessages.get(turnKey) ?? [],
   });
   assert.deepEqual(
     trajectoryItems.map((item) => item.turnKey),
     ['t-room-only', 't-room-escalated', 't-direct'],
+  );
+});
+
+test('offscreen Baka reply row keys resolve turnKey and Markdown outline sources without prefix truncation', () => {
+  const rowKey = bakaTurnRowKey('turn-42');
+  assert.equal(rowKey, 'baka/turn-42');
+  assert.equal(parseBakaTurnRowKey(rowKey), 'turn-42');
+  assert.equal(parseBakaTurnRowKey('row-normal-1'), null);
+
+  const byTurn = new Map([
+    [
+      'turn-42',
+      [
+        {
+          sequence: 7,
+          messageId: 'm-7',
+          index: 0,
+          text: '# Summary\n\n## Next Steps\n\nDone.',
+          at: 700,
+          turnId: 'turn-42',
+        },
+      ],
+    ],
+  ]);
+
+  assert.deepEqual(
+    bakaRowOutputSources(rowKey, (turnKey) => byTurn.get(turnKey) ?? []),
+    [
+      {
+        keyPrefix: '7:',
+        text: '# Summary\n\n## Next Steps\n\nDone.',
+        streaming: false,
+      },
+    ],
+  );
+  assert.equal(
+    bakaRowOutputSources('row-normal-1', (turnKey) => byTurn.get(turnKey) ?? []),
+    null,
   );
 });

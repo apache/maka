@@ -25,8 +25,6 @@ anstyle-wincon@3.0.11		X										X
 anstyle@1.0.14		X										X							
 anyhow@1.0.105		X										X							
 append-only-vec@0.1.10		X										X							
-apple-cf@0.9.3		X										X							
-apple-metal@0.8.8		X										X							
 apple-native-keyring-store@1.0.2		X										X							
 apply-patch@0.4.0		X																	
 ar_archive_writer@0.5.3			X																
@@ -247,7 +245,6 @@ dlopen2@0.8.2												X
 document-features@0.2.12		X										X							
 dom_query@0.30.0												X							
 dom_smoothie@0.20.0												X							
-doom-fish-utils@0.3.3		X										X							
 dotenvy@0.15.7												X							
 downcast-rs@1.2.1		X										X							
 dragonbox_ecma@0.1.12			X			X													
@@ -1033,7 +1030,6 @@ schannel@0.1.30												X
 schemars_derive@1.2.3												X							
 schemars@1.2.3												X							
 scopeguard@1.2.0		X										X							
-screencapturekit@8.0.1		X										X							
 sec1@0.8.1		X										X							
 seccompiler@0.5.0		X			X														
 secret-service@5.2.0		X										X							

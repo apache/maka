@@ -25,7 +25,7 @@ import type {
   AgentSessionListScope,
   AgentSessionPage,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { assembleChildren } from './botTranscriptCore';
+import { assembleChildren } from './bakaTranscriptCore';
 import type { Host } from './host';
 import { isObservationCancelled } from './text';
 

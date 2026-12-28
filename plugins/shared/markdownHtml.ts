@@ -127,7 +127,7 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[((?:[^[\]]|\[[^[\]\n]*\])*|[^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
   let match: RegExpExecArray | null = tokenRe.exec(raw);
