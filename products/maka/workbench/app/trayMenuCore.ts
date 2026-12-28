@@ -721,6 +721,7 @@ export function buildNativeTrayMenu(
   const raw: NativeTrayMenuItem[] = [];
   const overflowTools: NativeTrayMenuItem[] = [];
   let inlineToolCount = 0;
+  let firstToolInsertIndex = -1;
   let lastInlineToolIndex = -1;
   let hasQuit = false;
 
@@ -779,6 +780,9 @@ export function buildNativeTrayMenu(
       ...(shortcut ? { shortcut } : {}),
       onSelect: () => context.runTool(tool.key),
     };
+    if (firstToolInsertIndex === -1) {
+      firstToolInsertIndex = raw.length;
+    }
     if (inlineToolCount < maxInlineTools) {
       raw.push(toolItem);
       lastInlineToolIndex = raw.length - 1;
@@ -796,6 +800,8 @@ export function buildNativeTrayMenu(
     };
     if (lastInlineToolIndex >= 0) {
       raw.splice(lastInlineToolIndex + 1, 0, moreItem);
+    } else if (firstToolInsertIndex >= 0) {
+      raw.splice(firstToolInsertIndex, 0, moreItem);
     } else {
       raw.push(moreItem);
     }

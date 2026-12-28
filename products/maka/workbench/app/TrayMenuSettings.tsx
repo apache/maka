@@ -58,14 +58,17 @@ import {
   captionTextStyle,
   fontSizes,
   IconButton,
+  isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
+  quietFocusStyle,
   quietHoverStyle,
   radius,
   sectionHeaderTextStyle,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+const alwaysShowControls = () => terminal || isTouchIdiom();
 
 function systemActionLabel(id: TraySystemActionId): string {
   switch (id) {
@@ -194,56 +197,44 @@ function TrayMenuSeparatorRow(props: {
 }) {
   const hovered = signal(false);
   const focused = signal(false);
-  const controlsVisible = () => terminal || hovered() || focused();
+  const controlsVisible = () => alwaysShowControls() || hovered() || focused();
+  const highlighted = () => !alwaysShowControls() && (hovered() || focused());
   return (
     <View
+      focusable={!alwaysShowControls()}
+      accessibilityLabel={tr('Separator')}
+      focusVisibleStyle={quietFocusStyle()}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
       style={{
-        height: terminal ? 16 : 26,
+        height: terminal ? 16 : isTouchIdiom() ? 36 : 26,
         paddingHorizontal: settingsInset,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 10,
-        backgroundColor:
-          !terminal && controlsVisible() ? quietHoverStyle().backgroundColor : undefined,
+        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
       }}
     >
       <View
         accessibilityElementsHidden
         style={{
           flex: 1,
+          minWidth: 16,
           height: lineWidth(),
           backgroundColor: C.line,
           pointerEvents: 'none',
         }}
       />
-      <View
-        style={
-          terminal
-            ? { flexShrink: 0 }
-            : {
-                position: 'absolute',
-                right: settingsInset,
-                top: 0,
-                bottom: 0,
-                justifyContent: 'center',
-                paddingLeft: 8,
-                backgroundColor: controlsVisible() ? quietHoverStyle().backgroundColor : undefined,
-                opacity: controlsVisible() ? 1 : 0,
-                pointerEvents: controlsVisible() ? 'auto' : 'none',
-              }
-        }
-      >
+      <If when={controlsVisible()}>
         <TrayReorderControls
           items={props.items}
           index={props.index}
           entry={props.entry}
           label={() => tr('Separator')}
         />
-      </View>
+      </If>
     </View>
   );
 }
@@ -258,10 +249,15 @@ function TrayMenuEntryRow(props: {
 }) {
   const hovered = signal(false);
   const focused = signal(false);
-  const controlsVisible = () => terminal || hovered() || focused();
+  const controlsVisible = () => alwaysShowControls() || hovered() || focused();
+  const highlighted = () => !alwaysShowControls() && (hovered() || focused());
   const hasTrailingMeta = () => Boolean(props.meta().statusBadge || props.meta().shortcut);
+  const showTrailingMeta = () => hasTrailingMeta() && (alwaysShowControls() || !controlsVisible());
   return (
     <View
+      focusable={!alwaysShowControls()}
+      accessibilityLabel={props.label()}
+      focusVisibleStyle={quietFocusStyle()}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
@@ -273,8 +269,7 @@ function TrayMenuEntryRow(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
-        backgroundColor:
-          !terminal && controlsVisible() ? quietHoverStyle().backgroundColor : undefined,
+        backgroundColor: highlighted() ? quietHoverStyle().backgroundColor : undefined,
       }}
     >
       <If when={props.showLine()}>
@@ -307,47 +302,42 @@ function TrayMenuEntryRow(props: {
           </Text>
         </If>
       </View>
-      <If when={hasTrailingMeta()}>
+      <If when={showTrailingMeta() || controlsVisible()}>
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 6,
+            gap: 8,
             flexShrink: 0,
-            opacity: !terminal && controlsVisible() ? 0 : 1,
-            pointerEvents: 'none',
           }}
         >
-          <If when={Boolean(props.meta().statusBadge)}>
-            <TrayStatusPill label={props.meta().statusBadge!} />
+          <If when={showTrailingMeta()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                flexShrink: 0,
+              }}
+            >
+              <If when={Boolean(props.meta().statusBadge)}>
+                <TrayStatusPill label={props.meta().statusBadge!} />
+              </If>
+              <If when={Boolean(props.meta().shortcut)}>
+                <QuickKeycap label={props.meta().shortcut!} />
+              </If>
+            </View>
           </If>
-          <If when={Boolean(props.meta().shortcut)}>
-            <QuickKeycap label={props.meta().shortcut!} />
+          <If when={controlsVisible()}>
+            <TrayReorderControls
+              items={props.items}
+              index={props.index}
+              entry={props.entry}
+              label={props.label}
+            />
           </If>
         </View>
       </If>
-      <View
-        style={
-          terminal
-            ? { flexShrink: 0 }
-            : {
-                position: 'absolute',
-                right: settingsInset,
-                top: 0,
-                bottom: 0,
-                justifyContent: 'center',
-                opacity: controlsVisible() ? 1 : 0,
-                pointerEvents: controlsVisible() ? 'auto' : 'none',
-              }
-        }
-      >
-        <TrayReorderControls
-          items={props.items}
-          index={props.index}
-          entry={props.entry}
-          label={props.label}
-        />
-      </View>
     </View>
   );
 }

@@ -1554,7 +1554,7 @@ export function QuickToolsSettings(props: {
                 marginTop: terminal ? 0 : -14,
               }}
             >
-              <Each of={sharedSwitchFootnotes()} key={(entry) => entry.title}>
+              <Each of={sharedSwitchFootnotes()} key={(entry) => entry.key}>
                 {(entry) => (
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                     <Text

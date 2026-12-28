@@ -621,13 +621,32 @@ test('formatQuickToolSummary emits at most one core dimension in priority order 
 
   assert.deepEqual(
     collectSharedSwitchFootnotes([
-      { title: 'Screenshot', sharesSwitchWith: [] },
-      { title: 'Quick Links', sharesSwitchWith: ['Text Snippets'] },
-      { title: 'Text Snippets', sharesSwitchWith: ['Quick Links'] },
+      { key: 'screenshot-ui/tool', title: 'Screenshot', sharesSwitchWith: [] },
+      { key: 'quick-library-ui/links', title: 'Quick Links', sharesSwitchWith: ['Text Snippets'] },
+      {
+        key: 'quick-library-ui/snippets',
+        title: 'Text Snippets',
+        sharesSwitchWith: ['Quick Links'],
+      },
+      // Duplicate titles still retain distinct keys so <Each> keys never collide.
+      { key: 'community-links/tool', title: 'Quick Links', sharesSwitchWith: ['Extra'] },
     ]),
     [
-      { title: 'Quick Links', sharedWith: ['Text Snippets'] },
-      { title: 'Text Snippets', sharedWith: ['Quick Links'] },
+      {
+        key: 'quick-library-ui/links',
+        title: 'Quick Links',
+        sharedWith: ['Text Snippets'],
+      },
+      {
+        key: 'quick-library-ui/snippets',
+        title: 'Text Snippets',
+        sharedWith: ['Quick Links'],
+      },
+      {
+        key: 'community-links/tool',
+        title: 'Quick Links',
+        sharedWith: ['Extra'],
+      },
     ],
   );
 });

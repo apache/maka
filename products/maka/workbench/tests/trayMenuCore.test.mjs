@@ -760,6 +760,23 @@ test('buildNativeTrayMenu collapses visible quick tools beyond 5 into More quick
   more.submenu[1].onSelect();
   assert.deepEqual(seven.ranTools, ['plugin-6/tool/run', 'plugin-7/tool/run']);
 
+  // maxInlineTools === 0 anchors the More quick tools submenu at the first visible tool slot,
+  // keeping it in the quick-tools group rather than dropping it above Quit.
+  const zeroInline = makeContext({
+    tools: sevenTools.slice(0, 2),
+    maxInlineTools: 0,
+    moreToolsLabel: 'More quick tools',
+  });
+  const zeroInlineMenu = buildNativeTrayMenu(items, zeroInline.ctx);
+  assert.deepEqual(
+    zeroInlineMenu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'More quick tools', '---', 'label:settings', 'label:quit'],
+  );
+  assert.deepEqual(
+    zeroInlineMenu[2].submenu.map((item) => item.label),
+    ['Tool 1', 'Tool 2'],
+  );
+
   // Non-macOS omits SF Symbols on system items and submenu.
   const winMenu = buildNativeTrayMenu(items, makeContext({ os: 'windows', tools: sevenTools }).ctx);
   assert.equal(winMenu[0].symbol, undefined);

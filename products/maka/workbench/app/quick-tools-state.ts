@@ -373,16 +373,22 @@ export function formatQuickToolSummary(options: {
 }
 
 export interface SharedSwitchFootnote {
+  readonly key: string;
   readonly title: string;
   readonly sharedWith: readonly string[];
 }
 
 export function collectSharedSwitchFootnotes(
-  plugins: readonly { readonly title: string; readonly sharesSwitchWith: readonly string[] }[],
+  plugins: readonly {
+    readonly key: string;
+    readonly title: string;
+    readonly sharesSwitchWith: readonly string[];
+  }[],
 ): readonly SharedSwitchFootnote[] {
   return plugins
     .filter((plugin) => plugin.sharesSwitchWith.length > 0)
     .map((plugin) => ({
+      key: plugin.key,
       title: plugin.title,
       sharedWith: plugin.sharesSwitchWith,
     }));
