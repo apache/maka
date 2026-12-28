@@ -135,6 +135,20 @@ pub trait VadDetector: Send {
     fn reset(&mut self);
 }
 
+impl<D: VadDetector + ?Sized> VadDetector for Box<D> {
+    fn frame_samples(&self) -> usize {
+        (**self).frame_samples()
+    }
+
+    fn detect(&mut self, samples: &[i16]) -> VadDecision {
+        (**self).detect(samples)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset()
+    }
+}
+
 /// Endpointing state machine states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

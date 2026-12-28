@@ -50,6 +50,7 @@ maka-sandbox.workspace = true
 maka-providers.workspace = true
 maka-model.workspace = true
 maka-network.workspace = true
+ort.workspace = true
 futures-util.workspace = true
 schemars.workspace = true
 sha2.workspace = true
