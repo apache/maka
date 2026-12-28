@@ -166,6 +166,7 @@ import {
   hasChatSpace,
   loadInstalledRoomSpaces,
   normalizeRoomLayout,
+  planRoomMessageReveal,
   primarySpaceBinding,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
@@ -2453,20 +2454,34 @@ export function RoomTimeline(props: {
 
   const focusMessage = async (messageId: string) => {
     cancelRoomRestore();
+    const revealAction = planRoomMessageReveal(roomLayout(), {
+      pluginSpaceActive: pluginSpaceActive(),
+      chatDrawerOpen: chatDrawerOpen(),
+    });
+    if (revealAction === 'open-drawer') {
+      rowOffsets.clear();
+      chatDrawerOpen.set(true);
+    } else if (revealAction === 'escape-to-chat') {
+      rowOffsets.clear();
+      localEscapedToChat.set(true);
+    }
     try {
       await runTimeline(async () => {
         if (!alive) return;
+        atEnd.set(false);
         if (!map().has(messageId)) {
-          atEnd.set(false);
           rowOffsets.clear();
+          const page = await read({ kind: 'around_message', messageId });
+          if (!alive) return;
           pendingScrollId = messageId;
-          publish(await read({ kind: 'around_message', messageId }), 'replace');
+          publish(page, 'replace');
         } else if (!scrollToMessage(messageId)) {
           pendingScrollId = messageId;
         }
       });
       if (alive) flashHighlight(messageId);
     } catch (reason) {
+      if (pendingScrollId === messageId) pendingScrollId = null;
       if (alive) error.set(reasonText(reason));
     }
   };
@@ -3080,7 +3095,8 @@ export function RoomTimeline(props: {
                     tryApplyRestore();
                   } else if (holdTail()) {
                     tryPlace();
-                  } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
+                  } else if (pendingScrollId === null && atEnd() && after() === null)
+                    scroll?.scrollToEnd({ animated: false });
                 }}
               >
                 <If when={before()}>

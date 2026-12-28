@@ -103,7 +103,7 @@ import {
   windowDrag,
   windowTitle,
 } from './chrome';
-import { CONTROL_RADIUS } from './sideCardLayout';
+import { CONTROL_RADIUS, promoteSidePane } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -1492,6 +1492,26 @@ function App(
     const card = sideCard();
     if (card !== null && card.parent !== selected()) void closeSideCard();
   });
+  const revealExistingSide = (id: string): boolean => {
+    const existing = sideFor(id);
+    if (existing) {
+      const existingIndex = sides().indexOf(existing);
+      if (existingIndex < 0) return false;
+      if (!sideVisible(existingIndex)) {
+        const promoted = promoteSidePane(sides(), existingIndex, visibleSides(), preferredSide());
+        if (!promoted) return false;
+        sides.set(promoted);
+      }
+      existing.handle()?.revealConversation?.();
+      return true;
+    }
+    if (sideCard()?.pane()?.id() === id) {
+      if (conversationLayout().sideOverlay) return false;
+      sideCard()?.pane()?.handle()?.revealConversation?.();
+      return true;
+    }
+    return false;
+  };
   const openSide = async (
     pane: SidePane,
     id: string | null,
@@ -1502,22 +1522,31 @@ function App(
     if (!alive || blocked() || !(await releaseAssistant(id, current)) || !current()) return false;
     const original = pane.id();
     if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
+    if (id !== null && id !== original) {
+      const currentIndex = sides().indexOf(pane);
+      if (currentIndex < 0 || !sideVisible(currentIndex)) return false;
+      if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+        return revealExistingSide(id);
+      }
+    }
     const owner = pane.handle();
     try {
       if (id !== original && owner && !(await owner.leave(current))) return false;
       if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
-      if (
-        !alive ||
-        !current() ||
-        blocked() ||
-        index < 0 ||
-        pane.id() !== original ||
-        (id !== null &&
-          id !== original &&
-          (!sideVisible(index) || id === selected() || openElsewhere(id)))
-      )
-        return false;
+      if (!alive || !current() || blocked() || index < 0 || pane.id() !== original) return false;
+      if (id !== null && id !== original) {
+        if (!sideVisible(index)) return false;
+        if (id === selected()) {
+          sides.set(sides().filter((side) => side !== pane));
+          session()?.revealConversation?.();
+          return true;
+        }
+        if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+          return revealExistingSide(id);
+        }
+        if (openElsewhere(id)) return false;
+      }
       batch(() => {
         if (id === null) {
           sides.set(sides().filter((side) => side !== pane));
@@ -2800,7 +2829,15 @@ function App(
   const roomsModeSwitchBar = makeModeSwitch('rooms');
 
   function openBeside(id: string) {
-    if (!alive || blocked() || id === selected() || sideFor(id)) return;
+    if (!alive || blocked()) return;
+    if (id === selected()) {
+      session()?.revealConversation?.();
+      return;
+    }
+    if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+      revealExistingSide(id);
+      return;
+    }
     if (assistant()?.id() === id) {
       void closeLauncher().then((closed) => {
         if (closed) openBeside(id);

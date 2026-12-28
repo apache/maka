@@ -35,6 +35,7 @@ import {
   isLocalSpaceMessage,
   isRoomModelShareRequest,
   mountSpaceInLayout,
+  planRoomMessageReveal,
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
@@ -692,4 +693,45 @@ test('disconnected and replaced rooms both settle requests without returning a s
   const response = dispatchRoomModelShare(host, request, () => token);
   token = 'replacement';
   assert.deepEqual(await response, expected);
+});
+
+test('planRoomMessageReveal expands collapsed chat drawer or locally escapes plugin-only spaces', () => {
+  const pluginWithChat = {
+    primary: 'board',
+    spaces: [
+      { id: 'board', package: 'acme.board', entry: 'main', config: {}, authority: 'home' },
+      { id: CHAT_SPACE_ID, package: CHAT_PACKAGE, entry: 'main', config: {}, authority: 'home' },
+    ],
+    bindings: [],
+  };
+  const pluginOnly = {
+    primary: 'board',
+    spaces: [{ id: 'board', package: 'acme.board', entry: 'main', config: {}, authority: 'home' }],
+    bindings: [],
+  };
+
+  // Plugin space active with collapsed chat drawer -> open drawer.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: true, chatDrawerOpen: false }),
+    'open-drawer',
+  );
+  // Drawer already open -> no layout toggle needed.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: true, chatDrawerOpen: true }),
+    'none',
+  );
+  // Plugin-only room without chat companion space -> local escape to chat.
+  assert.equal(
+    planRoomMessageReveal(pluginOnly, { pluginSpaceActive: true, chatDrawerOpen: false }),
+    'escape-to-chat',
+  );
+  // Normal chat view or already locally escaped -> no-op.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: false, chatDrawerOpen: false }),
+    'none',
+  );
+  assert.equal(
+    planRoomMessageReveal(defaultChatLayout(), { pluginSpaceActive: false, chatDrawerOpen: false }),
+    'none',
+  );
 });

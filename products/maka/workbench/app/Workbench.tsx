@@ -87,6 +87,7 @@ import {
   SIDE_CARD_WIDTH,
   SIDE_CARD_Z_INDEX,
   WORKBENCH_CELL,
+  sidePaneVisible,
   type FloatingSideCardPosition,
 } from './sideCardLayout';
 import { sidebarPreferences } from './sidebarPreferences';
@@ -130,11 +131,7 @@ export const isBrowserDocked = (options: {
   ).canDock;
 export const canDockPreview = () => workbenchLayout(DEFAULT_SIDEBAR_WIDTH, 0, true).previewDocked;
 
-export function sidePaneVisible(index: number, slots: number, preferred: number) {
-  if (index < 0) return false;
-  if (preferred < slots) return index < slots;
-  return index === preferred || index < slots - 1;
-}
+export { sidePaneVisible };
 
 export function createPreviewDialog(props: { shown(): boolean; suppressed(): boolean }) {
   return () => props.shown() && !canDockPreview() && !props.suppressed();

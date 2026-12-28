@@ -364,3 +364,31 @@ test('createSideCardDragController handles slop, clamping, resize re-drag, cance
   assert.equal(customPosition, null);
   assert.equal(getPlacement().custom, false);
 });
+
+test('promoteSidePane brings a hidden side pane into a visible slot without dropping siblings', () => {
+  // Two side panes open; narrowing to 1 slot hides pane B at index 1.
+  assert.equal(layout.sidePaneVisible(0, 1, -1), true);
+  assert.equal(layout.sidePaneVisible(1, 1, -1), false);
+  assert.deepEqual(layout.promoteSidePane(['A', 'B'], 1, 1, -1), ['B', 'A']);
+
+  // Already-visible pane does not churn ordering.
+  assert.equal(layout.promoteSidePane(['A', 'B'], 0, 1, -1), null);
+  assert.equal(layout.promoteSidePane(['A', 'B'], 1, 2, -1), null);
+
+  // Out-of-bounds or zero-slot layouts return null.
+  assert.equal(layout.promoteSidePane(['A', 'B'], -1, 1, -1), null);
+  assert.equal(layout.promoteSidePane(['A', 'B'], 2, 1, -1), null);
+  assert.equal(layout.promoteSidePane(['A', 'B'], 1, 0, -1), null);
+
+  // When 2 slots are visible and preferred pins index 1 (B), promoting hidden index 2 (C)
+  // keeps both C (at 0) and preferred B (now at 2) visible.
+  assert.equal(layout.sidePaneVisible(2, 2, 1), false);
+  const promotedWithPreferred = layout.promoteSidePane(['A', 'B', 'C'], 2, 2, 1);
+  assert.deepEqual(promotedWithPreferred, ['C', 'A', 'B']);
+  assert.equal(layout.sidePaneVisible(0, 2, 2), true);
+  assert.equal(layout.sidePaneVisible(2, 2, 2), true);
+
+  // When only 1 slot is visible and docked preview pins index 0 (A), promoting B would
+  // still leave index 0 hidden because preferred shifts to index 1.
+  assert.equal(layout.promoteSidePane(['A', 'B'], 1, 1, 0), null);
+});
