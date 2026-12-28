@@ -62,11 +62,6 @@
     return NO;
 }
 
-- (void)dragInteraction:(UIDragInteraction *)interaction sessionWillBegin:(id<UIDragSession>)session {
-    // A file lives on a pushed page. Pop only once UIKit owns the lifted item.
-    if (self.notify) self.notify(self.reference.key);
-}
-
 - (BOOL)dropInteraction:(UIDropInteraction *)interaction canHandleSession:(id<UIDropSession>)session {
     if (!session.localDragSession || session.items.count != 1) return NO;
     MakaReference *item = session.items.firstObject.localObject;
