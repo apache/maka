@@ -919,12 +919,80 @@ fn contains_needle_with_overlap(overlap: &mut Vec<u8>, chunk: &[u8], needle: &[u
     found
 }
 
-/// Inspect a text result stream in ONE bounded O(1)-memory pass for both:
+const TEXT_EXCLUSION_SLICE_BYTES: usize = 32 * 1024;
+
+/// Bounded O(1)-memory incremental text scanner checking both:
 /// 1. Complete RFC 8259 JSON matching `is_manage_memory_json` (single-line or pretty-printed), and
 /// 2. Diagnostic substring `"Current pinned: ["`.
 ///
 /// Mirrors `maka_agent_state::recall::is_manage_memory_result_text` identically across
 /// 100-byte and multi-megabyte results with no size threshold or prefix cliff.
+struct TextExclusionScanner {
+    overlap: Vec<u8>,
+    saw_first_non_ws: bool,
+    json_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    json_handle: Option<tokio::task::JoinHandle<bool>>,
+}
+
+impl TextExclusionScanner {
+    fn new() -> Self {
+        Self {
+            overlap: Vec::with_capacity(MANAGE_MEMORY_DIAGNOSTIC_NEEDLE.len() * 2),
+            saw_first_non_ws: false,
+            json_tx: None,
+            json_handle: None,
+        }
+    }
+
+    async fn abort(&mut self) {
+        self.json_tx = None;
+        if let Some(handle) = self.json_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    async fn feed(&mut self, chunk: &[u8], stop: &CancellationToken) -> Result<bool, String> {
+        if stop.is_cancelled() {
+            self.abort().await;
+            return Err("agent_history_cancelled".into());
+        }
+        if contains_needle_with_overlap(&mut self.overlap, chunk, MANAGE_MEMORY_DIAGNOSTIC_NEEDLE) {
+            self.abort().await;
+            return Ok(true);
+        }
+        if !chunk.is_empty() {
+            if !self.saw_first_non_ws {
+                if let Some(pos) = chunk
+                    .iter()
+                    .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    self.saw_first_non_ws = true;
+                    if chunk[pos] == b'{' {
+                        let (tx, handle) = spawn_manage_memory_json_parser();
+                        if tx.send(chunk[pos..].to_vec()).await.is_ok() {
+                            self.json_tx = Some(tx);
+                        }
+                        self.json_handle = Some(handle);
+                    }
+                }
+            } else if let Some(tx) = self.json_tx.as_ref()
+                && tx.send(chunk.to_vec()).await.is_err()
+            {
+                self.json_tx = None;
+            }
+        }
+        Ok(false)
+    }
+
+    async fn finish(mut self) -> bool {
+        self.json_tx = None;
+        if let Some(handle) = self.json_handle.take() {
+            return handle.await.unwrap_or(false);
+        }
+        false
+    }
+}
+
 async fn stream_text_is_manage_memory_or_diagnostic(
     bytes: SourceBytes,
     budget: &Arc<dyn SourceBudget>,
@@ -932,62 +1000,42 @@ async fn stream_text_is_manage_memory_or_diagnostic(
 ) -> Result<bool, String> {
     let mut cursor = bytes.open(budget.clone());
     let mut buffer = budget
-        .allocate(32 * 1024)
+        .allocate(TEXT_EXCLUSION_SLICE_BYTES)
         .await
         .map_err(|e| e.to_string())?;
-    let mut overlap = Vec::with_capacity(MANAGE_MEMORY_DIAGNOSTIC_NEEDLE.len() * 2);
-    let mut saw_first_non_ws = false;
-    let mut json_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>> = None;
-    let mut json_handle: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut scanner = TextExclusionScanner::new();
 
     loop {
         if stop.is_cancelled() {
-            drop(json_tx);
-            if let Some(handle) = json_handle {
-                let _ = handle.await;
-            }
+            scanner.abort().await;
             return Err("agent_history_cancelled".into());
         }
         let read = cursor.read_chunk(buffer).await.map_err(|e| e.to_string())?;
         let chunk = &read.buffer.as_ref()[..read.bytes_read];
-        if contains_needle_with_overlap(&mut overlap, chunk, MANAGE_MEMORY_DIAGNOSTIC_NEEDLE) {
-            drop(json_tx);
-            if let Some(handle) = json_handle {
-                let _ = handle.await;
-            }
+        if scanner.feed(chunk, stop).await? {
             return Ok(true);
-        }
-        if !chunk.is_empty() {
-            if !saw_first_non_ws {
-                if let Some(pos) = chunk
-                    .iter()
-                    .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                {
-                    saw_first_non_ws = true;
-                    if chunk[pos] == b'{' {
-                        let (tx, handle) = spawn_manage_memory_json_parser();
-                        if tx.send(chunk[pos..].to_vec()).await.is_ok() {
-                            json_tx = Some(tx);
-                        }
-                        json_handle = Some(handle);
-                    }
-                }
-            } else if let Some(tx) = json_tx.as_ref()
-                && tx.send(chunk.to_vec()).await.is_err()
-            {
-                json_tx = None;
-            }
         }
         buffer = read.buffer;
         if read.eof {
             break;
         }
     }
-    drop(json_tx);
-    if let Some(handle) = json_handle {
-        return Ok(handle.await.unwrap_or(false));
+    Ok(scanner.finish().await)
+}
+
+async fn scan_text_body_is_manage_memory_or_diagnostic(
+    body: &TextBody,
+    stop: &CancellationToken,
+) -> Result<bool, String> {
+    let mut scanner = TextExclusionScanner::new();
+    for piece in body.chunks() {
+        for slice in piece.as_bytes().chunks(TEXT_EXCLUSION_SLICE_BYTES) {
+            if scanner.feed(slice, stop).await? {
+                return Ok(true);
+            }
+        }
     }
-    Ok(false)
+    Ok(scanner.finish().await)
 }
 
 async fn try_sanitize_recall_structured_result(
@@ -1108,13 +1156,7 @@ async fn classify_excluded_tool_result_inner(
             Ok(super::ExcludedToolResultAction::Default)
         }
         projection::Field::Text(body) => {
-            let text_bytes = SourceBytes::Inline(
-                body.chunks()
-                    .flat_map(|chunk| chunk.as_bytes().iter().copied())
-                    .collect::<Vec<u8>>()
-                    .into(),
-            );
-            if stream_text_is_manage_memory_or_diagnostic(text_bytes, budget, stop).await? {
+            if scan_text_body_is_manage_memory_or_diagnostic(body, stop).await? {
                 return Ok(super::ExcludedToolResultAction::SkipRow);
             }
             Ok(super::ExcludedToolResultAction::Default)

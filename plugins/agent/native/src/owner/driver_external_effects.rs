@@ -4666,14 +4666,16 @@ mod tests {
         let (session_id, _) = host.create_session("Cancelled Buffered Final Page").await;
         let empty = ContentBlob::json(&json!({})).expect("empty blob");
 
-        // Create a single turn whose canonical context is just slightly larger than
-        // MAX_PAGE_CHARS (7,500 chars) so page 1 reads up to EOF in the producer and
-        // pushes the small final suffix back into stream.pending with cached EOF.
-        let body = "buffered-final-page-line-0123456789abcdef\n".repeat(220);
+        // Use ~5,000 double quotes so the raw context (~5.1 KiB) stays below the
+        // 7,500-char raw scan budget (allowing the producer to reach EOF and cache
+        // stream.eof = true with an exact total_lines), while JSON escaping doubles
+        // each '"' into '\"' (~10 KiB > MAX_PAGE_CHARS) and pushes the remaining
+        // suffix back into stream.pending.
+        let body = "\"".repeat(5_000);
         let (_, _, seed_claim, seed_head, seed_task, _, _) = host
             .admit_external_task(
                 &session_id,
-                &format!("START\n{body}FINAL_EOF_MARKER"),
+                &format!("START\n{body}\nFINAL_EOF_MARKER"),
                 &empty,
                 1_000,
             )
@@ -4852,6 +4854,10 @@ mod tests {
             .read_external_history_page(&task.to_string(), &req1, MAX_PAGE_CHARS, &live_stop)
             .await
             .expect("page 1 succeeds");
+        assert!(
+            page1.total_lines.is_some(),
+            "page 1 must observe channel EOF (cached stream.eof = true) and report exact total_lines"
+        );
         let next_path = page1
             .next
             .as_ref()
@@ -4935,5 +4941,256 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "live read to EOF must confirm delivery"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_native_acp_tool_result_streams_field_text_classification() {
+        use crate::executor::external::{Inputs as _, PreparedHistory};
+        use maka_agent_facts::{
+            durable::Terminal,
+            executor::Output,
+            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
+        };
+
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host
+            .create_session("Native ACP Field::Text Classification")
+            .await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+
+        // 1. Large (> 80 KiB) native ACP Output::ToolResult carrying ManageMemory JSON
+        //    with escaped quotes and multibyte UTF-8 (projected to Field::Text).
+        let mm_entries: Vec<serde_json::Value> = (0..1_400)
+            .map(|i| {
+                json!({
+                    "id": format!("mem-native-{i:04}"),
+                    "text": format!("原生条目 \"quoted\" 🚀 NATIVE_ACP_MM_SECRET_{i:04} 0123456789abcdef")
+                })
+            })
+            .collect();
+        let large_native_mm = serde_json::to_string(&json!({
+            "ok": true,
+            "counts": { "maxPinned": 12, "pinned": 1400 },
+            "entries": mm_entries,
+        }))
+        .expect("serialize native ManageMemory JSON");
+        assert!(large_native_mm.len() > 80 * 1024);
+
+        // 2. Large (> 80 KiB) ordinary native ACP Output::ToolResult with a Recall memory
+        //    fact line past 64 KiB (projected to Field::Text -> preserved minus Recall line).
+        let mut large_native_ordinary = String::from("NATIVE_ACP_KEEP_HEAD\n");
+        for i in 0..1_600 {
+            large_native_ordinary.push_str(&format!(
+                "native-output-line-{i:04}: abcdef0123456789abcdef0123456789\n"
+            ));
+        }
+        large_native_ordinary.push_str(
+            "Memory fact: {\"id\":\"m_native\",\"content\":\"NATIVE_ACP_RECALL_SECRET\"}\n",
+        );
+        large_native_ordinary.push_str("NATIVE_ACP_KEEP_TAIL\n");
+        assert!(large_native_ordinary.len() > 80 * 1024);
+
+        let (_, _, seed_claim, seed_head, seed_task, _, _) = host
+            .admit_external_task(&session_id, "native acp tool turn", &empty, 1_000)
+            .await;
+        let _ = host
+            .state
+            .append(
+                &seed_claim,
+                seed_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskObserved {
+                            task: seed_task,
+                            index: 0,
+                            output: Output::ToolStart {
+                                tool_call_id: "native-mm".into(),
+                                name: "native_tool".into(),
+                                input: json!({}),
+                            },
+                            model_time_ms: None,
+                        },
+                        UnixMillis(1_010),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskObserved {
+                            task: seed_task,
+                            index: 1,
+                            output: Output::ToolResult {
+                                tool_call_id: "native-mm".into(),
+                                text: large_native_mm,
+                                is_error: false,
+                                details: None,
+                            },
+                            model_time_ms: None,
+                        },
+                        UnixMillis(1_015),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskObserved {
+                            task: seed_task,
+                            index: 2,
+                            output: Output::ToolStart {
+                                tool_call_id: "native-ord".into(),
+                                name: "native_tool".into(),
+                                input: json!({}),
+                            },
+                            model_time_ms: None,
+                        },
+                        UnixMillis(1_020),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskObserved {
+                            task: seed_task,
+                            index: 3,
+                            output: Output::ToolResult {
+                                tool_call_id: "native-ord".into(),
+                                text: large_native_ordinary,
+                                is_error: false,
+                                details: None,
+                            },
+                            model_time_ms: None,
+                        },
+                        UnixMillis(1_025),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: seed_task,
+                            outcome: Terminal::Completed,
+                            diagnostic: None,
+                            final_message: None,
+                        },
+                        UnixMillis(1_030),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: seed_task,
+                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(1_035),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(1_040),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect("append native ACP tool outputs");
+
+        let (_run, spec, claim, _head, task, _, _) = host
+            .admit_external_task(&session_id, "inspect native acp history", &empty, 2_000)
+            .await;
+        let session = host.owner.session(&session_id).await.expect("load session");
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec, claim.clone(), &lease)
+            .expect("run access");
+        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
+            host.owner.clone(),
+            access.clone(),
+            claim,
+        )
+        .expect("native inputs");
+        let prepared = inputs
+            .prepare_inline_or_resource(task, None, 32 * 1024)
+            .await
+            .expect("prepare resource");
+        assert!(matches!(prepared, PreparedHistory::Resource(_)));
+        let snapshot = access
+            .external_history_snapshot(task)
+            .expect("bound snapshot");
+        let history = host
+            .state
+            .session_history(host.owner.run_owner(), session_id.clone());
+        let stop = CancellationToken::new();
+
+        let mut full_bytes = Vec::new();
+        crate::service::history::readable_context_into(
+            &history,
+            &snapshot.cut,
+            snapshot.after_run,
+            true,
+            &mut full_bytes,
+            &stop,
+        )
+        .await
+        .expect("full readable_context_into");
+        let full_text = String::from_utf8(full_bytes).expect("utf8");
+        assert!(
+            !full_text.contains("NATIVE_ACP_MM_SECRET_"),
+            "large native ACP ManageMemory Output::ToolResult must be excluded"
+        );
+        assert!(
+            !full_text.contains("NATIVE_ACP_RECALL_SECRET"),
+            "Recall memory fact inside large native ACP Output::ToolResult must be stripped"
+        );
+        assert!(full_text.contains("NATIVE_ACP_KEEP_HEAD"));
+        assert!(full_text.contains("NATIVE_ACP_KEEP_TAIL"));
+
+        // Verify incremental pagination matches readable_context_into byte-for-byte.
+        let uri = ResourceAddress::ExternalHistory(task.to_string())
+            .canonical_path()
+            .expect("uri");
+        let mut next_path = Some(uri);
+        let mut reconstructed = String::new();
+        let mut prev_end_line: Option<usize> = None;
+        while let Some(path) = next_path.take() {
+            let mut req = ReadInput {
+                path,
+                offset: None,
+                limit: None,
+            }
+            .resolve()
+            .expect("resolve");
+            if !req.is_continuation() {
+                req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+                    .expect("bind");
+            }
+            let resume = snapshot.select_resume(&req);
+            let mut active_stream = snapshot.active_stream().lock().await;
+            let out = crate::service::history::readable_context_page(
+                &history,
+                &snapshot.cut,
+                snapshot.after_run,
+                true,
+                &req,
+                MAX_PAGE_CHARS,
+                &snapshot.digest,
+                &resume,
+                &mut active_stream,
+                &stop,
+            )
+            .await
+            .expect("page");
+            drop(active_stream);
+            snapshot.record_progress(
+                out.next_resume,
+                out.result.start_utf16,
+                out.result.end_utf16,
+                out.result.reached_eof,
+            );
+            if let Some(end_line) = prev_end_line
+                && out.result.page.offset > end_line
+            {
+                reconstructed.push('\n');
+            }
+            reconstructed.push_str(&out.result.page.content);
+            prev_end_line =
+                Some(out.result.page.offset + out.result.page.content.matches('\n').count());
+            next_path = out.result.page.next.map(|next| next.path);
+        }
+        assert_eq!(reconstructed, full_text);
     }
 }
