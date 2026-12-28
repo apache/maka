@@ -5200,5 +5200,7 @@
   "Remote Access is connecting…": "Connessione accesso remoto…",
   "Original message": "Messaggio originale",
   "Original message is unavailable": "Il messaggio originale non è disponibile",
-  "Return to previous position": "Torna alla posizione precedente"
+  "Return to previous position": "Torna alla posizione precedente",
+  "Clear search to clear finished automations": "Cancella la ricerca per rimuovere le automazioni completate",
+  "Could not copy to the clipboard. Select the link manually.": "Impossibile copiare negli appunti. Seleziona il link manualmente."
 }

@@ -77,7 +77,7 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const inviteMaxUses = signal('1');
   const inviteLabel = signal('');
   const issuedInvite = signal<IssuedInvite | null>(null);
-  const copiedInvite = signal(false);
+  const inviteCopyState = signal<'idle' | 'copied' | 'failed'>('idle');
 
   // Destructive revoke confirmation state
   const pendingRevoke = signal<RevokeTarget | null>(null);
@@ -85,11 +85,22 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const revokeError = signal('');
 
   let alive = true;
+  let copySeq = 0;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   cleanup(() => {
     alive = false;
+    copySeq += 1;
     if (copyTimer) clearTimeout(copyTimer);
   });
+
+  const resetInviteCopyState = () => {
+    copySeq += 1;
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    inviteCopyState.set('idle');
+  };
 
   const refresh = async () => {
     busy.set(true);
@@ -121,7 +132,7 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
       });
       if (!alive) return;
       issuedInvite.set(result);
-      copiedInvite.set(false);
+      resetInviteCopyState();
       inviteLabel.set('');
     } catch (cause) {
       if (alive) error.set(cause instanceof Error ? cause.message : String(cause));
@@ -164,13 +175,19 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const copyInvite = async () => {
     const link = inviteLink();
     if (!link) return;
+    const seq = ++copySeq;
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    inviteCopyState.set('idle');
     const ok = await copyBrowserText(link);
-    if (!alive) return;
-    if (ok) {
-      copiedInvite.set(true);
-      if (copyTimer) clearTimeout(copyTimer);
+    if (!alive || seq !== copySeq) return;
+    const next = ok ? 'copied' : 'failed';
+    inviteCopyState.set(next);
+    if (next === 'copied') {
       copyTimer = setTimeout(() => {
-        if (alive) copiedInvite.set(false);
+        if (alive && seq === copySeq) inviteCopyState.set('idle');
       }, 2000);
     }
   };
@@ -213,7 +230,10 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
               disabled={busy()}
               onPress={() => {
                 inviteFormOpen.set(!inviteFormOpen());
-                if (!inviteFormOpen()) issuedInvite.set(null);
+                if (!inviteFormOpen()) {
+                  issuedInvite.set(null);
+                  resetInviteCopyState();
+                }
               }}
             />
           }
@@ -265,10 +285,33 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
           <If when={Boolean(inviteLink())}>
             <SettingsRow
               label={tr('Invite link')}
-              description={inviteLink()}
+              detail={
+                <View style={{ gap: 4 }}>
+                  <View selectable>
+                    <Text
+                      style={{
+                        fontSize: fontSizes.caption,
+                        color: C.secondary,
+                      }}
+                    >
+                      {inviteLink()}
+                    </Text>
+                  </View>
+                  <If when={inviteCopyState() === 'failed'}>
+                    <Text
+                      style={{
+                        fontSize: fontSizes.caption,
+                        color: C.danger,
+                      }}
+                    >
+                      {tr('Could not copy to the clipboard. Select the link manually.')}
+                    </Text>
+                  </If>
+                </View>
+              }
               trailing={
                 <SettingsButton
-                  label={copiedInvite() ? tr('Copied') : tr('Copy')}
+                  label={inviteCopyState() === 'copied' ? tr('Copied') : tr('Copy')}
                   onPress={() => void copyInvite()}
                 />
               }

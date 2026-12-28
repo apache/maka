@@ -31,7 +31,7 @@ import {
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
-import { type createConversationController, setDraft } from '../../state/chat';
+import type { createConversationController } from '../../state/chat';
 import { activeHostInfo } from '../../state/hostPool';
 import { roomReply } from '../../state/roomDraft';
 import {
@@ -793,14 +793,16 @@ function RoomInvites(props: {
 
 export function JoinedRoomInfoSheet(props: {
   room: JoinedRoom;
+  generation: () => number | undefined;
+  avatarScope: string;
   link?: () => RoomLink | null;
   onClose(): void;
   onLeave(): void;
 }) {
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
-  const work = settingsWork(rootId);
-  const rpc = settingsRpc(rootId, work.writeGeneration);
-  const generation = () => activeHostInfo(rootId)?.generation;
+  const work = settingsWork(rootId, () => props.generation() !== undefined);
+  const rpc = settingsRpc(rootId, work.writeGeneration, props.generation);
+  const generation = props.generation;
   const state = resource(generation, () => rpc.query('agent', 'roomState', { sessionId }));
   const liveRoom = computed(() => {
     for (const group of scopedJoinedRooms()) {
@@ -897,6 +899,7 @@ export function JoinedRoomInfoSheet(props: {
           ...(customTitle ? { agentTitle: customTitle } : {}),
         },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -920,6 +923,7 @@ export function JoinedRoomInfoSheet(props: {
           localSessionId: null,
         },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -946,6 +950,7 @@ export function JoinedRoomInfoSheet(props: {
             ? { kind: 'rename_guest_member', membershipId, agentTitle: next }
             : { kind: 'rename_guest_member', membershipId, humanDisplayName: next },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -959,6 +964,7 @@ export function JoinedRoomInfoSheet(props: {
         sessionId,
         action: { kind: 'set_member_avatar', target, dataBase64 },
       });
+      if (!work.canWrite()) return;
       state.refetch();
     });
   const clearAvatar = (member: RoomMember) =>
@@ -969,6 +975,7 @@ export function JoinedRoomInfoSheet(props: {
         sessionId,
         action: { kind: 'clear_member_avatar', target },
       });
+      if (!work.canWrite()) return;
       state.refetch();
     });
   const leave = () =>
@@ -982,9 +989,8 @@ export function JoinedRoomInfoSheet(props: {
       });
       if (action !== 'leave' || !work.canWrite()) return;
       await rpc.mutate('agent', 'leaveRoom', { sessionId });
-      void refreshJoinedRooms(rootId);
       if (!work.canWrite()) return;
-      setDraft(rootId, sessionId, '');
+      void refreshJoinedRooms(rootId);
       props.onLeave();
     });
   return (
@@ -1047,6 +1053,8 @@ export function JoinedRoomInfoSheet(props: {
                           name={displayTitle()}
                           rootId={rootId}
                           sessionId={sessionId}
+                          scope={props.avatarScope}
+                          generation={props.generation}
                           avatarId={member().avatarId}
                         />
                       }

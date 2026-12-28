@@ -176,6 +176,7 @@ async fn verify_cross_run_cut(sandbox: &Sandbox, session: &str, producer: &Value
 #[derive(Clone, Copy)]
 enum Scenario {
     WithinRun { image: bool },
+    Steered,
     LaterRun,
     ToolRequested,
 }
@@ -273,13 +274,19 @@ async fn exercise(scenario: Scenario) {
         } else {
             Vec::new()
         };
+        let steered = matches!(scenario, Scenario::Steered);
+        let input = if steered {
+            format!("{COVERED_INPUT} {}", "中".repeat(32_000))
+        } else {
+            COVERED_INPUT.to_owned()
+        };
         let sent = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": session,
-                "message": COVERED_INPUT,
+                "message": input,
                 "attachments": attachment_ids,
                 "delivery": "queue",
             }),
@@ -304,7 +311,20 @@ async fn exercise(scenario: Scenario) {
         if image {
             first_main.assert_normalized_image();
         }
-        first_main.shell(PREFIX_CALL, "printf pre-checkpoint-output", 44_000);
+        if steered {
+            first_main.shell(PREFIX_CALL, "printf pre-checkpoint-output", 25_000);
+            let interrupted = next_post(&mut requests, "main before steering").await;
+            assert!(!interrupted.contains(SUMMARY_PROMPT));
+            let active = work(&client, session, target.clone(), None).await;
+            let correction = call(&client, "agent", "send", json!({
+                "sessionId":session, "expectedRunId":active["execution"]["runId"], "delivery":"steer",
+                "message":format!("calibration-steer {}", "x".repeat(60_000))
+            }), Attachments::new()).await;
+            assert_eq!(correction["kind"], "queued", "{correction}");
+            interrupted.handle.wait_closed().await;
+        } else {
+            first_main.shell(PREFIX_CALL, "printf pre-checkpoint-output", 44_000);
+        }
 
         let a = next_post(&mut requests, "concurrent main and proactive summary (1)").await;
         let b = next_post(&mut requests, "concurrent main and proactive summary (2)").await;
@@ -315,6 +335,9 @@ async fn exercise(scenario: Scenario) {
             summary.assert_normalized_image();
         }
         assert!(main.has_result(PREFIX_CALL, "pre-checkpoint-output"), "{}", main.body);
+        if steered {
+            assert!(main.contains("calibration-steer"));
+        }
 
         let history_tail = json!({"sessionId":session,"position":{"kind":"tail"},"view":"conversation"});
         let history = call(&client, "agent", "history", history_tail.clone(), Attachments::new()).await;
@@ -322,7 +345,7 @@ async fn exercise(scenario: Scenario) {
         let user = history["chunks"].as_array().unwrap().iter().find(|chunk| chunk["role"] == "user").unwrap().clone();
 
         let earlier_run = match scenario {
-            Scenario::WithinRun { .. } => {
+            Scenario::WithinRun { .. } | Scenario::Steered => {
                 let effect = sandbox.workspace.join("compaction-effects.log");
                 main.shell(
                     SUFFIX_CALL,
@@ -382,7 +405,7 @@ async fn exercise(scenario: Scenario) {
         let compacted = next_post(&mut requests, "checkpoint adoption").await;
         assert!(compacted.contains(CHECKPOINT), "{}", compacted.body);
         match scenario {
-            Scenario::WithinRun { .. } => {
+            Scenario::WithinRun { .. } | Scenario::Steered => {
                 assert!(compacted.has_result(SUFFIX_CALL, "post-checkpoint-output"), "{}", compacted.body);
                 assert!(!compacted.contains("pre-checkpoint-output"), "{}", compacted.body);
             }
@@ -410,6 +433,11 @@ async fn exercise(scenario: Scenario) {
             verify_cross_run_cut(&sandbox, session, &earlier_run, run).await;
             assert_successful_attempts(&sandbox, session, &earlier_run, 3).await;
             assert_successful_attempts(&sandbox, session, run, 1).await;
+        } else if steered {
+            let facts = identities(&sandbox, session, run).await;
+            let outcomes: Vec<_> = facts.iter().filter(|fact| fact["kind"] == "model_closed")
+                .map(|fact| fact["outcome"].as_str().unwrap()).collect();
+            assert_eq!(outcomes, ["success", "aborted", "success", "success", "success"]);
         } else {
             let expected = if matches!(scenario, Scenario::ToolRequested) { 5 } else { 4 };
             assert_successful_attempts(&sandbox, session, run, expected).await;
@@ -451,4 +479,9 @@ async fn proactive_compaction_waits_for_the_threshold_across_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proactive_compaction_adopted_by_compact_context_does_not_trigger_memory() {
     exercise(Scenario::ToolRequested).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_preserves_calibration_for_background_compaction() {
+    exercise(Scenario::Steered).await;
 }

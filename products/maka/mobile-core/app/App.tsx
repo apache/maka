@@ -163,6 +163,7 @@ import {
   savedHosts,
 } from './state/hostPool';
 import { conversationBookmark } from './state/lastConversation';
+import type { RoomComputer } from './state/roomInvite';
 import { notificationBinding } from './state/notificationPolicy';
 import {
   allowsSessionHost,
@@ -197,7 +198,7 @@ type ChatsRoute =
   | { name: 'list' }
   | { name: 'server'; invitation: ServerInvite }
   | { name: 'roomInvite'; uri: string }
-  | { name: 'joinedRoom'; room: JoinedRoom }
+  | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
@@ -887,6 +888,15 @@ function MainTabShell() {
       }}
     />
   );
+  const joinedRoomRoute = (room: JoinedRoom, computer: RoomComputer) => {
+    const connection = activeHostInfo(room.rootId);
+    if (
+      room.rootId === computer.rootId &&
+      hasAgentEndpoint(connection) &&
+      computer.matches(hostById(room.rootId), connection?.generation)
+    )
+      return { name: 'joinedRoom' as const, room, computer };
+  };
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
     const home = nav === homeNav;
     if (route.name === 'pending' || route.name === 'review') return inboxPage(route);
@@ -913,15 +923,25 @@ function MainTabShell() {
           uri={route.uri}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           back={() => nav.pop()}
-          open={(room) => {
-            const previous = nav.routes().at(-2);
+          open={(room, computer) => {
+            const destination = joinedRoomRoute(room, computer);
+            if (!destination) return;
+            const routes = nav.routes();
+            const previous = routes.at(-2);
             if (
               previous?.name === 'joinedRoom' &&
               previous.room.rootId === room.rootId &&
               previous.room.membershipId === room.membershipId
-            )
-              nav.pop();
-            else nav.replace({ name: 'joinedRoom', room });
+            ) {
+              if (
+                previous.computer.matches(
+                  hostById(room.rootId),
+                  activeHostInfo(room.rootId)?.generation,
+                )
+              )
+                nav.pop();
+              else nav.setRoutes([...routes.slice(0, -2), destination]);
+            } else nav.replace(destination);
           }}
         />
       );
@@ -930,6 +950,7 @@ function MainTabShell() {
       return (
         <JoinedRoomScreen
           room={route.room}
+          computer={route.computer}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           back={() => nav.remove(route)}
         />
@@ -1085,7 +1106,11 @@ function MainTabShell() {
             if (visibleRows === rows) visibleRows = undefined;
           };
         }}
-        onOpenJoinedRoom={(room) => nav.push({ name: 'joinedRoom', room })}
+        onOpenJoinedRoom={(room, computer, generation) => {
+          if (activeHostInfo(room.rootId)?.generation !== generation) return;
+          const destination = joinedRoomRoute(room, computer);
+          if (destination) nav.push(destination);
+        }}
         onOpenMirror={(rootId) => nav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
           openConversation(item.rootId, item.session.id, item.hostName, item, {

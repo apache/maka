@@ -3713,7 +3713,104 @@ async fn verify_forwarded_draft(
         edited.quotes,
         [loaded.quotes[0].clone(), loaded.quotes[2].clone()]
     );
+    verify_reply_auto_mention_older_writer(&app, &dir.join("forwarded-draft.sqlite"), session)
+        .await;
     app.close().await.unwrap();
+}
+
+async fn verify_reply_auto_mention_older_writer(
+    app: &maka_app_client::Client,
+    db_path: &Path,
+    session: &str,
+) {
+    let reply_a = app
+        .save_draft(
+            "agent",
+            session,
+            "room-composer",
+            None,
+            serde_json::from_value(json!({
+                "text": "replying to A",
+                "mentions": ["agent-c"],
+                "replyTo": "msg-a",
+                "replyAutoMention": "agent-a",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_a.mentions, vec!["agent-c"]);
+    assert_eq!(reply_a.reply_to.as_deref(), Some("msg-a"));
+    assert_eq!(reply_a.reply_auto_mention.as_deref(), Some("agent-a"));
+
+    let reloaded_a = app
+        .load_draft("agent", session, "room-composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded_a.mentions, vec!["agent-c"]);
+    assert_eq!(reloaded_a.reply_auto_mention.as_deref(), Some("agent-a"));
+
+    // Simulate an older client switching the draft from reply A to reply B: its UPDATE
+    // bumps revision and overwrites reply_to/mentions without touching reply_auto_mention.
+    let path = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let db = Connection::open(path).unwrap();
+        let updated = db
+            .execute(
+                "UPDATE drafts SET text='replying to B', mentions='[\"agent-b\"]', reply_to='msg-b', revision=revision+1 WHERE owner LIKE '%\"room-composer\"%'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    })
+    .await
+    .unwrap();
+
+    let after_older_edit = app
+        .load_draft("agent", session, "room-composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_older_edit.revision, reply_a.revision + 1);
+    assert_eq!(after_older_edit.reply_to.as_deref(), Some("msg-b"));
+    assert_eq!(after_older_edit.mentions, vec!["agent-b"]);
+    assert_eq!(
+        after_older_edit.reply_auto_mention, None,
+        "stale reply_auto_mention must be discarded after an older client edits the draft"
+    );
+    assert!(
+        serde_json::to_value(&after_older_edit)
+            .unwrap()
+            .get("replyAutoMention")
+            .is_none(),
+        "None replyAutoMention must stay omitted from serialized ClientDraft JSON"
+    );
+
+    // Saving a new reply B draft re-binds reply_auto_mention cleanly to the new revision.
+    let reply_b = app
+        .save_draft(
+            "agent",
+            session,
+            "room-composer",
+            Some(after_older_edit.revision),
+            serde_json::from_value(json!({
+                "text": "replying to B again",
+                "mentions": [],
+                "replyTo": "msg-b",
+                "replyAutoMention": "agent-b",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_b.reply_auto_mention.as_deref(), Some("agent-b"));
+    let reloaded_b = app
+        .load_draft("agent", session, "room-composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded_b.reply_auto_mention.as_deref(), Some("agent-b"));
 }
 
 async fn seed_import_sources(client: &Client, home: &Path) -> Value {
@@ -9083,4 +9180,108 @@ migrated={}",
             .values
             .contains_key("bot")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_draft_reply_auto_mention_schema_and_older_writer_compat() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let dirs = EnvDirs::in_base(&base);
+    dirs.prepare();
+    let bin = maka_binary();
+    let mut host = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
+        .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
+    let (mut client, address) = host.ready().await.expect("Host ready");
+
+    // Capture the exact serialized DraftKey owner written by Client::save_draft,
+    // then rebuild the drafts table without the reply_auto_mention column to test
+    // in-place schema migration on a pre-PR database.
+    let db_path = base.join("legacy-reply-drafts.sqlite");
+    let session = "room-upgrade-compat";
+    {
+        let seed_app = maka_app_client::Client::new(
+            Client::connect(&address, Some(client.epoch()))
+                .await
+                .unwrap(),
+            maka_app_client::Journal::open(&db_path).await.unwrap(),
+            "receipts".into(),
+        )
+        .unwrap();
+        seed_app
+            .save_draft(
+                "agent",
+                session,
+                "legacy-composer",
+                None,
+                serde_json::from_value(json!({ "text": "seed" })).unwrap(),
+            )
+            .await
+            .unwrap();
+        seed_app.close().await.unwrap();
+    }
+    {
+        let path = db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = Connection::open(path).unwrap();
+            let owner: String = db
+                .query_row("SELECT owner FROM drafts LIMIT 1", [], |row| row.get(0))
+                .unwrap();
+            db.execute_batch(
+                "DROP TABLE drafts;
+                 CREATE TABLE drafts (
+                    owner TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    consumed INTEGER NOT NULL DEFAULT 0,
+                    attachments TEXT NOT NULL DEFAULT '[]',
+                    mentions TEXT NOT NULL DEFAULT '[]',
+                    reply_to TEXT,
+                    quotes TEXT NOT NULL DEFAULT '[]',
+                    forwarded TEXT
+                 );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, reply_to, quotes, forwarded)
+                 VALUES (?1, 3, 'legacy reply draft', 0, '[]', '[\"agent-legacy\"]', 'msg-legacy', '[]', NULL)",
+                [owner],
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let app = maka_app_client::Client::new(
+        Client::connect(&address, Some(client.epoch()))
+            .await
+            .unwrap(),
+        maka_app_client::Journal::open(&db_path).await.unwrap(),
+        "receipts".into(),
+    )
+    .unwrap();
+
+    // Legacy row without reply_auto_mention migrates in place and conservatively preserves mentions.
+    let legacy = app
+        .load_draft("agent", session, "legacy-composer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.revision, 3);
+    assert_eq!(legacy.text, "legacy reply draft");
+    assert_eq!(legacy.mentions, vec!["agent-legacy"]);
+    assert_eq!(legacy.reply_to.as_deref(), Some("msg-legacy"));
+    assert_eq!(legacy.reply_auto_mention, None);
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("replyAutoMention")
+            .is_none()
+    );
+
+    verify_reply_auto_mention_older_writer(&app, &db_path, session).await;
+
+    app.close().await.unwrap();
+    host.quit(&mut client).await.expect("Host quit");
+    host.cleanup().await.expect("Host cleanup");
 }
