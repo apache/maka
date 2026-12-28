@@ -234,7 +234,8 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 [[package]]
 name = "amax-table"
 version = "0.1.0"
-source = "git+https://github.com/likun666661/amax-table?rev=aab34fde198de9a93855b5775a0e4b76b41fc3a0#aab34fde198de9a93855b5775a0e4b76b41fc3a0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42fe3163b1a4569d93c686452f1a351f134b9b9a37b1af08829394cbdf689859"
 dependencies = [
  "crc32fast",
  "fst",
@@ -16689,7 +16690,7 @@ dependencies = [
 [[package]]
 name = "turso_ast"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "bitflags 2.13.2",
  "compact_str 0.8.2",
@@ -16703,7 +16704,7 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "aegis",
  "aes 0.8.4",
@@ -16776,7 +16777,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -16786,7 +16787,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -16796,7 +16797,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -16806,7 +16807,7 @@ dependencies = [
 [[package]]
 name = "turso_sqlite"
 version = "0.9.0-pre.10"
-source = "git+https://github.com/likun666661/turso?rev=90acfa1c920daa58e66b168754139b08491b0072#90acfa1c920daa58e66b168754139b08491b0072"
+source = "git+https://github.com/likun666661/turso?rev=bedf61f6752ca18896dc3af5ed39db3e751454f7#bedf61f6752ca18896dc3af5ed39db3e751454f7"
 dependencies = [
  "turso_core",
  "turso_parser",

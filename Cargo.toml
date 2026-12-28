@@ -239,8 +239,8 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 tracing = "0.1.45"
-turso_core = { git = "https://github.com/likun666661/turso", rev = "90acfa1c920daa58e66b168754139b08491b0072", default-features = false, features = ["baseline", "amax"] }
-turso_sqlite = { git = "https://github.com/likun666661/turso", rev = "90acfa1c920daa58e66b168754139b08491b0072" }
+turso_core = { git = "https://github.com/likun666661/turso", rev = "bedf61f6752ca18896dc3af5ed39db3e751454f7", default-features = false, features = ["baseline", "amax"] }
+turso_sqlite = { git = "https://github.com/likun666661/turso", rev = "bedf61f6752ca18896dc3af5ed39db3e751454f7" }
 unicode-segmentation = "1.14.0"
 sys-locale = "0.3.2"
 termina = { path = "third-party/termina" }
