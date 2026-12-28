@@ -390,7 +390,7 @@ function Viewer(props: { source: Source }) {
       <If when={open()}>
         <Dialog
           presentation="fullScreen"
-          ios={{ zoomTransition: zoomSource }}
+          ios={{ zoomTransition: reduceMotion() ? undefined : zoomSource }}
           animation={reduceMotion() ? 'none' : 'fade'}
           closeOnSwipe
           closeOnEscape
