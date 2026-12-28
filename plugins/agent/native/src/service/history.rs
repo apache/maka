@@ -1895,11 +1895,24 @@ const EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES: usize = 64 * 1024;
 const EXCLUDED_SUPPRESSED_SENTINEL: &str = "__maka_excluded_tool_result_suppressed__";
 const STREAM_CHANNEL_CAPACITY: usize = 2;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const RECALL_MEMORY_LINE_MARKERS: [&[u8]; 2] =
+    [b"Memory fact: ", b"Continue facts with facts_after="];
+const MAX_RECALL_MARKER_LEN: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamingLineMode {
-    Buffering,
+    /// Consuming leading whitespace at the start of a line. `ws_len` bytes at
+    /// the front of `line_buf` are verified whitespace; any trailing 1..3 bytes
+    /// are an incomplete UTF-8 scalar awaiting the next chunk.
+    LeadingWhitespace { ws_len: usize },
+    /// First non-whitespace byte(s) at `line_buf[non_ws_offset..]` still form a
+    /// strict prefix of at least one marker in `RECALL_MEMORY_LINE_MARKERS`.
+    MatchingMarker { non_ws_offset: usize },
+    /// Confirmed non-recall line; `line_buf` is strictly empty and all bytes
+    /// through `\n` pass directly to `outgoing`.
     PassThroughUntilNewline,
+    /// Matched a recall memory marker; `line_buf` is strictly empty and all
+    /// bytes through `\n` are discarded.
     DropUntilNewline,
 }
 
@@ -1922,6 +1935,8 @@ struct StreamingExcludedToolResultWriter<'a> {
     state: ExcludedSanitizerState,
     outgoing: Vec<u8>,
     outgoing_pos: usize,
+    #[cfg(test)]
+    max_line_buf_len: usize,
 }
 
 impl<'a> StreamingExcludedToolResultWriter<'a> {
@@ -1931,6 +1946,8 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
             state: ExcludedSanitizerState::Probing(Vec::new()),
             outgoing: Vec::new(),
             outgoing_pos: 0,
+            #[cfg(test)]
+            max_line_buf_len: 0,
         }
     }
 
@@ -1969,59 +1986,200 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
         mode: &mut StreamingLineMode,
         outgoing: &mut Vec<u8>,
         mut slice: &[u8],
+        #[cfg(test)] max_line_buf_len: &mut usize,
     ) {
-        while !slice.is_empty() {
+        loop {
+            #[cfg(test)]
+            {
+                *max_line_buf_len = (*max_line_buf_len).max(line_buf.len());
+            }
             match *mode {
                 StreamingLineMode::PassThroughUntilNewline => {
+                    debug_assert!(line_buf.is_empty());
+                    if slice.is_empty() {
+                        break;
+                    }
                     if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
                         outgoing.extend_from_slice(&slice[..=pos]);
                         slice = &slice[pos + 1..];
-                        *mode = StreamingLineMode::Buffering;
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
                     } else {
                         outgoing.extend_from_slice(slice);
                         break;
                     }
                 }
                 StreamingLineMode::DropUntilNewline => {
+                    debug_assert!(line_buf.is_empty());
+                    if slice.is_empty() {
+                        break;
+                    }
                     if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
                         slice = &slice[pos + 1..];
-                        *mode = StreamingLineMode::Buffering;
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
                     } else {
                         break;
                     }
                 }
-                StreamingLineMode::Buffering => {
-                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                        line_buf.extend_from_slice(&slice[..=pos]);
-                        if !Self::is_recall_memory_line(line_buf) {
-                            outgoing.extend_from_slice(line_buf);
-                        }
-                        line_buf.clear();
-                        slice = &slice[pos + 1..];
-                    } else {
-                        line_buf.extend_from_slice(slice);
-                        if line_buf.len() >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES {
-                            let text = String::from_utf8_lossy(line_buf);
-                            let trimmed = text.trim_start();
-                            if trimmed.starts_with("Memory fact: ")
-                                || trimmed.starts_with("Continue facts with facts_after=")
-                            {
-                                line_buf.clear();
-                                *mode = StreamingLineMode::DropUntilNewline;
-                            } else if !trimmed.is_empty() {
-                                // Flush on a valid UTF-8 boundary so multi-byte scalars never split.
-                                let flush_len = match std::str::from_utf8(line_buf) {
-                                    Ok(_) => line_buf.len(),
-                                    Err(err) if err.error_len().is_none() => err.valid_up_to(),
-                                    Err(_) => line_buf.len(),
-                                };
-                                outgoing.extend_from_slice(&line_buf[..flush_len]);
-                                line_buf.drain(..flush_len);
-                                *mode = StreamingLineMode::PassThroughUntilNewline;
-                            }
-                        }
+                StreamingLineMode::LeadingWhitespace { mut ws_len } => {
+                    if slice.is_empty() {
                         break;
                     }
+                    // Take at most up to the first '\n' (inclusive) and stay within
+                    // the bounded whitespace window so `line_buf` remains O(1).
+                    let room = EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                        .saturating_sub(line_buf.len())
+                        .max(1);
+                    let limit = slice
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(slice.len(), |nl| nl + 1)
+                        .min(room);
+                    line_buf.extend_from_slice(&slice[..limit]);
+                    slice = &slice[limit..];
+                    #[cfg(test)]
+                    {
+                        *max_line_buf_len = (*max_line_buf_len).max(line_buf.len());
+                    }
+
+                    let mut transition: Option<StreamingLineMode> = None;
+                    let mut flush_line_end = false;
+                    let mut flush_all_pass_through = false;
+                    let mut incomplete_utf8 = false;
+                    loop {
+                        let tail = &line_buf[ws_len..];
+                        if tail.is_empty() {
+                            break;
+                        }
+                        match std::str::from_utf8(tail) {
+                            Ok(valid) => {
+                                for ch in valid.chars() {
+                                    if ch == '\n' {
+                                        ws_len += 1;
+                                        flush_line_end = true;
+                                        break;
+                                    }
+                                    if ch.is_whitespace() {
+                                        ws_len += ch.len_utf8();
+                                    } else {
+                                        transition = Some(StreamingLineMode::MatchingMarker {
+                                            non_ws_offset: ws_len,
+                                        });
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let valid_up_to = err.valid_up_to();
+                                if valid_up_to > 0 {
+                                    let valid = std::str::from_utf8(&tail[..valid_up_to])
+                                        .expect("valid UTF-8 prefix");
+                                    for ch in valid.chars() {
+                                        if ch == '\n' {
+                                            ws_len += 1;
+                                            flush_line_end = true;
+                                            break;
+                                        }
+                                        if ch.is_whitespace() {
+                                            ws_len += ch.len_utf8();
+                                        } else {
+                                            transition = Some(StreamingLineMode::MatchingMarker {
+                                                non_ws_offset: ws_len,
+                                            });
+                                            break;
+                                        }
+                                    }
+                                    if flush_line_end || transition.is_some() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if err.error_len().is_none() {
+                                    incomplete_utf8 = true;
+                                } else {
+                                    flush_all_pass_through = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if flush_line_end {
+                        outgoing.extend_from_slice(&line_buf[..ws_len]);
+                        line_buf.drain(..ws_len);
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
+                    } else if flush_all_pass_through {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        outgoing.extend_from_slice(line_buf);
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::PassThroughUntilNewline
+                        };
+                    } else if let Some(next_mode) = transition {
+                        *mode = next_mode;
+                    } else {
+                        if ws_len >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                            || (incomplete_utf8
+                                && line_buf.len() >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES
+                                && ws_len > 0)
+                        {
+                            // Flush confirmed leading whitespace while staying in
+                            // LeadingWhitespace so a following marker is still stripped.
+                            outgoing.extend_from_slice(&line_buf[..ws_len]);
+                            line_buf.drain(..ws_len);
+                            ws_len = 0;
+                        }
+                        *mode = StreamingLineMode::LeadingWhitespace { ws_len };
+                        if incomplete_utf8 && slice.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                StreamingLineMode::MatchingMarker { non_ws_offset } => {
+                    let candidate = &line_buf[non_ws_offset..];
+                    if RECALL_MEMORY_LINE_MARKERS
+                        .iter()
+                        .any(|marker| candidate.starts_with(marker))
+                    {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::DropUntilNewline
+                        };
+                        continue;
+                    }
+                    if !RECALL_MEMORY_LINE_MARKERS
+                        .iter()
+                        .any(|marker| marker.starts_with(candidate))
+                    {
+                        let ended_with_nl = line_buf.last() == Some(&b'\n');
+                        // Flush raw bytes intact (including any trailing split UTF-8
+                        // prefix) and clear `line_buf` so downstream byte streams
+                        // reassemble multi-byte UTF-8 scalars without corruption.
+                        outgoing.extend_from_slice(line_buf);
+                        line_buf.clear();
+                        *mode = if ended_with_nl {
+                            StreamingLineMode::LeadingWhitespace { ws_len: 0 }
+                        } else {
+                            StreamingLineMode::PassThroughUntilNewline
+                        };
+                        continue;
+                    }
+                    if slice.is_empty() {
+                        break;
+                    }
+                    let need = MAX_RECALL_MARKER_LEN.saturating_sub(candidate.len()).max(1);
+                    let limit = slice
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(slice.len(), |nl| nl + 1)
+                        .min(need);
+                    line_buf.extend_from_slice(&slice[..limit]);
+                    slice = &slice[limit..];
                 }
             }
         }
@@ -2064,7 +2222,11 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
             }
             ExcludedSanitizerState::Streaming { line_buf, mode } => {
                 if !line_buf.is_empty()
-                    && matches!(mode, StreamingLineMode::Buffering)
+                    && matches!(
+                        mode,
+                        StreamingLineMode::LeadingWhitespace { .. }
+                            | StreamingLineMode::MatchingMarker { .. }
+                    )
                     && !Self::is_recall_memory_line(&line_buf)
                 {
                     self.outgoing.extend_from_slice(&line_buf);
@@ -2119,12 +2281,26 @@ impl tokio::io::AsyncWrite for StreamingExcludedToolResultWriter<'_> {
                     )));
                 }
                 let mut line_buf = Vec::new();
-                let mut mode = StreamingLineMode::Buffering;
-                Self::push_streaming_bytes(&mut line_buf, &mut mode, &mut this.outgoing, &combined);
+                let mut mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
+                Self::push_streaming_bytes(
+                    &mut line_buf,
+                    &mut mode,
+                    &mut this.outgoing,
+                    &combined,
+                    #[cfg(test)]
+                    &mut this.max_line_buf_len,
+                );
                 this.state = ExcludedSanitizerState::Streaming { line_buf, mode };
             }
             ExcludedSanitizerState::Streaming { line_buf, mode } => {
-                Self::push_streaming_bytes(line_buf, mode, &mut this.outgoing, buf);
+                Self::push_streaming_bytes(
+                    line_buf,
+                    mode,
+                    &mut this.outgoing,
+                    buf,
+                    #[cfg(test)]
+                    &mut this.max_line_buf_len,
+                );
             }
         }
         if let std::task::Poll::Ready(Err(err)) = this.poll_drain_outgoing(cx) {
@@ -7276,5 +7452,185 @@ mod readable_context_tail_tests {
             format!("{}{}", over_prefix[0].text, over_tail[0].text),
             oversized
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_preserves_multibyte_utf8_split_at_64kib_boundary() {
+        use tokio::io::AsyncWriteExt;
+
+        // Place '中' (0xE4, 0xB8, 0xAD) directly across the 64 KiB boundary so the
+        // first two bytes fall in chunk 1 and the continuation byte arrives in chunk 2.
+        let mut expected = String::from("Result: ");
+        expected.push_str(&"a".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES - expected.len() - 2));
+        expected.push('中');
+        expected.push_str("tail-after-split\nsecond-line-你好\n");
+        let raw = expected.as_bytes();
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES - 2], 0xE4);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES - 1], 0xB8);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES], 0xAD);
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut out = Vec::new();
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            // Write exact chunks splitting '中' across the 64 KiB boundary.
+            writer
+                .write_all(&raw[..EXCLUDED_TOOL_RESULT_PROBE_BYTES])
+                .await
+                .expect("write chunk 1");
+            writer
+                .write_all(&raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES..])
+                .await
+                .expect("write chunk 2");
+            writer.finish(&stop).await.expect("finish");
+        }
+        assert_eq!(
+            String::from_utf8(out.clone()).expect("valid UTF-8"),
+            expected
+        );
+
+        // Verify IncrementalUtf8Page decodes the streamed bytes across pages without error.
+        let uri = "maka://runtime/external-history/11111111-1111-4111-8111-111111111111";
+        let digest = "0123456789abcdef0123456789abcdef";
+        let mut input = maka_agent_facts::read::ReadInput {
+            path: uri.into(),
+            offset: None,
+            limit: None,
+        };
+        let mut cursor = maka_agent_facts::read::StreamPosition::default();
+        let mut reconstructed = String::new();
+        let mut prev_end_line: Option<usize> = None;
+        loop {
+            let req = input.resolve().unwrap();
+            let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+                &req,
+                maka_agent_facts::read::MAX_PAGE_CHARS,
+                digest,
+                cursor,
+            )
+            .unwrap();
+            let mut offset = cursor.byte;
+            let mut reached_eof = true;
+            while offset < out.len() {
+                let end = (offset + 4_097).min(out.len());
+                page.push(&out[offset..end]).expect("valid UTF-8 page push");
+                offset = end;
+                if page.is_satisfied() {
+                    reached_eof = offset >= out.len();
+                    break;
+                }
+            }
+            let result = page.finish(reached_eof).unwrap();
+            if let Some(end_line) = prev_end_line
+                && result.page.offset > end_line
+            {
+                reconstructed.push('\n');
+            }
+            reconstructed.push_str(&result.page.content);
+            prev_end_line = Some(result.page.offset + result.page.content.matches('\n').count());
+            match (result.page.next, result.next_cursor) {
+                (Some(next), Some(next_cursor)) => {
+                    input = next;
+                    cursor = next_cursor;
+                }
+                (None, None) => break,
+                _ => panic!("next and next_cursor must agree"),
+            }
+        }
+        assert_eq!(reconstructed, expected);
+
+        // Also split '中' immediately after > 64 KiB of leading spaces (exercises the
+        // LeadingWhitespace incomplete-UTF-8 flush -> MatchingMarker -> PassThrough path).
+        let ws_split = format!(
+            "Result: {}\n{}中after-ws\n",
+            "w".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 8),
+            " ".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES)
+        );
+        let ws_raw = ws_split.as_bytes();
+        let zhong_pos = ws_split.find('中').unwrap();
+        let mut ws_out = Vec::new();
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut ws_out);
+            writer.write_all(&ws_raw[..zhong_pos + 2]).await.unwrap();
+            writer.write_all(&ws_raw[zhong_pos + 2..]).await.unwrap();
+            writer.finish(&stop).await.unwrap();
+        }
+        assert_eq!(String::from_utf8(ws_out).expect("valid UTF-8"), ws_split);
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_bounds_long_whitespace_and_strips_split_marker() {
+        use tokio::io::AsyncWriteExt;
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut out = Vec::new();
+        let max_line_buf_len;
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            // Force transition out of the 64 KiB Probing window first, then feed > 96 KiB
+            // of pure leading spaces followed by a marker split across chunks ("Memory" +
+            // " fact: SECRET_TOKEN\r\n"), followed by a preserved line without trailing '\n'.
+            let prefix = format!(
+                "Result: {}\n",
+                "x".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 16)
+            );
+            writer.write_all(prefix.as_bytes()).await.unwrap();
+            writer.write_all(&vec![b' '; 70_000]).await.unwrap();
+            writer.write_all(&vec![b' '; 30_000]).await.unwrap();
+            writer.write_all(b"Memory").await.unwrap();
+            writer.write_all(b" fact: SECRET_TOKEN\r\n").await.unwrap();
+            // Also test split second marker and an ordinary line with matching prefix "Memory".
+            writer.write_all(b"   Continue facts").await.unwrap();
+            writer
+                .write_all(b" with facts_after=cursor-123\n")
+                .await
+                .unwrap();
+            writer.write_all(b"  Memory usage: 42 MiB\n").await.unwrap();
+            writer.write_all(b"final-line-no-newline").await.unwrap();
+            max_line_buf_len = writer.max_line_buf_len;
+            writer.finish(&stop).await.unwrap();
+        }
+        assert!(
+            max_line_buf_len <= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + MAX_RECALL_MARKER_LEN,
+            "line_buf grew unboundedly: {max_line_buf_len}"
+        );
+        let text = String::from_utf8(out).expect("valid UTF-8");
+        assert!(
+            !text.contains("SECRET_TOKEN"),
+            "split Memory fact must be stripped"
+        );
+        assert!(
+            !text.contains("cursor-123"),
+            "split Continue facts line must be stripped"
+        );
+        assert!(text.contains("  Memory usage: 42 MiB\n"));
+        assert!(text.ends_with("final-line-no-newline"));
+    }
+
+    #[tokio::test]
+    async fn streaming_excluded_sanitizer_preserves_long_leading_whitespace_on_ordinary_line() {
+        use tokio::io::AsyncWriteExt;
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let leading_spaces = " ".repeat(90_000);
+        let expected = format!(
+            "Result: {}\n{leading_spaces}ordinary-payload-after-90k-spaces\n",
+            "p".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 16)
+        );
+        let mut out = Vec::new();
+        let max_line_buf_len;
+        {
+            let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
+            for chunk in expected.as_bytes().chunks(13_000) {
+                writer.write_all(chunk).await.unwrap();
+            }
+            max_line_buf_len = writer.max_line_buf_len;
+            writer.finish(&stop).await.unwrap();
+        }
+        assert!(
+            max_line_buf_len <= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + MAX_RECALL_MARKER_LEN,
+            "line_buf grew unboundedly: {max_line_buf_len}"
+        );
+        assert_eq!(String::from_utf8(out).expect("valid UTF-8"), expected);
     }
 }
