@@ -4563,6 +4563,7 @@ export function createConversationUi(
   }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
+    stageShown: () => resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
       workspace()?.confirmLeaveSession?.(id, current) ?? Promise.resolve(true),
     selectionConversation: () => workspace()?.selectionConversation?.() ?? null,

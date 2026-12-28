@@ -323,6 +323,7 @@ pub(super) fn finish_capture(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
     Excluded,
+    BakaWake,
     Queued,
     NewRun,
     Continuation,
@@ -460,7 +461,10 @@ impl Owner {
             && !matches!(pins, PinCapture::Excluded)
             && snapshot.policy.memory.enabled
             && snapshot.policy.memory.agent_read_enabled;
-        let memory_admission = if matches!(pins, PinCapture::Excluded) {
+        let memory_admission = if pins == PinCapture::Excluded
+            || (pins == PinCapture::BakaWake
+                && (!host_bridge || !baka_memory_eligible || session.configuration.incognito))
+        {
             maka_agent_facts::memory::MemoryAdmission::Excluded
         } else if baka_memory_eligible {
             maka_agent_facts::memory::MemoryAdmission::Enabled

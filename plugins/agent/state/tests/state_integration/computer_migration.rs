@@ -138,11 +138,21 @@ async fn upgrade_retires_approvals_and_settles_only_unresolved_computer_calls()
             FROM agent_interaction_requests WHERE request='app';
         INSERT INTO agent_interaction_heads VALUES('s',4);
         INSERT INTO agent_interaction_pending VALUES('s',1,'global'),('s',1,'parent');
-        INSERT INTO application_sources VALUES('d',1,'{"base":{"overrides":[
-            {"path":["agent"],"configuration":{"tools":["cua_repl"]}},
-            {"path":["nested","agent"],"configurationFields":[{"path":["tools"],"value":["cua_reset"]}]},
-            {"path":["other"],"configuration":{"tools":["cua_repl"]}}
-        ]},"instances":{"agent":{"package":{"source":"pinned","package":{"id":"maka.agent"}},"configuration":{"values":{"tools":[{"name":"cua_repl","method":"evaluate","target":{"kind":"import","name":"computer"},"confirmation":"preapproved"},{"name":"cua_reset"}]}}}}}', '{}');
+        INSERT INTO application_sources VALUES('d',1,'{"base":{
+            "package":{"id":"maka.product.installation","revision":"sha256-1111111111111111111111111111111111111111111111111111111111111111"},
+            "overrides":[
+                {"path":["agent"],"configuration":{"tools":["cua_repl"]}},
+                {"path":["nested","agent"],"configurationFields":[{"path":["tools"],"value":["cua_reset"]}]},
+                {"path":["other"],"configuration":{"tools":["cua_repl"]}}
+            ]
+        },"instances":{"agent":{
+            "key":"00000000-0000-0000-0000-000000000001","usePackage":"host",
+            "package":{"source":"pinned","package":{"id":"maka.agent","revision":"sha256-2222222222222222222222222222222222222222222222222222222222222222"}},
+            "configuration":{"values":{"tools":[
+                {"name":"cua_repl","method":"evaluate","target":{"kind":"import","name":"computer"},"confirmation":"preapproved"},
+                {"name":"cua_reset"}
+            ]}}
+        }}}', '{}');
         CREATE TEMP TRIGGER fail_settlement BEFORE UPDATE ON application_operations BEGIN SELECT RAISE(ABORT,'fixture abort'); END;
         BEGIN;
     "#)?;

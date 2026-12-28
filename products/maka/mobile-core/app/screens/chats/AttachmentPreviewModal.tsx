@@ -60,6 +60,8 @@ function previewGlass(interactive = false) {
 
 type PreviewProps = {
   preview: AttachmentPreview;
+  onShareFile: (path: string, version: string) => void;
+  exporting?: boolean;
   onRemove?: () => void;
   markup?: (file: File) => boolean | { issue: string };
   draftAction?: { issue?: string; add(): void };
@@ -141,6 +143,7 @@ function createPreviewActions(props: PreviewProps) {
     return state?.kind === 'ready' ? state.url : null;
   };
   type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
+  let activeGallery: ReturnType<AttachmentPreview['documentGallery']>;
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
   const document = signal<Session | null>(null);
   const action = signal<
@@ -151,11 +154,25 @@ function createPreviewActions(props: PreviewProps) {
     action.set('preview');
     const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
     let failure: { cause: unknown } | undefined;
+    let gallery: ReturnType<AttachmentPreview['documentGallery']>;
     try {
+      const state = preview.state();
+      gallery =
+        !image && state?.kind === 'ready' && state.request.messageItems
+          ? preview.documentGallery(
+              (mime) => iosAttachments.supportsDocument(mime),
+              (index, url, mime, name) => session.handle.supply(index, url, mime, name),
+            )
+          : undefined;
+      activeGallery = gallery;
       const result = await session.present(
         source,
         url,
-        session.handle.present(source),
+        gallery
+          ? session.handle
+              .presentGallery(source, gallery.index, gallery.count, gallery.request, tr('Loading…'))
+              .then(() => null)
+          : session.handle.present(source),
         props.markup,
       );
       if (result === undefined || document() !== session) return;
@@ -165,6 +182,11 @@ function createPreviewActions(props: PreviewProps) {
       }
     } catch (cause) {
       failure = { cause };
+    } finally {
+      if (activeGallery === gallery) {
+        gallery?.dispose();
+        activeGallery = undefined;
+      }
     }
     const next = documentResult(
       document(),
@@ -192,6 +214,10 @@ function createPreviewActions(props: PreviewProps) {
     const state = preview.state();
     if (!state) return;
     action.update((current) => (current === 'share' ? current : null));
+    if (state.kind === 'file') {
+      route.set('viewer');
+      return;
+    }
     const info = documentCandidate(state.request.info);
     const candidate =
       info ??
@@ -207,11 +233,13 @@ function createPreviewActions(props: PreviewProps) {
       document.set(session);
       cleanup(() => {
         document.set(null);
+        activeGallery?.dispose();
+        activeGallery = undefined;
         session.dispose();
       });
-    }
-    route.set(next.kind);
-    if (session && next.kind === 'native') void present(session, next.url);
+      route.set(next.kind);
+      if (next.kind === 'native') void present(session, next.url);
+    } else route.set(next.kind);
   });
   return { route, document, action, sharing, quickLook };
 }
@@ -281,6 +309,10 @@ function PreviewBody(
     focused.set(false);
     cleanup(cancelTap);
   });
+  const fileDetails = () => {
+    const state = props.preview.state();
+    return state?.kind === 'file' ? state : null;
+  };
   const content = () => (
     <If
       when={size().width > 0 && size().height > 0 ? url() : null}
@@ -532,49 +564,88 @@ function PreviewBody(
         <PreviewButton name="close" label={tr('Close')} onPress={props.preview.close} />
       </View>
       <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
-        <If when={gallery() && pageWidth() > 0} else={content()}>
-          <Each of={[pageWidth()]} key={(width) => width}>
-            {(width) => (
-              <List
-                testID="chat-image-pager"
-                each={gallery()!.items}
-                horizontal
-                pagingEnabled
-                scrollable={!zoomed()}
-                scrollbar={false}
-                estimatedItemSize={width()}
-                initialScrollIndex={gallery()!.index}
-                style={{ flex: 1 }}
-                onScrollEnd={({ offset }) => {
-                  if (!zoomed()) props.preview.goTo(Math.round(offset.x / width()));
+        <If
+          when={fileDetails()}
+          else={
+            <If when={gallery() && pageWidth() > 0} else={content()}>
+              <Each of={[pageWidth()]} key={(width) => width}>
+                {(width) => (
+                  <List
+                    testID="chat-image-pager"
+                    each={gallery()!.items}
+                    horizontal
+                    pagingEnabled
+                    scrollable={!zoomed()}
+                    scrollbar={false}
+                    estimatedItemSize={width()}
+                    initialScrollIndex={gallery()!.index}
+                    style={{ flex: 1 }}
+                    onScrollEnd={({ offset }) => {
+                      if (!zoomed()) props.preview.goTo(Math.round(offset.x / width()));
+                    }}
+                  >
+                    {(_, index) => (
+                      <View style={{ width: width(), height: size().height }}>
+                        <If
+                          when={gallery()?.index === index()}
+                          else={
+                            <If when={props.preview.cachedImage(index())}>
+                              {(src) => (
+                                <Image
+                                  src={src()}
+                                  style={{
+                                    width: width(),
+                                    height: size().height,
+                                    objectFit: 'contain',
+                                  }}
+                                />
+                              )}
+                            </If>
+                          }
+                        >
+                          {content()}
+                        </If>
+                      </View>
+                    )}
+                  </List>
+                )}
+              </Each>
+            </If>
+          }
+        >
+          {(file) => (
+            <View
+              style={{
+                flex: 1,
+                justifyContent: 'center',
+                alignItems: 'center',
+                paddingHorizontal: 24,
+                gap: 16,
+              }}
+            >
+              <Icon name="file" size={48} color={token('image-viewer-muted')} />
+              <Text
+                style={{
+                  ...type.body,
+                  textAlign: 'center',
+                  color: token('image-viewer-foreground'),
                 }}
               >
-                {(_, index) => (
-                  <View style={{ width: width(), height: size().height }}>
-                    <If
-                      when={gallery()?.index === index()}
-                      else={
-                        <If when={props.preview.cachedImage(index())}>
-                          {(src) => (
-                            <Image
-                              src={src()}
-                              style={{
-                                width: width(),
-                                height: size().height,
-                                objectFit: 'contain',
-                              }}
-                            />
-                          )}
-                        </If>
-                      }
-                    >
-                      {content()}
-                    </If>
-                  </View>
-                )}
-              </List>
-            )}
-          </Each>
+                {file().path}
+              </Text>
+              <PreviewAction
+                icon="share"
+                label={tr('Download and share…')}
+                disabled={!!props.exporting}
+                onPress={() => {
+                  if (props.exporting) return;
+                  const { path, version } = file();
+                  props.preview.close();
+                  props.onShareFile(path, version);
+                }}
+              />
+            </View>
+          )}
         </If>
       </View>
       <If when={url() || gallery()}>

@@ -502,6 +502,8 @@ impl Owner {
                 self.baka.load().await.map_err(reason)?;
             }
             let is_baka = self.settings.baka && self.baka.is(&context.execution.session_id);
+            let private_baka = is_baka
+                && view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled;
             let mut catalog = self.scheduler.load().await?;
             if let Input::List { after } = &input {
                 let catalog_revision = catalog.revision.unwrap_or(0);
@@ -641,6 +643,7 @@ impl Owner {
                                     },
                                     Some(Approval::Execution {
                                         approval: BackgroundGrant::Executor(ExecutorApproval {
+                                            allow_baka_memory: private_baka,
                                             language: view.spec.language,
                                             target,
                                             selection,
@@ -790,6 +793,12 @@ impl Owner {
                                     at,
                                 )
                                 .map_err(reason)?;
+                            if let Some(Approval::Execution {
+                                approval: BackgroundGrant::Executor(grant),
+                            }) = &mut updated.authorization
+                            {
+                                grant.allow_baka_memory &= private_baka;
+                            }
                             if is_discovery {
                                 // Editing an approved discovery plan requires fresh user approval.
                                 updated.authorization = None;
@@ -1178,8 +1187,12 @@ mod tests {
             const roomId={room:?};
             const before=await tools.RoomSpaceObserve({{roomId}});
             const after=await tools.RoomSpaceAct({{roomId,action:"ready"}});
+            const batch=await tools.RoomSpaceObserve({{roomId}});
+            const empty=await tools.RoomSpaceObserve({{roomId}});
             const post=await tools.PostToRoom({{sessionId:roomId,message:"ready"}});
-            text([before.seatId,after.ok,after.view,post.kind]);
+            text([before.seatId,after.ok,after.view,post.kind,before.droppedEventCount,
+                batch.droppedEventCount,batch.events.map(e=>[e.kind,e.payload.seq]),
+                empty.events,empty.droppedEventCount]);
             return true;
         "#
         );
@@ -1228,7 +1241,11 @@ mod tests {
             )
         );
         let seat = format!("home:{}", maka_agent_state::room::core::agent_id(room, &id));
-        assert_eq!(observation, json!([seat, true, [seat, "ready"], "posted"]));
+        let retained = (2..=65).map(|seq| json!(["move", seq])).collect::<Vec<_>>();
+        assert_eq!(
+            observation,
+            json!([seat, true, [seat, "ready"], "posted", 0, 1, retained, [], 0])
+        );
         assert_eq!(out[0], json!([]));
         assert_eq!(out[1], "created");
         assert_eq!(out[2], true);

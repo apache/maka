@@ -18,10 +18,12 @@
  */
 
 import {
+  computed,
   effect,
   platform,
   safeAreaInsets,
   Scroll,
+  type ScrollRef,
   signal,
   Text,
   untracked,
@@ -32,7 +34,8 @@ import {
 import { AlertDialog, Input, MenuButton, NavPage, Presence, Switch as BaseSwitch } from 'nsh/base';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import { tr } from '../../locale';
-import { hostById } from '../../state/hostPool';
+import { ComputerTitle, OfflineComputer } from './ComputerContext';
+import { hostById, isHostConnected } from '../../state/hostPool';
 import { choiceMenuItems, type MenuOption } from '../../state/modelMenu';
 import type { SettingsWork } from '../../state/settings/rpc';
 import { motion, type } from '../../theme/tokens';
@@ -54,16 +57,27 @@ export function SettingsForm(
     ready: boolean;
     initialList?: boolean;
     reload: () => void;
+    refreshable?: boolean;
     dirty?: boolean;
     save?: () => void;
+    saveDisabled?: boolean;
     children?: JSX.Element;
   },
 ) {
   const insets = safeAreaInsets();
+  let scroll: ScrollRef | undefined;
+  const online = () => isHostConnected(props.rootId);
+  const saveDisabled = () =>
+    !online() ||
+    !props.ready ||
+    props.work.busy() ||
+    props.dirty === false ||
+    props.saveDisabled === true;
   const displayedError = signal(untracked(() => props.work.error()));
   effect(() => {
     const next = props.work.error();
     if (next) displayedError.set(next);
+    if (!online() || next) scroll?.scrollTo({ y: 0, animated: false });
   });
   const back = async () => {
     if (!props.dirty) return props.onBack();
@@ -81,6 +95,7 @@ export function SettingsForm(
   return (
     <NavPage
       title={props.title}
+      headerTitle={<ComputerTitle rootId={props.rootId} title={props.title} />}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
       popOnBack={!props.dirty}
@@ -93,7 +108,7 @@ export function SettingsForm(
               {
                 key: 'save',
                 label: tr('Save'),
-                disabled: !props.ready || props.work.busy() || props.dirty === false,
+                disabled: saveDisabled(),
                 onPress: props.save,
               },
             ]
@@ -105,7 +120,10 @@ export function SettingsForm(
       style={{ flex: 1 }}
     >
       <Scroll
+        ref={(ref) => (scroll = ref)}
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        refreshing={props.refreshable && props.work.busy()}
+        onRefresh={props.refreshable ? props.reload : undefined}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         contentStyle={{
@@ -113,60 +131,60 @@ export function SettingsForm(
           paddingBottom: Math.max(insets().bottom, 20) + 24,
         }}
       >
-        <Presence
-          when={Boolean(props.work.error())}
-          onClose={() => {
-            if (!props.work.error()) displayedError.set('');
-          }}
-          class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
-          startingClass="opacity-0 -translate-y-[4px]"
-          endingClass={`opacity-0 duration-${motion.indicatorOut}`}
-          style={{ pointerEvents: Boolean(props.work.error()) ? 'auto' : 'none' }}
-        >
-          <BannerNotice
-            title={displayedError()}
-            tone="destructive"
-            actionLabel={!props.ready ? tr('Retry') : undefined}
-            onAction={
-              !props.ready
-                ? () => {
-                    if (props.work.error()) props.reload();
-                  }
-                : undefined
-            }
-          />
-        </Presence>
-        <If when={!props.ready && !props.work.busy() && !props.work.error()}>
-          <BannerNotice
-            title={tr('Unavailable')}
-            actionLabel={tr('Retry')}
-            onAction={props.reload}
-          />
-        </If>
-        <If when={props.work.busy()}>
-          <If
-            when={props.initialList && !props.ready}
-            else={
-              <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
-                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                  {props.ready ? tr('Working…') : tr('Loading…')}
-                </Text>
-              </View>
-            }
+        <If when={online()} else={<OfflineComputer rootId={props.rootId} />}>
+          <Presence
+            when={Boolean(props.work.error())}
+            onClose={() => {
+              if (!props.work.error()) displayedError.set('');
+            }}
+            class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+            startingClass="opacity-0 -translate-y-[4px]"
+            endingClass={`opacity-0 duration-${motion.indicatorOut}`}
+            style={{ pointerEvents: Boolean(props.work.error()) ? 'auto' : 'none' }}
           >
-            <ListSkeleton compact />
+            <BannerNotice
+              title={displayedError()}
+              tone="destructive"
+              actionLabel={
+                !props.ready ? tr('Retry') : !props.dirty && !props.save ? tr('Refresh') : undefined
+              }
+              onAction={() => {
+                if (props.work.error()) props.reload();
+              }}
+            />
+          </Presence>
+          <If when={!props.ready && !props.work.busy() && !props.work.error()}>
+            <BannerNotice
+              title={tr('Unavailable')}
+              actionLabel={tr('Retry')}
+              onAction={props.reload}
+            />
           </If>
-        </If>
-        <If when={props.ready}>
-          {props.children}
-          <If when={platform.os !== 'ios' && props.save}>
-            <View style={{ paddingHorizontal: 16 }}>
-              <ActionButton
-                title={tr('Save')}
-                disabled={props.work.busy() || props.dirty === false}
-                onPress={() => props.save?.()}
-              />
-            </View>
+          <If when={props.work.busy() && !props.refreshable}>
+            <If
+              when={props.initialList && !props.ready}
+              else={
+                <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
+                  <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                    {props.ready ? tr('Working…') : tr('Loading…')}
+                  </Text>
+                </View>
+              }
+            >
+              <ListSkeleton compact />
+            </If>
+          </If>
+          <If when={props.ready}>
+            {props.children}
+            <If when={platform.os !== 'ios' && props.save}>
+              <View style={{ paddingHorizontal: 16 }}>
+                <ActionButton
+                  title={tr('Save')}
+                  disabled={saveDisabled()}
+                  onPress={() => props.save?.()}
+                />
+              </View>
+            </If>
           </If>
         </If>
       </Scroll>
@@ -290,14 +308,20 @@ export function SettingChoice<T extends string>(props: {
   title: string;
   value: T;
   options: readonly MenuOption<T>[];
+  multiline?: boolean;
   disabled?: boolean;
   divider?: boolean;
   change: (value: T) => void;
 }) {
+  const label = computed(() => {
+    const option = props.options.find((item) => item.id === props.value);
+    if (option?.source) return `${option.source.label} · ${option.source.name}`;
+    return option?.label ?? (props.value ? tr('Unavailable') : '');
+  });
   return (
     <MenuButton
       title={props.title}
-      accessibilityLabel={props.title}
+      accessibilityLabel={props.multiline && label() ? `${props.title}, ${label()}` : props.title}
       disabled={props.disabled}
       items={choiceMenuItems(props.options, props.value)}
       onSelect={({ id }) => {
@@ -307,10 +331,9 @@ export function SettingChoice<T extends string>(props: {
     >
       <GroupRow
         title={props.title}
-        value={
-          props.options.find((item) => item.id === props.value)?.label ??
-          (props.value ? tr('Unavailable') : '')
-        }
+        multiline={props.multiline}
+        subtitle={props.multiline ? label() : undefined}
+        value={props.multiline ? undefined : label()}
         divider={props.divider}
         chevron
         disabled={props.disabled}

@@ -17,7 +17,9 @@
  * under the License.
  */
 
-use crate::media::{MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile};
+use crate::media::{
+    DocumentGallery, MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile,
+};
 use maka_remote_client::DeviceIdentity;
 use nsh_core::{
     ImageData,
@@ -131,6 +133,7 @@ pub trait AttachmentPlatform: Send + Sync + 'static {
         &self,
         _blob: ImageData,
         _item: PreviewItem,
+        _gallery: Option<DocumentGallery>,
         _cancel: CancellationToken,
     ) -> BoxFuture<Result<PreviewResult, JsError>> {
         Box::pin(std::future::ready(Err(JsError::Error(
@@ -165,6 +168,11 @@ pub trait AttachmentPlatform: Send + Sync + 'static {
 
     fn share_staged(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
         Box::pin(share_staged_via_nsh_extra(file))
+    }
+
+    /// The export is complete; the platform can move it into its share cache.
+    fn share_workspace_export(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
+        self.share_staged(file)
     }
 
     fn encode_video(

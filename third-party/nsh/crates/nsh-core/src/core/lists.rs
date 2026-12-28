@@ -608,17 +608,13 @@ impl<M: TextEngine> Core<M> {
             .as_ref()
             .and_then(|s| s.content)
             .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
-        let asked = outer
-            .is_none()
-            .then(|| {
-                self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .and_then(|s| s.asked)
-            })
-            .flatten();
-        let asked_instant = asked.and_then(|a| a.instant_target());
-        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        let node = &mut self.nodes[key as usize];
+        let asked = node
+            .scroll
+            .as_mut()
+            .and_then(|s| s.asked.as_mut())
+            .filter(|_| outer.is_none());
+        let list = node.list.as_mut().expect("list");
         // A scroll asked of it in this commit (`ask_outer`) is in its offset
         // already, which may be past the last end.
         if asked.is_none() {
@@ -637,11 +633,10 @@ impl<M: TextEngine> Core<M> {
         // about where the user is.
         let spliced = list.take_splice_anchor();
         anchor += spliced;
-        // Reconcile any queued instant outer scroll against this round's
-        // refreshed bounds before computing the window (e.g. a nested list
-        // truncated in the same commit that asked the outer list to jump).
-        if let Some(target) = asked_instant {
+        // The queued absolute jump would overwrite a separate ScrollBy.
+        if let Some(target) = asked.and_then(|a| a.anchor_instant_target(anchor)) {
             list.jump(list.clamped(target));
+            anchor = 0.0;
         }
         // The platform can clamp a shrink before reporting it, or coalesce
         // the smaller extent away. Start the next relative scroll at the same

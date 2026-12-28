@@ -49,6 +49,8 @@ import { spacing, type } from '../theme/tokens';
 import { ActionButton, Button, EmptyState, GroupRow, Icon, ScreenHeader, SearchField } from '../ui';
 import { ListSkeleton } from '../ui/Skeleton';
 
+import { ComputerTitle, OfflineComputer } from './settings/ComputerContext';
+
 export function NotesScreen(props: {
   target: NotesTarget;
   onBack: () => void;
@@ -74,12 +76,16 @@ export function NotesScreen(props: {
     <NavPage
       title={tr('Notes')}
       headerBackTitle={tr('Notes')}
+      headerTitle={<ComputerTitle rootId={target.rootId} title={tr('Notes')} />}
       hidesBottomBarWhenPushed
       header={<ScreenHeader title={tr('Notes')} backLabel={back()} onBack={props.onBack} />}
       style={{ flex: 1 }}
     >
       <View style={{ flex: 1, paddingTop: 12, backgroundColor: token('grouped-bg') }}>
-        <If when={!connected().length}>
+        <If when={!activeHostInfo(target.rootId)}>
+          <OfflineComputer rootId={target.rootId} />
+        </If>
+        <If when={activeHostInfo(target.rootId) && !connected().length}>
           <EmptyState icon="file" title={tr('Connection is unavailable')} />
         </If>
         <Each of={connected()} key={(generation) => generation}>
@@ -154,6 +160,8 @@ function NotesList(props: {
                 <EmptyState
                   icon="file"
                   title={request().query ? tr('No matching notes') : tr('No notes')}
+                  actionTitle={request().query ? tr('Clear search') : tr('Refresh')}
+                  onAction={() => (request().query ? props.onChange('') : page.refetch())}
                 />
               }
             >

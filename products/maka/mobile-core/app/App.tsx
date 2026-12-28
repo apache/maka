@@ -89,6 +89,11 @@ import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
 import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
+import {
+  MemoryEditor,
+  MemorySettingsScreen,
+  type MemoryTarget,
+} from './screens/settings/MemorySettingsScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
 import {
   RolesSettingsScreen,
@@ -110,6 +115,12 @@ import {
   type SkillTarget,
 } from './screens/settings/SkillsSettingsScreen';
 import { GeneralSettingsScreen } from './screens/settings/GeneralSettingsScreen';
+import {
+  PromptTemplateEditor,
+  PromptTemplatesSettingsScreen,
+  type PromptTemplateTarget,
+  type PromptTemplatesTarget,
+} from './screens/settings/PromptTemplatesSettingsScreen';
 import { ModelsSettingsScreen, ProviderPicker } from './screens/settings/ModelsSettingsScreen';
 import {
   ConnectionFormScreen,
@@ -199,6 +210,9 @@ type SettingsRoute =
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
+  | { name: 'memory'; rootId: string; target: MemoryTarget }
+  | { name: 'promptTemplates'; rootId: string; target: PromptTemplatesTarget }
+  | { name: 'promptTemplate'; rootId: string; target: PromptTemplateTarget }
   | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
@@ -429,11 +443,13 @@ function MainTabShell() {
     const generation = server?.sync === 'accessDenied' ? undefined : server?.generation;
     if (mirrorGeneration === generation) return;
     mirrorGeneration = generation;
-    const routes = untracked(() => chatsNav.routes());
-    const remaining = routes.filter(
-      (route) => route.name !== 'mirror' && route.name !== 'mirrorDetail',
-    );
-    if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
+    for (const nav of [chatsNav, homeNav]) {
+      const routes = untracked(() => nav.routes());
+      const remaining = routes.filter(
+        (route) => route.name !== 'mirror' && route.name !== 'mirrorDetail',
+      );
+      if (remaining.length !== routes.length) nav.setRoutes(remaining);
+    }
   });
 
   const insets = safeAreaInsets();
@@ -443,13 +459,12 @@ function MainTabShell() {
     nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
 
   const tabItems = (): TabBarItem[] => {
-    const pending = totalPendingCount();
+    const pending = nativeTabs ? 0 : totalPendingCount();
     const chats = {
       title: tr('Chats'),
       icon: 'bubble.left.and.bubble.right',
       selectedIcon: 'bubble.left.and.bubble.right.fill',
     };
-    const badge = pending > 0 ? formatCount(pending) : undefined;
     return [
       ...(nativeTabs
         ? [
@@ -457,7 +472,6 @@ function MainTabShell() {
               title: 'Baka',
               icon: <TabIcon svg={bakaTabSvg} />,
               selectedIcon: <TabIcon svg={bakaSelectedSvg} />,
-              badge,
             },
             chats,
           ]
@@ -467,7 +481,7 @@ function MainTabShell() {
               title: tr('Pending'),
               icon: pending > 0 ? 'tray.full' : 'tray',
               selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-              badge,
+              badge: pending > 0 ? formatCount(pending) : undefined,
             },
           ]),
       {
@@ -537,10 +551,11 @@ function MainTabShell() {
     const inHome =
       nativeTabs &&
       activeTab() === homeTab &&
-      !pending &&
       !fromCatalogRoot &&
       (!link || link.sourceRoot !== undefined) &&
-      homeNav.routes().at(-1)?.name === 'chat';
+      (pending !== undefined ||
+        replaceMirror !== undefined ||
+        homeNav.routes().at(-1)?.name === 'chat');
     const nav = inHome ? homeNav : chatsNav;
     const routes = nav.routes();
     const inboxRoutes = pending ? homeNav.routes() : undefined;
@@ -568,7 +583,7 @@ function MainTabShell() {
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       const parentRoutes =
-        pending || fromCatalogRoot || (link && !link.sourceRoot)
+        (pending && !inHome) || fromCatalogRoot || (link && !link.sourceRoot)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -820,7 +835,7 @@ function MainTabShell() {
         hostById(ref.rootId)?.hostName ?? ref.rootId,
         undefined,
         {
-          stillSelected: replace && (() => chatsNav.routes().at(-1) === replace),
+          stillSelected: replace && (() => stacks[activeTab()].routes().at(-1) === replace),
           replaceMirror: replace,
         },
       );
@@ -840,9 +855,15 @@ function MainTabShell() {
     main,
   });
 
+  const conversationRoot = () => {
+    if (!nativeTabs) return;
+    const route = stacks[activeTab()].routes().at(-1);
+    return route?.name === 'chat' ? route.item.rootId : undefined;
+  };
   const compose = () => {
     clearPendingDeepLink();
-    if (canCompose()) newChatOpen.set(true);
+    const rootId = conversationRoot();
+    if (rootId || canCompose()) newChatOpen.set(true);
     else openAddComputerFlow();
   };
   const chatsCovered = () =>
@@ -858,8 +879,12 @@ function MainTabShell() {
   const newChatSheet = () => (
     <NewChatSheet
       open={newChatOpen()}
+      preferredRootId={conversationRoot()}
       onClose={() => newChatOpen.set(false)}
-      onCreated={openFromCatalog}
+      onCreated={(item) => {
+        if (conversationRoot()) openConversation(item.rootId, item.session.id, item.hostName, item);
+        else openFromCatalog(item);
+      }}
     />
   );
   const conversationPage = (route: ChatsRoute, nav: typeof chatsNav, tab: number) => {
@@ -875,6 +900,8 @@ function MainTabShell() {
             !chatsCovered() &&
             !currentDeepLink()
           }
+          chats={() => openRootLink('chats')}
+          settings={() => handleTabChange(2)}
           choose={switchComputer}
           pending={() => showPending()}
           open={(item) => homeNav.replace({ name: 'chat', item })}
@@ -970,7 +997,7 @@ function MainTabShell() {
           onShowChats={() => openRootLink('chats')}
           bakaHome={
             home && nav.routes()[0] === route
-              ? { switchComputer, pending: () => showPending() }
+              ? { switchComputer, pending: () => showPending(), settings: () => handleTabChange(2) }
               : undefined
           }
           onStepChat={(step) => {
@@ -1049,23 +1076,7 @@ function MainTabShell() {
         active={() => activeTab() === tab && nav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
-        onBaka={
-          nativeTabs
-            ? (rootId) => {
-                const root = homeNav.routes()[0];
-                const active = activeHostBakaSessionId(rootId);
-                if (
-                  (root?.name === 'baka' && root.rootId === rootId) ||
-                  (root?.name === 'chat' &&
-                    root.item.rootId === rootId &&
-                    (active === undefined || active === root.item.session.id))
-                ) {
-                  homeNav.popToRoot();
-                  selectTab(homeTab);
-                } else switchComputer(rootId);
-              }
-            : undefined
-        }
+        hasBakaTab={nativeTabs}
         covered={chatsCovered()}
         onNewChat={compose}
         registerRows={(rows) => {
@@ -1106,6 +1117,11 @@ function MainTabShell() {
       <InboxScreen
         active={() => activeTab() === homeTab && homeNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
+        onOpenConversation={(rootId, sessionId, hostName) =>
+          openConversation(rootId, sessionId, hostName, findScopedSession(rootId, sessionId), {
+            pending: route,
+          })
+        }
         onOpenItem={(item) => homeNav.push({ name: 'review', item })}
       />
     );
@@ -1227,6 +1243,31 @@ function MainTabShell() {
         />
       );
     }
+    if (route.name === 'promptTemplates')
+      return (
+        <PromptTemplatesSettingsScreen
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          target={route.target}
+          open={(target) =>
+            settingsNav.push({ name: 'promptTemplate', rootId: route.rootId, target })
+          }
+        />
+      );
+    if (route.name === 'promptTemplate')
+      return (
+        <PromptTemplateEditor
+          rootId={route.rootId}
+          active={active}
+          onBack={back}
+          target={route.target}
+        />
+      );
+    if (route.name === 'memory')
+      return (
+        <MemoryEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
+      );
     if (route.name === 'role')
       return (
         <RoleEditor rootId={route.rootId} active={active} onBack={back} target={route.target} />
@@ -1261,6 +1302,16 @@ function MainTabShell() {
     if (route.name === 'hostSetting') {
       const backLabel = route.backLabel ?? tr('Settings');
       switch (route.domain) {
+        case 'memory':
+          return (
+            <MemorySettingsScreen
+              rootId={route.rootId}
+              active={active}
+              onBack={back}
+              backLabel={backLabel}
+              open={(target) => settingsNav.push({ name: 'memory', rootId: route.rootId, target })}
+            />
+          );
         case 'roles':
           return (
             <RolesSettingsScreen
@@ -1317,6 +1368,9 @@ function MainTabShell() {
         case 'general':
           return (
             <GeneralSettingsScreen
+              openTemplates={(target) =>
+                settingsNav.push({ name: 'promptTemplates', rootId: route.rootId, target })
+              }
               active={active}
               rootId={route.rootId}
               onBack={back}
@@ -1384,7 +1438,11 @@ function MainTabShell() {
   if (nativeTabs) {
     const placement = signal<TabAccessoryPlacement>('none');
     const accessoryVisible = computed(
-      () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
+      () =>
+        activeTab() !== homeTab &&
+        runningChats().length > 0 &&
+        !keyboardFrame().height &&
+        !isPairingModalOpen(),
     );
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
@@ -1410,7 +1468,7 @@ function MainTabShell() {
           style={{ flex: 1, backgroundColor: token('grouped-bg') }}
           items={tabItems()}
           selectedIndex={activeTab()}
-          tabBarHidden={selectingChats()}
+          tabBarHidden={selectingChats() || activeTab() === homeTab}
           minimizeBehavior="onScrollDown"
           onChange={({ index }) => handleTabChange(index)}
           onReselect={({ index }) => handleTabChange(index)}

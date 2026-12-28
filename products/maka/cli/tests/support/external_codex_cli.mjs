@@ -295,6 +295,7 @@ async function initializeTools() {
   await rpc('notifications/initialized', {});
   const tools = await rpc('tools/list', {}, 102);
   const names = tools.tools.map((tool) => tool.name);
+  const baka = antigravity && existsSync('expect-baka-tools');
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
@@ -303,7 +304,7 @@ async function initializeTools() {
     names.includes('ReadImage') ||
     names.includes('Shell') ||
     names.includes('SendUser') ||
-    names.includes('sleep')
+    names.includes('sleep') !== baka
   )
     throw Error('Authorized Maka tools unavailable');
 }
@@ -457,14 +458,51 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
-    if (job.label === 'ACP-parent') {
+    if (job.label === 'ACP-baka-sleep' || job.label === 'ACP-baka-overrun') {
+      const result = await callTool('sleep', {
+        reply: { messageId: job.label, messages: [{ text: 'All done.' }] },
+      });
+      await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-overrun') {
+        const late = await rpc(
+          'tools/call',
+          {
+            name: 'sleep',
+            arguments: { reply: { messageId: 'late', messages: [{ text: 'Too late.' }] } },
+          },
+          callId++,
+        );
+        await record('late', { result: late });
+      }
+      return reply(id, { stopReason: 'end_turn' });
+    }
+    if (job.label === 'ACP-racing-sleep') {
+      const results = await Promise.all(
+        ['first', 'second'].map((messageId) =>
+          rpc(
+            'tools/call',
+            {
+              name: 'sleep',
+              arguments: { reply: { messageId, messages: [{ text: messageId }] } },
+            },
+            callId++,
+          ),
+        ),
+      );
+      await record('race', { results });
+      return reply(id, { stopReason: 'end_turn' });
+    }
+    if (['ACP-parent', 'ACP-watch', 'ACP-stop-parent'].includes(job.label)) {
+      const watch = job.label === 'ACP-watch';
       const child = await codeResult(
         'text(await tools.SessionCreate(' +
           JSON.stringify({
             title: 'Receipt worker',
             automaticTitle: false,
             labels: [],
-            workspace: { kind: 'session', sessionId: job.session },
+            workspace: job.workspace
+              ? { kind: 'directory', path: job.workspace }
+              : { kind: 'session', sessionId: job.session },
             backend: {
               kind: 'executor',
               selection: {
@@ -479,13 +517,14 @@ async function acp(id, method, params) {
         'text(await tools.SessionSend(' +
           JSON.stringify({
             sessionId: child.session.id,
-            onComplete: 'notify_caller',
+            onComplete: watch ? 'none' : 'notify_caller',
             message: 'MAKA_EXTERNAL_CASE ' + JSON.stringify({ label: 'ACP-child' }),
           }) +
           '))',
       );
-      if (sent.kind !== 'queued' || sent.completion !== 'registered')
-        throw Error('Missing worker completion registration');
+      if (sent.kind !== 'queued' || sent.completion !== (watch ? undefined : 'registered'))
+        throw Error('Unexpected worker completion registration');
+      if (job.label === 'ACP-stop-parent') return record('registered', { thread });
       return reply(id, { stopReason: 'end_turn' });
     }
     if (job.label.startsWith('ACP-steer-') || job.label === 'ACP-receipt')

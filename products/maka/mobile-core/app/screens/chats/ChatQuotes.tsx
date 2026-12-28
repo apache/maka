@@ -226,6 +226,7 @@ export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
+  onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
   imageActions?: ReplyImages['imageActions'];
@@ -233,7 +234,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
-  details: MessageDetailsAction;
+  details?: MessageDetailsAction;
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
@@ -262,7 +263,7 @@ export function MessageBody(props: {
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
   const showMenu = computed(() => !props.selecting && isQuotable(props.row));
   const quoteEnabled = computed(() => props.canQuote);
-  const detailsLabel = computed(() => props.details.label);
+  const detailsLabel = computed(() => props.details?.label);
   const canSelectMessages = computed(() => !!props.onSelectMessages);
   const canShare = computed(() => !!props.share && isFinalBody(props.row));
   const canAskSide = computed(() => !!props.onAskSide);
@@ -301,11 +302,15 @@ export function MessageBody(props: {
                   disabled: !quoteEnabled(),
                   onSelect: quoteSelection,
                 },
-                {
-                  label: detailsLabel(),
-                  symbol: 'info.circle',
-                  onSelect: () => props.details.onSelect(),
-                },
+                ...(detailsLabel()
+                  ? [
+                      {
+                        label: detailsLabel()!,
+                        symbol: 'info.circle',
+                        onSelect: () => props.details?.onSelect(),
+                      },
+                    ]
+                  : []),
                 ...(canSelectMessages()
                   ? [
                       {
@@ -364,6 +369,7 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
+              onShareFile={props.onShareFile}
               onLinkPress={({ url }) => props.onLink(url)}
             />
           }
@@ -449,6 +455,7 @@ export function createReplyActions(
 }
 
 export function ReplyActions(props: {
+  sender: string;
   enabled: boolean;
   menuEnabled?: boolean;
   senderInset?: number;
@@ -520,7 +527,9 @@ export function ReplyActions(props: {
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {props.sender}
+            </Text>
           </View>
         }
       >
@@ -537,7 +546,9 @@ export function ReplyActions(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
               </View>
             }
             preview={
@@ -549,7 +560,9 @@ export function ReplyActions(props: {
                   backgroundColor: token('surface'),
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
                 <Text
                   style={{
                     ...type.body,

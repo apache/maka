@@ -162,21 +162,34 @@ export function activeHostBakaSessionId(rootId: string) {
   return head.activeSessionId ?? null;
 }
 
-export const scopedBakas = computed(() =>
+export const connectedBakas = computed(() =>
   connectedHosts()
-    .filter(
-      ({ host, connection }) =>
-        hasAgentEndpoint(connection) &&
-        (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
-    )
+    .filter(({ connection }) => hasAgentEndpoint(connection))
     .map(({ host, connection }) => {
-      const outbox = bakasByHost()[host.rootId];
-      const session = outbox?.sessionId
-        ? findScopedSession(host.rootId, outbox.sessionId)
-        : undefined;
-      return { host, generation: connection.generation, outbox, session };
+      const { rootId, hostName } = host;
+      const outbox = bakasByHost()[rootId];
+      const pending = pendingHeads()[rootId];
+      const live =
+        outbox?.sessionId && pending?.generation === connection.generation
+          ? pending.page.sessions.find((s) => s.id === outbox.sessionId)
+          : undefined;
+      const session = live
+        ? { key: rootId + '::' + live.id, rootId, hostName, session: live }
+        : outbox?.sessionId
+          ? findScopedSession(rootId, outbox.sessionId)
+          : undefined;
+      const unread =
+        (outbox?.through ?? 0) > (outbox?.readThrough ?? 0) || !!session?.session.hasUnread;
+      return { host, generation: connection.generation, outbox, session, unread };
     }),
 );
+
+export const scopedBakas = computed(() => {
+  const scope = selectedScopeRootId();
+  return scope === null
+    ? connectedBakas()
+    : connectedBakas().filter(({ host }) => host.rootId === scope);
+});
 
 export async function markHostBakaRead(target: {
   rootId: string;
