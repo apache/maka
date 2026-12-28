@@ -43,14 +43,21 @@ fn response(
     });
     result
 }
-fn requested(input: CheckpointPublish) -> (Capture, Option<CheckpointWorkspaceConsistency>) {
+fn requested(
+    input: CheckpointPublish,
+) -> Result<(Capture, Option<CheckpointWorkspaceConsistency>), String> {
+    let include_git = input.include_git;
+    if include_git && input.workspace_consistency.is_none() {
+        return Err("agent_checkpoint_git_requires_workspace".into());
+    }
     let mode = input.workspace_consistency;
     let mut capture = capture(input);
     capture.workspace = mode.map(|mode| storage::WorkspaceCapture {
         root: Default::default(),
+        include_git,
         consistency: consistency(mode),
     });
-    (capture, mode)
+    Ok((capture, mode))
 }
 
 impl Owner {
@@ -107,7 +114,7 @@ impl Owner {
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
                 let publisher = owner.history_checkpoints();
-                let (mut capture, mode) = requested(input);
+                let (mut capture, mode) = requested(input)?;
                 publisher
                     .validate_request(&capture, &operation)
                     .map_err(failure)?;
@@ -130,11 +137,8 @@ impl Owner {
                         let (guard, session) = owner
                             .checkpoint_admission(&capture.session_id, mode.is_some())
                             .await?;
-                        if let Some(workspace_mode) = mode {
-                            capture.workspace = Some(storage::WorkspaceCapture {
-                                root: session.configuration.workspace.path.into(),
-                                consistency: consistency(workspace_mode),
-                            });
+                        if let Some(workspace) = &mut capture.workspace {
+                            workspace.root = session.configuration.workspace.path.into();
                         }
                         let writer = owner.store.data_writer().map_err(failure)?;
                         let metadata = owner
@@ -210,7 +214,7 @@ impl Owner {
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
                 let publisher = owner.history_checkpoints();
-                let (capture, mode) = requested(input.input);
+                let (capture, mode) = requested(input.input)?;
                 publisher
                     .validate_request(&capture, &input.reference)
                     .map_err(failure)?;

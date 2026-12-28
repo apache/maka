@@ -112,6 +112,7 @@ impl Owner {
             )),
             parent: path,
             parent_identity,
+            include_git: input.include_git,
         };
         let mut start = self
             .store
@@ -148,7 +149,12 @@ impl Owner {
             .store
             .prepare_checkpoint_handoff(request, &parent, start)
             .await
-            .map_err(diagnostic)?;
+            .map_err(|error| match error {
+                StoreError::CheckpointGitNotRequested => {
+                    "agent_checkpoint_git_not_requested".to_owned()
+                }
+                other => diagnostic(other),
+            })?;
         Ok((prepared, Arc::new(fence), source))
     }
 

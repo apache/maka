@@ -113,6 +113,7 @@ async fn prepare_in_child(base: &Path) {
                 },
                 workspace: Some(WorkspaceCapture {
                     root: source,
+                    include_git: false,
                     consistency: WorkspaceConsistency::Unverified,
                 }),
             },

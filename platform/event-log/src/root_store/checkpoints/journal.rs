@@ -97,12 +97,12 @@ pub(super) async fn original(
                             .publication
                             .workspace
                             .as_ref()
-                            .map(|v| v.consistency)
+                            .map(|v| (v.consistency, v.include_git))
                             != request
                                 .publication
                                 .workspace
                                 .as_ref()
-                                .map(|v| v.consistency)
+                                .map(|v| (v.consistency, v.include_git))
                     {
                         return Err(invalid("checkpoint operation inputs differ"));
                     }

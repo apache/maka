@@ -423,6 +423,7 @@ async fn start(
                     Some("agent_checkpoint_tools_unavailable") => Outcome::FatalFailure { reason: "tools_unavailable".into() },
                     Some("agent_checkpoint_backend_unavailable") => Outcome::FatalFailure { reason: "backend_unavailable".into() },
                     Some("agent_checkpoint_source_not_independently_resumable") => Outcome::Blocked { reason: BlockedReason::RecoveryRequired, checkpoint: None },
+                    Some("agent_checkpoint_git_not_requested") => Outcome::FatalFailure { reason: "git_checkpoint_requires_include_git".into() },
                     Some("agent_checkpoint_busy") => Outcome::RetryableFailure { reason: "checkpoint_busy".into() },
                     _ => Outcome::RetryableFailure { reason: "runtime_or_publication_failed".into() },
                 },
@@ -569,7 +570,7 @@ async fn drive(client: &Client, journal: &mut Journal) -> Result<Outcome, HostEr
             }
         }
         Start::Resume { .. } => {
-            let input = json!({"sessionId":session,"parent":path});
+            let input = json!({"sessionId":session,"parent":path,"includeGit":request.include_git});
             mutate(client, journal, "prepareCheckpoint", input).await?;
             let preparation = journal.record.operations["prepareCheckpoint"]
                 .reference
@@ -665,7 +666,8 @@ async fn drive(client: &Client, journal: &mut Journal) -> Result<Outcome, HostEr
         Start::Resume { revision, .. } => Some(revision.0),
     };
     let publication: CheckpointPublication = serde_json::from_value(mutate(client, journal, "publishCheckpoint", json!({"sessionId":session,"expectedRevision":expected,
-        "confirmedSubtreeDigest":preview.subtree_digest,"workspaceConsistency":"caller_confirmed_quiescent"})).await?)?;
+        "confirmedSubtreeDigest":preview.subtree_digest,"workspaceConsistency":"caller_confirmed_quiescent",
+        "includeGit":request.include_git})).await?)?;
     match publication.state {
         HistoryCheckpointState::Published { head } => {
             return Ok(Outcome::Completed {

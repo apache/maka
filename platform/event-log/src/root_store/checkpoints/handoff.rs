@@ -34,6 +34,8 @@ pub struct Prepare {
     pub fingerprint: String,
     pub parent: PathBuf,
     pub parent_identity: DirectoryIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_git: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,6 +371,17 @@ async fn materialize_handoff(
             .canonicalize()?
             .join(handoff_name(request.operation)),
     };
+    let entries = prepared
+        .manifest
+        .workspace
+        .as_ref()
+        .map(|snapshot| {
+            crate::checkpoints::workspace::read_inventory_with_git(
+                objects.read(&snapshot.inventory)?,
+                request.include_git,
+            )
+        })
+        .transpose()?;
     let expected = serde_json::to_string(&start.identity)?;
     let data = serde_json::to_string(&prepared)?;
     let operation = request.operation.to_string();
@@ -384,8 +397,8 @@ async fn materialize_handoff(
     slot.create(gates)?;
     let fence = slot.fence();
     let destination = fence.directory()?;
-    if let Some(snapshot) = &prepared.manifest.workspace {
-        workspace::materialize_in(objects, snapshot, destination)?;
+    if let Some(entries) = entries {
+        workspace::materialize_entries(entries, destination, |object| objects.read(object))?;
     }
     parent.directory().open(".")?.sync_all()?;
     let inode = serde_json::to_string(&DirectoryIdentity::capture(destination)?)?;

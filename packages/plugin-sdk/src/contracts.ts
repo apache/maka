@@ -6150,6 +6150,11 @@ export const contracts: {
                       },
                     ],
                   },
+                  includeGit: {
+                    description:
+                      'Explicitly include repository history and staged content in the workspace.',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -41489,6 +41494,11 @@ export const contracts: {
               parent: {
                 type: 'string',
               },
+              includeGit: {
+                description:
+                  'Permit materializing the repository history and index at this destination.',
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'parent'],
@@ -42833,6 +42843,11 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+              },
+              includeGit: {
+                description:
+                  'Explicitly include repository history and staged content in the workspace.',
+                type: 'boolean',
               },
             },
             additionalProperties: false,

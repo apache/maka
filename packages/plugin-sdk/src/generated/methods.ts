@@ -6484,6 +6484,10 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         parent: string;
+        /**
+         * Permit materializing the repository history and index at this destination.
+         */
+        includeGit?: boolean;
       };
       output: {
         operation: string;
@@ -6625,6 +6629,10 @@ export interface ServiceMethods {
          * Workspace consistency guarantee; other applications are never fenced.
          */
         workspaceConsistency: AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency | null;
+        /**
+         * Explicitly include repository history and staged content in the workspace.
+         */
+        includeGit?: boolean;
       };
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
@@ -10157,6 +10165,10 @@ export interface AgentCheckpointReceiptInput_AgentCheckpointPublish {
    * Workspace consistency guarantee; other applications are never fenced.
    */
   workspaceConsistency: AgentCheckpointReceiptInput_AgentCheckpointWorkspaceConsistency | null;
+  /**
+   * Explicitly include repository history and staged content in the workspace.
+   */
+  includeGit?: boolean;
 }
 export interface AgentCheckpointReceiptOutput_OperationObservation {
   reference: AgentCheckpointReceiptOutput_RecoveryRef;

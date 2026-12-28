@@ -73,6 +73,31 @@ Example for a worker whose surrounding environment supplies isolation:
 }
 ```
 
+For a standalone Git project, add `"includeGit": true` to the initial request
+and every successor. A successor that omits this option for a Git checkpoint
+stops before populating the target workspace or sending the stimulus. Direct
+Host callers set `includeGit` on both `publishCheckpoint` and `prepareCheckpoint`.
+File capture skips Git metadata by default.
+
+Opt in only for a trusted repository whose complete local branch and tag
+histories, detached HEAD and staged content may be stored in the checkpoint
+repository. Previously committed secrets remain part of Git history even when
+the working copy excludes them. Pause other writers, including background Git
+maintenance. The worker needs Git on PATH and enough time and space for a
+self-contained pack. Restore does not contact a remote.
+
+This mode accepts a complete SHA-1 clone with a committed HEAD and a regular
+stage-zero index. A shallow or partial clone, linked worktree, submodule,
+nested repository in the selected tree, unresolved merge, in-progress rebase
+or unsupported index entry prevents publication. Symbolic branch and tag refs,
+replacement refs and active bisection are also unsupported.
+
+Only supported HTTPS and SSH fetch addresses are retained. Relative
+`git@host:path` addresses keep their SSH home-relative meaning. Review remote
+names and paths before publishing. Source credentials, author identity and
+signing policy must be supplied independently on the target. Reflogs, stashes,
+remote tracking branches, hooks and repository-specific filters are omitted.
+
 `disabled` does not establish OS isolation. The trusted launcher can instead
 supply a restricted `managed` sandbox ceiling. Requested base permissions and
 explicit tools must fit that ceiling after applying the Host's private-path
@@ -204,5 +229,8 @@ The CLI cases cover worker death before commit, loss of the commit response,
 restricted permissions, timeout cleanup, pending interaction, and duplicate input.
 The four-worker test creates, edits and runs a script, then continues with only
 read access. Each predecessor's state and workspace are removed before resume.
+The Git case compares status and both diffs after handoff, commits the staged
+changes with Shell and checks the new commit and remaining edits in a third
+Root. A target that omits Git consent must leave its workspace parent empty.
 The upgrade capsule verifies the original receipt and resumes with a fresh model
-endpoint after upgrade.
+endpoint after upgrade. Git-enabled capsules also verify the restored commit.

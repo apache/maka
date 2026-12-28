@@ -92,6 +92,8 @@ pub enum StoreError {
         #[source]
         cause: Arc<StoreError>,
     },
+    #[error("Git checkpoint requires explicit target consent")]
+    CheckpointGitNotRequested,
     #[error("invalid event transition: {0}")]
     InvalidTransition(String),
     #[error("event log mutex poisoned")]

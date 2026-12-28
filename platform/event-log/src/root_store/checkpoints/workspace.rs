@@ -18,6 +18,7 @@
  */
 
 //! Bounded directory capture. Caller attestations never become filesystem fencing.
+mod git;
 use super::*;
 pub(crate) use crate::checkpoints::workspace::read_inventory;
 use crate::checkpoints::workspace::{Inventory, relative};
@@ -31,10 +32,11 @@ use std::{
 };
 
 fn excluded(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | "node_modules" | ".DS_Store" | "__pycache__" | ".cache"
-    )
+    name.eq_ignore_ascii_case(".git")
+        || matches!(
+            name,
+            "node_modules" | ".DS_Store" | "__pycache__" | ".cache"
+        )
 }
 
 fn secret(name: &str) -> bool {
@@ -77,7 +79,11 @@ fn stamp(meta: &cap_std::fs::Metadata) -> Result<String, StoreError> {
     }
 }
 
-fn scan(dir: &Dir, root: &Path) -> Result<BTreeMap<String, String>, StoreError> {
+fn scan(
+    dir: &Dir,
+    root: &Path,
+    git: Option<&git::Capture>,
+) -> Result<BTreeMap<String, String>, StoreError> {
     // The repository controls what belongs to its workspace. The capability
     // handle is still used to open every selected path without following links.
     let walk = ignore::WalkBuilder::new(root)
@@ -124,7 +130,49 @@ fn scan(dir: &Dir, root: &Path) -> Result<BTreeMap<String, String>, StoreError> 
                 "checkpoint workspace links and special files are unsupported",
             ));
         }
+        if metadata.is_dir() && git.is_some() {
+            let child = parent.open_dir_nofollow(&name)?;
+            match child.symlink_metadata(".git") {
+                Ok(_) => return Err(invalid("nested checkpoint Git repository")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         output.insert(path.to_owned(), stamp(&metadata)?);
+    }
+    if let Some(git) = git {
+        // An ignore pattern can match a tracked file. Omitting it would manufacture a deletion.
+        for file in &git.tracked {
+            if output.contains_key(file) {
+                continue;
+            }
+            let mut current = dir.try_clone()?;
+            let mut prefix = String::new();
+            for part in file.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                let meta = match current.symlink_metadata(part) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                };
+                if !meta.is_file() && !meta.is_dir() {
+                    return Err(invalid("unsupported tracked checkpoint file"));
+                }
+                if !output.contains_key(&prefix) {
+                    if !folded.insert(prefix.to_lowercase()) {
+                        return Err(invalid("checkpoint workspace path collision"));
+                    }
+                    output.insert(prefix.clone(), stamp(&meta)?);
+                }
+                if !meta.is_dir() {
+                    break;
+                }
+                current = current.open_dir_nofollow(part)?;
+            }
+        }
     }
     Ok(output)
 }
@@ -193,7 +241,15 @@ pub(super) fn capture(
     }
     validate_alias(dir, &source_path)?;
     let before_root = stamp(&dir.dir_metadata()?)?;
-    let before = scan(dir, &source_path)?;
+    let mut git = source
+        .include_git
+        .then(|| git::Capture::open(dir, &source_path, objects.staging(request, "git")?))
+        .transpose()?;
+    let before = scan(dir, &source_path, git.as_ref())?;
+    let repository = git
+        .as_mut()
+        .map(|capture| capture.publish(&source_path, objects))
+        .transpose()?;
     let mut entries = Vec::new();
     for (path, expected) in &before {
         objects.owner.validate_current()?;
@@ -312,12 +368,18 @@ pub(super) fn capture(
             executable,
         });
     }
-    let after = scan(dir, &source_path)?;
+    let after = scan(dir, &source_path, git.as_ref())?;
+    if let Some(capture) = git {
+        capture.validate(dir)?;
+    }
     validate_alias(dir, &source_path)?;
     if before != after || before_root != stamp(&dir.dir_metadata()?)? {
         return Err(invalid("checkpoint workspace changed during capture"));
     }
-    let encoded = serde_json::to_vec(&Inventory { entries })?;
+    let encoded = serde_json::to_vec(&Inventory {
+        entries,
+        git: repository,
+    })?;
     let mut file = objects.create(request, "workspace")?;
     file.write_all(&encoded)?;
     file.sync_all()?;

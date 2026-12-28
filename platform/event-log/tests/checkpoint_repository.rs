@@ -624,6 +624,7 @@ async fn workspace_closure_survives_source_removal_and_missing_objects_are_rejec
     let mut publication = request();
     publication.workspace = Some(WorkspaceCapture {
         root: source.clone(),
+        include_git: false,
         consistency: WorkspaceConsistency::CallerConfirmedQuiescent,
     });
     let saved = head(
@@ -1183,4 +1184,152 @@ async fn execution_bootstrap_preserves_unique_head_and_cannot_downgrade_authorit
         }
         repo.revoke(grant).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
+    use maka_event_log::checkpoints::{WorkspaceCapture, WorkspaceConsistency};
+    let base = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let repo = FileRepository::open(external.path()).unwrap();
+    let storage = repo.storage(Uuid::new_v4()).unwrap();
+    let store = open(base.path(), true, Some(storage.clone())).await;
+    session(&store).await;
+    let source = base.path().join("project");
+    fs::create_dir(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&source)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "--template=", "-b", "main"]);
+    fs::write(source.join("proof"), "file").unwrap();
+    git(&["add", "proof"]);
+    git(&["commit", "-m", "local"]);
+    let workspace = store
+        .workspace(
+            cap_std::fs::Dir::open_ambient_dir(&source, cap_std::ambient_authority()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let history = store.history_checkpoints("session", scope()).await.unwrap();
+    let binding = history.binding().await.unwrap();
+    let publish = || {
+        let mut publication = request();
+        publication.workspace = Some(WorkspaceCapture {
+            root: source.clone(),
+            include_git: true,
+            consistency: WorkspaceConsistency::CallerConfirmedQuiescent,
+        });
+        publication
+    };
+    for marker in [
+        ".git/MERGE_HEAD",
+        ".git/shallow",
+        ".git/objects/info/alternates",
+        "nested/.git",
+    ] {
+        let flag = source.join(marker);
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, "unsupported").unwrap();
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        assert!(
+            history
+                .publish_fenced(publish(), material(), &fence)
+                .await
+                .is_err(),
+            "{marker}"
+        );
+        assert!(
+            repo.read_head(binding.identity.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(flag).unwrap();
+    }
+    git(&["update-index", "--skip-worktree", "proof"]);
+    {
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        assert!(
+            history
+                .publish_fenced(publish(), material(), &fence)
+                .await
+                .is_err()
+        );
+    }
+    git(&["update-index", "--no-skip-worktree", "proof"]);
+    git(&["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    {
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        assert!(
+            history
+                .publish_fenced(publish(), material(), &fence)
+                .await
+                .is_err()
+        );
+    }
+    git(&["symbolic-ref", "--delete", "refs/heads/alias"]);
+    let replacement = "refs/replace/1111111111111111111111111111111111111111";
+    git(&["update-ref", replacement, "HEAD"]);
+    git(&["pack-refs", "--all", "--prune"]);
+    assert!(!source.join(".git").join(replacement).exists());
+    {
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        assert!(
+            history
+                .publish_fenced(publish(), material(), &fence)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.read_head(binding.identity.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    git(&["update-ref", "-d", replacement]);
+    git(&["checkout", "--detach"]);
+    let fence = store.fence_workspace(&workspace).await.unwrap();
+    let mut original = publish();
+    let saved = head(
+        history
+            .publish_fenced(original.clone(), material(), &fence)
+            .await
+            .unwrap()
+            .state,
+    );
+    original.workspace.as_mut().unwrap().include_git = false;
+    assert!(history.original_request(original).await.is_err());
+    let checked = storage
+        .checkout_exact(binding.identity.clone(), saved.revision)
+        .await
+        .unwrap();
+    let inventory: serde_json::Value = serde_json::from_reader(
+        repo.objects()
+            .read(&checked.manifest.workspace.unwrap().inventory)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        fs::read_dir(base.path().join("root/history-checkpoints/staging"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let pack: ObjectRef = serde_json::from_value(inventory["git"]["pack"].clone()).unwrap();
+    fs::remove_file(external.path().join("objects").join(pack.digest)).unwrap();
+    assert!(
+        storage
+            .checkout_exact(binding.identity, saved.revision)
+            .await
+            .is_err()
+    );
 }
