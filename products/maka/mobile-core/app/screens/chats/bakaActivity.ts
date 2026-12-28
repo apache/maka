@@ -77,10 +77,26 @@ function runningAction(preview: LivePreviewSnapshot) {
   if (tool) return tool.name === 'Shell' ? 'Running a command' : actionLabel(tool.name);
 }
 
-export function currentThinkingSummary(status: MessageKey, preview: LivePreviewSnapshot) {
-  return status === 'Thinking…' || status === runningAction(preview)
-    ? thinkingSummary(preview.thinking)
-    : '';
+export function currentThinkingSummary(
+  status: MessageKey,
+  preview: LivePreviewSnapshot,
+  runId: string | undefined,
+  rows: readonly HistoryRow[],
+) {
+  if (!runId) return '';
+  if (
+    status !== 'Thinking…' &&
+    status !== 'Working…' &&
+    status !== 'Preparing tool' &&
+    status !== runningAction(preview)
+  )
+    return '';
+  const live = preview.runId === runId ? thinkingSummary(preview.thinking) : '';
+  if (live) return live;
+  const group = rows.findLast(
+    ({ first }) => first.position.kind === 'live' && first.runId === runId && first.work,
+  );
+  return thinkingSummary(group?.first.work?.lastThought?.text ?? '');
 }
 
 export function currentWorkStatus(
@@ -110,12 +126,22 @@ export function bakaLiveSteps(preview: LivePreviewSnapshot, tr: (key: MessageKey
 }
 
 export function bakaHistorySteps(rows: readonly HistoryRow[], tr: (key: MessageKey) => string) {
-  const steps = new Map<string, { kind: 'tool'; key: string; label: string; isError: boolean }>();
+  type Step =
+    | { kind: 'tool'; key: string; label: string; isError: boolean }
+    | { kind: 'body'; key: string; row: HistoryRow; projected: false };
+  const steps = new Map<string, Step>();
   for (const row of rows) {
     const tool = row.first.tool;
-    if (!tool) continue;
-    const key = tool.toolUseId || row.key;
-    const previous = steps.get(key);
+    if (!tool) {
+      if (row.first.field === 'body' && row.first.role === 'user' && row.first.origin) {
+        const key = 'body:' + row.key;
+        steps.set(key, { kind: 'body', key, row, projected: false });
+      }
+      continue;
+    }
+    const key = 'tool:' + (tool.toolUseId || row.key);
+    const step = steps.get(key);
+    const previous = step?.kind === 'tool' ? step : undefined;
     steps.set(key, {
       kind: 'tool',
       key,

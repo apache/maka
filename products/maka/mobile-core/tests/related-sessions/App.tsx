@@ -20,6 +20,7 @@
 import { host, mount, signal, Text } from 'nsh';
 import type { AgentSession } from '../../app/bridge';
 import { ChatFamily } from '../../app/screens/chats/ChatFamily';
+import { activeTaskRows } from '../../app/screens/chats/familyRows';
 import { installTheme } from '../../app/theme/tokens';
 
 function session(id: string): AgentSession {
@@ -28,7 +29,7 @@ function session(id: string): AgentSession {
     title: 'Conversation ' + id,
     kind: 'agent',
     activity: 'idle',
-    parentSessionId: null,
+    parentSessionId: id === 'root' ? null : 'root',
     branch: null,
     labels: [],
     dataSource: { stateDomain: 'test', deployment: 'test', namespace: [] },
@@ -52,6 +53,11 @@ mount(() => {
   const selection = signal('');
   const children = Array.from({ length: 36 }, (_, i) => session(String(i)));
   children[0].activity = 'waiting';
+  if (tasks) {
+    children[1].title = 'Review';
+    children[2].title = 'Review';
+    children[2].activity = 'waiting';
+  }
   const childrenCatalog = {
     sessions: signal<AgentSession[] | null>(children),
     error: signal<string | null>(null),
@@ -70,7 +76,7 @@ mount(() => {
         tasks={
           tasks
             ? {
-                rows: [children[0]],
+                group: activeTaskRows(children, 'root'),
                 reference: (child) => selection.set('reference:' + child.id),
               }
             : undefined

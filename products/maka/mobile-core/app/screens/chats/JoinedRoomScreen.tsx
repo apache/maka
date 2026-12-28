@@ -96,6 +96,7 @@ export function JoinedRoomScreen(props: {
     active: props.active,
     guest: true,
   });
+  const showSpace = () => generation() !== undefined && roomSpace.pluginSpaceActive();
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
@@ -108,7 +109,7 @@ export function JoinedRoomScreen(props: {
   let list: ListRef | undefined;
   let opened = false;
   effect(() => {
-    if (!roomSpace.pluginSpaceActive()) {
+    if (!showSpace()) {
       opened = false;
     }
   });
@@ -315,6 +316,8 @@ export function JoinedRoomScreen(props: {
           </View>
         ) : undefined
       }
+      headerVisible={!showSpace()}
+      statusBar={showSpace() && roomSpace.fullscreen() ? { hidden: true } : undefined}
       hidesBottomBarWhenPushed
       style={{ flex: 1 }}
       ios={nativeHeader()}
@@ -347,40 +350,44 @@ export function JoinedRoomScreen(props: {
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
-          paddingBottom: keyboardFrame().height || insets().bottom,
         }}
       >
         <If
           when={sameComputer()}
           else={<BannerNotice title={tr('Go back and choose the Room again.')} />}
         >
-          <If when={generation() === undefined}>
-            <If
-              when={available()}
-              else={
-                <BannerNotice
-                  title={tr(
-                    'This computer is connected, and Agent conversations are not enabled on it.',
-                  )}
-                />
-              }
-            >
-              <OfflineComputer rootId={rootId} source={host()?.hostName} />
-            </If>
-          </If>
-          <If when={generation() !== undefined && issue()}>
-            <BannerNotice
-              tone="destructive"
-              title={issue()}
-              actionLabel={tr('Retry')}
-              onAction={() => retry.update((n) => n + 1)}
-            />
-          </If>
           <If
-            when={roomSpace.pluginSpaceActive()}
+            when={showSpace()}
             else={
-              <View style={{ flex: 1 }}>
-                <If when={roomSpace.escapedFromPlugin()}>
+              <View
+                style={{
+                  flex: 1,
+                  paddingBottom: keyboardFrame().height || insets().bottom,
+                }}
+              >
+                <If when={generation() === undefined}>
+                  <If
+                    when={available()}
+                    else={
+                      <BannerNotice
+                        title={tr(
+                          'This computer is connected, and Agent conversations are not enabled on it.',
+                        )}
+                      />
+                    }
+                  >
+                    <OfflineComputer rootId={rootId} source={host()?.hostName} />
+                  </If>
+                </If>
+                <If when={generation() !== undefined && issue()}>
+                  <BannerNotice
+                    tone="destructive"
+                    title={issue()}
+                    actionLabel={tr('Retry')}
+                    onAction={() => retry.update((n) => n + 1)}
+                  />
+                </If>
+                <If when={generation() !== undefined && roomSpace.escapedFromPlugin()}>
                   <RoomSpaceReturnBanner
                     spaceTitle={roomSpace.primaryTitle()}
                     onReturn={roomSpace.returnToSpace}
@@ -492,17 +499,15 @@ export function JoinedRoomScreen(props: {
               </View>
             }
           >
-            <View style={{ flex: 1, paddingLeft: insets().left, paddingRight: insets().right }}>
-              <IosRoomSpaceStage
-                rootId={rootId}
-                roomId={sessionId}
-                spaceId={roomSpace.activeBinding()?.id ?? ''}
-                title={roomSpace.primaryTitle()}
-                active={active}
-                onEscape={roomSpace.escapeToChat}
-                onOpenSpaces={roomSpace.openSpaces}
-              />
-            </View>
+            <IosRoomSpaceStage
+              rootId={rootId}
+              roomId={sessionId}
+              space={roomSpace}
+              active={active}
+              roomTitle={title}
+              onBack={props.back}
+              onInfo={openInfo}
+            />
           </If>
           <If when={roomSpace.spacesOpen()}>
             <RoomSpacesSheet

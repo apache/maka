@@ -209,6 +209,8 @@ export function ApprovalOutcome(props: {
   );
 }
 
+export const stackApprovalActions = () => windowSize().width < 340 * fontScale();
+
 export function ApprovalActions(props: {
   allowLabel?: string;
   denyLabel?: string;
@@ -221,7 +223,7 @@ export function ApprovalActions(props: {
   return (
     <View
       style={{
-        flexDirection: windowSize().width < 340 * fontScale() ? 'column' : 'row',
+        flexDirection: stackApprovalActions() ? 'column' : 'row',
         gap: 8,
       }}
     >

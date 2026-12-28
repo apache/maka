@@ -90,6 +90,17 @@ impl SessionSubscription {
         }
     }
 
+    pub fn has_changed(&self) -> Result<bool, StoreError> {
+        if let Some(control) = &self.control
+            && control.has_changed()?
+        {
+            return Ok(true);
+        }
+        self.receiver
+            .has_changed()
+            .map_err(|_| StoreError::ConnectionClosed)
+    }
+
     /// Acknowledge both levels before reading the next canonical snapshot.
     pub fn borrow_and_update(&mut self) {
         self.receiver.borrow_and_update();
