@@ -2490,7 +2490,6 @@ export function RoomTimeline(props: {
           if (!alive) return;
           const hasTarget = page.items.some((item) => item.id === messageId);
           rowOffsets.clear();
-          contentHeight = 0;
           if (hasTarget) {
             pendingScrollId = messageId;
             if (page.after !== null) atEnd.set(false);
