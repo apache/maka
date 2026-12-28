@@ -5203,8 +5203,14 @@
   "Return to previous position": "返回剛才位置",
   "Clear search to clear finished automations": "清除搜尋後再清除已完成自動化",
   "Could not copy to the clipboard. Select the link manually.": "未能複製到剪貼簿，請手動選擇連結。",
+  "Single-file mode": "單一檔案模式",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "已開啟內建 Maka Server。請先前往「{advanced} → {server}」將它關閉。",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "伺服器成員資格異常。請先在「{computer}」中選取「{disconnect}」。",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "這台電腦已加入其他伺服器。請先在「{computer}」中選取「{disconnect}」。",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "此連結要求將這台電腦共享為主機。若只想連線而不共享，請對方改傳裝置邀請連結。",
+  "Back to Remote Access": "返回遠端連線",
+  "This link requires sharing this computer as a host.": "此連結要求將這台電腦共享為主機。",
   "Default input method": "預設輸入法",
   "Switch input method automatically when Maka gains focus.": "當 Maka 主視窗取得焦點時自動切換輸入法。",
-  "Switch input method when opening the quick launcher, and restore the previous one on close.": "開啟快速面板時自動切換輸入法，關閉後自動恢復原輸入法。",
-  "Single-file mode": "單一檔案模式"
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "開啟快速面板時自動切換輸入法，關閉後自動恢復原輸入法。"
 }

@@ -5203,8 +5203,14 @@
   "Return to previous position": "Return to previous position",
   "Clear search to clear finished automations": "Clear search to clear finished automations",
   "Could not copy to the clipboard. Select the link manually.": "Could not copy to the clipboard. Select the link manually.",
+  "Single-file mode": "Single-file mode",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "Built-in Maka Server is on. Turn it off under {advanced} → {server}.",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "Server membership is invalid. Select {disconnect} under {computer}.",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "This computer already belongs to a server. Select {disconnect} under {computer}.",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.",
+  "Back to Remote Access": "Back to Remote Access",
+  "This link requires sharing this computer as a host.": "This link requires sharing this computer as a host.",
   "Default input method": "Default input method",
   "Switch input method automatically when Maka gains focus.": "Switch input method automatically when Maka gains focus.",
-  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Switch input method when opening the quick launcher, and restore the previous one on close.",
-  "Single-file mode": "Single-file mode"
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Switch input method when opening the quick launcher, and restore the previous one on close."
 }

@@ -57,11 +57,10 @@ import {
   NavPage,
   Presence,
   TextView,
-  type TextViewProps,
   type MenuButtonItem,
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
-import { codeBlockOpen, ChatMarkdown, Markdown } from '../../CodeBlockModal';
+import { codeBlockOpen } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -87,6 +86,7 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
+  appendCommentedQuote,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -253,12 +253,14 @@ import {
   HistoryQuotes,
   QuoteReturnButton,
   MessageBody,
-  renderReplyImage,
+  ReplyMarkdown,
   createReplyActions,
   ReplyActions,
   type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet, ConversationSheet } from './ChatSheet';
+import { QuoteNoteEditor } from './QuoteNoteEditor';
+import { findDraftQuote, updateQuoteNote } from '../../state/draftQuotes';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
@@ -895,6 +897,9 @@ export function ChatScreen(
   const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
+  const quoteNote = signal<
+    { kind: 'new'; quote: Omit<DraftQuote, 'id'> } | { kind: 'edit'; quote: DraftQuote } | null
+  >(null);
   const queueEditor = signal<QueueEdit | null>(null);
   const pendingSheet = computed(() => composerSheet() === 'pending' || !!queueEditor());
   const followLatest = signal(!ctrl.isRoom());
@@ -1136,7 +1141,8 @@ export function ChatScreen(
     if (inserted) insertComposer({ start: end, end }, next.slice(source.length));
   };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
-  const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
+  const canComment = () => props.active() && mainDraft() && !ctrl.sending();
+  const canQuote = () => canComment() && !quoteLimitReached();
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   effect(() => {
@@ -1626,6 +1632,17 @@ export function ChatScreen(
   };
   const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
     !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
+  const commentMessage = (row: HistoryRow, text: string) => {
+    if (!canComment()) return;
+    const quote = messageQuote(row, text);
+    const existing = findDraftQuote(quotes(), quote);
+    if (!existing && quoteLimitReached()) {
+      showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+      return;
+    }
+    inputRef?.blur();
+    quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
+  };
   const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
     if (!appendQuote(...args)) return false;
     hapticSelection();
@@ -2519,40 +2536,18 @@ export function ChatScreen(
   );
   const reports = computed(() => attachmentReports(historyRows()));
   const liveTurnId = () => liveReplyTurnId(ctrl.observation()?.run, ctrl.livePreview().runId);
-  const openReplyLink = (turn: AgentHistoryChunk | string | undefined, url: string) => {
-    const source = replyAttachment(url, sessionId, turn, reports);
-    if (source) openPreview({ location: { kind: 'remote', source } });
-    else onLink(url);
-  };
-  const replyImages = {
+  const imagesFor = (
+    turn: AgentHistoryChunk | string | (() => string | undefined) | undefined,
+  ) => ({
+    artifact: (url: string) =>
+      replyAttachment(url, sessionId, typeof turn === 'function' ? turn() : turn, reports),
     inlineImage: attachmentPreview.inlineImage,
     onPreviewImage: openPreview,
     imageActions(id: string, url: string) {
       const image = attachmentPreview.cachedReplyImage(id, url);
       if (image) return { name: image.name, draft: imageDraftAction(image) };
     },
-  };
-  const imagesFor = (
-    turn: AgentHistoryChunk | string | (() => string | undefined) | undefined,
-    text: string,
-  ): TextViewProps['renderImage'] =>
-    text.includes('attachment:') ||
-    text.includes('maka://runtime/attachments/') ||
-    text.includes('maka://session/')
-      ? (image, context) =>
-          renderReplyImage(
-            image,
-            context,
-            () =>
-              replyAttachment(
-                image.src,
-                sessionId,
-                typeof turn === 'function' ? turn() : turn,
-                reports,
-              ),
-            replyImages,
-          )
-      : undefined;
+  });
   const AssistantBody = (props: {
     turn: DisplayTurn;
     row: HistoryRow;
@@ -2580,10 +2575,10 @@ export function ChatScreen(
             ? props.publishOutline
             : undefined
         }
-        onLink={(url) => openReplyLink(props.row.first, url)}
+        onLink={onLink}
         onShareFile={shareWorkspaceFile}
         row={props.row}
-        renderImage={imagesFor(props.row.first, props.row.text)}
+        media={imagesFor(props.row.first)}
         details={
           props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
             ? undefined
@@ -2594,6 +2589,7 @@ export function ChatScreen(
         selecting={editingLayout()}
         canQuote={canQuote()}
         onQuote={quoteMessage}
+        onComment={canComment() ? commentMessage : undefined}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
       <If when={detailsKey(props.turn, props.row) !== props.turn.key}>
@@ -2992,6 +2988,7 @@ export function ChatScreen(
                   onSelectMessages={props.onSelectMessages}
                   canQuote={canQuote()}
                   onQuote={quoteMessage}
+                  onComment={canComment() ? commentMessage : undefined}
                 />
               </UserMessageBody>
             )}
@@ -4026,6 +4023,10 @@ export function ChatScreen(
         (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0);
       return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
     };
+    const shortSteerPlaceholder = () =>
+      !sideDraft &&
+      isRunning() &&
+      (compact() || (narrow() && inputMaxHeight() < type.body.lineHeight * fontScale() * 2 + 8));
     const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
@@ -4165,6 +4166,15 @@ export function ChatScreen(
         requireQuote={pending?.request.source.kind === 'tray'}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
+        }
+        onEditQuote={
+          !ctrl.isRoom()
+            ? (quote) => {
+                const current = quotes().find((item) => item.id === quote.id);
+                if (!current) return;
+                quoteNote.set({ kind: 'edit', quote: current });
+              }
+            : undefined
         }
         onRemoveQuote={(id) =>
           sideDraft
@@ -4641,7 +4651,7 @@ export function ChatScreen(
             transcriptOffset = offset.y;
             stroke?.scroll(offset.y);
             if (ctrl.isRoom() && !openedTranscript) return;
-            if (props.bakaHome) scrollY.set(offset.y);
+            if (props.bakaHome || fontScale() >= 2) scrollY.set(offset.y);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -4833,8 +4843,8 @@ export function ChatScreen(
                     )}
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <ChatMarkdown
-                      markdown={ctrl.livePreview().body}
+                    <ReplyMarkdown
+                      body={ctrl.livePreview().body}
                       options={{
                         streaming: isRunning(),
                         preserveLineBreaks: true,
@@ -4848,8 +4858,8 @@ export function ChatScreen(
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
                       onShareFile={shareWorkspaceFile}
-                      renderImage={imagesFor(liveTurnId, ctrl.livePreview().body)}
-                      onLinkPress={({ url }) => openReplyLink(liveTurnId(), url)}
+                      media={imagesFor(liveTurnId)}
+                      onLink={onLink}
                     />
                   </If>
                 </View>
@@ -4966,15 +4976,14 @@ export function ChatScreen(
                             }
                           >
                             {(text) => (
-                              <Markdown
-                                markdown={text()}
+                              <ReplyMarkdown
+                                body={text()}
                                 selectable
                                 options={{ preserveLineBreaks: true }}
                                 styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                renderImage={imagesFor((row() as DisplayTurn).first, text())}
-                                onLinkPress={({ url }) =>
-                                  openReplyLink((row() as DisplayTurn).first, url)
-                                }
+                                onShareFile={shareWorkspaceFile}
+                                media={imagesFor((row() as DisplayTurn).first)}
+                                onLink={onLink}
                               />
                             )}
                           </If>
@@ -5121,7 +5130,14 @@ export function ChatScreen(
                         !foldedStatus() &&
                         hostOnline() &&
                         !ctrl.forking() &&
-                        (folded() || !subtitleLine())
+                        (folded() ||
+                          !subtitleLine() ||
+                          (fontScale() >= 2 &&
+                            !props.bakaHome &&
+                            !ctrl.isRoom() &&
+                            !pending &&
+                            !side() &&
+                            scrollY() > 1))
                           ? 0
                           : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
@@ -5558,6 +5574,7 @@ export function ChatScreen(
                   ref={(r) => (inputRef = r)}
                   multiline
                   accessibilityLabel={tr('Message composer')}
+                  accessibilityHint={shortSteerPlaceholder() ? tr('Steer or message…') : undefined}
                   value={composerText()}
                   pasteMaxSize={drop?.pasteMaxSize}
                   onPaste={drop?.listening() ? drop.paste : undefined}
@@ -5567,11 +5584,13 @@ export function ChatScreen(
                   placeholder={
                     sideDraft
                       ? tr('Your question')
-                      : isRunning() && !compact()
-                        ? tr('Steer or message…')
-                        : props.bakaHome && savedHosts().length > 1
-                          ? tr('Message {name}…', { name: hostName() })
-                          : tr('Message…')
+                      : shortSteerPlaceholder()
+                        ? tr('Message…')
+                        : isRunning() && !compact()
+                          ? tr('Steer or message…')
+                          : props.bakaHome && savedHosts().length > 1
+                            ? tr('Message {name}…', { name: hostName() })
+                            : tr('Message…')
                   }
                   disabled={pendingSheet() || sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
@@ -6078,14 +6097,34 @@ export function ChatScreen(
           <GoalSheet goal={ctrl.goal} onClose={() => goalOpen.set(false)} />
         </If>
 
-        <If when={composerSheet() === 'quotes'}>
-          <ChatSheet
-            title={tr('Quote')}
-            scrollId="chat-quote-sheet-scroll"
-            onClose={() => composerSheet.set(null)}
-          >
-            {quoteStrip(true)}
-          </ChatSheet>
+        <If when={quoteNote()}>
+          {(editing) => (
+            <QuoteNoteEditor
+              reference={editing().quote.reference}
+              onCancel={() => quoteNote.set(null)}
+              onSave={(note) => {
+                const current = editing();
+                if (sideDraft && current.kind === 'edit') {
+                  sideDraft.quotes.update((items) =>
+                    updateQuoteNote(items, current.quote.id, note),
+                  );
+                } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
+                quoteNote.set(null);
+              }}
+            />
+          )}
+        </If>
+
+        <If when={composerSheet() === 'quotes' && !quoteNote()}>
+          <ConversationSheet title={tr('Quote')} onClose={() => composerSheet.set(null)}>
+            <Scroll
+              testID="chat-quote-sheet-scroll"
+              style={{ flex: 1 }}
+              contentStyle={{ paddingHorizontal: spacing.pageX, paddingBottom: 24 }}
+            >
+              {quoteStrip(true)}
+            </Scroll>
+          </ConversationSheet>
         </If>
 
         <If when={attachments && composerSheet() === 'attachments'}>
