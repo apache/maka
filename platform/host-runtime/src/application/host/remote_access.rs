@@ -330,6 +330,86 @@ impl BuiltinServerStatus {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct BuiltinServerReader(std::sync::Weak<Mutex<RuntimeState>>);
+
+impl Runtime {
+    pub(super) fn builtin_server_reader(&self) -> BuiltinServerReader {
+        BuiltinServerReader(Arc::downgrade(&self.state))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerSummary {
+    enabled: bool,
+    state: BuiltinServerState,
+    bind_mode: BuiltinServerBindMode,
+    bind_ip: Option<std::net::IpAddr>,
+    api_port: u16,
+    relay_port: u16,
+    quic_port: Option<u16>,
+    advertise_host: Option<String>,
+    extra_hosts: Vec<String>,
+    tls_mode: &'static str,
+    allow_insecure_http: bool,
+    web_enabled: bool,
+    mirror_enabled: bool,
+    relay_auth_configured: bool,
+    notify_webhook_configured: bool,
+}
+
+impl BuiltinServerReader {
+    pub fn summary(&self) -> Option<BuiltinServerSummary> {
+        let state = self.0.upgrade()?;
+        let state = state.lock().unwrap();
+        let status = state.builtin_server.as_ref()?;
+        let config = &status.config;
+        let bind_ip = config
+            .bind_ip
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+        let custom_tls = config.tls_cert_path.is_some() || config.tls_key_path.is_some();
+        let tls_mode = if config.allow_insecure_http
+            || config.bind_mode == BuiltinServerBindMode::LocalOnly
+            || (config.bind_mode == BuiltinServerBindMode::Custom
+                && bind_ip.is_some_and(|ip| ip.is_loopback())
+                && !custom_tls)
+        {
+            "disabled"
+        } else if custom_tls {
+            "custom"
+        } else {
+            "automatic"
+        };
+        let host = |s: &String| {
+            (s.parse::<std::net::IpAddr>().is_ok()
+                || (!s.is_empty()
+                    && s.len() <= 253
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))))
+            .then(|| s.clone())
+        };
+        Some(BuiltinServerSummary {
+            enabled: config.enabled,
+            state: status.state,
+            bind_mode: config.bind_mode,
+            bind_ip,
+            api_port: config.api_port,
+            relay_port: config.relay_port,
+            quic_port: config.quic_port,
+            advertise_host: config.advertise_host.as_ref().and_then(host),
+            extra_hosts: config.extra_hosts.iter().filter_map(host).collect(),
+            tls_mode,
+            allow_insecure_http: config.allow_insecure_http,
+            web_enabled: config.web_enabled,
+            mirror_enabled: config.mirror_enabled,
+            relay_auth_configured: status.has_relay_auth_token,
+            notify_webhook_configured: config.notify_webhook.is_some(),
+        })
+    }
+}
+
 pub enum RemoteAccessCommand {
     Update {
         update: RemoteAccessUpdate,
@@ -377,7 +457,7 @@ pub(super) struct Runtime {
     directory_generation: AtomicU64,
     room_relays_watch: watch::Sender<u64>,
     server_roster: Mutex<Option<ServerRoster>>,
-    state: Mutex<RuntimeState>,
+    state: Arc<Mutex<RuntimeState>>,
 }
 
 impl Default for Runtime {
@@ -389,7 +469,7 @@ impl Default for Runtime {
             directory_generation: AtomicU64::new(0),
             room_relays_watch,
             server_roster: Mutex::new(None),
-            state: Mutex::new(RuntimeState::default()),
+            state: Arc::default(),
         }
     }
 }
@@ -406,7 +486,7 @@ struct RuntimeState {
     cli_overrides: CliOverrides,
     sas_generation: u64,
     sas: Option<SasNotice>,
-    builtin_server: BuiltinServerStatus,
+    builtin_server: Option<BuiltinServerStatus>,
     external_server: Option<ExternalServerStatus>,
 }
 
@@ -953,7 +1033,7 @@ impl Host {
     }
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
-        self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
+        self.remote_access.state.lock().unwrap().builtin_server = Some(status.redacted());
     }
 
     pub fn set_external_server_status(&self, status: Option<ExternalServerStatus>) {
@@ -968,7 +1048,8 @@ impl Host {
             .lock()
             .unwrap()
             .builtin_server
-            .clone())
+            .clone()
+            .unwrap_or_default())
     }
 
     pub(super) fn clear_peer_sas(&self, peer: &PeerId) {
@@ -1181,13 +1262,14 @@ impl Host {
             None => None,
         };
         let state = self.remote_access.state.lock().unwrap();
+        let builtin_status = state.builtin_server.clone().unwrap_or_default();
         let directory_role = if state.external_server.is_some() {
             DirectoryRole::Joined
-        } else if state.builtin_server.blocked_reason
+        } else if builtin_status.blocked_reason
             == Some(BuiltinServerBlockedReason::InvalidMembership)
         {
             DirectoryRole::InvalidMembership
-        } else if state.builtin_server.config.enabled {
+        } else if builtin_status.config.enabled {
             DirectoryRole::Builtin
         } else {
             DirectoryRole::None
@@ -1264,7 +1346,7 @@ impl Host {
                 .filter(|notice| now.saturating_sub(notice.at) < 120_000)
                 .cloned(),
             error,
-            builtin_status: state.builtin_server.clone(),
+            builtin_status,
             cli_overrides: state.cli_overrides,
             external_server: state.external_server.clone(),
         })

@@ -55,7 +55,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
+
+mod read_only;
+pub(super) use read_only::PluginSummary;
 
 pub(crate) const GET: &str = "SettingsGet";
 pub(crate) const UPDATE: &str = "SettingsUpdate";
@@ -122,7 +124,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency. Call this before answering questions about enabling or configuring Maka settings or IM channels instead of guessing; for IM channels requiring credentials or QR sign-in, direct the user to Settings → Channels.",
+            "Read Maka settings and revision for optimistic concurrency before advising on configuration. Only the eight settings groups (personalization, language, memory, workspace instructions, predictions, compaction prompt, shell titles and decision toggles) are eligible for SettingsUpdate. channelsSummary (IM counts by kind) and readOnlySettings (redacted proxy, remote access, built-in server, shell and permission defaults, dictation, latest connected desktop Quick Tools, model providers, sharing, storage, templates, external agents, MCP, plugin and agent settings) are read-only. Null summaries mean unavailable, not disabled. Desktop-only appearance and OS grants are not reported. For IM credentials or QR sign-in direct users to Settings → Channels.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
@@ -731,25 +733,6 @@ fn approval_method(changes: &[PreferenceChange]) -> String {
     format!("update[{}]", summary.join(", "))
 }
 
-async fn read_non_sensitive_settings(
-    store: &ConfigurationStore,
-    deployment: Uuid,
-) -> Result<Value, ToolError> {
-    let snapshot = store.runtime_policy().await.map_err(|error| {
-        ToolError::Failed(format!("Failed to read application settings: {error}"))
-    })?;
-    let channels_summary = store.channels_summary(deployment).await.map_err(|error| {
-        ToolError::Failed(format!(
-            "Failed to read messaging channels summary: {error}"
-        ))
-    })?;
-    Ok(json!({
-        "revision": snapshot.revision,
-        "settings": NonSensitivePreferences::from_policy(&snapshot.policy),
-        "channelsSummary": channels_summary,
-    }))
-}
-
 pub(in crate::owner) async fn execute_get(
     owner: Arc<Owner>,
     cancellation: CancellationToken,
@@ -757,9 +740,22 @@ pub(in crate::owner) async fn execute_get(
     if cancellation.is_cancelled() {
         return Err(ToolError::Failed("SettingsGet cancelled".into()));
     }
-    Ok(ToolSuccess::from(
-        read_non_sensitive_settings(&owner.configuration, owner.data_source.deployment).await?,
-    ))
+    let store = &owner.configuration;
+    let snapshot = store
+        .runtime_policy()
+        .await
+        .map_err(|_| ToolError::Failed("Failed to read application settings".into()))?;
+    let channels_summary = store
+        .channels_summary(owner.data_source.deployment)
+        .await
+        .map_err(|_| ToolError::Failed("Failed to read messaging channels summary".into()))?;
+    let read_only = read_only::ReadOnlySettings::read(&owner, &snapshot.policy).await?;
+    Ok(ToolSuccess::from(json!({
+        "revision": snapshot.revision,
+        "settings": NonSensitivePreferences::from_policy(&snapshot.policy),
+        "channelsSummary": channels_summary,
+        "readOnlySettings": read_only,
+    })))
 }
 
 async fn commit_update(
@@ -918,6 +914,7 @@ mod tests {
     use maka_plugin_core::composition::InstanceId;
     use maka_sandbox::Sandbox;
     use std::time::Duration;
+    use uuid::Uuid;
 
     fn sample_ref() -> ContentRef {
         serde_json::from_value(json!({
@@ -1166,6 +1163,42 @@ mod tests {
         assert!(schema["properties"]["expectedRevision"].is_object());
         assert!(schema["properties"]["language"].is_object());
         assert!(schema["properties"].get("networkProxy").is_none());
+        let mut keys: Vec<_> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "compactionPrompt",
+                "decisions",
+                "expectedRevision",
+                "language",
+                "memory",
+                "personalization",
+                "predictions",
+                "shell",
+                "workspaceInstructions",
+            ]
+        );
+        for input in [
+            json!({"proxy": {}}),
+            json!({"remoteAccess":{"enabled":true}}),
+            json!({"builtinServer":{"apiPort":9090}}),
+            json!({"shell":{"titles":false,"executable":"/bin/sh"}}),
+            json!({"shell":{"preference":"git_bash"}}),
+            json!({"chatDefaults":{"sandboxMode":"danger-full-access"}}),
+            json!({"readOnlySettings":{}}),
+            json!({"quickTools":{}}),
+            json!({"dictation":{}}),
+            json!({"modelConnections":[]}),
+            json!({"channelsSummary":{}}),
+        ] {
+            assert!(parse_update_input(input).is_err());
+        }
 
         let parsed = parse_update_input(json!({
             "expectedRevision": 3,
@@ -1313,6 +1346,231 @@ mod tests {
                 json!({ "shell": { "titles": false } }),
             )
         }
+    }
+
+    #[tokio::test]
+    async fn settings_get_projects_only_safe_metadata_across_host_and_desktop() {
+        use maka_agent_facts::configuration::{
+            policy::{DictationProtocol, DictationTarget, network_update},
+            quick_tools::QuickToolsPreferences,
+        };
+        use maka_host_runtime::application::host::remote_access::{
+            BuiltinServerConfig, BuiltinServerStatus,
+        };
+        let (script, _, _) = Script::new();
+        let fx = Boundary::open(mock_ai(script, ordinary_plan).await, true).await;
+        let get = || async {
+            execute_get(fx.owner.clone(), CancellationToken::new())
+                .await
+                .unwrap()
+                .into_json()
+                .unwrap()
+        };
+        let initial = get().await;
+        assert!(initial["readOnlySettings"]["quickTools"]["latest"].is_null());
+        assert!(initial["readOnlySettings"]["builtinServer"].is_null());
+
+        let connection = serde_json::from_value(json!({
+            "expectedCatalogRevision": fx.config.catalog_revision().await.unwrap(),
+            "connection": {
+                "slug": "private-connection",
+                "name": "private-label",
+                "provider": {"packageId":"maka.providers", "entryId":"maka.providers", "scope":"profile", "name":"untrusted-provider"},
+                "configuration": {"apiKey":"sk-secret-test-123", "baseUrl":"https://provider.example/?token=private-query", "headers":{"Authorization":"Bearer header-token"}},
+                "enabled": false,
+                "enabledModelIds": ["private-model"]
+            }
+        })).unwrap();
+        assert!(matches!(
+            fx.config.create_connection(connection).await.unwrap(),
+            maka_agent_facts::configuration::CatalogMutationResult::Committed { .. }
+        ));
+
+        let mut policy = fx.policy().await.policy;
+        policy.shell.executable = "/bin/zsh".into();
+        policy.dictation.target = Some(DictationTarget::Connection {
+            connection_id: fx.connection_id.clone(),
+            protocol: DictationProtocol::OpenaiAudioTranscriptions,
+            model: Some("private-model".into()),
+        });
+        policy.dictation.language = Some("zh-CN".into());
+        policy.dictation.prompt = Some("private-dictation-prompt".into());
+        policy.prompt_templates.push(
+            serde_json::from_value(json!({
+                "id":"example", "name":"sample", "title":"private-title",
+                "content":"Bearer template-token", "updatedAt":1
+            }))
+            .unwrap(),
+        );
+        policy.external_agents.antigravity.executable = "/private/agent-path".into();
+        let mut proxy = policy.network_proxy.clone();
+        assert!(matches!(
+            fx.config.replace_runtime_policy(0, policy).await.unwrap(),
+            RuntimePolicyMutationResult::Committed { revision: 1 }
+        ));
+        proxy.enabled = true;
+        proxy.host = "http://alice:superpass@proxy.local:8080".into();
+        proxy.port = 8080;
+        proxy.auth_enabled = true;
+        proxy.username = "vault-user".into();
+        proxy.bypass_list = [
+            "*.example.org",
+            "10.0.0.0/8",
+            "proxy-user:password@private",
+            "https://bad/?access_token=leaky",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(matches!(
+            fx.config
+                .update_network_proxy(
+                    network_update::Update {
+                        expected_policy_revision: 1,
+                        expected_credential: None,
+                        network_proxy: proxy,
+                        credential: network_update::CredentialUpdate::Replace {
+                            secret: "vault-password".into(),
+                            expected_target: None
+                        },
+                    },
+                    2
+                )
+                .await
+                .unwrap(),
+            network_update::UpdateResult::Committed { revision: 2, .. }
+        ));
+        let relay = serde_json::from_value(json!({
+            "enabled": true, "relayOnly": true,
+            "relays": [{ "endpoint": {"url":"https://relay.example.org"}, "caDerPath":"/private/relay-ca",
+                         "auth":{"kind":"replace", "token":"relay-bearer"} }]
+        })).unwrap();
+        fx.config.update_remote_access(relay, 3).await.unwrap();
+        fx.host.set_builtin_server_status(BuiltinServerStatus {
+            config: BuiltinServerConfig {
+                enabled: true,
+                api_port: 4242,
+                relay_port: 4243,
+                quic_port: Some(4244),
+                advertise_host: Some("maka.example.org".into()),
+                extra_hosts: vec!["192.168.1.9".into(), "::1".into(), "user:pw@invalid".into()],
+                relay_auth_token: Some("relay_auth_token".into()),
+                notify_webhook: Some("https://notify.example/webhook_secret".into()),
+                tls_key_path: Some("/private/private-key.pem".into()),
+                tls_cert_path: Some("/private/private-cert.pem".into()),
+                web_origins: vec!["https://web-origin".into()],
+                ..Default::default()
+            },
+            admin_token: Some("admin_token".into()),
+            error: Some("Bearer diagnostic-token".into()),
+            ..Default::default()
+        });
+        let channel = Save {
+            id: Uuid::new_v4(),
+            expected_revision: 0,
+            installation_id: InstanceId(vec![AGENT_KEY]),
+            provider_package: "maka.channel.telegram".into(),
+            channel_kind: "telegram".into(),
+            enabled: true,
+            config: json!({"oauthToken":"oauth-token", "webhookSecret":"channel-webhook"}),
+            credential: CredentialAction::Replace,
+            reset_generation: false,
+            reset_pairings: false,
+        };
+        assert!(matches!(
+            fx.config
+                .save_channel(fx.deployment, channel, Some("bot_token".into()))
+                .await
+                .unwrap(),
+            Updated::Applied { .. }
+        ));
+        let desktop = fx
+            .connect_desktop(
+                "private-client",
+                1,
+                &QuickToolsPreferences {
+                    tools_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let result = get().await;
+        let output = serde_json::to_string(&result).unwrap();
+        for secret in [
+            "alice",
+            "superpass",
+            "vault-user",
+            "vault-password",
+            "proxy-user",
+            "leaky",
+            "relay.example.org",
+            "relay-bearer",
+            "relay-ca",
+            "relay_auth_token",
+            "admin_token",
+            "user:pw",
+            "diagnostic-token",
+            "notify.example",
+            "webhook_secret",
+            "private-key",
+            "private-cert",
+            "web-origin",
+            "sk-secret-test-123",
+            "header-token",
+            "private-query",
+            "private-connection",
+            "private-label",
+            "untrusted-provider",
+            "private-dictation-prompt",
+            "settings-test-key",
+            "settings-boundary-fixture",
+            "private-model",
+            "agent-path",
+            "private-title",
+            "template-token",
+            "bot_token",
+            "oauth-token",
+            "channel-webhook",
+            "private-client",
+            &fx.connection_id,
+        ] {
+            assert!(
+                !output.contains(secret),
+                "unexpected credential or private metadata: {secret}"
+            );
+        }
+        assert_eq!(result["revision"], 2);
+        assert_eq!(result["settings"], initial["settings"]);
+        assert_eq!(result["channelsSummary"]["totalAccounts"], 1);
+        let read = &result["readOnlySettings"];
+        assert_eq!(read["networkProxy"]["host"], "proxy.local");
+        assert_eq!(read["networkProxy"]["port"], 8080);
+        assert_eq!(read["networkProxy"]["authConfigured"], true);
+        assert_eq!(
+            read["networkProxy"]["bypass"],
+            json!(["*.example.org", "10.0.0.0/8"])
+        );
+        assert_eq!(read["remoteAccess"]["authenticatedRelayCount"], 1);
+        let server = &read["builtinServer"];
+        assert_eq!(server["advertiseHost"], "maka.example.org");
+        assert_eq!(server["extraHosts"], json!(["192.168.1.9", "::1"]));
+        assert_eq!(server["apiPort"], 4242);
+        assert_eq!(server["quicPort"], 4244);
+        assert_eq!(server["tlsMode"], "custom");
+        assert_eq!(server["relayAuthConfigured"], true);
+        assert_eq!(server["notifyWebhookConfigured"], true);
+        assert_eq!(read["shell"]["executable"], "/bin/zsh");
+        assert_eq!(read["shell"]["defaultSandboxMode"], "workspace-write");
+        assert_eq!(read["modelConnections"][0]["provider"], "openai-compatible");
+        assert_eq!(read["modelConnections"][0]["usedForDictation"], true);
+        assert_eq!(read["modelConnections"][1]["enabled"], false);
+        assert!(read["modelConnections"][1]["provider"].is_null());
+        assert_eq!(read["dictation"]["language"], "zh-CN");
+        assert_eq!(read["quickTools"]["latest"]["toolsEnabled"], true);
+        assert_eq!(read["promptTemplates"]["count"], 1);
+        assert_eq!(fx.policy().await.revision, 2);
+        drop(desktop);
+        fx.shutdown().await;
     }
 
     #[tokio::test]

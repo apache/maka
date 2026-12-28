@@ -229,6 +229,7 @@ pub struct NativeRegistry {
     factories: BTreeMap<String, Factory>,
     root_router: Option<Arc<dyn RootRouter>>,
     root_streams: Option<Arc<RootStreamRegistry>>,
+    builtin_server: host::remote_access::BuiltinServerReader,
 }
 impl NativeRegistry {
     /// Installs an embedding-owned route to already authenticated Host peers.

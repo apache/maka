@@ -290,6 +290,8 @@ impl Host {
             let device_grant = device_grant(&source);
             let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
             let root_streams = Arc::new(RootStreamRegistry::default());
+            let remote_access = remote_access::Runtime::default();
+            native.builtin_server = remote_access.builtin_server_reader();
             native.root_streams = Some(root_streams.clone());
             if let Some(inner) = native.root_router.take() {
                 native.root_router = Some(local_peers::CombinedRootRouter::new(
@@ -407,7 +409,7 @@ impl Host {
                 root_streams,
                 local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
-                remote_access: remote_access::Runtime::default(),
+                remote_access,
                 // Keep room for a burst of peer revocations without disconnecting
                 // healthy peers. Subscribers still fail closed if they fall behind.
                 revoked_peers: broadcast::channel(64).0,

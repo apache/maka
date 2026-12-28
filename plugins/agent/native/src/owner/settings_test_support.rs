@@ -260,7 +260,7 @@ fn service_tool(name: &str, method: &str) -> Value {
 
 pub(crate) struct Boundary {
     pub(crate) services: NativeServices,
-    host: Arc<Host>,
+    pub(super) host: Arc<Host>,
     pub(crate) root: Arc<RootOwner>,
     pub(crate) owner: Arc<super::Owner>,
     revision: u64,
