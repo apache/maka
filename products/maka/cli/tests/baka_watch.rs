@@ -2154,13 +2154,13 @@ async fn migration_v87_archives_quiescent_former_baka_descendants_in_place() {
         maka_event_log::content::register_sql_functions(&conn).unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.baka', 'profile', ?1, 1, '{}')",
+             VALUES ('maka.bot', 'profile', ?1, 1, '{}')",
             [format!("{prefix}former/{baka_archived}")],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.baka', 'profile', ?1, 1, ?2)",
+             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
             [
                 format!("{prefix}outbox/{baka_legacy}/head"),
                 json!({ "through": 1 }).to_string(),
@@ -2169,9 +2169,9 @@ async fn migration_v87_archives_quiescent_former_baka_descendants_in_place() {
         .unwrap();
         conn.execute(
             "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
-             VALUES ('maka.baka', 'profile', ?1, 1, ?2)",
+             VALUES ('maka.bot', 'profile', ?1, 1, ?2)",
             [
-                format!("{prefix}baka"),
+                format!("{prefix}bot"),
                 json!({ "sessionId": baka_active }).to_string(),
             ],
         )
