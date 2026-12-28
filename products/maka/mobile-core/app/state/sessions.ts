@@ -467,6 +467,15 @@ export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
   return session.pinned && !session.archived ? 'pinned' : 'recent';
 }
 
+export function mentionDirectory(rootId: string, generation: number) {
+  const baka = bakasByHost()[rootId];
+  const snapshot = sessionsByHost()[rootId]?.snapshot;
+  return {
+    bakaId: baka?.generation === generation ? baka.sessionId : undefined,
+    items: snapshot?.generation === generation ? snapshot.items : [],
+  };
+}
+
 export function hostSessions(rootId: string): readonly ScopedSession[] {
   return sessionsByHost()[rootId]?.snapshot?.items ?? [];
 }

@@ -77,6 +77,10 @@ import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
 import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
+import {
+  thinkingLevel as backendThinking,
+  withThinkingLevel,
+} from '../../../../workbench/app/modelSelectionCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import { formatFilePath } from '../../state/filePath';
@@ -87,7 +91,6 @@ import {
   assembleHistoryRows,
   isCompleteHistoryRow,
   backendKey,
-  displayModelKey,
   clearDraftQuotes,
   coalesceHistoryRows,
   compareHistoryRows,
@@ -108,6 +111,8 @@ import {
   type HistoryFence,
   type SendDelivery,
 } from '../../state/chat';
+import { choiceMenuItems, modelOption } from '../../state/modelMenu';
+import { resolveModelSelection } from '../../state/modelSelection';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -220,6 +225,12 @@ import {
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
+import {
+  draftCompletion,
+  editMentionText,
+  insertMentionText,
+  sessionMentions,
+} from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   exceedsQuoteLimit,
@@ -268,7 +279,7 @@ import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
-import { scrollingSelectionStroke, scrollViewport } from './selectionStroke';
+import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
@@ -1015,9 +1026,24 @@ export function ChatScreen(
   const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
-  const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const composerSource = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const display = computed(() => sessionMentions(composerSource()));
+  const composerText = () => display().text;
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
+  let insertion: ReturnType<typeof insertMentionText>;
+  const insertComposer = (range: Selection, text: string) => {
+    if (!inputRef) return;
+    const current = display();
+    insertion = insertMentionText(current, range, text, editComposer);
+    if (!insertion) {
+      inputRef.setSelection(range.end, range.end);
+      return current.text;
+    }
+    inputRef.setSelection(range.start, range.end);
+    inputRef.insertText(insertion.insert);
+    return insertion.value;
+  };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
   const composing = signal(false);
@@ -1178,8 +1204,7 @@ export function ChatScreen(
     const edit = templateInsertion(source, range, content);
     picker.set(null);
     inputRef.focus();
-    inputRef.setSelection(edit.start, edit.end);
-    inputRef.insertText(edit.text);
+    insertComposer(edit, edit.text);
   };
   const canSendTemplate = () => !pickerBlocked() && ctrl.canSendTemplate();
   const sendTemplate = (text: string) => {
@@ -1610,25 +1635,14 @@ export function ChatScreen(
 
   const showContext = () => !searching() && !compact() && !keyboardFrame().height;
   const backend = ctrl.selectedBackend;
-  const selectedModelKey = () => {
-    const selected = backend();
-    return selected && displayModelKey(selected);
-  };
-  const selectedModel = computed(() => {
-    const key = selectedModelKey();
-    return ctrl
-      .models()
-      .find(
-        ({ selection, aliases }) =>
-          displayModelKey(selection) === key ||
-          aliases?.some((alias) => displayModelKey(alias) === key),
-      );
-  });
+  const modelSelection = computed(() => resolveModelSelection(backend(), ctrl.models()));
+  const selectedModel = () => modelSelection()?.choice;
   const modelLocked = () =>
     !hostOnline() || !!ctrl.selectingModel() || ctrl.sending() || ctrl.continueRequestBusy();
   const currentModelLabel = () => {
     const selected = backend();
     return (
+      selectedModel()?.displayLabel ??
       selectedModel()?.label ??
       (selected?.kind === 'model'
         ? selected.modelId
@@ -1660,13 +1674,13 @@ export function ChatScreen(
       ? metrics
       : null;
   });
-  const modelMenuItems = (): MenuButtonItem[] =>
-    ctrl.models().map((model) => ({
-      id: backendKey(model.selection),
-      label: model.label,
-      checked: model === selectedModel(),
-      singleSelection: true,
-    }));
+  const modelMenuItems = () => {
+    const selected = selectedModel();
+    return choiceMenuItems(
+      ctrl.models().map((model) => modelOption(model, backendKey(model.selection))),
+      selected && backendKey(selected.selection),
+    );
+  };
   const handleSelectModel = async (id: string) => {
     if (!props.active() || ctrl.isRoom() || modelLocked()) return;
     const match = ctrl.models().find((model) => backendKey(model.selection) === id);
@@ -1687,20 +1701,7 @@ export function ChatScreen(
     const supported = selectedModel()?.thinkingLevels ?? [];
     return backend()?.kind === 'model' ? supported.filter(isThinkingLevel) : supported;
   });
-  const confirmedThinking = () => {
-    const selected = backend();
-    const choice = selectedModel();
-    if (!selected || !choice) return null;
-    const alias = choice.aliases?.find(
-      (candidate) => displayModelKey(candidate) === selectedModelKey(),
-    );
-    return (
-      (selected.kind === 'model'
-        ? selected.thinkingLevel
-        : (selected.selection.settings.thinkingLevel ??
-          (alias?.kind === 'executor' ? alias.selection.settings.thinkingLevel : null))) ?? null
-    );
-  };
+  const confirmedThinking = () => backendThinking(modelSelection()?.backend ?? null);
   const thinkingOpen = signal(false);
   const thinkingStops = computed(() => [null, ...levels()]);
   // A retained slider must not carry a drag across a different target or stop list.
@@ -1755,25 +1756,8 @@ export function ChatScreen(
     const pending: ThinkingPreview = { level, context, saving: phase === 'commit' };
     preview.set(pending);
     if (!pending.saving) return;
-    const selected = backend()!;
-    const canonical = selectedModel()!.selection;
     try {
-      if (selected.kind === 'model' && (level === null || isThinkingLevel(level))) {
-        const { thinkingLevel: _, ...model } = selected;
-        await ctrl.selectModel(level === null ? model : { ...model, thinkingLevel: level });
-      } else if (canonical.kind === 'executor') {
-        const {
-          executor,
-          settings: { thinkingLevel: _, ...settings },
-        } = canonical.selection;
-        await ctrl.selectModel({
-          kind: 'executor',
-          selection: {
-            executor,
-            settings: { ...settings, ...(level !== null && { thinkingLevel: level }) },
-          },
-        });
-      }
+      await ctrl.selectModel(withThinkingLevel(modelSelection()!.backend, level));
     } finally {
       if (preview() === pending) preview.set(null);
     }
@@ -2296,7 +2280,9 @@ export function ChatScreen(
       !familyOpen() &&
       !goalOpen(),
     input: () => inputRef,
-    text: composerText,
+    display,
+    source: composerSource,
+    insert: insertComposer,
     backend: ctrl.selectedBackend,
     commands: composerCommands,
     history,
@@ -2313,9 +2299,10 @@ export function ChatScreen(
       composerSheet()
     )
       return null;
-    const text = composerText();
     const range = suggestions.caret();
-    return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
+    return range && validSelection(composerText(), range)
+      ? draftCompletion(display(), range, roomMentionAt)
+      : null;
   });
   const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {
@@ -2335,8 +2322,8 @@ export function ChatScreen(
     const range = mention();
     if (!range) return;
     inputRef?.focus();
-    inputRef?.setSelection(range.start, range.end);
-    inputRef?.insertText(
+    insertComposer(
+      range,
       formatInlineMention(
         roomMemberId(member),
         memberName(member, members(), { includeGuestFallback: true }),
@@ -2485,6 +2472,12 @@ export function ChatScreen(
     stroke = undefined;
     strokeMode.set(null);
   };
+  let historyStart: AgentHistoryChunk | undefined;
+  effect(() => {
+    const first = ctrl.chunks()[0];
+    finishOnPrepend(historyStart, first, stroke);
+    historyStart = first;
+  });
   const strokeGeneration = computed(selectionGeneration);
   effect(() => {
     strokeGeneration();
@@ -3768,7 +3761,7 @@ export function ChatScreen(
       if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
         composerSheet.set('pending');
     });
-    const bottomGap = () => (compact() ? 6 : 8);
+    const bottomGap = () => (compact() ? 6 : props.bakaHome && !keyboardHeight() ? 14 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();
@@ -5080,7 +5073,7 @@ export function ChatScreen(
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
-                <If when={!showContext()}>
+                <If when={!showContext() && !hostOnline()}>
                   <View
                     accessible
                     accessibilityLabel={hostStatusText(rootId)}
@@ -5122,7 +5115,13 @@ export function ChatScreen(
                   }}
                   onChange={({ value }) =>
                     batch(() => {
-                      editComposer(value);
+                      const pending = insertion;
+                      insertion = undefined;
+                      if (pending?.value === value) {
+                        editComposer(pending.source);
+                        return;
+                      }
+                      editComposer(editMentionText(display(), value, suggestions.selection()));
                       suggestions.changed(value);
                     })
                   }

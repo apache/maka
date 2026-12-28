@@ -41,6 +41,7 @@ export function ActionButton(props: {
   icon?: IconName;
   disabled?: boolean;
   compact?: boolean;
+  fitTitle?: boolean;
   minHeight?: number;
   pill?: boolean;
   accessibilityLabel?: string;
@@ -132,7 +133,10 @@ export function ActionButton(props: {
         <Icon name={props.icon!} color={foregroundColor()} size={compact() ? 16 : 18} />
       </If>
       <Text
+        adjustsFontSizeToFit={props.fitTitle}
         style={{
+          numberOfLines: props.fitTitle ? 1 : undefined,
+          textAlignVertical: props.fitTitle ? 'center' : undefined,
           ...(compact() ? type.subheadlineMedium : type.headline),
           fontWeight: variant() === 'quiet' || variant() === 'glassQuiet' ? '500' : '600',
           color: foregroundColor(),

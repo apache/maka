@@ -18,6 +18,8 @@
  */
 
 import type { ScrollRef, ViewRef } from 'nsh';
+import type { AgentHistoryChunk } from '../../bridge';
+import { compareHistoryRows } from '../../state/earlierPages.ts';
 import {
   frameStep,
   strokeModel,
@@ -92,6 +94,19 @@ export function scrollViewport(
       return { top, bottom: top + box.bounds.size.height, offset: offset() };
     },
   };
+}
+
+type HistoryStart = Pick<AgentHistoryChunk, 'order' | 'offset'>;
+
+// List compensates a prepend by changing the offset without moving the visible messages.
+export function finishOnPrepend(
+  previous: HistoryStart | undefined,
+  current: HistoryStart | undefined,
+  stroke: { finish(): void } | undefined,
+) {
+  if (!stroke || !previous || !current || previous === current) return;
+  const order = compareHistoryRows(current, previous);
+  if (order < 0 || (order === 0 && current.offset < previous.offset)) stroke.finish();
 }
 
 // Only a stroke that starts a new selection owns its cancellation.
