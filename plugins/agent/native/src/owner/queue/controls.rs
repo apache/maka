@@ -228,6 +228,7 @@ impl Owner {
         }
         let mut contents = Vec::new();
         let mut followup = None;
+        let mut authority_commit = None;
         let edit = match input.edit {
             QueueAction::Retract { .. } => durable_queue::QueueEdit::Retract {
                 request: targets[0].0.request.id.clone(),
@@ -439,11 +440,13 @@ impl Owner {
                     } else {
                         None
                     };
-                self.record_message_host_authority(
-                    &source.message.message_id,
-                    eligible_host_caller,
-                )
-                .await;
+                authority_commit = Some(
+                    self.prepare_message_host_authority(
+                        &source.message.message_id,
+                        eligible_host_caller,
+                    )
+                    .await,
+                );
                 source.message.content = message;
                 let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
                 let input_bytes = self
@@ -486,20 +489,38 @@ impl Owner {
             edit,
         };
         let queue = self.durable.queue();
-        let change = match followup {
-            Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
-                independent_append: false,
-                copies: None,
-                queue: durable_queue::PreparedEnqueue {
-                    session: input.session_id,
-                    command,
-                    contents,
-                    followup: Some(fence),
-                },
-                completion: None,
-                order: Some(Arc::new(admission.expect("admission").into_ordered())),
-            }),
-            None => queue.prepare(input.session_id, command, contents),
+        let change = match (followup, authority_commit) {
+            (Some(fence), host_authority) => {
+                self.message_writer(parent)?.prepare(PreparedAgentSend {
+                    independent_append: false,
+                    copies: None,
+                    queue: durable_queue::PreparedEnqueue {
+                        session: input.session_id,
+                        command,
+                        contents,
+                        followup: Some(fence),
+                    },
+                    completion: None,
+                    order: Some(Arc::new(admission.expect("admission").into_ordered())),
+                    host_authority,
+                })
+            }
+            (None, Some(host_authority)) => {
+                self.message_writer(parent)?.prepare(PreparedAgentSend {
+                    independent_append: false,
+                    copies: None,
+                    queue: durable_queue::PreparedEnqueue {
+                        session: input.session_id,
+                        command,
+                        contents,
+                        followup: None,
+                    },
+                    completion: None,
+                    order: None,
+                    host_authority: Some(host_authority),
+                })
+            }
+            (None, None) => queue.prepare(input.session_id, command, contents),
         };
         Ok(NativeMutation::Commit {
             value: QueueMutationResult::Committed {

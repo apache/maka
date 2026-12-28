@@ -185,6 +185,7 @@ impl Owner {
             completion: completion_request
                 .map(|request| self.completion_statement(session, &source_message_id, request))
                 .transpose()?,
+            host_authority: None,
         };
         Ok(PreparedSend::Ready {
             value: super::send::QueuedSend {

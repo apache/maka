@@ -341,7 +341,7 @@ pub(crate) struct Owner {
     pub(crate) progress: worker_progress::Registry,
     builtin_server: maka_host_runtime::application::host::remote_access::BuiltinServerReader,
     host_management: maka_host_runtime::application::host::remote_access::HostManagementReader,
-    trusted_message_authorities: std::sync::Mutex<settings_tools::TrustedMessageAuthorities>,
+    trusted_message_authorities: Arc<std::sync::Mutex<settings_tools::TrustedMessageAuthorities>>,
     pub(crate) quick_tools: Arc<quick_tools_tools::QuickToolsRegistry>,
     pub recall: Arc<recall::Recall>,
     scheduler: Arc<scheduler::Scheduler>,
@@ -869,9 +869,9 @@ impl Owner {
             root_router: context.root_router(),
             builtin_server: context.builtin_server(),
             host_management: context.host_management(),
-            trusted_message_authorities: std::sync::Mutex::new(
+            trusted_message_authorities: Arc::new(std::sync::Mutex::new(
                 settings_tools::TrustedMessageAuthorities::default(),
-            ),
+            )),
             remote_inference,
             model_reader_process,
             durable,

@@ -1942,7 +1942,12 @@ impl Statement for RootSend {
         let queued = if self.room_wake {
             self.statement.execute_for_room(db)?
         } else {
-            self.statement.execute(db)?
+            let executed = self.statement.execute(db)?;
+            maka_event_log::writeback::Prepared {
+                value: executed.value.0,
+                changed: executed.changed,
+                notification: executed.notification,
+            }
         };
         if let Some(watch) = &self.watch {
             watch.insert(db, &self.owner)?;

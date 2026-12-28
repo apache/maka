@@ -283,13 +283,32 @@ impl TrustedMessageAuthorities {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::owner) struct HostAuthorityCommit {
+    table: Arc<std::sync::Mutex<TrustedMessageAuthorities>>,
+    message_id: String,
+    authority: Option<maka_host_runtime::application::HostCallerAuthority>,
+}
+
+impl HostAuthorityCommit {
+    pub(in crate::owner) fn apply(self) {
+        let mut guard = self.table.lock().unwrap();
+        match self.authority {
+            Some(authority) => guard.record(self.message_id, authority),
+            None => guard.remove(&self.message_id),
+        }
+    }
+}
+
 impl Owner {
-    pub(in crate::owner) async fn record_message_host_authority(
+    /// Resolve Host management authority during preparation without mutating
+    /// `trusted_message_authorities`; apply the returned handle only in `Statement::committed`.
+    pub(in crate::owner) async fn prepare_message_host_authority(
         &self,
         message_id: &str,
         caller: Option<&maka_host_runtime::application::Caller>,
-    ) {
-        let authorized =
+    ) -> HostAuthorityCommit {
+        let authority =
             match caller.and_then(maka_host_runtime::application::Caller::host_authority) {
                 Some(authority)
                     if self
@@ -302,10 +321,10 @@ impl Owner {
                 }
                 _ => None,
             };
-        let mut guard = self.trusted_message_authorities.lock().unwrap();
-        match authorized {
-            Some(authority) => guard.record(message_id.to_owned(), authority),
-            None => guard.remove(message_id),
+        HostAuthorityCommit {
+            table: self.trusted_message_authorities.clone(),
+            message_id: message_id.to_owned(),
+            authority,
         }
     }
 }
@@ -2027,7 +2046,7 @@ mod tests {
                 let socket = {
                     let _ = dir;
                     std::path::PathBuf::from(format!(
-                        r"\.pipemaka-settings-trust-{}",
+                        r"\\.\pipe\maka-settings-trust-{}",
                         Uuid::new_v4()
                     ))
                 };
@@ -2549,7 +2568,8 @@ mod tests {
             fx.wait_idle(&baka).await;
             assert_host_topology_omitted("channel", &last_settings_get(script.all().await));
 
-            // 11. Editing a queued local-admin message from an ordinary paired device strips Host authority.
+            // 11a. A failed editQueue (revision conflict or SQLite CAS rejection) preserves
+            //      the original queued local-admin message's Host authority and 13-group visibility.
             let (q_script, q_paused, q_release) = Script::new();
             let q_fx =
                 Boundary::open(mock_ai(q_script.clone(), trust_boundary_plan).await, false).await;
@@ -2584,7 +2604,7 @@ mod tests {
                 Client::connect_authenticated_peer(peer_opener(&q_peer_tx, &remote_peer), None)
                     .await
                     .expect("q remote");
-            let q_session = create_settings_session(&q_fx, "Queued Edit").await;
+            let q_session = create_settings_session(&q_fx, "Queued Edit Preserved").await;
             let first = host_send(&q_local, &q_session, "trust-mixed-pause", q_fx.backend()).await;
             q_paused.await.expect("first turn paused");
             let queued = host_call(
@@ -2592,7 +2612,7 @@ mod tests {
                 "send",
                 json!({
                     "sessionId": q_session,
-                    "message": "trust-queued-admin",
+                    "message": "trust-queued-admin-keep",
                     "delivery": "queue",
                     "backend": q_fx.backend(),
                 }),
@@ -2602,28 +2622,75 @@ mod tests {
             let queued_id = queued["messageId"].as_str().expect("queued messageId");
             let queue_state = host_call(&q_local, "queue", json!({ "sessionId": q_session })).await;
             let queue_rev = queue_state["revision"].as_u64().expect("queue revision");
-            let edited = host_call(
+
+            // Stale expectedRevision rejected before commit must preserve authority.
+            let stale_edit = host_call(
                 &q_remote,
                 "editQueue",
                 json!({
                     "sessionId": q_session,
-                    "expectedRevision": queue_rev,
+                    "expectedRevision": queue_rev + 99,
                     "edit": {
                         "kind": "update",
                         "messageId": queued_id,
-                        "message": "trust-edited-by-ordinary-peer"
+                        "message": "trust-stale-conflict"
                     }
                 }),
             )
             .await;
-            assert_eq!(edited["kind"], "committed", "{edited}");
+            assert_eq!(stale_edit["kind"], "revision_conflict", "{stale_edit}");
+
+            // Post-preparation SQLite CAS rollback must also leave authority untouched.
+            let existing_entry = q_fx
+                .owner
+                .durable
+                .queue()
+                .read(q_session.clone())
+                .await
+                .expect("read queue")
+                .entries
+                .into_iter()
+                .find(|entry| entry.request.message_id == queued_id)
+                .expect("queued entry");
+            let cas_fail_commit = q_fx
+                .owner
+                .prepare_message_host_authority(queued_id, None)
+                .await;
+            let cas_err = q_fx
+                .owner
+                .store
+                .data_writer()
+                .expect("data writer")
+                .write(crate::owner::send::PreparedAgentSend {
+                    independent_append: false,
+                    copies: None,
+                    queue: maka_agent_state::queue::PreparedEnqueue {
+                        session: q_session.clone(),
+                        command: maka_agent_state::queue::QueueCommand {
+                            id: maka_agent_facts::durable::FactId::new(),
+                            at: maka_agent_facts::durable::UnixMillis(1),
+                            expected_revision: queue_rev + 99,
+                            edit: maka_agent_state::queue::QueueEdit::Update {
+                                request: Box::new(existing_entry.request),
+                            },
+                        },
+                        contents: Vec::new(),
+                        followup: None,
+                    },
+                    completion: None,
+                    order: None,
+                    host_authority: Some(cas_fail_commit),
+                })
+                .await;
+            assert!(cas_err.is_err(), "stale SQLite CAS must fail");
+
             let before_release = q_script.all().await.len();
             let _ = q_release.send(());
             q_fx.wait_done(&q_session, &first).await;
             q_fx.wait_done(&q_session, &queued).await;
             let q_outputs = q_script.all().await[before_release..].to_vec();
-            assert_host_topology_omitted(
-                "remote-edited-queued-message",
+            assert_host_topology_present(
+                "failed-remote-edit-preserves-admin-authority",
                 &last_settings_get(q_outputs),
             );
             let _ = q_remote.close().await;
@@ -2632,6 +2699,93 @@ mod tests {
             q_cancel.cancel();
             let _ = q_serve.await;
             q_fx.shutdown().await;
+
+            // 11b. A committed editQueue from an ordinary paired device strips Host authority.
+            let (q2_script, q2_paused, q2_release) = Script::new();
+            let q2_fx =
+                Boundary::open(mock_ai(q2_script.clone(), trust_boundary_plan).await, false).await;
+            q2_fx.host.set_builtin_server_status(BuiltinServerStatus {
+                config: BuiltinServerConfig {
+                    enabled: true,
+                    api_port: 4242,
+                    advertise_host: Some("maka.example.org".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let q2_dir = tempfile::tempdir().expect("q2 ipc tempdir");
+            let (q2_socket, q2_listener) = local_listener(q2_dir.path());
+            let (q2_peer_tx, q2_peer_rx) = tokio::sync::mpsc::channel(16);
+            let q2_cancel = CancellationToken::new();
+            let q2_serve = {
+                let host = q2_fx.host.clone();
+                let cancel = q2_cancel.clone();
+                tokio::spawn(async move {
+                    let _ = host
+                        .serve_with_peers(q2_listener, None, Some(q2_peer_rx), cancel)
+                        .await;
+                })
+            };
+            q2_fx
+                .host
+                .grant_peer_access(remote_peer.clone())
+                .await
+                .expect("grant q2 peer access");
+            let mut q2_local = Client::connect(&q2_socket, None).await.expect("q2 local");
+            let mut q2_remote =
+                Client::connect_authenticated_peer(peer_opener(&q2_peer_tx, &remote_peer), None)
+                    .await
+                    .expect("q2 remote");
+            let q2_session = create_settings_session(&q2_fx, "Queued Edit Stripped").await;
+            let first2 =
+                host_send(&q2_local, &q2_session, "trust-mixed-pause", q2_fx.backend()).await;
+            q2_paused.await.expect("first2 turn paused");
+            let queued2 = host_call(
+                &q2_local,
+                "send",
+                json!({
+                    "sessionId": q2_session,
+                    "message": "trust-queued-admin-strip",
+                    "delivery": "queue",
+                    "backend": q2_fx.backend(),
+                }),
+            )
+            .await;
+            assert_eq!(queued2["kind"], "queued", "{queued2}");
+            let queued2_id = queued2["messageId"].as_str().expect("queued2 messageId");
+            let queue2_state =
+                host_call(&q2_local, "queue", json!({ "sessionId": q2_session })).await;
+            let queue2_rev = queue2_state["revision"].as_u64().expect("queue2 revision");
+            let edited = host_call(
+                &q2_remote,
+                "editQueue",
+                json!({
+                    "sessionId": q2_session,
+                    "expectedRevision": queue2_rev,
+                    "edit": {
+                        "kind": "update",
+                        "messageId": queued2_id,
+                        "message": "trust-edited-by-ordinary-peer"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(edited["kind"], "committed", "{edited}");
+            let before_release2 = q2_script.all().await.len();
+            let _ = q2_release.send(());
+            q2_fx.wait_done(&q2_session, &first2).await;
+            q2_fx.wait_done(&q2_session, &queued2).await;
+            let q2_outputs = q2_script.all().await[before_release2..].to_vec();
+            assert_host_topology_omitted(
+                "remote-edited-queued-message",
+                &last_settings_get(q2_outputs),
+            );
+            let _ = q2_remote.close().await;
+            let _ = q2_local.close().await;
+            drop(q2_peer_tx);
+            q2_cancel.cancel();
+            let _ = q2_serve.await;
+            q2_fx.shutdown().await;
 
             let _ = remote_client.close().await;
             let _ = local_client.close().await;

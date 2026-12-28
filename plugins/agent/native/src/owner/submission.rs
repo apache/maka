@@ -162,13 +162,24 @@ impl Owner {
     }
 }
 
+struct SubmitValue {
+    result: MessageSubmissionResult,
+    host_authority: Option<super::settings_tools::HostAuthorityCommit>,
+}
+
+impl serde::Serialize for SubmitValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.result.serialize(serializer)
+    }
+}
+
 struct Submit {
     key: Option<SubmissionKey>,
     message_id: String,
     statement: PreparedAgentSend,
 }
 impl Statement for Submit {
-    type Value = MessageSubmissionResult;
+    type Value = SubmitValue;
     type Output = MessageSubmissionResult;
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -182,7 +193,10 @@ impl Statement for Submit {
             && let Some(message_id) = key.current(c)?
         {
             return Ok(Prepared {
-                value: MessageSubmissionResult::Duplicate { message_id },
+                value: SubmitValue {
+                    result: MessageSubmissionResult::Duplicate { message_id },
+                    host_authority: None,
+                },
                 changed: false,
                 notification: Notification::NONE,
             });
@@ -192,15 +206,21 @@ impl Statement for Submit {
             key.record(c, &self.message_id)?;
         }
         Ok(Prepared {
-            value: MessageSubmissionResult::Queued {
-                message_id: self.message_id.clone(),
+            value: SubmitValue {
+                result: MessageSubmissionResult::Queued {
+                    message_id: self.message_id.clone(),
+                },
+                host_authority: self.statement.host_authority.clone(),
             },
             changed: accepted.changed,
             notification: accepted.notification,
         })
     }
     fn committed(value: Self::Value) -> Self::Output {
-        value
+        if let Some(authority) = value.host_authority {
+            authority.apply();
+        }
+        value.result
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         PreparedAgentSend::isolated_rejection(error)

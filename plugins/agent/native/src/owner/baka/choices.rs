@@ -990,8 +990,20 @@ impl CommitBakaChoice {
     }
 }
 
+struct ChoiceRespondValue {
+    result: BakaChoiceRespondResult,
+    changed: Option<tokio::sync::watch::Sender<()>>,
+    host_authority: Option<crate::owner::settings_tools::HostAuthorityCommit>,
+}
+
+impl Serialize for ChoiceRespondValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.result.serialize(serializer)
+    }
+}
+
 impl Statement for CommitBakaChoice {
-    type Value = ChoiceMutationValue<BakaChoiceRespondResult>;
+    type Value = ChoiceRespondValue;
     type Output = ();
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -1035,7 +1047,7 @@ impl Statement for CommitBakaChoice {
                 .as_ref()
                 .map(|update| update.revision);
             return Ok(Prepared {
-                value: ChoiceMutationValue {
+                value: ChoiceRespondValue {
                     result: BakaChoiceRespondResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: choices.id.clone(),
@@ -1043,6 +1055,7 @@ impl Statement for CommitBakaChoice {
                         choice_resolution_revision: current_rev,
                     },
                     changed: None,
+                    host_authority: None,
                 },
                 changed: false,
                 notification: Notification::NONE,
@@ -1095,7 +1108,7 @@ impl Statement for CommitBakaChoice {
                 &open_index,
             )?;
             return Ok(Prepared {
-                value: ChoiceMutationValue {
+                value: ChoiceRespondValue {
                     result: BakaChoiceRespondResult::AlreadyResolved {
                         sequence: self.sequence,
                         choice_id: self.choice_id.clone(),
@@ -1103,6 +1116,7 @@ impl Statement for CommitBakaChoice {
                         choice_resolution_revision: Some(next_revision),
                     },
                     changed: Some(self.baka.changed.clone()),
+                    host_authority: None,
                 },
                 changed: outbox.changed,
                 notification: outbox.notification,
@@ -1150,7 +1164,7 @@ impl Statement for CommitBakaChoice {
         )?;
 
         Ok(Prepared {
-            value: ChoiceMutationValue {
+            value: ChoiceRespondValue {
                 result: BakaChoiceRespondResult::Resolved {
                     sequence: self.sequence,
                     choice_id: self.choice_id.clone(),
@@ -1159,6 +1173,7 @@ impl Statement for CommitBakaChoice {
                     choice_resolution_revision: next_revision,
                 },
                 changed: Some(self.baka.changed.clone()),
+                host_authority: self.send.host_authority.clone(),
             },
             changed: queued.changed || outbox.changed,
             notification: queued.notification.combine(outbox.notification),
@@ -1166,6 +1181,9 @@ impl Statement for CommitBakaChoice {
     }
 
     fn committed(value: Self::Value) {
+        if let Some(authority) = value.host_authority {
+            authority.apply();
+        }
         if let Some(tx) = value.changed {
             tx.send_replace(());
         }

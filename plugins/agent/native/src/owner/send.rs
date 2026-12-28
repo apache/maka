@@ -139,6 +139,7 @@ pub(super) struct PreparedAgentSend {
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
+    pub host_authority: Option<super::settings_tools::HostAuthorityCommit>,
 }
 
 impl PreparedAgentSend {
@@ -219,7 +220,10 @@ impl PreparedAgentSend {
 }
 
 impl Statement for PreparedAgentSend {
-    type Value = maka_agent_state::queue::QueueCommit;
+    type Value = (
+        maka_agent_state::queue::QueueCommit,
+        Option<super::settings_tools::HostAuthorityCommit>,
+    );
     type Output = maka_agent_state::queue::QueueCommit;
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -246,27 +250,36 @@ impl Statement for PreparedAgentSend {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        if self.independent_append {
-            return self.execute_with_current_revision(connection);
-        }
-        self.validate_workspace(connection)?;
-        let (copy_changed, copy_notification) = match &self.copies {
-            Some(copies) => copies.execute(connection)?,
-            None => (false, maka_event_log::writeback::Notification::NONE),
+        let queued = if self.independent_append {
+            self.execute_with_current_revision(connection)?
+        } else {
+            self.validate_workspace(connection)?;
+            let (copy_changed, copy_notification) = match &self.copies {
+                Some(copies) => copies.execute(connection)?,
+                None => (false, maka_event_log::writeback::Notification::NONE),
+            };
+            let mut queued = self.queue.execute(connection)?;
+            queued.changed |= copy_changed;
+            queued.notification = queued.notification.combine(copy_notification);
+            if let Some(completion) = &self.completion {
+                let registered = completion.execute(connection)?;
+                queued.changed |= registered.changed;
+                queued.notification = queued.notification.combine(registered.notification);
+            }
+            queued
         };
-        let mut queued = self.queue.execute(connection)?;
-        queued.changed |= copy_changed;
-        queued.notification = queued.notification.combine(copy_notification);
-        if let Some(completion) = &self.completion {
-            let registered = completion.execute(connection)?;
-            queued.changed |= registered.changed;
-            queued.notification = queued.notification.combine(registered.notification);
-        }
-        Ok(queued)
+        Ok(Prepared {
+            value: (queued.value, self.host_authority.clone()),
+            changed: queued.changed,
+            notification: queued.notification,
+        })
     }
 
-    fn committed(value: Self::Value) -> Self::Output {
-        value
+    fn committed((commit, authority): Self::Value) -> Self::Output {
+        if let Some(authority) = authority {
+            authority.apply();
+        }
+        commit
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -1028,7 +1041,7 @@ impl Owner {
         };
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
-            let prepared = self
+            let mut prepared = self
                 .steer_message(
                     unprepared,
                     Some((message, required_tools)),
@@ -1042,9 +1055,11 @@ impl Owner {
                     completion_request,
                 )
                 .await?;
-            if let PreparedSend::Ready { value, .. } = &prepared {
-                self.record_message_host_authority(&value.message_id, eligible_host_caller)
-                    .await;
+            if let PreparedSend::Ready { value, statement } = &mut prepared {
+                statement.host_authority = Some(
+                    self.prepare_message_host_authority(&value.message_id, eligible_host_caller)
+                        .await,
+                );
             }
             return Ok(prepared);
         }
@@ -1118,6 +1133,10 @@ impl Owner {
             Some(Followup::Interrupt { .. } | Followup::Resume(_))
         )
         .then(|| Arc::new(admission.expect("admission").into_ordered()));
+        let host_authority = Some(
+            self.prepare_message_host_authority(&message_id, eligible_host_caller)
+                .await,
+        );
         let statement = PreparedAgentSend {
             independent_append,
             copies: None,
@@ -1129,9 +1148,8 @@ impl Owner {
             },
             completion: completion_statement,
             order,
+            host_authority,
         };
-        self.record_message_host_authority(&message_id, eligible_host_caller)
-            .await;
         Ok(PreparedSend::Ready {
             value: QueuedSend {
                 completion,
