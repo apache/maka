@@ -28,32 +28,31 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
-import type { ReplyArtifact } from './replyAttachment';
+import type { ReplyImageSource } from './replyImages';
 import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
+export { replyGallery, type ReplyImageSource } from './replyImages';
+
 type Local = { location: { kind: 'local'; url: string } };
-type WorkspaceFile = { kind: 'workspace'; path: string };
-type PreviewSource =
-  | Exclude<AgentAttachmentImageSource, { kind: 'artifact' }>
-  | ReplyArtifact
-  | WorkspaceFile;
+type PreviewSource = Exclude<AgentAttachmentImageSource, { kind: 'artifact' }> | ReplyImageSource;
 type Page = Omit<AgentAttachmentImagePage, 'source'> & { source: PreviewSource };
 type Remote = { location: { kind: 'remote'; source: PreviewSource } };
 type Attachment = (Local | Remote) & { info: AttachmentInfo };
-type Gallery = { items: readonly Attachment[]; index: number };
+type Gallery = { items: readonly (Attachment | Unresolved)[]; index: number };
 type Unresolved = {
   location: {
     kind: 'remote';
-    source: ReplyArtifact | WorkspaceFile;
+    source: ReplyImageSource;
   };
   info?: never;
 };
 type Preview = (Attachment | Unresolved) & {
   draftKey?: number;
   gallery?: Gallery;
+  imageOnly?: true;
   messageItems?: readonly AttachmentInfo[];
   zoomSource?: string;
 };
@@ -334,7 +333,7 @@ export function createAttachmentPreview(
   };
   type Row = {
     epoch: number;
-    source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }>;
+    source: ReplyImageSource;
     listeners: Set<(entry?: Entry) => void>;
     bytes: number;
     failed: boolean;
@@ -420,25 +419,29 @@ export function createAttachmentPreview(
         slots--;
       }
     }
-    if (!slots || !bytes) return;
     for (const [key, row] of rows) {
-      if (row.epoch === epoch && !row.failed && !cache.has(key) && row.bytes <= bytes) {
-        start(key, row.source, epoch);
-        return;
-      }
+      if (row.epoch !== epoch || row.failed) continue;
+      const cached = cache.get(key);
+      if (cached) {
+        // A remounted path needs a version check, but not at the expense of a visible URL.
+        if (row.source.kind !== 'workspace' || row.bytes > 0) continue;
+        if (preview?.kind === 'ready' && preview.url === cached.url) continue;
+      } else if (!slots || !bytes || row.bytes > bytes) continue;
+      start(key, row.source, epoch);
+      return;
     }
   }
 
-  function inlineImage(artifact: Accessor<ReplyArtifact>) {
+  function inlineImage(address: Accessor<ReplyImageSource | undefined>) {
     const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
       undefined,
     );
     effect(() => {
       const epoch = syncEpoch();
       if (epoch == null) return;
-      const source = artifact();
+      const source = address();
       // Cross-session reads require a tap, even for Markdown image nodes.
-      if (source.sessionId) return;
+      if (!source || (source.kind === 'artifact' && source.sessionId)) return;
       const key = keyFor(source);
       let row = rows.get(key);
       if (row?.epoch !== epoch) {
@@ -446,7 +449,7 @@ export function createAttachmentPreview(
         rows.set(key, row);
       }
       const notify = (entry?: Entry) => {
-        if (!entry) return image.set(undefined);
+        if (!entry || !isPreviewableImage(entry.blob.type)) return image.set(undefined);
         const current = () => row.listeners.has(notify) && cache.get(key) === entry;
         const { url } = entry;
         void (entry.size ??= Image.getSize(url)).then(
@@ -460,7 +463,7 @@ export function createAttachmentPreview(
       };
       row.listeners.add(notify);
       const cached = cache.get(key);
-      if (cached) notify(cached);
+      if (cached && (source.kind !== 'workspace' || row.bytes)) notify(cached);
       else untracked(pump);
       cleanup(() => {
         row.listeners.delete(notify);
@@ -503,25 +506,33 @@ export function createAttachmentPreview(
               bytes: input.totalBytes,
             }
           : (job.preview?.info ?? replyImageInfo(input));
-      if (
-        source.kind === 'workspace' &&
-        job.preview &&
-        (!info.bytes ||
-          info.bytes > maxPreviewBytes ||
-          (!isPreviewableImage(info.mimeType) &&
-            !isVideo(info.mimeType) &&
-            !iosAttachments.supportsDocument(info.mimeType)))
-      ) {
-        state.set({
-          kind: 'file',
-          request: { ...job.preview, info },
-          path: source.path,
-          version: input.digest,
-        });
-        return;
+      const row = rows.get(key);
+      if (source.kind === 'workspace') {
+        const imageOnly = !job.preview || job.preview.imageOnly;
+        const supported =
+          isPreviewableImage(info.mimeType) ||
+          (!imageOnly &&
+            (isVideo(info.mimeType) || iosAttachments.supportsDocument(info.mimeType)));
+        const oversized = info.bytes > maxPreviewBytes;
+        if (!supported || !info.bytes || oversized) {
+          if (cache.has(key)) evict(key);
+          if (row) row.failed = true;
+          if (job.preview) {
+            state.set(
+              imageOnly && !oversized
+                ? { kind: 'failed', request: job.preview }
+                : {
+                    kind: 'file',
+                    request: { ...job.preview, info },
+                    path: source.path,
+                    version: input.digest,
+                  },
+            );
+          }
+          return;
+        }
       }
       const { page } = decodePage(input, expectedSource, 0, info);
-      const row = rows.get(key);
       if (row) row.bytes = info.bytes;
       let entry = cache.get(key);
       // A newer history fence must authorize this address again.
@@ -558,17 +569,22 @@ export function createAttachmentPreview(
       }
       cache.set(key, entry);
       cacheRevision.update((n) => n + 1);
-      if (row) row.failed = false;
+      const mounted = rows.get(key);
+      if (mounted) {
+        mounted.bytes = info.bytes;
+        mounted.failed = false;
+      }
       if (job.preview)
         state.set({
           request: { ...job.preview, info },
           kind: 'ready',
           url: entry.url,
         });
-      for (const notify of rows.get(key)?.listeners ?? []) notify(entry);
+      for (const notify of mounted?.listeners ?? []) notify(entry);
     } catch (cause) {
       if (!current()) return;
       console.warn('Could not load attachment', cause);
+      if (source.kind === 'workspace' && cache.has(key)) evict(key);
       const row = rows.get(key);
       if (row) row.failed = true;
       if (job.preview) state.set({ request: job.preview, kind: 'failed' });
@@ -582,7 +598,9 @@ export function createAttachmentPreview(
 
   function close() {
     if (reading?.preview) {
-      if (rows.has(reading.key)) reading.preview = undefined;
+      const row = rows.get(reading.key);
+      if (row && (row.source.kind === 'artifact' || reading.preview.imageOnly))
+        reading.preview = undefined;
       else cancelDownload();
     }
     state.set(null);
@@ -618,7 +636,12 @@ export function createAttachmentPreview(
         return;
       }
       state.set({ request: preview, kind: 'loading' });
-      if (source.kind === 'artifact' && reading?.key === key && !reading.abandoned) {
+      if (
+        (source.kind === 'artifact' ||
+          (source.kind === 'workspace' && preview.imageOnly && !reading?.preview)) &&
+        reading?.key === key &&
+        !reading.abandoned
+      ) {
         reading.preview = preview;
         return reading.done;
       }
@@ -773,20 +796,25 @@ export function createAttachmentPreview(
     open,
     cachedImage(index: number) {
       const gallery = state()?.request.gallery;
-      if (!gallery || Math.abs(gallery.index - index) !== 1) return;
+      if (!gallery || Math.abs(gallery.index - index) !== 1 || !gallery.items[index]) return;
       const { location, info } = gallery.items[index];
       if (location.kind === 'local') return location.url;
-      syncEpoch();
-      return verifiedEntry(
-        keyFor(location.source),
-        JSON.stringify(sourceKey(location.source)),
-        info,
-      )?.url;
+      if (syncEpoch() == null) return;
+      cacheRevision();
+      const key = keyFor(location.source);
+      const entry = info
+        ? verifiedEntry(key, JSON.stringify(sourceKey(location.source)), info)
+        : cache.get(key);
+      return entry && isPreviewableImage(entry.blob.type) ? entry.url : undefined;
     },
     goTo(index: number) {
       const gallery = state()?.request.gallery;
       if (!gallery || index === gallery.index || !gallery.items[index]) return;
-      void open({ ...gallery.items[index], gallery: { items: gallery.items, index } });
+      void open({
+        ...gallery.items[index],
+        imageOnly: true,
+        gallery: { items: gallery.items, index },
+      });
     },
     close,
     retry() {

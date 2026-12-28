@@ -129,7 +129,9 @@ export function AttachmentMenu(props: {
   name: string;
   detail?: string;
   image?: string;
-  file?: { url: string; name: string; draft?: { issue?: string; add(): void } };
+  file?:
+    | { url: string; name: string; draft?: { issue?: string; add(): void } }
+    | { path: string; share: (path: string) => void };
   open: () => void;
   children: JSX.Element;
 }) {
@@ -140,7 +142,7 @@ export function AttachmentMenu(props: {
     const file = props.file;
     if (file) {
       list.push({ id: 'share', label: tr('Share or save'), icon: 'square.and.arrow.up' });
-      if (file.draft)
+      if ('draft' in file && file.draft)
         list.push({
           id: 'draft',
           label: file.draft.issue ?? tr('Add to draft for editing'),
@@ -152,12 +154,20 @@ export function AttachmentMenu(props: {
   };
   // UIKit finishes dismissing before it reports the choice. Don't act on
   // a replacement file if the row changed while the menu was up.
-  let shown: { name: string; url?: string } | undefined;
+  const fileKey = () => {
+    const file = props.file;
+    return file && ('path' in file ? file.path : file.url);
+  };
+  let shown: { name: string; key?: string } | undefined;
   const select = ({ id }: { id: string }) => {
     const file = props.file;
-    if (!shown || shown.name !== props.name || shown.url !== file?.url) return;
+    if (!shown || shown.name !== props.name || shown.key !== fileKey()) return;
     if (id === 'open') return props.open();
     if (!file) return;
+    if ('path' in file) {
+      if (id === 'share') file.share(file.path);
+      return;
+    }
     if (id === 'draft') file.draft?.add();
     if (id === 'share')
       void iosAttachments
@@ -169,7 +179,7 @@ export function AttachmentMenu(props: {
       items={items()}
       onSelect={select}
       onOpen={() => {
-        shown = { name: props.name, url: props.file?.url };
+        shown = { name: props.name, key: fileKey() };
       }}
       onPreviewPress={() => select({ id: 'open' })}
       trigger={props.children}
