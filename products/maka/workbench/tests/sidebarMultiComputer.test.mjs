@@ -39,7 +39,10 @@ import {
 import {
   interleavePeerGroups,
   matchesBakaMentionQuery,
+  peerSessionMentions,
   sessionInvocation,
+  sessionMentionGroups,
+  stripSessionReference,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
 const localRoot = {
@@ -572,6 +575,76 @@ test('isAnyBakaSelected, hasAnyBakaUnread, and resolveMultiComputerTargetRoot co
       roots: [localRoot, wslRoot, remoteRoot],
     }),
     'root-local',
+  );
+});
+
+test('mentions keep current sessions first and preserve peer identity across insertion and detach', () => {
+  const local = { kind: 'agent', id: 'same', title: 'Build' };
+  const rootId = 'a'.repeat(64);
+  const peer = { ...local, rootId, rootName: 'Studio' };
+  const other = { ...peer, rootId: 'b'.repeat(64), rootName: 'Laptop' };
+  const baka = { ...peer, isBaka: true, id: 'baka', title: 'Baka' };
+  assert.deepEqual(sessionMentionGroups([baka, local, other, peer]), [
+    [local],
+    [baka, peer],
+    [other],
+  ]);
+  const remote = sessionInvocation(peer);
+  assert.equal(remote, `[@Build (Studio)](maka://root/${rootId}/session/same)`);
+  assert.equal(stripSessionReference(`${sessionInvocation(local)} ${remote}`, local.id), remote);
+});
+
+test('peer mentions match literal Host title substrings but ignore case for computer names', () => {
+  const page = [
+    makeSession('upper', { title: 'Twin Ready' }),
+    makeSession('lower', { title: 'twin Ready' }),
+    makeSession('baka', { title: 'Twin Baka' }),
+  ];
+  const matches = (query) =>
+    peerSessionMentions(page, remoteRoot, query, 'baka').map((session) => session.id);
+
+  assert.deepEqual(matches('Twin'), ['upper']);
+  assert.deepEqual(matches('in R'), ['upper', 'lower']);
+  assert.deepEqual(matches('TwIn'), []);
+  assert.deepEqual(matches(' Twin'), []);
+  assert.deepEqual(matches('studio'), ['upper', 'lower']);
+  assert.deepEqual(matches(''), ['upper', 'lower']);
+});
+
+test('peer mentions search the loaded window before limiting results, keeping fresh titles and scoped IDs', () => {
+  const head = Array.from({ length: 32 }, (_, i) => makeSession(String(i)));
+  head[1].title = 'Alpha New';
+  const older = makeSession('32', { title: 'Alpha Shared' });
+  const mounted = new Map([
+    ['0', makeSession('0', { title: 'Alpha stale' })],
+    ['1', head[1]],
+    [older.id, older],
+    ['97', makeSession('97', { title: 'Alpha Deep' })],
+  ]);
+  const matches = peerSessionMentions(head, remoteRoot, 'Alpha', undefined, mounted.values());
+  assert.deepEqual(
+    matches.map((session) => [session.id, session.rootId, session.title]),
+    [
+      ['1', remoteRoot.rootId, 'Alpha New'],
+      ['32', remoteRoot.rootId, 'Alpha Shared'],
+      ['97', remoteRoot.rootId, 'Alpha Deep'],
+    ],
+  );
+});
+
+test('peer mentions include grouped-only sessions once without filling the limit with duplicates', () => {
+  const first = makeSession('first');
+  const visible = Array.from({ length: 6 }, (_, i) => makeSession('visible-' + i));
+  const grouped = makeSession('past-64');
+  const matches = peerSessionMentions([first], remoteRoot, 'Session', undefined, [
+    ...visible,
+    first,
+    ...visible,
+    grouped,
+  ]);
+  assert.deepEqual(
+    matches.map((s) => s.id),
+    [first, ...visible, grouped].map((s) => s.id),
   );
 });
 

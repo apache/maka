@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileQuote } from '../app/draftQuotes.ts';
 import { selectFiles } from '../app/state/fileQuotes.ts';
+import { finishOnPrepend, scrollingSelectionStroke } from '../app/screens/chats/selectionStroke.ts';
 import {
   catalogInsets,
   catalogKeyWindow,
@@ -303,4 +304,46 @@ test('an edge sweep fills only remaining distinct file slots before stopping', (
     model.next(model.speed(0, 300, { top: 0, bottom: 0 }), selected.length + quotes.length < 3),
     'stop',
   );
+});
+
+test('an in-flight history prepend keeps the sweep without selecting stationary neighbours', async () => {
+  let offset = 0;
+  const picked: string[] = [];
+  const rows = Array.from({ length: 6 }, (_, i) => ({
+    key: String(i),
+    view: {
+      measure: async () => ({
+        pagePosition: { x: 0, y: i * 50 },
+        bounds: { origin: { x: 0, y: 0 }, size: { width: 360, height: 50 } },
+      }),
+    },
+  }));
+  const stroke = scrollingSelectionStroke(
+    pair(120),
+    360,
+    {
+      ref: { scrollTo: () => assert.fail('not at an edge') },
+      measure: async () => ({ top: 0, bottom: 300, offset }),
+      insets: () => ({ top: 0, bottom: 0 }),
+    },
+    () => rows,
+    () => true,
+    (keys) => {
+      picked.push(...keys);
+      return () => picked.splice(0);
+    },
+  )!;
+  const head = { order: { path: [5], itemIndex: 0 }, offset: 0 };
+  stroke.move(pair(175));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(picked, ['2', '3']);
+
+  stroke.layout();
+  finishOnPrepend(head, { order: { path: [4], itemIndex: 0 }, offset: 0 }, stroke);
+  offset = 500;
+  stroke.scroll(offset);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  stroke.finish();
+  stroke.cancel();
+  assert.deepEqual(picked, ['2', '3']);
 });
