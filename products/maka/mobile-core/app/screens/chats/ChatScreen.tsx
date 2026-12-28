@@ -205,6 +205,7 @@ import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
 import {
   groupHistoryTurns,
+  workerReceipt,
   detailsKey,
   detailsVisible,
   messageDetails,
@@ -2765,11 +2766,64 @@ export function ChatScreen(
                   onRetry: () => retryActivity(props.turn.activityKey),
                 }}
                 renderBody={(entry) => (
-                  <AssistantBody
-                    turn={props.turn}
-                    row={entry().row}
-                    projected={entry().projected}
-                  />
+                  <If
+                    when={workerReceipt(entry().row)}
+                    else={
+                      <AssistantBody
+                        turn={props.turn}
+                        row={entry().row}
+                        projected={entry().projected}
+                      />
+                    }
+                  >
+                    {(receipt) => {
+                      const title = () =>
+                        childrenCatalog
+                          .sessions()
+                          ?.find((child) => child.id === receipt().sessionId)?.title ||
+                        tr('Open Conversation');
+                      return (
+                        <Button
+                          accessibilityLabel={[title(), receipt().excerpt]
+                            .filter(Boolean)
+                            .join(' · ')}
+                          onPress={() => onLink('maka://session/' + receipt().sessionId)}
+                          style={{
+                            minHeight: spacing.rowMinHeight,
+                            justifyContent: 'center',
+                            gap: 3,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Text
+                              style={{
+                                ...type.footnote,
+                                color: token('accent'),
+                                flexShrink: 1,
+                                numberOfLines: 1,
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {title()}
+                            </Text>
+                            <Icon name="chevronRight" size={12} color={token('muted-foreground')} />
+                          </View>
+                          <If when={receipt().excerpt}>
+                            <Text
+                              style={{
+                                ...type.footnote,
+                                color: token('muted-foreground'),
+                                numberOfLines: 2,
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {receipt().excerpt}
+                            </Text>
+                          </If>
+                        </Button>
+                      );
+                    }}
+                  </If>
                 )}
               />
               <Each of={bodies().tail} key={(row) => row.key}>
