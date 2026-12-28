@@ -631,3 +631,59 @@ fn document_pages_keep_message_order_and_retry_the_original_history_address() {
     app.wait_for("text:paged").unwrap();
     assert!(reads.try_recv().is_err());
 }
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn gallery_rechecks_remounted_thumbnails_and_pages_past_missing_and_large_images() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
+    let mut app = preview_fixture("tests/galleryPreview.tsx", host);
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap();
+    let version = "sha256:6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec";
+    let read = |path: &str, offset: usize| {
+        let call = reads
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let input = &call.data()["input"];
+        assert_eq!(input["path"]["bytesBase64"], STANDARD.encode(path));
+        assert_eq!(input["offset"], offset);
+        if offset == 0 {
+            assert_eq!(input["limit"], 1);
+        } else {
+            assert_eq!(input["expectedVersion"], version);
+        }
+        call
+    };
+    let page = |offset: usize, data: &[u8], total: usize| {
+        json!({"value":{
+            "kind":"ready","offset":offset,"eof":offset+data.len()==total,"bytesRead":data.len(),
+            "dataBase64":STANDARD.encode(data),"totalBytes":total,"mimeType":"image/png","version":version
+        }})
+    };
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    read("small.png", 1).resolve(page(1, &png[1..], png.len()));
+    app.wait_for("text:thumbnail").unwrap();
+    app.press("role:button[Toggle]").unwrap();
+    app.wait_for_gone("text:thumbnail", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.press("role:button[Toggle]").unwrap();
+    app.wait_for("text:checking").unwrap();
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    app.wait_for("text:thumbnail").unwrap();
+
+    app.press("role:button[Open]").unwrap();
+    read("missing.png", 0).resolve(json!({"value":{"kind":"missing"}}));
+    app.wait_for("text:1:failed").unwrap();
+    app.press("role:button[Large]").unwrap();
+    read("large.png", 0).resolve(page(0, &png[..1], 33 << 20));
+    app.wait_for(&format!("text:2:large.png:{version}"))
+        .unwrap();
+    app.press("role:button[Small]").unwrap();
+    read("small.png", 0).resolve(page(0, &png[..1], png.len()));
+    app.wait_for("text:0:ready").unwrap();
+    assert!(reads.try_recv().is_err());
+}

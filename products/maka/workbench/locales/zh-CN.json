@@ -5202,5 +5202,6 @@
   "Original message is unavailable": "原消息不可用",
   "Return to previous position": "返回刚才位置",
   "Clear search to clear finished automations": "清除搜索后再清除已完成自动化",
-  "Could not copy to the clipboard. Select the link manually.": "未能复制到剪贴板，请手动选择链接。"
+  "Could not copy to the clipboard. Select the link manually.": "未能复制到剪贴板，请手动选择链接。",
+  "Single-file mode": "单文件模式"
 }

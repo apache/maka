@@ -24,7 +24,7 @@ import { replyDetails, replyMetrics } from './replyDetails';
 import { UiError, errorText, message as uiMessage, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
-import { cleanup, computed, inputAction, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, platform, signal, Text, View } from 'nsh';
 import type { Bounds, JSX } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { useHost } from './host';
@@ -106,6 +106,7 @@ export function FinalActions(props: {
   };
   exporter?: MessageExporter;
   conversationTitle?: () => string | undefined;
+  onMenuOpenChange?: (open: boolean) => void;
 }) {
   const host = useHost();
   const pending = signal(false);
@@ -113,6 +114,7 @@ export function FinalActions(props: {
   let alive = true;
   cleanup(() => {
     alive = false;
+    props.onMenuOpenChange?.(false);
   });
   const target = computed<Target | null>(
     () => {
@@ -320,6 +322,9 @@ export function FinalActions(props: {
       : tr("View this turn's model usage");
   };
   const hasOverflowMenu = () => props.fork !== undefined || canExport();
+  effect(() => {
+    if (!hasOverflowMenu()) props.onMenuOpenChange?.(false);
+  });
   const canOpenUsage = () =>
     target()?.position.kind !== 'imported' &&
     (target()?.position.kind === 'live' || Boolean(reportedUsage())) &&
@@ -353,6 +358,7 @@ export function FinalActions(props: {
           <Menu
             offset={4}
             margin={8}
+            onOpenChange={({ open }) => props.onMenuOpenChange?.(open)}
             {...dropdownMotionProps()}
             popupStyle={{ ...floatingStyle(), minWidth: 168 }}
             trigger={

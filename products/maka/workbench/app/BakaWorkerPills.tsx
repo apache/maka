@@ -312,6 +312,8 @@ export function BakaWorkerPills(props: {
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
   const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
   const pillHeight = () => (platform.idiom === 'terminal' ? undefined : isTouchIdiom() ? 36 : 28);
+  const workerPillRadius = () =>
+    radius(platform.idiom === 'terminal' ? 6 : isTouchIdiom() ? PILL : 12);
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
@@ -614,7 +616,7 @@ export function BakaWorkerPills(props: {
                                 height: pillHeight(),
                                 paddingHorizontal: 10,
                                 paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
-                                borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
+                                borderRadius: workerPillRadius(),
                                 backgroundColor: 'transparent',
                                 borderWidth: lineWidth(),
                                 borderColor: C.lineSoft,
@@ -750,7 +752,7 @@ export function BakaWorkerPills(props: {
                             height: pillHeight(),
                             paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                             paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
-                            borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
+                            borderRadius: workerPillRadius(),
                             backgroundColor: C.card,
                             borderWidth: lineWidth(),
                             borderColor: platform.idiom === 'terminal' ? C.line : C.lineSoft,
