@@ -20,7 +20,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  collectSharedSwitchFootnotes,
   disabledQuickToolPrefixes,
+  formatQuickToolSummary,
   groupQuickTools,
   isPureQuickToolUiInstance,
   LEGACY_DISABLED_PLUGINS_KEY,
@@ -552,4 +554,80 @@ test('migrateChoices and migrateUsage upgrade legacy bot quick-launcher keys to 
     'maka.quick-chat/baka': { uses: 1, lastUsed: 150 },
   });
   assert.equal(migrateUsage(usage.value).migrated, false);
+});
+
+test('formatQuickToolSummary emits at most one core dimension in priority order and excludes shared-switch prose', () => {
+  const commandsLabel = (count) => `${count} commands`;
+
+  // Disabled plugin shows no summary.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: false,
+      commandCount: 3,
+      shortcuts: ['⌘⇧A'],
+      aliases: ['ss'],
+      commandsLabel,
+    }),
+    undefined,
+  );
+
+  // Shortcut takes priority over alias and command count.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 3,
+      shortcuts: ['⌘⇧A', '⌘⇧B'],
+      aliases: ['ss'],
+      commandsLabel,
+    }),
+    '⌘⇧A',
+  );
+
+  // Alias takes priority over command count when no shortcut is bound.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 2,
+      shortcuts: [],
+      aliases: ['note'],
+      commandsLabel,
+    }),
+    'note',
+  );
+
+  // Command count appears when more than one command exists without shortcut/alias.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 2,
+      shortcuts: [],
+      aliases: [],
+      commandsLabel,
+    }),
+    '2 commands',
+  );
+
+  // Single command without shortcut or alias stays clean.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 1,
+      shortcuts: [],
+      aliases: [],
+      commandsLabel,
+    }),
+    undefined,
+  );
+
+  assert.deepEqual(
+    collectSharedSwitchFootnotes([
+      { title: 'Screenshot', sharesSwitchWith: [] },
+      { title: 'Quick Links', sharesSwitchWith: ['Text Snippets'] },
+      { title: 'Text Snippets', sharesSwitchWith: ['Quick Links'] },
+    ]),
+    [
+      { title: 'Quick Links', sharedWith: ['Text Snippets'] },
+      { title: 'Text Snippets', sharedWith: ['Quick Links'] },
+    ],
+  );
 });

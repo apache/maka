@@ -5203,5 +5203,14 @@
   "Return to previous position": "返回剛才位置",
   "Clear search to clear finished automations": "清除搜尋後再清除已完成自動化",
   "Could not copy to the clipboard. Select the link manually.": "未能複製到剪貼簿，請手動選擇連結。",
-  "Single-file mode": "單一檔案模式"
+  "Single-file mode": "單一檔案模式",
+  "More quick tools": "更多快速工具",
+  "Showing the first {count} quick tools directly; the rest appear in “More quick tools”.": "直接顯示前 {count} 個快速工具，其餘收納在「更多快速工具」中。",
+  "Updates are unavailable": "更新無法使用",
+  "Restart is unavailable": "重新啟動無法使用",
+  "Tool is unavailable": "工具無法使用",
+  "Add items to menu": "向選單新增項目",
+  "All available items are in the menu.": "所有可用項目均已在選單中。",
+  "{count} available": "{count} 個可用",
+  "{count} commands": "{count} 個命令"
 }

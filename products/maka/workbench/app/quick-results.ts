@@ -458,16 +458,47 @@ export function entryRecommendedAt(entry: {
   return entry.unread === true ? 0 : undefined;
 }
 
+export interface EntryTrailing {
+  readonly shortcut?: string | undefined;
+  readonly label: string;
+}
+
 export function entryTrailing(options: {
   readonly unread?: boolean | undefined;
   readonly trailing?: string | undefined;
   readonly shortcutLabel?: string | undefined;
   readonly commandLabel: string;
-}): string {
-  if (options.unread && options.trailing) return options.trailing;
+}): EntryTrailing {
+  if (options.unread && options.trailing) {
+    return { label: options.trailing };
+  }
   return options.shortcutLabel
-    ? `${options.shortcutLabel}   ${options.commandLabel}`
-    : (options.trailing ?? options.commandLabel);
+    ? { shortcut: options.shortcutLabel, label: options.commandLabel }
+    : { label: options.trailing ?? options.commandLabel };
+}
+
+export function resolveRowPluginName(
+  title: string,
+  pluginName: string | undefined,
+): string | undefined {
+  const trimmed = pluginName?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.toLowerCase() === title.trim().toLowerCase()) return undefined;
+  return trimmed;
+}
+
+export function resolveEntryAliasTag(alias: string | undefined): string | undefined {
+  const trimmed = alias?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function deduplicateHomeTools<Row extends { readonly key: string }>(
+  recommendedRows: readonly Row[],
+  toolRows: readonly Row[],
+): readonly Row[] {
+  if (recommendedRows.length === 0) return toolRows;
+  const seen = new Set(recommendedRows.map((row) => row.key));
+  return toolRows.filter((row) => !seen.has(row.key));
 }
 
 export const STARTER_COMMANDS: readonly string[] = [

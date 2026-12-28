@@ -33,6 +33,7 @@ import {
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
+import { resolveRowPluginName } from './quick-results';
 import {
   Button,
   bodyTextStyle,
@@ -125,8 +126,10 @@ export function QuickRow(props: {
   pluginName?: string | undefined;
   detail?: string | undefined;
   trailing?: string | undefined;
-  /** What to type for the row, such as a command's alias, shown before `trailing`. */
-  badge?: string | undefined;
+  /** Lightweight text tag such as an explicit user alias or item status. */
+  tag?: string | undefined;
+  /** Keyboard shortcut shown in a keycap (e.g. Mod+1..9 or a bound command shortcut). */
+  keycap?: string | undefined;
   icon: QuickIcon | 'maka';
   image?: string | undefined;
   previewRow?: boolean;
@@ -135,6 +138,7 @@ export function QuickRow(props: {
   selected: boolean;
   onPress(): void;
 }) {
+  const shownPluginName = () => resolveRowPluginName(props.title, props.pluginName);
   return (
     <Button
       accessibilityLabel={props.label}
@@ -181,7 +185,7 @@ export function QuickRow(props: {
           ...bodyTextStyle,
           flexShrink: 1,
           minWidth: 0,
-          maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
+          maxWidth: shownPluginName() ? '50%' : props.previewRow ? '86%' : '60%',
           fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
           color: C.text,
           numberOfLines: 1,
@@ -190,7 +194,7 @@ export function QuickRow(props: {
       >
         {props.title}
       </Text>
-      <If when={!!props.pluginName}>
+      <If when={shownPluginName() !== undefined}>
         <Text
           style={{
             fontSize: fontSizes.small,
@@ -203,7 +207,7 @@ export function QuickRow(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {props.pluginName}
+          {shownPluginName()}
         </Text>
       </If>
       <Text
@@ -232,13 +236,49 @@ export function QuickRow(props: {
           }}
         />
       </If>
-      <If when={props.badge !== undefined}>
-        <QuickKeycap label={props.badge!} />
-      </If>
-      <If when={props.trailing !== undefined}>
-        <Text style={{ fontSize: fontSizes.small, lineHeight: 16, flexShrink: 0, color: C.muted }}>
-          {props.trailing}
-        </Text>
+      <If
+        when={props.tag !== undefined || props.keycap !== undefined || props.trailing !== undefined}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <If when={props.tag !== undefined}>
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
+                color: C.muted,
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: radius(4),
+                backgroundColor: C.raised,
+                flexShrink: 0,
+              }}
+            >
+              {props.tag}
+            </Text>
+          </If>
+          <If when={props.keycap !== undefined}>
+            <QuickKeycap label={props.keycap!} />
+          </If>
+          <If when={props.trailing !== undefined}>
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                flexShrink: 0,
+                color: C.muted,
+              }}
+            >
+              {props.trailing}
+            </Text>
+          </If>
+        </View>
       </If>
     </Button>
   );

@@ -5203,5 +5203,14 @@
   "Return to previous position": "이전 위치로 돌아가기",
   "Clear search to clear finished automations": "완료된 자동화를 지우려면 검색어를 지우세요",
   "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요.",
-  "Single-file mode": "단일 파일 모드"
+  "Single-file mode": "단일 파일 모드",
+  "More quick tools": "더 많은 빠른 도구",
+  "Showing the first {count} quick tools directly; the rest appear in “More quick tools”.": "처음 {count}개의 빠른 도구를 직접 표시하고, 나머지는 “더 많은 빠른 도구”에 표시합니다.",
+  "Updates are unavailable": "업데이트를 사용할 수 없음",
+  "Restart is unavailable": "재시작을 사용할 수 없음",
+  "Tool is unavailable": "도구를 사용할 수 없음",
+  "Add items to menu": "메뉴에 항목 추가",
+  "All available items are in the menu.": "사용 가능한 모든 항목이 메뉴에 추가되어 있습니다.",
+  "{count} available": "{count}개 추가 가능",
+  "{count} commands": "명령 {count}개"
 }

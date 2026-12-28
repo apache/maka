@@ -5203,5 +5203,14 @@
   "Return to previous position": "Вернуться к предыдущей позиции",
   "Clear search to clear finished automations": "Очистите поиск, чтобы удалить завершённые автоматизации",
   "Could not copy to the clipboard. Select the link manually.": "Не удалось скопировать в буфер обмена. Выделите ссылку вручную.",
-  "Single-file mode": "Режим одного файла"
+  "Single-file mode": "Режим одного файла",
+  "More quick tools": "Другие быстрые инструменты",
+  "Showing the first {count} quick tools directly; the rest appear in “More quick tools”.": "Первые {count} быстрых инструментов показаны напрямую; остальные находятся в подменю «Другие быстрые инструменты».",
+  "Updates are unavailable": "Обновления недоступны",
+  "Restart is unavailable": "Перезапуск недоступен",
+  "Tool is unavailable": "Инструмент недоступен",
+  "Add items to menu": "Добавить пункты в меню",
+  "All available items are in the menu.": "Все доступные пункты уже добавлены в меню.",
+  "{count} available": "Доступно: {count}",
+  "{count} commands": "Команд: {count}"
 }

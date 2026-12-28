@@ -355,3 +355,35 @@ export async function migrateLegacyDisabledPlugins(
   }
   throw new Error('Plugin configuration changed elsewhere.');
 }
+
+export function formatQuickToolSummary(options: {
+  readonly enabled: boolean;
+  readonly commandCount: number;
+  readonly shortcuts: readonly string[];
+  readonly aliases: readonly string[];
+  readonly commandsLabel: (count: number) => string;
+}): string | undefined {
+  if (!options.enabled) return undefined;
+  const shortcut = options.shortcuts.find((value) => value.trim().length > 0)?.trim();
+  if (shortcut) return shortcut;
+  const alias = options.aliases.find((value) => value.trim().length > 0)?.trim();
+  if (alias) return alias;
+  if (options.commandCount > 1) return options.commandsLabel(options.commandCount);
+  return undefined;
+}
+
+export interface SharedSwitchFootnote {
+  readonly title: string;
+  readonly sharedWith: readonly string[];
+}
+
+export function collectSharedSwitchFootnotes(
+  plugins: readonly { readonly title: string; readonly sharesSwitchWith: readonly string[] }[],
+): readonly SharedSwitchFootnote[] {
+  return plugins
+    .filter((plugin) => plugin.sharesSwitchWith.length > 0)
+    .map((plugin) => ({
+      title: plugin.title,
+      sharedWith: plugin.sharesSwitchWith,
+    }));
+}

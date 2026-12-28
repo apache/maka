@@ -22,9 +22,12 @@ import test from 'node:test';
 import {
   contextualWeight,
   createFrontmostTracker,
+  deduplicateHomeTools,
   entryRecommendedAt,
   entryTrailing,
   homeRecommendations,
+  resolveEntryAliasTag,
+  resolveRowPluginName,
   MAX_APPS_PER_ENTRY,
   MAX_RECOMMENDED,
   migrateUsage,
@@ -376,43 +379,70 @@ test('unread Baka entry is promoted ahead of frequent tools and restores frecenc
   );
 });
 
-test('entryTrailing preserves unread timestamp even when a shortcut is bound', () => {
-  assert.equal(
+test('entryTrailing returns structured shortcut and label parts without hardcoded spaces', () => {
+  assert.deepEqual(
     entryTrailing({
       unread: true,
       trailing: '14:30',
       shortcutLabel: '⌘⇧B',
       commandLabel: 'Command',
     }),
-    '14:30',
+    { label: '14:30' },
   );
-  assert.equal(
+  assert.deepEqual(
     entryTrailing({
       unread: false,
       trailing: '14:30',
       shortcutLabel: '⌘⇧B',
       commandLabel: 'Command',
     }),
-    '⌘⇧B   Command',
+    { shortcut: '⌘⇧B', label: 'Command' },
   );
-  assert.equal(
+  assert.deepEqual(
     entryTrailing({
       unread: true,
       trailing: undefined,
       shortcutLabel: '⌘⇧B',
       commandLabel: 'Command',
     }),
-    '⌘⇧B   Command',
+    { shortcut: '⌘⇧B', label: 'Command' },
   );
-  assert.equal(
+  assert.deepEqual(
     entryTrailing({
       unread: false,
       trailing: undefined,
       shortcutLabel: undefined,
       commandLabel: 'Command',
     }),
-    'Command',
+    { label: 'Command' },
   );
+});
+
+test('deduplicateHomeTools filters tools already promoted into Recommended', () => {
+  const recommendedRows = [{ key: 'tool/baka' }, { key: 'tool/screenshot' }];
+  const allTools = [
+    { key: 'tool/baka' },
+    { key: 'tool/notes' },
+    { key: 'tool/screenshot' },
+    { key: 'tool/calc' },
+  ];
+  assert.deepEqual(
+    deduplicateHomeTools(recommendedRows, allTools).map((row) => row.key),
+    ['tool/notes', 'tool/calc'],
+  );
+  assert.deepEqual(deduplicateHomeTools([], allTools), allTools);
+  assert.deepEqual(deduplicateHomeTools(allTools, allTools), []);
+});
+
+test('resolveRowPluginName and resolveEntryAliasTag denoise redundant plugin names and implicit keywords', () => {
+  assert.equal(resolveRowPluginName('Screenshot', 'Screenshot'), undefined);
+  assert.equal(resolveRowPluginName('Notes', '  notes  '), undefined);
+  assert.equal(resolveRowPluginName('Capture a screen region', 'Screenshot'), 'Screenshot');
+  assert.equal(resolveRowPluginName('Calculator', undefined), undefined);
+
+  assert.equal(resolveEntryAliasTag(undefined), undefined);
+  assert.equal(resolveEntryAliasTag('   '), undefined);
+  assert.equal(resolveEntryAliasTag(' ss '), 'ss');
 });
 
 test('createFrontmostTracker updates reactively without blocking open and drops stale results on close or blur', async () => {

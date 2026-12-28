@@ -128,9 +128,12 @@ import {
 import {
   createFrontmostTracker,
   createUsagePersistence,
+  deduplicateHomeTools,
   entryRecommendedAt,
   entryTrailing,
   homeRecommendations,
+  resolveEntryAliasTag,
+  resolveRowPluginName,
   selectedRowIndex,
   selectionAfterAction,
   type RowSelection,
@@ -247,6 +250,8 @@ type Row = {
   pluginName?: string | undefined;
   detail?: string | undefined;
   trailing?: string | undefined;
+  shortcutLabel?: string | undefined;
+  alias?: string | undefined;
   badge?: string | undefined;
   section?: string | undefined;
   pinned?: boolean | undefined;
@@ -267,21 +272,23 @@ function LauncherRow(props: {
   pressed(): void;
   activate(row: Row): void;
 }) {
+  const shownPluginName = () => resolveRowPluginName(props.row.title, props.row.pluginName);
   return (
     <QuickRow
       label={[
         props.row.action === props.row.title ? undefined : props.row.action,
         props.row.title,
-        props.row.pluginName,
+        shownPluginName(),
         props.row.unread ? props.row.detail : undefined,
       ]
         .filter(Boolean)
         .join(' ')}
       title={props.row.title}
-      pluginName={props.row.pluginName}
+      pluginName={shownPluginName()}
       detail={props.select ? undefined : props.row.detail}
+      tag={props.select || props.shortcut ? undefined : (props.row.alias ?? props.row.badge)}
+      keycap={props.shortcut ?? (props.select ? undefined : props.row.shortcutLabel)}
       trailing={props.select || props.shortcut ? undefined : props.row.trailing}
-      badge={props.shortcut ?? props.row.badge}
       icon={props.row.icon}
       image={props.row.image?.()}
       pinned={props.row.pinned === true}
@@ -583,7 +590,7 @@ export function Launcher(props: {
             icon: item.icon,
             image: item.image,
             title: item.title,
-            pluginName,
+            pluginName: resolveRowPluginName(item.title, pluginName),
             detail: item.detail,
             badge: item.badge,
             section: item.section,
@@ -618,27 +625,28 @@ export function Launcher(props: {
     quick.entries().map((item) => {
       const { key, tool, entry } = item;
       const choice = quick.commands.choice(key);
-      const word = choice?.alias ?? entry.keywords[0]!;
+      const alias = resolveEntryAliasTag(choice?.alias);
+      const trailing = entryTrailing({
+        unread: entry.unread,
+        trailing: entry.trailing,
+        shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
+        commandLabel: tr('Command'),
+      });
       return {
         key,
         item,
         entry,
-        alias: choice?.alias,
+        alias,
         icon: entry.icon,
         title: entry.title,
-        pluginName: quickPluginName(tool),
-        badge: word,
+        pluginName: resolveRowPluginName(entry.title, quickPluginName(tool)),
         detail: entry.detail,
         image: entry.image,
         unread: entry.unread,
         recommendedAt: entryRecommendedAt(entry),
+        shortcutLabel: trailing.shortcut,
         // As Raycast does: the kind of row, after its shortcut, without hiding an unread timestamp.
-        trailing: entryTrailing({
-          unread: entry.unread,
-          trailing: entry.trailing,
-          shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
-          commandLabel: tr('Command'),
-        }),
+        trailing: trailing.label,
         action: tr('Open'),
         tool,
         run() {
@@ -680,7 +688,7 @@ export function Launcher(props: {
       key: entry.key,
       icon: entry.fallback.icon ?? entry.tool.handle.entries()[0]?.icon ?? 'app',
       title: entry.fallback.title,
-      pluginName: quickPluginName(entry.tool.tool),
+      pluginName: resolveRowPluginName(entry.fallback.title, quickPluginName(entry.tool.tool)),
       detail: normalizeFallbackDetail(entry.fallback.detail),
       action: entry.fallback.title,
       tool: quick.configurable(entry.tool.tool) ? entry.tool.tool : undefined,
@@ -729,28 +737,31 @@ export function Launcher(props: {
       };
     });
   };
-  const sections = computed((): Section[] =>
-    home()
-      ? packLauncherSections([
-          {
-            key: 'recommended',
-            title: tr('Recommended'),
-            rows: homeRecommendations(
-              recommendations(),
-              entries(),
-              (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
-              props.usage.loaded(),
-            ),
-          },
-          { key: 'tools', title: tr('Tools'), rows: entries() },
-        ])
-      : buildSearchSections({
-          results: results(),
-          fallbacks: rowFallbacks(),
-          fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
-          grouped: props.scope() !== null,
-        }),
-  );
+  const sections = computed((): Section[] => {
+    if (home()) {
+      const homeRecommended = homeRecommendations(
+        recommendations(),
+        entries(),
+        (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
+        props.usage.loaded(),
+      );
+      const homeTools = deduplicateHomeTools(homeRecommended, entries());
+      return packLauncherSections([
+        {
+          key: 'recommended',
+          title: tr('Recommended'),
+          rows: homeRecommended,
+        },
+        { key: 'tools', title: tr('Tools'), rows: homeTools },
+      ]);
+    }
+    return buildSearchSections({
+      results: results(),
+      fallbacks: rowFallbacks(),
+      fallbackTitle: tr('Use "{query}" with…', { query: formatFallbackQuery(query()) }),
+      grouped: props.scope() !== null,
+    });
+  });
   const rows = computed(() => sections().flatMap((section) => section.rows));
   const selected = computed(() => selectedRowIndex(rows(), selection()));
   const select = (index: number) => {
@@ -1469,14 +1480,19 @@ export function Launcher(props: {
               />
             </View>
           </If>
-          <If
-            when={rows().length > 0}
-            else={
+          <If when={rows().length === 0}>
+            <View
+              style={{
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 24,
+                paddingVertical: 36,
+              }}
+            >
               <Text
                 style={{
                   ...secondaryTextStyle,
-                  paddingHorizontal: 16,
-                  paddingVertical: 24,
+                  textAlign: 'center',
                   color: C.muted,
                 }}
               >
@@ -1485,191 +1501,191 @@ export function Launcher(props: {
                   .get(props.scope()?.tool.key ?? '')
                   ?.emptyMessage?.() || tr('No matches.')}
               </Text>
-            }
-          >
-            <If when={confirm() !== null}>
-              <View
-                style={{
-                  paddingHorizontal: 16,
-                  paddingVertical: 12,
-                  gap: 12,
-                  backgroundColor: C.chrome,
-                  borderTopWidth: lineWidth(),
-                  borderTopColor: C.lineSoft,
-                }}
-              >
-                <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
-                  {confirm()?.confirm}
-                </Text>
-                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                  <SettingsButton
-                    label={tr('Cancel')}
-                    tone="quiet"
-                    onPress={() => confirm.set(null)}
-                  />
-                  <SettingsButton
-                    label={confirm()?.title ?? tr('Confirm')}
-                    tone="danger"
-                    onPress={() => {
-                      const action = confirm();
-                      confirm.set(null);
-                      if (action) runAction(action);
-                    }}
-                  />
-                </View>
-              </View>
-            </If>
-            <QuickFooter
-              menuOpen={menuOpen()}
-              title={rows()[selected()]?.title ?? ''}
-              onAction={rows()[selected()]?.run ? activate : undefined}
-              action={rows()[selected()]?.action ?? ''}
-              menu={
-                <Menu
-                  open={menuOpen()}
-                  onOpenChange={({ open }) => {
-                    if (!actionComposing()) setMenu(open);
-                  }}
-                  popupStyle={{ ...floatingStyle(), width: 256 }}
-                  offset={-32}
-                  margin={0}
-                  placement="top"
-                  align="end"
-                  {...dropdownMotionProps('top', 'end')}
-                  trigger={
-                    <Button
-                      accessibilityLabel={tr('Launcher actions')}
-                      selected={menuOpen()}
-                      style={{
-                        height: 28,
-                        paddingHorizontal: 8,
-                        borderRadius: radius(PILL),
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 4,
-                      }}
-                      selectedStyle={selectedRowStyle()}
-                    >
-                      <Text
-                        style={{
-                          color: C.secondary,
-                          fontSize: fontSizes.small,
-                          lineHeight: 16,
-                          fontWeight: fontWeights.medium,
-                        }}
-                      >
-                        {tr('Launcher actions')}
-                      </Text>
-                      <QuickKeycap label={keymap.label('mod+k')} />
-                    </Button>
-                  }
-                >
-                  <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
-                    {rows()[selected()]?.title}
-                  </Text>
-                  <View style={{ justifyContent: 'center', marginBottom: 4 }}>
-                    <Input
-                      ref={actionInput.set}
-                      onFocus={() => actionFocused.set(true)}
-                      onBlur={() => actionFocused.set(false)}
-                      autoFocus
-                      accessibilityLabel={tr('Search actions')}
-                      placeholder={tr('Search actions')}
-                      value={actionQuery()}
-                      submitBehavior="submit"
-                      onChange={({ value }) => {
-                        actionQuery.set(value);
-                        activeAction.set(0);
-                      }}
-                      onCompositionChange={({ composing }) => actionComposing.set(composing)}
-                      onSubmit={() => {
-                        if (!actionComposing())
-                          selectAction(visibleActions()[activeAction()]?.action);
-                      }}
-                      style={{
-                        ...inputTextStyle,
-                        height: 32,
-                        paddingLeft: 32 - lineWidth(),
-                        paddingRight: 8,
-                        color: C.text,
-                        placeholderColor: C.muted,
-                        backgroundColor: C.background,
-                        borderWidth: lineWidth(),
-                        borderColor: C.line,
-                        borderRadius: inputBorderRadius(),
-                      }}
-                      focusStyle={{ borderColor: C.accent }}
-                    />
-                    <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
-                      <Icon name="search" size={16} color={C.muted} />
-                    </View>
-                  </View>
-                  <If when={!visibleActions().length}>
-                    <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
-                  </If>
-                  <Each of={visibleActions()} key={(item) => item.slot}>
-                    {(item, index) => {
-                      const destructive = () =>
-                        Boolean(item().action.confirm || item().action.destructive);
-                      const active = () => activeAction() === index();
-                      const actionKeycap = () =>
-                        shortcut(item().slot) ??
-                        (item().action.shortcut
-                          ? keymap.label(item().action.shortcut!)
-                          : undefined) ??
-                        (active() ? '↵' : undefined);
-                      return (
-                        <>
-                          <If when={item().action.startsGroup}>
-                            <MenuSeparator style={menuSeparatorStyle()} />
-                          </If>
-                          <MenuItem
-                            ref={(node) =>
-                              effect(() => {
-                                if (activeAction() === index())
-                                  node.reveal({ vertical: 'nearest' });
-                              })
-                            }
-                            accessibilityLabel={item().action.title}
-                            style={{
-                              ...menuRowStyle(),
-                              paddingVertical: 2,
-                              minWidth: 184,
-                              ...(active() ? menuRowHoverStyle() : {}),
-                            }}
-                            hoverStyle={menuRowHoverStyle()}
-                            focusStyle={menuRowHoverStyle()}
-                            onSelect={() => selectAction(item().action)}
-                          >
-                            <Icon
-                              name={item().action.icon ?? 'command'}
-                              size={16}
-                              filled={active()}
-                              color={destructive() ? C.danger : active() ? C.text : C.secondary}
-                            />
-                            <Text
-                              style={{
-                                ...menuDetailTextStyle,
-                                color: destructive() ? C.danger : C.text,
-                                flex: 1,
-                                minWidth: 0,
-                              }}
-                            >
-                              {item().action.title}
-                              {item().action.confirm ? '…' : ''}
-                            </Text>
-                            <If when={actionKeycap() !== undefined}>
-                              <QuickKeycap label={actionKeycap()!} />
-                            </If>
-                          </MenuItem>
-                        </>
-                      );
-                    }}
-                  </Each>
-                </Menu>
-              }
-            />
+            </View>
           </If>
+          <If when={rows().length > 0 && confirm() !== null}>
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                gap: 12,
+                backgroundColor: C.chrome,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                {confirm()?.confirm}
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                <SettingsButton
+                  label={tr('Cancel')}
+                  tone="quiet"
+                  onPress={() => confirm.set(null)}
+                />
+                <SettingsButton
+                  label={confirm()?.title ?? tr('Confirm')}
+                  tone="danger"
+                  onPress={() => {
+                    const action = confirm();
+                    confirm.set(null);
+                    if (action) runAction(action);
+                  }}
+                />
+              </View>
+            </View>
+          </If>
+          <QuickFooter
+            menuOpen={menuOpen()}
+            title={rows()[selected()]?.title ?? ''}
+            onAction={rows()[selected()]?.run ? activate : undefined}
+            action={rows()[selected()]?.action ?? ''}
+            menu={
+              <Menu
+                open={menuOpen()}
+                onOpenChange={({ open }) => {
+                  if (!actionComposing()) setMenu(open);
+                }}
+                popupStyle={{ ...floatingStyle(), width: 256 }}
+                offset={-32}
+                margin={0}
+                placement="top"
+                align="end"
+                {...dropdownMotionProps('top', 'end')}
+                trigger={
+                  <Button
+                    accessibilityLabel={tr('Launcher actions')}
+                    disabled={rows().length === 0}
+                    selected={menuOpen()}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                    disabledStyle={{ opacity: 0.45 }}
+                    selectedStyle={selectedRowStyle()}
+                  >
+                    <Text
+                      style={{
+                        color: C.secondary,
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {tr('Launcher actions')}
+                    </Text>
+                    <QuickKeycap label={keymap.label('mod+k')} />
+                  </Button>
+                }
+              >
+                <Text style={{ ...menuLabelStyle(), numberOfLines: 1, textOverflow: 'ellipsis' }}>
+                  {rows()[selected()]?.title}
+                </Text>
+                <View style={{ justifyContent: 'center', marginBottom: 4 }}>
+                  <Input
+                    ref={actionInput.set}
+                    onFocus={() => actionFocused.set(true)}
+                    onBlur={() => actionFocused.set(false)}
+                    autoFocus
+                    accessibilityLabel={tr('Search actions')}
+                    placeholder={tr('Search actions')}
+                    value={actionQuery()}
+                    submitBehavior="submit"
+                    onChange={({ value }) => {
+                      actionQuery.set(value);
+                      activeAction.set(0);
+                    }}
+                    onCompositionChange={({ composing }) => actionComposing.set(composing)}
+                    onSubmit={() => {
+                      if (!actionComposing())
+                        selectAction(visibleActions()[activeAction()]?.action);
+                    }}
+                    style={{
+                      ...inputTextStyle,
+                      height: 32,
+                      paddingLeft: 32 - lineWidth(),
+                      paddingRight: 8,
+                      color: C.text,
+                      placeholderColor: C.muted,
+                      backgroundColor: C.background,
+                      borderWidth: lineWidth(),
+                      borderColor: C.line,
+                      borderRadius: inputBorderRadius(),
+                    }}
+                    focusStyle={{ borderColor: C.accent }}
+                  />
+                  <View style={{ position: 'absolute', left: 8, pointerEvents: 'none' }}>
+                    <Icon name="search" size={16} color={C.muted} />
+                  </View>
+                </View>
+                <If when={!visibleActions().length}>
+                  <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
+                </If>
+                <Each of={visibleActions()} key={(item) => item.slot}>
+                  {(item, index) => {
+                    const destructive = () =>
+                      Boolean(item().action.confirm || item().action.destructive);
+                    const active = () => activeAction() === index();
+                    const actionKeycap = () =>
+                      shortcut(item().slot) ??
+                      (item().action.shortcut
+                        ? keymap.label(item().action.shortcut!)
+                        : undefined) ??
+                      (active() ? '↵' : undefined);
+                    return (
+                      <>
+                        <If when={item().action.startsGroup}>
+                          <MenuSeparator style={menuSeparatorStyle()} />
+                        </If>
+                        <MenuItem
+                          ref={(node) =>
+                            effect(() => {
+                              if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
+                            })
+                          }
+                          accessibilityLabel={item().action.title}
+                          style={{
+                            ...menuRowStyle(),
+                            paddingVertical: 2,
+                            minWidth: 184,
+                            ...(active() ? menuRowHoverStyle() : {}),
+                          }}
+                          hoverStyle={menuRowHoverStyle()}
+                          focusStyle={menuRowHoverStyle()}
+                          onSelect={() => selectAction(item().action)}
+                        >
+                          <Icon
+                            name={item().action.icon ?? 'command'}
+                            size={16}
+                            filled={active()}
+                            color={destructive() ? C.danger : active() ? C.text : C.secondary}
+                          />
+                          <Text
+                            style={{
+                              ...menuDetailTextStyle,
+                              color: destructive() ? C.danger : C.text,
+                              flex: 1,
+                              minWidth: 0,
+                            }}
+                          >
+                            {item().action.title}
+                            {item().action.confirm ? '…' : ''}
+                          </Text>
+                          <If when={actionKeycap() !== undefined}>
+                            <QuickKeycap label={actionKeycap()!} />
+                          </If>
+                        </MenuItem>
+                      </>
+                    );
+                  }}
+                </Each>
+              </Menu>
+            }
+          />
         </If>
       </QuickPageSlide>
     </View>

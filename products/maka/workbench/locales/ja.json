@@ -5203,5 +5203,14 @@
   "Return to previous position": "元の位置に戻る",
   "Clear search to clear finished automations": "完了した自動化を一括削除するには検索をクリアしてください",
   "Could not copy to the clipboard. Select the link manually.": "クリップボードにコピーできませんでした。リンクを手動で選択してください。",
-  "Single-file mode": "単一ファイル表示"
+  "Single-file mode": "単一ファイル表示",
+  "More quick tools": "その他のクイックツール",
+  "Showing the first {count} quick tools directly; the rest appear in “More quick tools”.": "最初の {count} 件のクイックツールを直接表示し、残りは「その他のクイックツール」にまとめます。",
+  "Updates are unavailable": "アップデートを利用できません",
+  "Restart is unavailable": "再起動を利用できません",
+  "Tool is unavailable": "ツールを利用できません",
+  "Add items to menu": "メニューに項目を追加",
+  "All available items are in the menu.": "利用可能な項目はすべてメニューに追加されています。",
+  "{count} available": "{count} 件利用可能",
+  "{count} commands": "{count} 個のコマンド"
 }

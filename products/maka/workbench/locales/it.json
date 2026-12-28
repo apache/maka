@@ -5203,5 +5203,14 @@
   "Return to previous position": "Torna alla posizione precedente",
   "Clear search to clear finished automations": "Cancella la ricerca per rimuovere le automazioni completate",
   "Could not copy to the clipboard. Select the link manually.": "Impossibile copiare negli appunti. Seleziona il link manualmente.",
-  "Single-file mode": "Modalità file singolo"
+  "Single-file mode": "Modalità file singolo",
+  "More quick tools": "Altri strumenti rapidi",
+  "Showing the first {count} quick tools directly; the rest appear in “More quick tools”.": "I primi {count} strumenti rapidi vengono mostrati direttamente; gli altri compaiono in «Altri strumenti rapidi».",
+  "Updates are unavailable": "Aggiornamenti non disponibili",
+  "Restart is unavailable": "Riavvio non disponibile",
+  "Tool is unavailable": "Strumento non disponibile",
+  "Add items to menu": "Aggiungi elementi al menu",
+  "All available items are in the menu.": "Tutti gli elementi disponibili sono già nel menu.",
+  "{count} available": "{count} disponibili",
+  "{count} commands": "{count} comandi"
 }
