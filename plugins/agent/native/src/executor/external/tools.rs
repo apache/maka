@@ -112,7 +112,7 @@ impl ToolBackend {
                 if proxy.history_file_delivery {
                     history::HistoryDelivery::File
                 } else {
-                    history::HistoryDelivery::Inline
+                    history::HistoryDelivery::InlineOrResource
                 }
             }
         }

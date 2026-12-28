@@ -682,7 +682,7 @@ fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
         history::HistoryDelivery::File => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools."
         }
-        history::HistoryDelivery::Inline => {
+        history::HistoryDelivery::InlineOrResource => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Use available `Session*` or `Recall` tools to inspect `maka://` sessions and earlier history."
         }
     }

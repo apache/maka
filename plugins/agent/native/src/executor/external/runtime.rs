@@ -738,6 +738,7 @@ pub(super) struct DeferredHistory {
     pub delivery: history::HistoryDelivery,
     pub inputs: Arc<dyn history::Inputs>,
     pub task_id: maka_agent_facts::durable::ExternalTaskId,
+    pub session_id: String,
     pub material_root: PathBuf,
 }
 impl DeferredHistory {
@@ -751,6 +752,7 @@ impl DeferredHistory {
                 self.inputs.as_ref(),
                 self.task_id,
                 last_delivered,
+                &self.session_id,
                 &self.material_root,
                 message,
             )

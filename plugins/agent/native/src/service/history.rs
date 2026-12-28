@@ -1511,6 +1511,12 @@ fn run_recovery(view: &maka_agent_state::fold::RunView) -> Option<ui::RunRecover
 pub(crate) struct ReadableContextTail {
     pub text: String,
     pub truncated: bool,
+    /// False when the returned text omits any canonical context, including a
+    /// single oversized entry whose body was bounded.
+    pub complete: bool,
+    /// Canonical history sequence at which the current external task was cut.
+    /// This is an opaque, session-local watermark used to pin Read resources.
+    pub through: u64,
 }
 
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
@@ -1884,6 +1890,7 @@ pub(crate) async fn readable_context_tail(
     let mut entries = Vec::new();
     let mut used_bytes = 0usize;
     let mut truncated = false;
+    let mut complete = true;
     'pages: loop {
         if stop.is_cancelled() {
             return Err("agent_history_cancelled".into());
@@ -1943,6 +1950,7 @@ pub(crate) async fn readable_context_tail(
                 used_bytes = used_bytes.saturating_add(entry.len());
                 entries.push(entry);
             } else if entries.is_empty() {
+                complete = false;
                 let keep_bytes = remaining
                     .saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len())
                     .max(header.len());
@@ -1952,6 +1960,7 @@ pub(crate) async fn readable_context_tail(
                 entries.push(entry);
             } else {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
         }
@@ -1965,7 +1974,12 @@ pub(crate) async fn readable_context_tail(
     for entry in entries {
         text.push_str(&entry);
     }
-    Ok(ReadableContextTail { text, truncated })
+    Ok(ReadableContextTail {
+        text,
+        truncated,
+        complete,
+        through: cut.through_sequence,
+    })
 }
 
 struct BoundedEntryWriter {
