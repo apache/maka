@@ -176,7 +176,9 @@ async fn open_host(
                         "create",
                         "send",
                         "work",
-                        "workReadiness"
+                        "workReadiness",
+                        "imports",
+                        "import"
                     ],
                     "recovery": false
                 }
@@ -233,6 +235,13 @@ async fn open_host(
                     composition: None,
                 },
             );
+            // The agent doesn't start with an import root that is missing.
+            let sources = dir.join("sources");
+            let import_roots = if sources.is_dir() {
+                json!([{"label": "Sources", "path": sources.to_string_lossy()}])
+            } else {
+                json!([])
+            };
             let deployment = Uuid::new_v4();
             let source = store
                 .commit_application(
@@ -246,6 +255,7 @@ async fn open_host(
                                 "usePackage": "host",
                                 "configuration": {
                                     "values": {
+                                        "importRoots": import_roots,
                                         "permissions": {
                                             "access": "read_only",
                                             "requestPermissions": false
@@ -2831,6 +2841,164 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .close()
         .await
         .unwrap();
+}
+
+/// Copies a Codex chat into Maka, sends one more message there and returns the request that
+/// the provider gets for it.
+async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> Value {
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let requests = sent.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            requests.lock().unwrap().push(req.raw_body.clone());
+            TurnPlan::text("fine")
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    let source = dir.path().join("sources/.codex");
+    std::fs::create_dir_all(&ws_path).unwrap();
+    std::fs::create_dir_all(source.join("sessions")).unwrap();
+    let chat: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(source.join("sessions/rollout-chat.jsonl"), chat).unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "imported",
+            provider,
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({"contextWindow": 128_000, "codeMode": false, "apiProtocol": protocol}),
+            )],
+        }],
+    )
+    .await;
+
+    let (opened, _) = open_host(dir.path(), &ws_path, None).await;
+    let saved = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "save_source",
+            "revision": 0,
+            "id": null,
+            "name": "Codex",
+            "location": {"kind": "codex", "path": source.to_string_lossy()}
+        }),
+    )
+    .await;
+    let preview = query(
+        &opened.services,
+        "imports",
+        json!({
+            "kind": "preview",
+            "source": {"id": saved["sources"][0]["id"], "revision": saved["revision"]},
+            "entry": {"sessionId": rows[0]["payload"]["id"], "path": "sessions/rollout-chat.jsonl"},
+            "digest": null,
+            "after": 0
+        }),
+    )
+    .await;
+    assert_eq!(preview["kind"], "preview", "{preview}");
+    let copied = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "copy",
+            "selection": preview["preview"]["selection"],
+            "path": ws_path.to_string_lossy(),
+            "title": "Imported"
+        }),
+    )
+    .await;
+    let session_id = copied["session"]["id"].as_str().unwrap();
+    let message = mutate(
+        &opened.services,
+        "send",
+        json!({
+            "sessionId": session_id,
+            "message": "Go on",
+            "backend": {
+                "kind": "model",
+                "connectionId": conn_ids[0],
+                "modelId": "fixture-default"
+            }
+        }),
+    )
+    .await;
+    wait_run(
+        &opened.services,
+        session_id,
+        message["messageId"].as_str().unwrap(),
+    )
+    .await;
+    close_opened_host(opened).await;
+    let mut sent = std::mem::take(&mut *sent.lock().unwrap());
+    sent.pop().expect("a request")
+}
+
+#[tokio::test]
+async fn imported_custom_calls_are_sent_as_custom_calls() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_codex_chat(
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "What does the file say?"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "list",
+                "name": "exec",
+                "input": "ls"
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "list", "output": "a.txt"})),
+            item(json!({
+                "type": "function_call",
+                "call_id": "read",
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.txt\"}"
+            })),
+            item(json!({"type": "function_call_output", "call_id": "read", "output": "hello"})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let calls: Vec<Value> = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("call_id").is_some())
+        .map(|item| {
+            json!([
+                item["type"],
+                item["call_id"],
+                item["input"],
+                item["arguments"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        json!(calls),
+        json!([
+            ["custom_tool_call", "list", "ls", null],
+            ["custom_tool_call_output", "list", null, null],
+            ["function_call", "read", null, "{\"path\":\"a.txt\"}"],
+            ["function_call_output", "read", null, null],
+        ])
+    );
 }
 
 #[tokio::test]

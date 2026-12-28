@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import type {
   AgentProjectCursor,
   AgentProjectsPage,
@@ -131,7 +131,7 @@ type RootRead = {
   groupedToken?: object;
   groupedStream?: RootSubscription<AgentSessionPage>;
   groupedTimer?: ReturnType<typeof setTimeout>;
-  groupedSessions?: Map<string, CatalogSession>;
+  groupedSessions?: Map<string, AgentSession>;
   groupedError?: unknown;
 };
 
@@ -146,6 +146,11 @@ const listInput = (
   position,
 });
 
+function* mountedMentions(ordinary: Iterable<AgentSession>, grouped: Iterable<AgentSession>) {
+  yield* ordinary;
+  yield* grouped;
+}
+
 export function createRootCatalog(
   active: () => boolean,
   roots: () => readonly RootInfo[],
@@ -156,6 +161,7 @@ export function createRootCatalog(
 ) {
   const excludedCatalogRootId = () => options?.excludeCatalogRootId?.() ?? null;
   const localSessions = signal<readonly AgentSession[]>([]);
+  let localGroupedSessions: readonly AgentSession[] = [];
   const filter = signal<AgentSessionFilter>('all');
   const groupedConsumers = new Set<symbol>();
   const groupedSessionsActive = signal(false);
@@ -804,9 +810,7 @@ export function createRootCatalog(
           delay = 250;
           if (lastRevision === page.revision) continue;
           let tail = page;
-          const rows = new Map<string, CatalogSession>(
-            page.sessions.map((session) => [session.id, session]),
-          );
+          const rows = new Map(page.sessions.map((session) => [session.id, session]));
           const seenCursors = new Set<string>();
           while (tail.after && !seenCursors.has(tail.after)) {
             seenCursors.add(tail.after);
@@ -1361,27 +1365,33 @@ export function createRootCatalog(
       if (read?.mirrored) return { recent: [], mounted: [] };
       const local = rootId === excludedCatalogRootId();
       const pending = read?.recentMentions ?? recentMentions(rootId);
-      if (read && (read.stream || local)) read.recentMentions = pending;
+      const tracked = read && (read.stream || local);
+      if (tracked) read.recentMentions = pending;
       let result;
       try {
         result = await pending;
+        if (read && !owns(read)) return { recent: [], mounted: [] };
+        const recent = tracked && read.recentMentions !== pending ? [] : result.sessions;
+        if (read?.filter !== 'all') return { recent, mounted: [] };
+        if (local)
+          return { recent, mounted: mountedMentions(localSessions(), localGroupedSessions) };
+        const window = read.window;
+        return {
+          recent,
+          mounted: mountedMentions(
+            window && window.headRevision !== null ? window.sessions.values() : [],
+            read.groupedSessions?.values() ?? [],
+          ),
+        };
       } finally {
         if (!result?.complete && read?.recentMentions === pending) read.recentMentions = undefined;
       }
-      const recent = result.sessions;
-      if (read && !owns(read)) return { recent: [], mounted: [] };
-      if (read?.filter !== 'all') return { recent, mounted: [] };
-      if (local) return { recent, mounted: localSessions() };
-      const window = read.window;
-      return {
-        recent,
-        mounted: window && window.headRevision !== null ? window.sessions.values() : [],
-      };
     },
-    setLocalSessions(sessions: readonly AgentSession[]) {
+    setLocalSessions(sessions: readonly AgentSession[], grouped: readonly AgentSession[]) {
       const id = excludedCatalogRootId();
       const local = id && sources.get(id);
-      if (local) local.recentMentions = undefined;
+      if (local && untracked(localSessions) !== sessions) local.recentMentions = undefined;
+      localGroupedSessions = grouped;
       localSessions.set(sessions);
     },
     repoIdentity(rootId: string, path: string): string | null {
