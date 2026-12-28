@@ -130,6 +130,9 @@ pub fn provide_with_resources(
                                 &configuration.locale,
                             ),
                             native_language,
+                            voice_assets: Arc::new(
+                                dictation::voice_assets_service::VoiceAssetsCoordinator::new(),
+                            ),
                         }))
                     }
                     .await;

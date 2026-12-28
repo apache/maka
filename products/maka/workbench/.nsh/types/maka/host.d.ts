@@ -497,7 +497,7 @@ export declare class ApplicationHost {
   revealLocalPath(path: string): Promise<void>;
   trashLocalPath(path: string): Promise<void>;
   frontmostApplication(): Promise<string | null>;
-  listInputSources(): Promise<InputSourceInfo[]>;
+  listInputSources(): Promise<(InputSourceInfo)[]>;
   currentInputSource(): Promise<string | null>;
   selectInputSource(id: string): Promise<boolean>;
   clipboardTextChange(seen?: number | null): Promise<ClipboardChange>;

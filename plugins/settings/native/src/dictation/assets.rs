@@ -62,6 +62,42 @@ pub const SILERO_VAD_V5_SHA256: &str =
     "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f";
 pub const SILERO_VAD_V5_BYTES: u64 = 2_327_524;
 
+pub const WHISPER_BASE_INT8_MODEL_ID: &str = "whisper-base-int8";
+pub const WHISPER_BASE_INT8_VERSION: &str = "openai-whisper-base-int8-bb53ee20";
+pub const WHISPER_BASE_INT8_LICENSE: &str = "MIT";
+
+pub const WHISPER_BASE_INT8_ENCODER_ASSET_ID: &str = "whisper-base-int8-encoder";
+pub const WHISPER_BASE_INT8_ENCODER_RELATIVE_PATH: &str =
+    "asr/whisper-base-int8/base-encoder.int8.onnx";
+/// Pinned OpenAI Whisper Base INT8 encoder ONNX export (MIT weights, Apache-2.0 export).
+pub const WHISPER_BASE_INT8_ENCODER_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-encoder.int8.onnx";
+pub const WHISPER_BASE_INT8_ENCODER_SHA256: &str =
+    "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11";
+pub const WHISPER_BASE_INT8_ENCODER_BYTES: u64 = 29_120_534;
+
+pub const WHISPER_BASE_INT8_DECODER_ASSET_ID: &str = "whisper-base-int8-decoder";
+pub const WHISPER_BASE_INT8_DECODER_RELATIVE_PATH: &str =
+    "asr/whisper-base-int8/base-decoder.int8.onnx";
+/// Pinned OpenAI Whisper Base INT8 decoder ONNX export (MIT weights, Apache-2.0 export).
+pub const WHISPER_BASE_INT8_DECODER_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-decoder.int8.onnx";
+pub const WHISPER_BASE_INT8_DECODER_SHA256: &str =
+    "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d";
+pub const WHISPER_BASE_INT8_DECODER_BYTES: u64 = 130_672_026;
+
+pub const WHISPER_BASE_INT8_TOKENS_ASSET_ID: &str = "whisper-base-int8-tokens";
+pub const WHISPER_BASE_INT8_TOKENS_RELATIVE_PATH: &str = "asr/whisper-base-int8/base-tokens.txt";
+/// Pinned OpenAI Whisper Base token vocabulary (MIT weights, Apache-2.0 export).
+pub const WHISPER_BASE_INT8_TOKENS_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-tokens.txt";
+pub const WHISPER_BASE_INT8_TOKENS_SHA256: &str =
+    "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126";
+pub const WHISPER_BASE_INT8_TOKENS_BYTES: u64 = 816_730;
+
+pub const WHISPER_BASE_INT8_ASSET_IDS: &[&str] = &[
+    WHISPER_BASE_INT8_ENCODER_ASSET_ID,
+    WHISPER_BASE_INT8_DECODER_ASSET_ID,
+    WHISPER_BASE_INT8_TOKENS_ASSET_ID,
+];
+
 pub const ONNX_RUNTIME_ASSET_ID: &str = "onnxruntime";
 
 pub const STAGING_DIR_NAME: &str = ".staging";
@@ -297,6 +333,54 @@ impl VoiceAssetSpec {
             platform: None,
         }
     }
+
+    /// Built-in pinned MIT OpenAI Whisper Base INT8 encoder descriptor.
+    pub fn whisper_base_int8_encoder() -> Self {
+        Self {
+            id: WHISPER_BASE_INT8_ENCODER_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Base INT8 Encoder".into(),
+            version: WHISPER_BASE_INT8_VERSION.into(),
+            license: WHISPER_BASE_INT8_LICENSE.into(),
+            relative_path: WHISPER_BASE_INT8_ENCODER_RELATIVE_PATH.into(),
+            download_url: WHISPER_BASE_INT8_ENCODER_URL.into(),
+            sha256: WHISPER_BASE_INT8_ENCODER_SHA256.into(),
+            expected_bytes: WHISPER_BASE_INT8_ENCODER_BYTES,
+            platform: None,
+        }
+    }
+
+    /// Built-in pinned MIT OpenAI Whisper Base INT8 decoder descriptor.
+    pub fn whisper_base_int8_decoder() -> Self {
+        Self {
+            id: WHISPER_BASE_INT8_DECODER_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Base INT8 Decoder".into(),
+            version: WHISPER_BASE_INT8_VERSION.into(),
+            license: WHISPER_BASE_INT8_LICENSE.into(),
+            relative_path: WHISPER_BASE_INT8_DECODER_RELATIVE_PATH.into(),
+            download_url: WHISPER_BASE_INT8_DECODER_URL.into(),
+            sha256: WHISPER_BASE_INT8_DECODER_SHA256.into(),
+            expected_bytes: WHISPER_BASE_INT8_DECODER_BYTES,
+            platform: None,
+        }
+    }
+
+    /// Built-in pinned MIT OpenAI Whisper Base token vocabulary descriptor.
+    pub fn whisper_base_int8_tokens() -> Self {
+        Self {
+            id: WHISPER_BASE_INT8_TOKENS_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Whisper Base Tokens".into(),
+            version: WHISPER_BASE_INT8_VERSION.into(),
+            license: WHISPER_BASE_INT8_LICENSE.into(),
+            relative_path: WHISPER_BASE_INT8_TOKENS_RELATIVE_PATH.into(),
+            download_url: WHISPER_BASE_INT8_TOKENS_URL.into(),
+            sha256: WHISPER_BASE_INT8_TOKENS_SHA256.into(),
+            expected_bytes: WHISPER_BASE_INT8_TOKENS_BYTES,
+            platform: None,
+        }
+    }
 }
 
 /// Structured errors for the voice asset catalog and manager.
@@ -399,12 +483,20 @@ impl VoiceAssetCatalog {
         Self::default()
     }
 
-    /// Construct the default built-in catalog containing pinned MIT Silero VAD v5.
+    /// Construct the default built-in catalog containing pinned MIT Silero VAD v5
+    /// and MIT OpenAI Whisper Base INT8 ONNX assets.
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
-        catalog
-            .register(VoiceAssetSpec::silero_vad_v5())
-            .expect("built-in Silero VAD v5 spec must be valid");
+        for spec in [
+            VoiceAssetSpec::silero_vad_v5(),
+            VoiceAssetSpec::whisper_base_int8_encoder(),
+            VoiceAssetSpec::whisper_base_int8_decoder(),
+            VoiceAssetSpec::whisper_base_int8_tokens(),
+        ] {
+            catalog
+                .register(spec)
+                .expect("built-in voice asset spec must be valid");
+        }
         catalog
     }
 
@@ -913,11 +1005,13 @@ impl VoiceAssetManager {
     }
 
     /// Construct a manager using the built-in catalog and production HTTP source.
+    /// Permits HTTPS redirects to HuggingFace's public CDN hosts (`.hf.co`) while
+    /// preserving strict HTTPS-only and public-IP SSRF boundaries on every hop.
     pub fn with_http(root_dir: impl Into<PathBuf>, network_policy: maka_network::Policy) -> Self {
         Self::new(
             root_dir,
             VoiceAssetCatalog::builtin(),
-            Arc::new(HttpAssetSource::new(network_policy)),
+            Arc::new(HttpAssetSource::new(network_policy).with_allowed_redirect_hosts([".hf.co"])),
         )
     }
 
@@ -1627,10 +1721,15 @@ fn validate_redirect_target(
         && let Some(host) = target.host_str()
     {
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-        if allowed_redirect_hosts
-            .iter()
-            .any(|allowed| allowed == &normalized)
-        {
+        if allowed_redirect_hosts.iter().any(|allowed| {
+            if let Some(suffix) = allowed.strip_prefix('.') {
+                !suffix.is_empty()
+                    && normalized.len() > suffix.len() + 1
+                    && normalized.ends_with(allowed)
+            } else {
+                allowed == &normalized
+            }
+        }) {
             return Ok(());
         }
     }
@@ -2692,5 +2791,83 @@ mod tests {
         );
         assert_eq!(manager2.installed_path("short-vad").unwrap(), None);
         assert_eq!(manager2.disk_usage().unwrap().staging_bytes, 0);
+    }
+
+    #[test]
+    fn builtin_catalog_registers_verified_mit_whisper_base_assets_and_safe_subdomain_redirects() {
+        let catalog = VoiceAssetCatalog::builtin();
+        for (id, expected_bytes, expected_sha) in [
+            (
+                WHISPER_BASE_INT8_ENCODER_ASSET_ID,
+                WHISPER_BASE_INT8_ENCODER_BYTES,
+                WHISPER_BASE_INT8_ENCODER_SHA256,
+            ),
+            (
+                WHISPER_BASE_INT8_DECODER_ASSET_ID,
+                WHISPER_BASE_INT8_DECODER_BYTES,
+                WHISPER_BASE_INT8_DECODER_SHA256,
+            ),
+            (
+                WHISPER_BASE_INT8_TOKENS_ASSET_ID,
+                WHISPER_BASE_INT8_TOKENS_BYTES,
+                WHISPER_BASE_INT8_TOKENS_SHA256,
+            ),
+        ] {
+            let spec = catalog.get(id).expect("whisper asset registered");
+            assert_eq!(spec.license, "MIT");
+            assert_eq!(spec.expected_bytes, expected_bytes);
+            assert_eq!(spec.sha256, expected_sha);
+            assert_eq!(spec.sha256.len(), 64);
+            assert!(spec.validate().is_ok());
+        }
+
+        let origin_url = Url::parse("https://huggingface.co/repo/resolve/main/file.onnx").unwrap();
+        let origin = UrlOrigin::from_url(&origin_url);
+        let allowed = vec![".hf.co".to_owned()];
+
+        // Legitimate HuggingFace CDN subdomain passes
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "https",
+                &Url::parse("https://us.aws.cdn.hf.co/xet-bridge-us/blob").unwrap(),
+                false,
+                &allowed,
+            )
+            .is_ok()
+        );
+
+        // Bare apex or lookalike spoofed suffix is denied
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "https",
+                &Url::parse("https://hf.co/blob").unwrap(),
+                false,
+                &allowed,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "https",
+                &Url::parse("https://evil-hf.co/blob").unwrap(),
+                false,
+                &allowed,
+            )
+            .is_err()
+        );
+        // HTTPS-to-HTTP downgrade on allowed CDN suffix is still denied
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "http",
+                &Url::parse("http://us.aws.cdn.hf.co/blob").unwrap(),
+                false,
+                &allowed,
+            )
+            .is_err()
+        );
     }
 }

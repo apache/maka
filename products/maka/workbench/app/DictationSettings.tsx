@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { effect, signal, untracked, View, type JSX } from 'nsh';
+import { host } from 'maka/host';
+import { cleanup, effect, signal, untracked, View, type JSX } from 'nsh';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
@@ -26,9 +27,11 @@ import {
 } from './dictationPreferences';
 import {
   blockedReasonMessageKey,
+  DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
   defaultModelPlaceholder,
   hasRelevantLoopback,
+  isLocalNativeTarget,
   isLoopbackDestination,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
@@ -37,6 +40,8 @@ import {
   resolveExpectedTextRevision,
   savedTextDraft,
   type DictationChoice,
+  type VoiceAssetItemSummary,
+  type VoiceAssetsStatus,
 } from './dictationSettingsCore';
 import { InlineCallout } from './Feedback';
 import { tr } from './locale';
@@ -44,15 +49,103 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsDiscard } from './settingsDiscard';
 import {
   SettingsBody,
+  SettingsButton,
   SettingsDiscard,
   SettingsFormFooter,
   SettingsInput,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
+
+const SILERO_VAD_ASSET_ID = 'silero-vad-v5';
+const WHISPER_BUNDLE_IDS = [
+  'whisper-base-int8-encoder',
+  'whisper-base-int8-decoder',
+  'whisper-base-int8-tokens',
+] as const;
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return Math.round(bytes) + ' B';
+  const kb = bytes / 1024;
+  if (kb < 1024) return kb.toFixed(1) + ' KB';
+  const mb = kb / 1024;
+  if (mb < 1024) return mb.toFixed(1) + ' MB';
+  return (mb / 1024).toFixed(2) + ' GB';
+}
+
+type AssetDisplayState = 'not_installed' | 'downloading' | 'installed' | 'corrupted';
+
+interface SummarizedAssetGroup {
+  state: AssetDisplayState;
+  verified: boolean;
+  installedBytes: number;
+  downloadedBytes: number;
+  expectedBytes: number;
+  percent: number;
+}
+
+function summarizeAssetGroup(items: VoiceAssetItemSummary[]): SummarizedAssetGroup {
+  if (items.length === 0) {
+    return {
+      state: 'not_installed',
+      verified: false,
+      installedBytes: 0,
+      downloadedBytes: 0,
+      expectedBytes: 0,
+      percent: 0,
+    };
+  }
+  const expectedBytes = items.reduce((sum, item) => sum + (item.expectedBytes || 0), 0);
+  const installedBytes = items.reduce((sum, item) => sum + (item.installedBytes || 0), 0);
+  const downloadedBytes = items.reduce((sum, item) => sum + (item.downloadedBytes || 0), 0);
+  const percent =
+    expectedBytes > 0
+      ? Math.min(100, Math.max(0, Math.round((downloadedBytes / expectedBytes) * 100)))
+      : 0;
+  if (items.some((item) => item.state === 'downloading')) {
+    return {
+      state: 'downloading',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.some((item) => item.state === 'corrupted')) {
+    return {
+      state: 'corrupted',
+      verified: false,
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent,
+    };
+  }
+  if (items.every((item) => item.state === 'installed')) {
+    return {
+      state: 'installed',
+      verified: items.every((item) => item.verified),
+      installedBytes,
+      downloadedBytes,
+      expectedBytes,
+      percent: 100,
+    };
+  }
+  return {
+    state: 'not_installed',
+    verified: false,
+    installedBytes,
+    downloadedBytes,
+    expectedBytes,
+    percent,
+  };
+}
 
 export function createDictationDraft() {
   const model = signal('');
@@ -119,8 +212,11 @@ export function createDictationDraft() {
 
   const supportsModelAndHints = () => {
     const currentStatus = dictation.status();
+    const target = currentStatus?.policy.target;
     const protocol =
-      currentStatus?.policy.target?.protocol ?? currentStatus?.resolved?.protocol ?? null;
+      (target?.kind === 'connection' ? target.protocol : null) ??
+      currentStatus?.resolved?.protocol ??
+      null;
     return protocolSupportsModelAndHints(protocol);
   };
 
@@ -190,6 +286,24 @@ export function DictationSettings(props: {
 }): JSX.Element {
   const draft = props.draft ?? createDictationDraft();
   const advancedOpen = signal(false);
+  const voiceAssets = signal<VoiceAssetsStatus | null>(null);
+  const assetsLoading = signal(false);
+  const activeAssetOp = signal<string | null>(null);
+  const assetsError = signal('');
+  let alive = true;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    alive = false;
+    stopPolling();
+  });
 
   if (!props.managedLifecycle) {
     void dictation.refresh().catch(() => {});
@@ -204,15 +318,89 @@ export function DictationSettings(props: {
   const choices = () => dictation.choices();
   const resolved = () => dictation.resolved();
   const busy = () => dictation.busy();
+  const isLocalMode = () => isLocalNativeTarget(policy().target);
+
+  const loadVoiceAssets = async (verify = false) => {
+    if (!alive) return;
+    assetsLoading.set(true);
+    try {
+      const next = (await host.query('settings', 'voiceAssetsStatus', {
+        verify,
+      })) as VoiceAssetsStatus;
+      if (!alive) return;
+      voiceAssets.set(next);
+      assetsError.set('');
+      const hasDownloading = next.assets.some((item) => item.state === 'downloading');
+      if (hasDownloading && pollTimer === null) {
+        pollTimer = setInterval(() => {
+          if (!alive) {
+            stopPolling();
+            return;
+          }
+          void loadVoiceAssets(false);
+        }, 1200);
+      } else if (!hasDownloading) {
+        stopPolling();
+      }
+    } catch (reason) {
+      if (!alive) return;
+      assetsError.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (alive) assetsLoading.set(false);
+    }
+  };
+
+  effect(() => {
+    if (dictation.enabled() && isLocalMode()) {
+      void loadVoiceAssets(false);
+    } else {
+      stopPolling();
+    }
+  });
+
+  const runAssetMutation = async (
+    method: 'voiceAssetInstall' | 'voiceAssetCancel' | 'voiceAssetRemove',
+    assetId: string,
+  ) => {
+    assetsError.set('');
+    activeAssetOp.set(assetId);
+    if (method === 'voiceAssetInstall' && pollTimer === null) {
+      pollTimer = setInterval(() => {
+        if (!alive) {
+          stopPolling();
+          return;
+        }
+        void loadVoiceAssets(false);
+      }, 1200);
+    }
+    try {
+      await host.settingsMutation('settings', method, { assetId });
+    } catch (reason) {
+      if (alive) {
+        assetsError.set(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      if (alive) {
+        activeAssetOp.set(null);
+        await loadVoiceAssets(method === 'voiceAssetInstall');
+        await dictation.refresh({ force: true }).catch(() => {});
+      }
+    }
+  };
+
+  const connectionTarget = () => {
+    const target = policy().target;
+    return target?.kind === 'connection' ? target : null;
+  };
 
   const activeChoice = (): DictationChoice | null => {
-    const targetId = policy().target?.connectionId ?? resolved()?.connectionId ?? null;
+    const targetId = connectionTarget()?.connectionId ?? resolved()?.connectionId ?? null;
     if (!targetId) return null;
     return choices().find((choice) => choice.basis.connectionId === targetId) ?? null;
   };
 
   const selectedConnectionId = () =>
-    policy().target?.connectionId ?? resolved()?.connectionId ?? '';
+    connectionTarget()?.connectionId ?? resolved()?.connectionId ?? '';
 
   const connectionChoices = () => {
     const list = choices().map((choice) => ({
@@ -238,10 +426,16 @@ export function DictationSettings(props: {
       ? tr('Local · {host}', { host: hostLabel })
       : tr('Cloud · {host}', { host: hostLabel });
     const protoKey = proprietaryProtocolLabelKey(activeProtocol());
-    return protoKey ? `${base} · ${tr(protoKey)}` : base;
+    return protoKey ? base + ' · ' + tr(protoKey) : base;
   };
 
   const blockedMessage = (): string | null => {
+    if (isLocalMode()) {
+      const local = voiceAssets()?.localAsr ?? status()?.localNative ?? null;
+      if (!local || local.ready) return null;
+      const key = blockedReasonMessageKey(local.blockedReason);
+      return key ? tr(key) : null;
+    }
     const current = resolved();
     if (!current || current.ready) return null;
     const key = blockedReasonMessageKey(current.blockedReason);
@@ -249,7 +443,49 @@ export function DictationSettings(props: {
   };
 
   const activeProtocol = () =>
-    policy().target?.protocol ?? resolved()?.protocol ?? activeChoice()?.defaultProtocol ?? null;
+    connectionTarget()?.protocol ?? resolved()?.protocol ?? activeChoice()?.defaultProtocol ?? null;
+
+  const whisperGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) =>
+      (WHISPER_BUNDLE_IDS as readonly string[]).includes(item.id),
+    );
+    return summarizeAssetGroup(items);
+  };
+
+  const sileroGroup = (): SummarizedAssetGroup => {
+    const items = (voiceAssets()?.assets ?? []).filter((item) => item.id === SILERO_VAD_ASSET_ID);
+    return summarizeAssetGroup(items);
+  };
+
+  const formatAssetStatus = (group: SummarizedAssetGroup): string => {
+    switch (group.state) {
+      case 'downloading':
+        return tr('Downloading · {percent}%', { percent: group.percent });
+      case 'installed':
+        return group.verified
+          ? tr('Verified · {size}', { size: formatBytes(group.installedBytes) })
+          : tr('Installed · {size}', { size: formatBytes(group.installedBytes) });
+      case 'corrupted':
+        return tr('Corrupted');
+      default:
+        return tr('Not installed');
+    }
+  };
+
+  const ortRuntimeDescription = (): string => {
+    const rt = voiceAssets()?.ortRuntime;
+    if (!rt) return tr('Not installed');
+    if (rt.ready) {
+      return rt.source === 'env_override'
+        ? tr('Ready') + ' · ' + tr('Loaded from ORT_DYLIB_PATH')
+        : tr('Ready') + ' · ' + tr('Managed runtime asset ready');
+    }
+    return (
+      tr('Not installed') +
+      ' · ' +
+      tr('Install the platform ONNX Runtime library or set ORT_DYLIB_PATH.')
+    );
+  };
 
   const supportsModelAndHints = () => protocolSupportsModelAndHints(activeProtocol());
 
@@ -343,117 +579,308 @@ export function DictationSettings(props: {
               </View>
             </If>
 
-            <SettingsAnchor id="dictation-connection">
-              <If
-                when={connectionChoices().length > 0}
-                else={
+            <SettingsAnchor id="dictation-mode">
+              <SettingsSegmented
+                label={tr('Transcription mode')}
+                description={tr(
+                  'Choose whether audio is transcribed by a connection or locally on this device.',
+                )}
+                value={isLocalMode() ? 'local_native' : 'connection'}
+                disabled={busy()}
+                choices={[
+                  { value: 'connection', title: tr('Connection') },
+                  { value: 'local_native', title: tr('On-device') },
+                ]}
+                change={(nextMode) => {
+                  if (nextMode === 'local_native' && !isLocalMode()) {
+                    draft.confirm.leave(
+                      () =>
+                        void dictation
+                          .selectLocalNative(DEFAULT_LOCAL_VOICE_MODEL_ID)
+                          .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                    );
+                  } else if (nextMode === 'connection' && isLocalMode()) {
+                    draft.confirm.leave(
+                      () =>
+                        void dictation
+                          .selectConnectionMode()
+                          .then((outcome) => draft.adoptLocalDiscreteCommit(outcome)),
+                    );
+                  }
+                }}
+              />
+            </SettingsAnchor>
+
+            <If when={isLocalMode()}>
+              <SettingsInput
+                label={tr('Language')}
+                description={tr('Optional language code, such as en or zh.')}
+                placeholder="en"
+                value={draft.language()}
+                change={(value) => draft.language.set(value)}
+                onSubmit={() => {
+                  if (draft.canSave()) void draft.save();
+                }}
+                disabled={busy()}
+              />
+            </If>
+
+            <If when={!isLocalMode()}>
+              <SettingsAnchor id="dictation-connection">
+                <If
+                  when={connectionChoices().length > 0}
+                  else={
+                    <If when={!!props.addConnection}>
+                      <SettingsRow
+                        label={tr('Add a connection')}
+                        description={tr('Add a supported speech-to-text connection in Models.')}
+                        opens
+                        disabled={busy()}
+                        onPress={openAddConnection}
+                      />
+                    </If>
+                  }
+                >
+                  <SettingsSelect
+                    label={tr('Connection')}
+                    description={destinationNote()}
+                    preview={
+                      <If when={previewProvider() !== null}>
+                        <BrandIcon id={previewProvider() ?? ''} size={16} />
+                      </If>
+                    }
+                    choicePreview={(value) => {
+                      const match = choices().find((c) => c.basis.connectionId === value);
+                      return match ? <BrandIcon id={match.providerName} size={16} /> : null;
+                    }}
+                    value={selectedConnectionId()}
+                    choices={connectionChoices()}
+                    placeholder={tr('Choose a model connection')}
+                    disabled={busy()}
+                    change={(value) => {
+                      if (value === selectedConnectionId() && policy().target !== null) return;
+                      draft.confirm.leave(() => void dictation.selectConnection(value));
+                    }}
+                  />
                   <If when={!!props.addConnection}>
                     <SettingsRow
                       label={tr('Add a connection')}
-                      description={tr('Add a supported speech-to-text connection in Models.')}
                       opens
                       disabled={busy()}
                       onPress={openAddConnection}
                     />
                   </If>
-                }
-              >
-                <SettingsSelect
-                  label={tr('Connection')}
-                  description={destinationNote()}
-                  preview={
-                    <If when={previewProvider() !== null}>
-                      <BrandIcon id={previewProvider() ?? ''} size={16} />
-                    </If>
-                  }
-                  choicePreview={(value) => {
-                    const match = choices().find((c) => c.basis.connectionId === value);
-                    return match ? <BrandIcon id={match.providerName} size={16} /> : null;
-                  }}
-                  value={selectedConnectionId()}
-                  choices={connectionChoices()}
-                  placeholder={tr('Choose a model connection')}
-                  disabled={busy()}
-                  change={(value) => {
-                    if (value === selectedConnectionId() && policy().target !== null) return;
-                    draft.confirm.leave(() => void dictation.selectConnection(value));
-                  }}
-                />
-                <If when={!!props.addConnection}>
-                  <SettingsRow
-                    label={tr('Add a connection')}
-                    opens
+                </If>
+              </SettingsAnchor>
+
+              <If when={hasRelevantLoopback(status())}>
+                <SettingsAnchor id="dictation-allow-loopback">
+                  <SettingsSwitch
+                    label={tr('Allow local connections')}
+                    description={tr(
+                      'Send audio directly to local services on this computer without using a proxy.',
+                    )}
+                    checked={Boolean(policy().allowLoopback)}
                     disabled={busy()}
-                    onPress={openAddConnection}
+                    onPress={() =>
+                      void dictation
+                        .setAllowLoopback(!policy().allowLoopback)
+                        .then((outcome) => draft.adoptLocalDiscreteCommit(outcome))
+                    }
+                  />
+                </SettingsAnchor>
+              </If>
+
+              <If when={supportsModelAndHints()}>
+                <SettingsAnchor id="dictation-model">
+                  <SettingsInput
+                    label={tr('Model')}
+                    description={modelDescription()}
+                    placeholder={modelPlaceholder()}
+                    value={draft.model()}
+                    change={(value) => draft.model.set(value)}
+                    onSubmit={() => {
+                      if (draft.canSave()) void draft.save();
+                    }}
+                    disabled={busy()}
+                  />
+                </SettingsAnchor>
+                <SettingsRow
+                  label={tr('Advanced')}
+                  description={advancedSummary()}
+                  opens={!advancedOpen()}
+                  onPress={() => advancedOpen.set(!advancedOpen())}
+                />
+                <If when={advancedOpen()}>
+                  <SettingsInput
+                    label={tr('Language')}
+                    description={languageDescription()}
+                    placeholder={languagePlaceholder()}
+                    value={draft.language()}
+                    change={(value) => draft.language.set(value)}
+                    onSubmit={() => {
+                      if (draft.canSave()) void draft.save();
+                    }}
+                    disabled={busy()}
+                  />
+                  <SettingsInput
+                    label={tr('Prompt')}
+                    description={tr('Optional names or terms to guide recognition.')}
+                    placeholder={tr('Names, acronyms, or domain terms')}
+                    value={draft.prompt()}
+                    change={(value) => draft.prompt.set(value)}
+                    onSubmit={() => {
+                      if (draft.canSave()) void draft.save();
+                    }}
+                    disabled={busy()}
                   />
                 </If>
               </If>
-            </SettingsAnchor>
-
-            <If when={hasRelevantLoopback(status())}>
-              <SettingsAnchor id="dictation-allow-loopback">
-                <SettingsSwitch
-                  label={tr('Allow local connections')}
-                  description={tr(
-                    'Send audio directly to local services on this computer without using a proxy.',
-                  )}
-                  checked={Boolean(policy().allowLoopback)}
-                  disabled={busy()}
-                  onPress={() =>
-                    void dictation
-                      .setAllowLoopback(!policy().allowLoopback)
-                      .then((outcome) => draft.adoptLocalDiscreteCommit(outcome))
-                  }
-                />
-              </SettingsAnchor>
-            </If>
-
-            <If when={supportsModelAndHints()}>
-              <SettingsAnchor id="dictation-model">
-                <SettingsInput
-                  label={tr('Model')}
-                  description={modelDescription()}
-                  placeholder={modelPlaceholder()}
-                  value={draft.model()}
-                  change={(value) => draft.model.set(value)}
-                  onSubmit={() => {
-                    if (draft.canSave()) void draft.save();
-                  }}
-                  disabled={busy()}
-                />
-              </SettingsAnchor>
-              <SettingsRow
-                label={tr('Advanced')}
-                description={advancedSummary()}
-                opens={!advancedOpen()}
-                onPress={() => advancedOpen.set(!advancedOpen())}
-              />
-              <If when={advancedOpen()}>
-                <SettingsInput
-                  label={tr('Language')}
-                  description={languageDescription()}
-                  placeholder={languagePlaceholder()}
-                  value={draft.language()}
-                  change={(value) => draft.language.set(value)}
-                  onSubmit={() => {
-                    if (draft.canSave()) void draft.save();
-                  }}
-                  disabled={busy()}
-                />
-                <SettingsInput
-                  label={tr('Prompt')}
-                  description={tr('Optional names or terms to guide recognition.')}
-                  placeholder={tr('Names, acronyms, or domain terms')}
-                  value={draft.prompt()}
-                  change={(value) => draft.prompt.set(value)}
-                  onSubmit={() => {
-                    if (draft.canSave()) void draft.save();
-                  }}
-                  disabled={busy()}
-                />
-              </If>
             </If>
           </SettingsSection>
+
+          <If when={isLocalMode()}>
+            <SettingsAnchor id="dictation-local-assets">
+              <SettingsSection
+                title={tr('Local voice assets')}
+                description={tr(
+                  'On-device speech models and voice activity detection are downloaded on demand and stored locally.',
+                )}
+              >
+                <If when={!!assetsError()}>
+                  <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+                    <InlineCallout tone="warning" message={assetsError()} />
+                  </View>
+                </If>
+
+                <SettingsRow
+                  label={tr('Whisper Base (INT8 · MIT)')}
+                  description={
+                    tr('Multilingual on-device recognition (~153 MB).') +
+                    ' · ' +
+                    formatAssetStatus(whisperGroup())
+                  }
+                  trailing={
+                    <If
+                      when={whisperGroup().state === 'downloading'}
+                      else={
+                        <If
+                          when={whisperGroup().state === 'installed'}
+                          else={
+                            <SettingsButton
+                              label={
+                                whisperGroup().state === 'corrupted'
+                                  ? tr('Reinstall')
+                                  : tr('Install')
+                              }
+                              tone="primary"
+                              disabled={activeAssetOp() !== null}
+                              loading={activeAssetOp() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                              onPress={() =>
+                                void runAssetMutation(
+                                  'voiceAssetInstall',
+                                  DEFAULT_LOCAL_VOICE_MODEL_ID,
+                                )
+                              }
+                            />
+                          }
+                        >
+                          <SettingsButton
+                            label={tr('Remove')}
+                            tone="danger"
+                            disabled={activeAssetOp() !== null}
+                            loading={activeAssetOp() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                            onPress={() =>
+                              void runAssetMutation(
+                                'voiceAssetRemove',
+                                DEFAULT_LOCAL_VOICE_MODEL_ID,
+                              )
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <SettingsButton
+                        label={tr('Cancel')}
+                        onPress={() =>
+                          void runAssetMutation('voiceAssetCancel', DEFAULT_LOCAL_VOICE_MODEL_ID)
+                        }
+                      />
+                    </If>
+                  }
+                />
+
+                <SettingsRow
+                  label={tr('Silero VAD v5 (MIT)')}
+                  description={
+                    tr('Neural speech endpoint detection (~2.2 MB).') +
+                    ' · ' +
+                    formatAssetStatus(sileroGroup())
+                  }
+                  trailing={
+                    <If
+                      when={sileroGroup().state === 'downloading'}
+                      else={
+                        <If
+                          when={sileroGroup().state === 'installed'}
+                          else={
+                            <SettingsButton
+                              label={
+                                sileroGroup().state === 'corrupted'
+                                  ? tr('Reinstall')
+                                  : tr('Install')
+                              }
+                              disabled={activeAssetOp() !== null}
+                              loading={activeAssetOp() === SILERO_VAD_ASSET_ID}
+                              onPress={() =>
+                                void runAssetMutation('voiceAssetInstall', SILERO_VAD_ASSET_ID)
+                              }
+                            />
+                          }
+                        >
+                          <SettingsButton
+                            label={tr('Remove')}
+                            tone="danger"
+                            disabled={activeAssetOp() !== null}
+                            loading={activeAssetOp() === SILERO_VAD_ASSET_ID}
+                            onPress={() =>
+                              void runAssetMutation('voiceAssetRemove', SILERO_VAD_ASSET_ID)
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <SettingsButton
+                        label={tr('Cancel')}
+                        onPress={() =>
+                          void runAssetMutation('voiceAssetCancel', SILERO_VAD_ASSET_ID)
+                        }
+                      />
+                    </If>
+                  }
+                />
+
+                <SettingsRow label={tr('ONNX Runtime')} description={ortRuntimeDescription()} />
+
+                <SettingsRow
+                  label={tr('Disk usage')}
+                  description={
+                    tr('Local voice storage used on this device.') +
+                    ' · ' +
+                    formatBytes(voiceAssets()?.totalDiskBytes ?? 0)
+                  }
+                  trailing={
+                    <SettingsButton
+                      label={tr('Refresh')}
+                      disabled={assetsLoading() || activeAssetOp() !== null}
+                      loading={assetsLoading()}
+                      onPress={() => void loadVoiceAssets(true)}
+                    />
+                  }
+                />
+              </SettingsSection>
+            </SettingsAnchor>
+          </If>
         </If>
 
         <If when={!!dictation.error()}>

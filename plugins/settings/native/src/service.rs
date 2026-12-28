@@ -37,6 +37,7 @@ pub(crate) struct Settings {
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
     pub model_shares: Option<Arc<dyn super::model_shares::ModelShareNetwork>>,
+    pub voice_assets: Arc<super::dictation::voice_assets_service::VoiceAssetsCoordinator>,
 }
 
 fn rejected(reason: ConfigurationRejection) -> Result<Value, String> {
@@ -298,6 +299,7 @@ impl Handler for Settings {
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let model_shares = self.model_shares.clone();
+        let voice_assets = self.voice_assets.clone();
         let source = self.source.clone();
         let result = async move {
             match method.as_str() {
@@ -383,13 +385,37 @@ impl Handler for Settings {
                 }
                 "connection" => super::connections::detail(&store, input).await,
                 "dictationConnections" => super::connections::dictation_connections(&store).await,
-                "dictationStatus" => super::connections::dictation_status(&store, input).await,
+                "dictationStatus" => {
+                    super::connections::dictation_status(&store, &voice_assets, input).await
+                }
                 "transcribeDictation" => {
                     let request = serde_json::from_value(input).map_err(|_| "Invalid recording")?;
+                    let cancel = context.scope().cancellation.clone();
                     tokio::select! {
-                        result = super::connections::transcribe(&store, request) => result,
-                        _ = context.scope().cancellation.cancelled() => Err("Dictation cancelled".into()),
+                        result = super::connections::transcribe(&store, &voice_assets, request, cancel.clone()) => result,
+                        _ = cancel.cancelled() => Err("Dictation cancelled".into()),
                     }
+                }
+                "voiceAssetsStatus" => {
+                    super::connections::voice_assets_status(&voice_assets, input).await
+                }
+                "voiceAssetInstall" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::connections::voice_asset_install(
+                        &store,
+                        &voice_assets,
+                        input,
+                        context.scope().cancellation.clone(),
+                    )
+                    .await
+                }
+                "voiceAssetCancel" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::connections::voice_asset_cancel(&voice_assets, input).await
+                }
+                "voiceAssetRemove" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::connections::voice_asset_remove(&voice_assets, input).await
                 }
                 "connectionUsageLimits" => {
                     let snapshot = public_catalog

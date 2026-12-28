@@ -19,11 +19,13 @@
 
 pub mod assets;
 pub mod batch_adapter;
+pub mod local_asr;
 pub mod pipeline;
 pub mod silero_vad;
 pub mod streaming;
 mod transcribers;
 pub mod vad;
+pub mod voice_assets_service;
 
 pub use transcribers::{
     DASHSCOPE_MAX_WAV_BYTES, DEEPGRAM_MAX_WAV_BYTES, PreparedBody, PreparedHttpRequest,
@@ -707,6 +709,13 @@ fn connection_endpoint_metadata(
 /// On-demand dictation status query backed by a single atomic SQLite read
 /// (policy + connection catalog + batched provider credential presence).
 pub async fn dictation_status(store: &ConfigurationStore) -> Result<DictationStatus, String> {
+    dictation_status_with_assets(store, None).await
+}
+
+pub async fn dictation_status_with_assets(
+    store: &ConfigurationStore,
+    voice_assets: Option<&voice_assets_service::VoiceAssetsCoordinator>,
+) -> Result<DictationStatus, String> {
     let snapshot = store
         .dictation_catalog_snapshot()
         .await
@@ -744,17 +753,41 @@ pub async fn dictation_status(store: &ConfigurationStore) -> Result<DictationSta
         });
     }
 
+    let local_model_id = match &snapshot.policy.target {
+        Some(DictationTarget::LocalNative { model_id }) => model_id.clone(),
+        _ => None,
+    };
+    let local_native = if let Some(coordinator) = voice_assets {
+        Some(coordinator.local_asr_readiness(local_model_id, false).await)
+    } else if matches!(
+        snapshot.policy.target,
+        Some(DictationTarget::LocalNative { .. })
+    ) {
+        let default_coordinator = voice_assets_service::VoiceAssetsCoordinator::new();
+        Some(
+            default_coordinator
+                .local_asr_readiness(local_model_id, false)
+                .await,
+        )
+    } else {
+        None
+    };
+
     let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
     Ok(DictationStatus {
         revision: snapshot.policy_revision,
         policy: snapshot.policy,
         choices,
         resolved,
+        local_native,
     })
 }
 
-pub(crate) async fn dictation_status_json(store: &ConfigurationStore) -> Result<Value, String> {
-    let status = dictation_status(store).await?;
+pub(crate) async fn dictation_status_with_assets_json(
+    store: &ConfigurationStore,
+    voice_assets: Option<&voice_assets_service::VoiceAssetsCoordinator>,
+) -> Result<Value, String> {
+    let status = dictation_status_with_assets(store, voice_assets).await?;
     crate::connections::encode(status)
 }
 
@@ -773,6 +806,10 @@ fn resolve_policy_choice(
     catalog_connections: &[ConnectionCatalogEntry],
     choices: &[DictationChoice],
 ) -> Option<DictationResolved> {
+    if matches!(policy.target, Some(DictationTarget::LocalNative { .. })) {
+        // Explicit on-device mode must never silently resolve to a cloud/remote connection.
+        return None;
+    }
     if let Some(DictationTarget::Connection {
         connection_id,
         protocol,
@@ -935,11 +972,13 @@ fn validate_request_hints(
     Ok((model, language, prompt))
 }
 
-pub(crate) async fn transcribe(
+pub(crate) async fn transcribe_with_assets(
     store: &ConfigurationStore,
+    voice_assets: Option<&voice_assets_service::VoiceAssetsCoordinator>,
     input: DictationInput,
+    cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
-    transcribe_inner(store, input)
+    transcribe_inner_with_assets(store, voice_assets, input, cancellation)
         .await
         .map(Value::String)
         .map_err(|error| error.to_string())
@@ -949,14 +988,81 @@ pub async fn transcribe_inner(
     store: &ConfigurationStore,
     input: DictationInput,
 ) -> Result<String, TranscriptionError> {
+    transcribe_inner_with_assets(
+        store,
+        None,
+        input,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn transcribe_inner_with_assets(
+    store: &ConfigurationStore,
+    voice_assets: Option<&voice_assets_service::VoiceAssetsCoordinator>,
+    input: DictationInput,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<String, TranscriptionError> {
     let policy = store
         .runtime_policy()
         .await
         .map_err(|_| TranscriptionError::NetworkConfig("Could not read dictation settings".into()))?
         .policy
         .dictation;
+
+    let use_local_native = input.local_native
+        || (input.connection.is_none()
+            && matches!(policy.target, Some(DictationTarget::LocalNative { .. })));
+    if use_local_native {
+        let (input_model, input_language, _input_prompt) =
+            validate_request_hints(input.model, input.language, input.prompt)?;
+        let policy_model = match &policy.target {
+            Some(DictationTarget::LocalNative { model_id }) => model_id.clone(),
+            _ => None,
+        };
+        let (_, policy_language, _) = validate_request_hints(None, policy.language, policy.prompt)?;
+        let effective_model = input_model.or(policy_model);
+        let effective_language = input_language.or(policy_language);
+
+        let encoded_audio = input.audio;
+        if encoded_audio.is_empty() || encoded_audio.len() > MAX_DICTATION_AUDIO_BASE64_CHARS {
+            return Err(TranscriptionError::InvalidAudio(
+                "Invalid WAV recording".into(),
+            ));
+        }
+        let wav_bytes = tokio::task::spawn_blocking(move || {
+            STANDARD
+                .decode(encoded_audio.as_bytes())
+                .map_err(|_| TranscriptionError::InvalidAudio("Invalid WAV recording".into()))
+        })
+        .await
+        .map_err(|_| TranscriptionError::InvalidAudio("Invalid recording".into()))??;
+
+        let owned_default;
+        let coordinator = match voice_assets {
+            Some(existing) => existing,
+            None => {
+                owned_default = voice_assets_service::VoiceAssetsCoordinator::new();
+                &owned_default
+            }
+        };
+        return coordinator
+            .transcribe_local_wav(
+                wav_bytes,
+                effective_model.as_deref(),
+                effective_language,
+                cancellation,
+            )
+            .await;
+    }
+
+    let connection = input.connection.ok_or_else(|| {
+        TranscriptionError::ConnectionNotEligible(
+            "Select a speech-to-text connection or enable on-device dictation".into(),
+        )
+    })?;
     let observation = store
-        .observe_usage(input.connection)
+        .observe_usage(connection)
         .await
         .map_err(|_| {
             TranscriptionError::ConnectionNotEligible("Could not read model connection".into())
@@ -1832,7 +1938,8 @@ mod tests {
         let blocked = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb.clone(),
+                connection: Some(lb.clone()),
+                local_native: false,
                 audio: sample_wav_b64(),
                 protocol: Some(DictationProtocol::OpenaiAudioTranscriptions),
                 model: Some("whisper-large-v3".into()),
@@ -1864,7 +1971,8 @@ mod tests {
         let transcript = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                local_native: false,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -1924,7 +2032,8 @@ mod tests {
         let err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                local_native: false,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -1994,7 +2103,8 @@ mod tests {
         let err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                local_native: false,
                 audio: sample_wav_b64(),
                 protocol: None,
                 model: None,
@@ -2039,7 +2149,8 @@ mod tests {
         let empty_err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb.clone(),
+                connection: Some(lb.clone()),
+                local_native: false,
                 audio: String::new(),
                 protocol: None,
                 model: None,
@@ -2054,7 +2165,8 @@ mod tests {
         let oversized_err = transcribe_inner(
             &store,
             DictationInput {
-                connection: lb,
+                connection: Some(lb),
+                local_native: false,
                 audio: "A".repeat(MAX_DICTATION_AUDIO_BASE64_CHARS + 4),
                 protocol: None,
                 model: None,
@@ -2921,7 +3033,8 @@ mod tests {
             let err = transcribe_inner(
                 &store,
                 DictationInput {
-                    connection: resolved.basis.clone().expect("resolved basis"),
+                    connection: Some(resolved.basis.clone().expect("resolved basis")),
+                    local_native: false,
                     audio: sample_wav_b64(),
                     protocol: Some(protocol),
                     model: None,
@@ -2960,5 +3073,80 @@ mod tests {
             );
             assert_eq!(ready_resolved.blocked_reason, None);
         }
+    }
+
+    #[tokio::test]
+    async fn local_native_policy_never_falls_back_to_cloud_and_fails_closed_when_assets_missing() {
+        let (_dir, store) = test_store().await;
+
+        // Add a ready cloud connection so we prove LocalNative NEVER silently falls back to it.
+        let _cloud_basis = add_api_connection(
+            &store,
+            "OpenAI Cloud",
+            "openai",
+            "https://api.openai.com/v1",
+            Some("sk-test-cloud-key"),
+        )
+        .await;
+
+        let initial = dictation_status(&store).await.unwrap();
+        store
+            .set_dictation(
+                initial.revision,
+                DictationPolicy {
+                    target: Some(DictationTarget::LocalNative {
+                        model_id: Some("whisper-base-int8".into()),
+                    }),
+                    allow_loopback: false,
+                    language: Some("zh".into()),
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let assets_root = tempfile::tempdir().unwrap();
+        let mirror_root = tempfile::tempdir().unwrap();
+        let coordinator = voice_assets_service::VoiceAssetsCoordinator::with_root_and_source(
+            assets_root.path(),
+            assets::VoiceAssetCatalog::builtin(),
+            std::sync::Arc::new(assets::LocalFileAssetSource::new(mirror_root.path())),
+        );
+
+        let status = dictation_status_with_assets(&store, Some(&coordinator))
+            .await
+            .unwrap();
+        assert_eq!(
+            status.resolved, None,
+            "LocalNative must never resolve to a cloud connection"
+        );
+        let local = status
+            .local_native
+            .expect("local_native readiness populated");
+        assert_eq!(local.model_id, "whisper-base-int8");
+        assert!(!local.ready);
+        assert_eq!(
+            local.blocked_reason.as_deref(),
+            Some("local_assets_not_installed")
+        );
+
+        let err = transcribe_inner_with_assets(
+            &store,
+            Some(&coordinator),
+            DictationInput {
+                connection: None,
+                local_native: true,
+                audio: sample_wav_b64(),
+                protocol: None,
+                model: None,
+                language: None,
+                prompt: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "dictation_local_asr_unavailable");
+        assert!(err.to_string().contains("Download Whisper Base"));
     }
 }

@@ -144,6 +144,8 @@ impl ImageGenerationPolicy {
 pub const MAX_DICTATION_MODEL_CHARS: usize = 256;
 pub const MAX_DICTATION_LANGUAGE_CHARS: usize = 32;
 pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
+pub const MAX_DICTATION_LOCAL_MODEL_ID_CHARS: usize = 64;
+pub const DEFAULT_LOCAL_DICTATION_MODEL_ID: &str = "whisper-base-int8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +164,7 @@ pub enum DictationProtocol {
 pub enum DictationAudioDestination {
     HostLoopback,
     RemoteEndpoint,
+    OnDevice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -178,6 +181,10 @@ pub enum DictationTarget {
         protocol: DictationProtocol,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    LocalNative {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
     },
 }
 

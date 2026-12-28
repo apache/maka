@@ -29,7 +29,15 @@ import type { Output } from './host';
 export type DictationStatus = Output<'settings', 'dictationStatus'>;
 export type DictationChoice = DictationStatus['choices'][number];
 export type DictationResolved = NonNullable<DictationStatus['resolved']>;
+export type DictationLocalNativeStatus = NonNullable<DictationStatus['localNative']>;
 export type DictationAudioDestination = DictationChoice['audioDestination'];
+export type VoiceAssetsStatus = Output<'settings', 'voiceAssetsStatus'>;
+export type VoiceAssetItemSummary = VoiceAssetsStatus['assets'][number];
+export type DictationRecordingTarget =
+  | ConnectionVersionBasis
+  | { localNative: true; modelId: string };
+
+export const DEFAULT_LOCAL_VOICE_MODEL_ID = 'whisper-base-int8';
 
 export type DictationPolicyPatch = {
   target?: DictationTarget | null;
@@ -110,10 +118,28 @@ export function emptyDictationPolicy(): DictationPolicy {
   };
 }
 
+export function isLocalNativeTarget(target?: DictationTarget | null): boolean {
+  return target?.kind === 'local_native';
+}
+
+export function buildLocalNativeTarget(modelId?: string | null): DictationTarget {
+  return {
+    kind: 'local_native',
+    modelId: normalizeOptionalText(modelId) ?? DEFAULT_LOCAL_VOICE_MODEL_ID,
+  };
+}
+
 export function normalizeDictationPolicy(policy?: DictationPolicy | null): DictationPolicy {
   if (!policy) return emptyDictationPolicy();
-  const target: DictationTarget | null = policy.target
-    ? {
+  let target: DictationTarget | null = null;
+  if (policy.target) {
+    if (policy.target.kind === 'local_native') {
+      target = {
+        kind: 'local_native',
+        modelId: normalizeOptionalText(policy.target.modelId),
+      };
+    } else {
+      target = {
         kind: 'connection',
         connectionId: policy.target.connectionId.trim(),
         protocol: policy.target.protocol,
@@ -121,8 +147,9 @@ export function normalizeDictationPolicy(policy?: DictationPolicy | null): Dicta
           policy.target.protocol === 'deepseek_tools_asr'
             ? null
             : normalizeOptionalText(policy.target.model),
-      }
-    : null;
+      };
+    }
+  }
   return {
     target,
     allowLoopback: Boolean(policy.allowLoopback),
@@ -205,6 +232,7 @@ export function buildConnectionTarget(
   const protocol: DictationProtocol = choice.defaultProtocol;
   const preservedModel =
     previousTarget &&
+    previousTarget.kind === 'connection' &&
     previousTarget.connectionId === choice.basis.connectionId &&
     previousTarget.protocol === protocol
       ? normalizeOptionalText(previousTarget.model)
@@ -228,7 +256,11 @@ export type DictationBlockedMessageKey =
   | 'The selected connection is disabled. Re-enable it in Models or choose another.'
   | 'The selected connection was removed. Choose another connection.'
   | 'The selected connection no longer supports transcription. Choose another connection.'
-  | 'The selected transcription connection is unavailable.';
+  | 'The selected transcription connection is unavailable.'
+  | 'Download the local voice model below to use on-device dictation.'
+  | 'Local voice model failed verification. Reinstall it below.'
+  | 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.'
+  | 'The selected local voice model is not supported.';
 
 export function blockedReasonMessageKey(
   reason: string | null | undefined,
@@ -249,6 +281,14 @@ export function blockedReasonMessageKey(
     case 'connection_not_eligible':
     case 'unsupported_protocol':
       return 'The selected connection no longer supports transcription. Choose another connection.';
+    case 'local_assets_not_installed':
+      return 'Download the local voice model below to use on-device dictation.';
+    case 'local_assets_corrupted':
+      return 'Local voice model failed verification. Reinstall it below.';
+    case 'local_runtime_missing':
+      return 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.';
+    case 'local_model_unknown':
+      return 'The selected local voice model is not supported.';
     case null:
     case undefined:
     case '':
@@ -261,8 +301,9 @@ export function blockedReasonMessageKey(
 export function savedTextDraft(status: DictationStatus | null): DictationTextDraft {
   const policy = normalizeDictationPolicy(status?.policy);
   const resolved = status?.resolved ?? null;
-  const model = protocolSupportsModelAndHints(policy.target?.protocol)
-    ? (policy.target?.model ?? resolved?.model ?? '')
+  const connTarget = policy.target?.kind === 'connection' ? policy.target : null;
+  const model = protocolSupportsModelAndHints(connTarget?.protocol)
+    ? (connTarget?.model ?? resolved?.model ?? '')
     : protocolSupportsModelAndHints(resolved?.protocol)
       ? (resolved?.model ?? '')
       : '';
@@ -381,6 +422,7 @@ export function applyLegacyConnectionFallback(
  */
 export type RecordingResolution =
   | { kind: 'ready'; basis: DictationChoice['basis'] }
+  | { kind: 'local_native'; modelId: string }
   | { kind: 'legacy' }
   | { kind: 'blocked'; messageKey: DictationBlockedMessageKey }
   | { kind: 'unconfigured' };
@@ -391,6 +433,21 @@ export function resolveRecordingTarget(
   legacyConnection?: string | null,
 ): RecordingResolution {
   const effective = applyLegacyConnectionFallback(status, legacyConnection);
+  if (effective.policy.target?.kind === 'local_native') {
+    const local = effective.localNative;
+    if (local?.ready) {
+      return {
+        kind: 'local_native',
+        modelId: local.modelId || DEFAULT_LOCAL_VOICE_MODEL_ID,
+      };
+    }
+    return {
+      kind: 'blocked',
+      messageKey:
+        blockedReasonMessageKey(local?.blockedReason ?? 'local_assets_not_installed') ??
+        'Download the local voice model below to use on-device dictation.',
+    };
+  }
   const legacyId = normalizeOptionalText(legacyConnection);
   if (
     (effective.policy.target === null || effective.policy.target === undefined) &&
@@ -641,6 +698,18 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       (latest) => !latest.choices.some((item) => item.basis.connectionId === connectionId),
     );
 
+  const selectLocalNative = (modelId?: string | null) =>
+    patchDiscreteField(() => ({ target: buildLocalNativeTarget(modelId) }));
+
+  const selectConnectionMode = () =>
+    patchDiscreteField((latest) => {
+      if (latest.policy.target?.kind !== 'local_native') return null;
+      const runnable = latest.choices.find((item) => item.ready) ?? latest.choices[0] ?? null;
+      return {
+        target: runnable ? buildConnectionTarget(runnable, latest.policy.target) : null,
+      };
+    });
+
   const setAllowLoopback = (allowLoopback: boolean) =>
     patchDiscreteField(() => ({ allowLoopback }));
 
@@ -671,7 +740,11 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       const basePolicy = normalizeDictationPolicy(currentRaw.policy);
       let nextTarget = basePolicy.target;
       if (fields.model !== undefined) {
-        if (nextTarget && protocolSupportsModelAndHints(nextTarget.protocol)) {
+        if (
+          nextTarget &&
+          nextTarget.kind === 'connection' &&
+          protocolSupportsModelAndHints(nextTarget.protocol)
+        ) {
           nextTarget = {
             ...nextTarget,
             model: normalizeOptionalText(fields.model),
@@ -758,6 +831,16 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         setError(String(e), 'save');
         return null;
       }),
+    selectLocalNative: (modelId?: string | null): Promise<DiscreteCommitOutcome | null> =>
+      selectLocalNative(modelId).catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
+    selectConnectionMode: (): Promise<DiscreteCommitOutcome | null> =>
+      selectConnectionMode().catch((e) => {
+        setError(String(e), 'save');
+        return null;
+      }),
     setAllowLoopback: (allowed: boolean): Promise<DiscreteCommitOutcome | null> =>
       setAllowLoopback(allowed).catch((e) => {
         setError(String(e), 'save');
@@ -765,7 +848,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       }),
     saveTextFields,
     enableForConnection,
-    async recordingConnection(): Promise<ConnectionVersionBasis | undefined> {
+    async recordingConnection(): Promise<DictationRecordingTarget | undefined> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
       const latest = await refresh({ force: true });
@@ -779,6 +862,8 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       switch (outcome.kind) {
         case 'ready':
           return outcome.basis;
+        case 'local_native':
+          return { localNative: true, modelId: outcome.modelId };
         case 'legacy':
           return undefined;
         case 'blocked':

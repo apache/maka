@@ -4293,12 +4293,17 @@ export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type SettingsAssistantPreferencesOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsAssistantPreferencesOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsAssistantPreferencesOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsAssistantPreferencesOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'local_native';
+      modelId?: string | null;
+    };
 export type SettingsAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -4433,12 +4438,17 @@ export type SettingsCreateModelShareInviteOutput_ExternalAgentShareScope =
       runtimes: string[];
     };
 export type SettingsCreateModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
-export type SettingsDictationStatusOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsDictationStatusOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsDictationStatusOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsDictationStatusOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'local_native';
+      modelId?: string | null;
+    };
 export type SettingsDictationStatusOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -4447,7 +4457,8 @@ export type SettingsDictationStatusOutput_DictationProtocol =
   | 'volcengine_asr_flash';
 export type SettingsDictationStatusOutput_DictationAudioDestination =
   | 'host_loopback'
-  | 'remote_endpoint';
+  | 'remote_endpoint'
+  | 'on_device';
 export type SettingsListModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'
@@ -4836,6 +4847,15 @@ export type SettingsUsageOutput_OperationCleanup =
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
 export type SettingsUsageSummaryOutput_UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
+export type SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind =
+  | 'asset'
+  | 'env_override'
+  | 'missing';
+export type SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetInstallState =
+  | 'not_installed'
+  | 'downloading'
+  | 'installed'
+  | 'corrupted';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -4871,12 +4891,17 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: SettingsWatchAssistantPreferencesOutput_DictationProtocol;
-  model?: string | null;
-};
+export type SettingsWatchAssistantPreferencesOutput_DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: SettingsWatchAssistantPreferencesOutput_DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'local_native';
+      modelId?: string | null;
+    };
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -8487,6 +8512,7 @@ export interface ServiceMethods {
         policy: SettingsDictationStatusOutput_DictationPolicy;
         choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
+        localNative?: SettingsDictationStatusOutput_SettingsDictationLocalNativeStatus | null;
       };
     };
     listModelShares: {
@@ -8697,7 +8723,8 @@ export interface ServiceMethods {
     transcribeDictation: {
       mode: 'query';
       input: {
-        connection: Runtime.ConnectionVersionBasis;
+        connection?: Runtime.ConnectionVersionBasis | null;
+        localNative?: boolean;
         audio: string;
         protocol?: Runtime.DictationProtocol | null;
         model?: string | null;
@@ -8786,6 +8813,57 @@ export interface ServiceMethods {
         through: SettingsUsageSummaryOutput_UsageFence;
         summary: SettingsUsageSummaryOutput_SettingsUsageTotals;
         nextCursor: SettingsUsageSummaryOutput_UsageGroupCursor | null;
+      };
+    };
+    voiceAssetCancel: {
+      mode: 'mutation';
+      input: {
+        assetId: string;
+      };
+      output: {
+        assetId: string;
+        status: string;
+        freedBytes: number;
+        message: string | null;
+      };
+    };
+    voiceAssetInstall: {
+      mode: 'mutation';
+      input: {
+        assetId: string;
+      };
+      output: {
+        assetId: string;
+        status: string;
+        freedBytes: number;
+        message: string | null;
+      };
+    };
+    voiceAssetRemove: {
+      mode: 'mutation';
+      input: {
+        assetId: string;
+      };
+      output: {
+        assetId: string;
+        status: string;
+        freedBytes: number;
+        message: string | null;
+      };
+    };
+    voiceAssetsStatus: {
+      mode: 'query';
+      input: {
+        verify?: boolean;
+      };
+      output: {
+        assetsDir: string | null;
+        totalDiskBytes: number;
+        installedBytes: number;
+        stagingBytes: number;
+        ortRuntime: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus;
+        localAsr: SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus;
+        assets: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary[];
       };
     };
     watchAssistantPreferences: {
@@ -13060,6 +13138,14 @@ export interface SettingsDictationStatusOutput_SettingsDictationResolved {
   ready: boolean;
   blockedReason: string | null;
 }
+export interface SettingsDictationStatusOutput_SettingsDictationLocalNativeStatus {
+  modelId: string;
+  ready: boolean;
+  assetsReady: boolean;
+  ortReady: boolean;
+  blockedReason: string | null;
+  detail: string | null;
+}
 export interface SettingsListModelSharesOutput_ModelShareSummary {
   shareId: string;
   status: SettingsListModelSharesOutput_ModelShareStatus;
@@ -13553,6 +13639,32 @@ export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   group: SettingsUsageSummaryOutput_UsageGroup;
   toolScope: SettingsUsageSummaryOutput_UsageToolScope;
   key: string | null;
+}
+export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeStatus {
+  ready: boolean;
+  source: SettingsVoiceAssetsStatusOutput_SettingsVoiceRuntimeSourceKind;
+  detail: string | null;
+}
+export interface SettingsVoiceAssetsStatusOutput_SettingsDictationLocalNativeStatus {
+  modelId: string;
+  ready: boolean;
+  assetsReady: boolean;
+  ortReady: boolean;
+  blockedReason: string | null;
+  detail: string | null;
+}
+export interface SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetItemSummary {
+  id: string;
+  kind: string;
+  displayName: string;
+  version: string;
+  license: string;
+  expectedBytes: number;
+  installedBytes: number;
+  downloadedBytes: number;
+  state: SettingsVoiceAssetsStatusOutput_SettingsVoiceAssetInstallState;
+  verified: boolean;
+  error: string | null;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;

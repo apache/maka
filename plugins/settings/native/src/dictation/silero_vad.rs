@@ -220,7 +220,7 @@ impl SileroInferenceBackend for OrtSileroBackend {
     }
 }
 
-fn ensure_ort_environment(dylib_path: &Path) -> Result<Environment, VoiceError> {
+pub(crate) fn ensure_ort_environment(dylib_path: &Path) -> Result<Environment, VoiceError> {
     let mut guard = ORT_ENV_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -426,7 +426,59 @@ pub fn resolve_silero_asset_paths(assets: &VoiceAssetManager) -> Result<SileroAs
     })
 }
 
-fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OrtRuntimeSource {
+    Asset(PathBuf),
+    EnvOverride(PathBuf),
+    Missing(String),
+}
+
+pub(crate) fn inspect_ort_runtime(assets: Option<&VoiceAssetManager>) -> OrtRuntimeSource {
+    if let Some(assets) = assets
+        && assets.catalog().get(ONNX_RUNTIME_ASSET_ID).is_some()
+    {
+        match assets.status(ONNX_RUNTIME_ASSET_ID, true) {
+            Ok(AssetInstallStatus::Installed {
+                path,
+                verified: true,
+                ..
+            }) => return OrtRuntimeSource::Asset(path),
+            Ok(AssetInstallStatus::Corrupted { reason, .. }) => {
+                return OrtRuntimeSource::Missing(format!(
+                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
+                ));
+            }
+            Ok(AssetInstallStatus::Installed {
+                verified: false, ..
+            }) => {
+                return OrtRuntimeSource::Missing(format!(
+                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
+                ));
+            }
+            Err(err) => {
+                return OrtRuntimeSource::Missing(format!(
+                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' status check failed: {err}"
+                ));
+            }
+            Ok(AssetInstallStatus::NotInstalled) => {}
+        }
+    }
+
+    if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH")
+        && !env_path.is_empty()
+    {
+        let candidate = PathBuf::from(env_path);
+        if candidate.is_file() {
+            return OrtRuntimeSource::EnvOverride(candidate);
+        }
+    }
+
+    OrtRuntimeSource::Missing(format!(
+        "ONNX Runtime shared library ('{ONNX_RUNTIME_ASSET_ID}' asset or ORT_DYLIB_PATH) is not installed"
+    ))
+}
+
+pub(crate) fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String> {
     if assets.catalog().get(ONNX_RUNTIME_ASSET_ID).is_some() {
         match assets.status(ONNX_RUNTIME_ASSET_ID, true) {
             Ok(AssetInstallStatus::Installed {

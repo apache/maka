@@ -1193,3 +1193,122 @@ test('holdToDictate defaults to false and persists locally under the dictation s
   await reloaded.initialize();
   assert.equal(reloaded.holdToDictate(), true);
 });
+
+test('resolveRecordingTarget handles local_native mode fail-closed and never falls back to cloud', async () => {
+  const cloud = cloudChoice();
+
+  const missingAssetsStatus = {
+    revision: 4,
+    policy: {
+      target: { kind: 'local_native', modelId: 'whisper-base-int8' },
+      allowLoopback: false,
+      language: 'zh',
+      prompt: null,
+    },
+    choices: [cloud],
+    resolved: null,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: false,
+      assetsReady: false,
+      ortReady: false,
+      blockedReason: 'local_assets_not_installed',
+      detail: 'Missing local ASR assets',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(missingAssetsStatus, true, 'legacy'), {
+    kind: 'blocked',
+    messageKey: 'Download the local voice model below to use on-device dictation.',
+  });
+
+  const missingRuntimeStatus = {
+    ...missingAssetsStatus,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: false,
+      assetsReady: true,
+      ortReady: false,
+      blockedReason: 'local_runtime_missing',
+      detail: 'ONNX Runtime missing',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(missingRuntimeStatus, true, 'legacy'), {
+    kind: 'blocked',
+    messageKey: 'Install ONNX Runtime or configure ORT_DYLIB_PATH to use on-device dictation.',
+  });
+
+  const readyLocalStatus = {
+    ...missingAssetsStatus,
+    localNative: {
+      modelId: 'whisper-base-int8',
+      ready: true,
+      assetsReady: true,
+      ortReady: true,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyLocalStatus, false), {
+    kind: 'local_native',
+    modelId: 'whisper-base-int8',
+  });
+
+  // selectLocalNative and selectConnectionMode commit exact targets via createDictationPreferences
+  let serverStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [cloud],
+    resolved: null,
+    localNative: readyLocalStatus.localNative,
+  };
+  const committed = [];
+  const storage = makeMemoryStorage({ 'dictation:enabled': 'true' });
+  const prefs = createDictationPreferences({
+    host: {
+      dictationStoragePrefix: () => 'dictation:',
+      legacyDictationKey: () => false,
+      query: async () => serverStatus,
+      settingsMutation: async (_ep, _m, input) => {
+        committed.push(input.mutation.value);
+        serverStatus = {
+          ...serverStatus,
+          revision: serverStatus.revision + 1,
+          policy: input.mutation.value,
+          resolved:
+            input.mutation.value.target?.kind === 'connection'
+              ? {
+                  connectionId: cloud.basis.connectionId,
+                  name: cloud.name,
+                  providerName: cloud.providerName,
+                  basis: cloud.basis,
+                  protocol: cloud.defaultProtocol,
+                  model: cloud.defaultModel,
+                  audioDestination: cloud.audioDestination,
+                  endpointHost: cloud.endpointHost,
+                  ready: true,
+                  blockedReason: null,
+                }
+              : null,
+        };
+        return { reply: { kind: 'committed', revision: serverStatus.revision } };
+      },
+    },
+    storage,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.initialize();
+  await prefs.selectLocalNative();
+  assert.deepEqual(committed[0].target, {
+    kind: 'local_native',
+    modelId: 'whisper-base-int8',
+  });
+  const recording = await prefs.recordingConnection();
+  assert.deepEqual(recording, { localNative: true, modelId: 'whisper-base-int8' });
+
+  await prefs.selectConnectionMode();
+  assert.equal(committed[1].target.kind, 'connection');
+  assert.equal(committed[1].target.connectionId, 'conn-openai');
+});
