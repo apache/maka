@@ -126,5 +126,16 @@ test('role aliases imply effort only when unset and resolve to the canonical mod
     executors,
     'local',
   )!;
-  assert.deepEqual(explicit.backend, executor('alpha', undefined, 'low'));
+  assert.deepEqual(explicit.backend, executor('alpha', 'local', 'low'));
+});
+
+test('a role pinned to this computer stays pinned when its alias is saved or edited', () => {
+  const pinned = resolveModelSelection(executor('alpha-high', 'local'), executors, 'local')!;
+  assert.deepEqual(pinned.backend, executor('alpha', 'local', 'high'));
+  assert.deepEqual(
+    withRoleBackendThinking(pinned.backend, 'low'),
+    executor('alpha', 'local', 'low'),
+  );
+  const unpinned = resolveModelSelection(executor('alpha-high'), executors, 'local')!;
+  assert.deepEqual(unpinned.backend, executor('alpha', undefined, 'high'));
 });
