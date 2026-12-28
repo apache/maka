@@ -179,6 +179,59 @@ fn decode_quotes(row: &SqliteRow) -> Result<Vec<QuoteRef>> {
     Ok(quotes)
 }
 
+// Older clients can update drafts (for example switching reply_to from A to B)
+// without touching reply_auto_mention. Bind the stored mention to the saved
+// revision and reply target so older-client edits stay authoritative.
+pub(crate) fn encode_reply_auto_mention(
+    reply_to: Option<&str>,
+    reply_auto_mention: Option<&str>,
+    expected: Option<u64>,
+) -> Result<Option<String>> {
+    let (Some(reply_to), Some(mention)) = (
+        reply_to.filter(|id| !id.is_empty()),
+        reply_auto_mention.filter(|mention| !mention.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let revision = expected
+        .unwrap_or(0)
+        .checked_add(1)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or("invalid draft revision")?;
+    Ok(Some(
+        serde_json::to_string(&(revision, reply_to, mention)).map_err(error)?,
+    ))
+}
+
+pub(crate) fn decode_reply_auto_mention(
+    row: &SqliteRow,
+    mentions: &[String],
+) -> Result<Option<String>> {
+    let Some(reply_to) = row
+        .try_get::<Option<&str>, _>("reply_to")
+        .map_err(error)?
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(raw) = row
+        .try_get::<Option<&str>, _>("reply_auto_mention")
+        .map_err(error)?
+    else {
+        return Ok(None);
+    };
+    let (saved_revision, saved_reply_to, mention): (i64, String, String) =
+        serde_json::from_str(raw).map_err(error)?;
+    if saved_revision != row.try_get::<i64, _>("revision").map_err(error)?
+        || saved_reply_to != reply_to
+        || mention.is_empty()
+        || mentions.contains(&mention)
+    {
+        return Ok(None);
+    }
+    Ok(Some(mention))
+}
+
 /// A send owns this frozen content after the editor moves to its next draft.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -576,16 +629,18 @@ impl Journal {
             .await
             .map_err(error)?;
         row.map(|row| {
+            let mentions: Vec<String> =
+                serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+            let reply_auto_mention = decode_reply_auto_mention(&row, &mentions)?;
             Ok(Draft {
                 quotes: decode_quotes(&row)?,
                 revision: row.try_get::<i64, _>("revision").map_err(error)? as u64,
                 text: row.try_get("text").map_err(error)?,
                 attachments: serde_json::from_str(row.try_get("attachments").map_err(error)?)
                     .map_err(error)?,
-                mentions: serde_json::from_str(row.try_get("mentions").map_err(error)?)
-                    .map_err(error)?,
+                mentions,
                 reply_to: row.try_get("reply_to").map_err(error)?,
-                reply_auto_mention: row.try_get("reply_auto_mention").map_err(error)?,
+                reply_auto_mention,
             })
         })
         .transpose()
@@ -1531,5 +1586,95 @@ mod v115_journal_tests {
         assert_eq!(loaded.mentions, vec!["agent-x"]);
         assert_eq!(loaded.reply_to.as_deref(), Some("msg-1"));
         assert_eq!(loaded.reply_auto_mention, None);
+
+        // Save a reply to A with reply_auto_mention = agent-a, then simulate an older
+        // client updating reply_to to B and bumping revision without touching the new column.
+        let reply_a = journal
+            .save_draft(
+                &key,
+                Some(loaded.revision),
+                DraftEdit {
+                    text: "reply A".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: Some("msg-a".into()),
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply_a.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        let owner = serde_json::to_string(&key).unwrap();
+        sqlx::query(
+            "UPDATE drafts SET text='reply B', mentions='[\"agent-b\"]', reply_to='msg-b', revision=revision+1 WHERE owner=?",
+        )
+        .bind(&owner)
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+
+        let after_older_edit = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(after_older_edit.revision, reply_a.revision + 1);
+        assert_eq!(after_older_edit.reply_to.as_deref(), Some("msg-b"));
+        assert_eq!(after_older_edit.mentions, vec!["agent-b"]);
+        assert_eq!(after_older_edit.reply_auto_mention, None);
+
+        // Restoring an unsent draft on top of an older-client-edited active draft also
+        // discards the stale reply_auto_mention instead of resurrecting agent-a.
+        let host = DeploymentRef {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            revision: 1,
+        };
+        let failed_op_id = Uuid::new_v4();
+        let snapshot = SendSnapshot {
+            draft: Draft {
+                revision: 1,
+                text: "unsent".into(),
+                attachments: vec![],
+                quotes: vec![],
+                mentions: vec![],
+                reply_to: None,
+                reply_auto_mention: None,
+            },
+            selection: json!({ "delivery": "steer" }),
+        };
+        journal
+            .reserve(&Operation {
+                id: failed_op_id,
+                host: host.clone(),
+                endpoint: "agent".into(),
+                method: "send".into(),
+                session_id: Some("room-legacy".into()),
+                correlation: serde_json::to_value(&snapshot).unwrap(),
+                draft: None,
+                upload: None,
+                reference: None,
+                receipt: None,
+                abandoned: true,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE operations SET draft_owner = ?, abandoned = 1 WHERE id = ?")
+            .bind(&owner)
+            .bind(failed_op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pending_sends(operation, owner) VALUES (?, ?)")
+            .bind(failed_op_id.to_string())
+            .bind(&owner)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+
+        let restored = journal
+            .restore_send(&host, &key, failed_op_id, Some(after_older_edit.revision))
+            .await
+            .unwrap();
+        assert_eq!(restored.reply_to.as_deref(), Some("msg-b"));
+        assert_eq!(restored.mentions, vec!["agent-b"]);
+        assert_eq!(restored.reply_auto_mention, None);
     }
 }

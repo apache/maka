@@ -375,25 +375,33 @@ async fn save_draft(
     } else {
         None
     };
+    let encoded_reply_auto_mention = super::encode_reply_auto_mention(
+        edit.reply_to.as_deref(),
+        reply_auto_mention.as_deref(),
+        expected,
+    )?;
     let (encoded_quotes, forwarded) = super::encode_quotes(&quotes, expected)?;
     let row = if let Some(revision) = expected {
             sqlx::query("UPDATE drafts SET revision=revision+1,text=?,attachments=?,mentions=?,reply_to=?,reply_auto_mention=?,quotes=?,forwarded=?,consumed=0 WHERE owner=? AND revision=? RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention")
-                .bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(reply_auto_mention).bind(encoded_quotes).bind(forwarded).bind(&encoded_key).bind(revision as i64)
+                .bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_reply_auto_mention).bind(encoded_quotes).bind(forwarded).bind(&encoded_key).bind(revision as i64)
                 .fetch_optional(&mut *connection).await.map_err(error)?
         } else {
             sqlx::query("INSERT INTO drafts (owner,revision,text,attachments,mentions,reply_to,reply_auto_mention,quotes,forwarded) VALUES (?,1,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention")
-                .bind(&encoded_key).bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(reply_auto_mention).bind(encoded_quotes).bind(forwarded)
+                .bind(&encoded_key).bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_reply_auto_mention).bind(encoded_quotes).bind(forwarded)
                 .fetch_optional(&mut *connection).await.map_err(error)?
         }.ok_or("draft revision conflicts with a newer saved value")?;
+    let saved_mentions: Vec<String> =
+        serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+    let saved_reply_auto_mention = super::decode_reply_auto_mention(&row, &saved_mentions)?;
     Ok(Draft {
         quotes,
         revision: row.try_get::<i64, _>("revision").map_err(error)? as u64,
         text: row.try_get("text").map_err(error)?,
         attachments: serde_json::from_str(row.try_get("attachments").map_err(error)?)
             .map_err(error)?,
-        mentions: serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?,
+        mentions: saved_mentions,
         reply_to: row.try_get("reply_to").map_err(error)?,
-        reply_auto_mention: row.try_get("reply_auto_mention").map_err(error)?,
+        reply_auto_mention: saved_reply_auto_mention,
     })
 }
 
@@ -523,20 +531,24 @@ async fn restore_send(
         existing_reply_auto_mention,
         mut quotes,
     ) = match current {
-        Some(row) if row.try_get::<i64, _>("consumed").map_err(error)? == 0 => (
-            row.try_get::<String, _>("text").map_err(error)?,
-            serde_json::from_str::<Vec<DraftAttachment>>(
-                row.try_get("attachments").map_err(error)?,
+        Some(row) if row.try_get::<i64, _>("consumed").map_err(error)? == 0 => {
+            let existing_mentions: Vec<String> =
+                serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+            let existing_reply_auto_mention =
+                super::decode_reply_auto_mention(&row, &existing_mentions)?;
+            (
+                row.try_get::<String, _>("text").map_err(error)?,
+                serde_json::from_str::<Vec<DraftAttachment>>(
+                    row.try_get("attachments").map_err(error)?,
+                )
+                .map_err(error)?,
+                existing_mentions,
+                row.try_get::<Option<String>, _>("reply_to")
+                    .map_err(error)?,
+                existing_reply_auto_mention,
+                super::decode_quotes(&row)?,
             )
-            .map_err(error)?,
-            serde_json::from_str::<Vec<String>>(row.try_get("mentions").map_err(error)?)
-                .map_err(error)?,
-            row.try_get::<Option<String>, _>("reply_to")
-                .map_err(error)?,
-            row.try_get::<Option<String>, _>("reply_auto_mention")
-                .map_err(error)?,
-            super::decode_quotes(&row)?,
-        ),
+        }
         _ => (
             String::new(),
             Vec::new(),
@@ -601,6 +613,11 @@ async fn restore_send(
     } else {
         None
     };
+    let encoded_reply_auto_mention = super::encode_reply_auto_mention(
+        next_reply_to.as_deref(),
+        next_reply_auto_mention.as_deref(),
+        expected,
+    )?;
     let encoded_attachments = serde_json::to_string(&next_attachments).map_err(error)?;
     let encoded_mentions = serde_json::to_string(&next_mentions).map_err(error)?;
 
@@ -612,7 +629,7 @@ async fn restore_send(
         .bind(&encoded_attachments)
         .bind(&encoded_mentions)
         .bind(&next_reply_to)
-        .bind(&next_reply_auto_mention)
+        .bind(&encoded_reply_auto_mention)
         .bind(&encoded_quotes)
         .bind(&forwarded)
         .bind(&owner)
@@ -629,7 +646,7 @@ async fn restore_send(
         .bind(&encoded_attachments)
         .bind(&encoded_mentions)
         .bind(&next_reply_to)
-        .bind(&next_reply_auto_mention)
+        .bind(&encoded_reply_auto_mention)
         .bind(&encoded_quotes)
         .bind(&forwarded)
         .fetch_optional(&mut *connection)
@@ -640,15 +657,18 @@ async fn restore_send(
 
     dismiss_send(connection, original).await?;
 
+    let saved_mentions: Vec<String> =
+        serde_json::from_str(saved.try_get("mentions").map_err(error)?).map_err(error)?;
+    let saved_reply_auto_mention = super::decode_reply_auto_mention(&saved, &saved_mentions)?;
     Ok(Draft {
         quotes,
         revision: saved.try_get::<i64, _>("revision").map_err(error)? as u64,
         text: saved.try_get("text").map_err(error)?,
         attachments: serde_json::from_str(saved.try_get("attachments").map_err(error)?)
             .map_err(error)?,
-        mentions: serde_json::from_str(saved.try_get("mentions").map_err(error)?).map_err(error)?,
+        mentions: saved_mentions,
         reply_to: saved.try_get("reply_to").map_err(error)?,
-        reply_auto_mention: saved.try_get("reply_auto_mention").map_err(error)?,
+        reply_auto_mention: saved_reply_auto_mention,
     })
 }
 
