@@ -17,96 +17,142 @@
  * under the License.
  */
 
-import { signal, Text, token, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { keyboardFrame, reduceMotion, signal, Text, token, View } from 'nsh';
+import { Dialog, Input, MenuButton } from 'nsh/base';
 import type { QuoteRef } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton } from '../../ui';
-import { ChatSheet } from './ChatSheet';
+import { ActionButton, Icon } from '../../ui';
+import { confirmDiscard } from '../../ui/SheetHeader';
 
 export function QuoteNoteEditor(props: {
   reference: QuoteRef;
-  required?: boolean;
   onSave: (note: string) => void;
   onCancel: () => void;
 }) {
-  const note = signal(props.reference.note ?? '');
+  const initial = props.reference.note ?? '';
+  const note = signal(initial);
+  const composing = signal(false);
+  const dirty = () => note() !== initial;
+  const cancel = async () => {
+    if (!dirty() || (await confirmDiscard())) props.onCancel();
+  };
   return (
-    <ChatSheet
-      title={tr('Comment')}
-      scrollId="quote-comment-scroll"
-      ownHeader
-      onClose={props.onCancel}
+    <Dialog
+      open
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={tr('Comment')}
+      detents={['medium', 'large']}
+      grabber
+      closeOnSwipe={!dirty()}
+      closeOnEscape={!dirty()}
+      closeOnBackdropPress={!dirty()}
+      onOpenChange={({ open }) => {
+        if (!open) props.onCancel();
+      }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        backgroundColor: token('grouped-bg'),
+        paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+        paddingBottom:
+          keyboardFrame().height > 0
+            ? 'calc(env(keyboard-inset-height) + 12px)'
+            : 'calc(env(safe-area-inset-bottom) + 12px)',
+        paddingHorizontal: spacing.pageX,
+        gap: 12,
+      }}
     >
-      <View style={{ gap: 12, paddingBottom: 16 }}>
-        <View
-          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <ActionButton
+          title={tr('Cancel')}
+          variant="quiet"
+          compact
+          minHeight={44}
+          onPress={() => void cancel()}
+        />
+        <Text
+          role="header"
+          style={{ ...type.headline, flex: 1, textAlign: 'center', color: token('foreground') }}
         >
-          <ActionButton
-            title={tr('Cancel')}
-            variant="glassQuiet"
-            compact
-            minHeight={44}
-            onPress={props.onCancel}
-          />
-          <ActionButton
-            title={tr('Save')}
-            variant="glassPrimary"
-            compact
-            minHeight={44}
-            disabled={props.required && !trimHostWhitespace(note())}
-            onPress={() => props.onSave(note())}
-          />
-        </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
-          <View style={{ width: 3, borderRadius: 2, backgroundColor: token('glass-accent') }} />
-          <View style={{ flex: 1, gap: 3 }}>
-            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-              {props.reference.label || tr('Quote')}
-            </Text>
-            <Text
-              style={{
-                ...type.footnote,
-                color: token('foreground'),
-                numberOfLines: 4,
-                textOverflow: 'ellipsis',
-              }}
-            >
-              {props.reference.text}
-            </Text>
-          </View>
-        </View>
-        <Input
-          testID="quote-comment-input"
-          accessibilityLabel={tr('Comment')}
-          value={note()}
-          multiline
-          onChange={({ value }) => note.set(value)}
+          {tr('Comment')}
+        </Text>
+        <ActionButton
+          title={tr('Save')}
+          variant="glassPrimary"
+          compact
+          pill
+          minHeight={44}
+          disabled={composing() || !trimHostWhitespace(note()) || !dirty()}
+          onPress={() => props.onSave(note())}
+        />
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View
           style={{
-            ...type.body,
-            minHeight: spacing.rowMinHeight * 2,
-            maxHeight: spacing.rowMinHeight * 4,
-            backgroundColor: token('surface'),
-            color: token('foreground'),
-            borderRadius: spacing.controlRadius,
-            paddingHorizontal: 12,
-            paddingVertical: 10,
+            width: 3,
+            alignSelf: 'stretch',
+            backgroundColor: token('primary'),
+            borderRadius: 2,
           }}
         />
-        <If when={props.reference.note}>
-          <View style={{ alignSelf: 'flex-start', maxWidth: '100%' }}>
-            <ActionButton
-              title={tr('Remove comment')}
-              variant="glassDestructive"
-              compact
-              minHeight={44}
-              onPress={() => props.onSave('')}
-            />
-          </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            style={{
+              ...type.caption,
+              color: token('primary'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.reference.label || tr('Quote')}
+          </Text>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.reference.text}
+          </Text>
+        </View>
+        <If when={initial}>
+          <MenuButton
+            accessibilityLabel={tr('More')}
+            items={[
+              { id: 'remove', label: tr('Remove comment'), icon: 'trash', destructive: true },
+            ]}
+            onSelect={() => props.onSave('')}
+            style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+          >
+            <Icon name="more" size={20} color={token('primary')} />
+          </MenuButton>
         </If>
       </View>
-    </ChatSheet>
+      <Input
+        testID="quote-comment-input"
+        accessibilityLabel={tr('Comment')}
+        placeholder={tr('Add comment')}
+        value={note()}
+        multiline
+        autoFocus
+        onChange={({ value }) => note.set(value)}
+        onCompositionChange={({ composing: active }) => composing.set(active)}
+        style={{
+          ...type.body,
+          flex: 1,
+          minHeight: spacing.rowMinHeight,
+          backgroundColor: token('surface'),
+          color: token('foreground'),
+          borderRadius: spacing.controlRadius,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+        }}
+      />
+    </Dialog>
   );
 }
