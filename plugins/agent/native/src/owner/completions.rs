@@ -1321,6 +1321,7 @@ impl Owner {
             match self
                 .prepare_notification_checked(
                     recipient,
+                    Some(candidate.request.source.run_id),
                     &route,
                     identity,
                     &render,

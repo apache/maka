@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::owner::send::PinCapture;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use maka_agent_facts::durable::{FactId, UnixMillis};
 use maka_agent_state::queue::{MessageResolution, QueueCommand, QueueEdit, RequestId};
@@ -147,6 +148,7 @@ impl Owner {
         &self,
         plan: &Plan,
         sandbox_ceiling: Option<&maka_sandbox::Sandbox>,
+        allow_baka_memory: bool,
     ) -> Result<Approval, String> {
         let (target, model, thinking) = match &plan.task.effect {
             ScheduledEffect::Session {
@@ -168,6 +170,7 @@ impl Owner {
             } => (target, model, thinking_level),
             ScheduledEffect::ExecutorSession { target, selection } => {
                 let approval = ExecutorApproval {
+                    allow_baka_memory,
                     language: self.native_language,
                     target: target.clone(),
                     selection: selection.clone(),
@@ -245,6 +248,7 @@ impl Owner {
         self.capture_background_backend(
             target,
             BackendPreference::model(model, thinking),
+            PinCapture::Excluded,
             kind,
             sandbox_ceiling,
         )
@@ -254,6 +258,7 @@ impl Owner {
         &self,
         target: &ScheduledTarget,
         backend: BackendPreference,
+        pins: PinCapture,
         kind: BackgroundKind,
         sandbox_ceiling: Option<&maka_sandbox::Sandbox>,
     ) -> Result<CapturedRun, String> {
@@ -282,13 +287,7 @@ impl Owner {
             None => native,
         };
         let captured = crate::owner::box_future(|| {
-            self.capture_current_run(
-                id,
-                Some(backend),
-                String::new(),
-                crate::owner::send::PinCapture::Excluded,
-                native.scope(),
-            )
+            self.capture_current_run(id, Some(backend), String::new(), pins, native.scope())
         })
         .await;
         let cleanup = native.finish().await;
@@ -354,6 +353,11 @@ impl Owner {
                 self.capture_background_backend(
                     &approval.target,
                     backend,
+                    if approval.allow_baka_memory {
+                        PinCapture::BakaWake
+                    } else {
+                        PinCapture::Excluded
+                    },
                     kind,
                     approval.sandbox_ceiling.as_ref(),
                 )

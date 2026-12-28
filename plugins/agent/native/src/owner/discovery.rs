@@ -1123,6 +1123,7 @@ impl Owner {
         let notification = match self
             .prepare_notification_checked(
                 &job.baka,
+                None,
                 &route,
                 &report_identity(&job.fire_id),
                 |language| {

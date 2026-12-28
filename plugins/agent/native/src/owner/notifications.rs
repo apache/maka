@@ -18,6 +18,7 @@
  */
 
 //! Background follow-ups use the original Agent admission gate and durable queue.
+use super::send::PinCapture;
 use super::*;
 use maka_agent_facts::durable::{ExecutionIdentity, FactId, RunId, UnixMillis};
 use maka_agent_facts::message::MessageOrigin;
@@ -262,8 +263,14 @@ impl Owner {
         } else {
             QueuePlacement::Followup
         };
+        let memory_source = match &origin {
+            MessageOrigin::BakaWorker { run_id, .. } => *run_id,
+            MessageOrigin::SessionCompletion { .. } => Some(source.run_id),
+            _ => None,
+        };
         self.prepare_notification_checked(
             &source.session_id,
+            memory_source,
             route,
             identity,
             render,
@@ -280,6 +287,7 @@ impl Owner {
     pub(super) async fn prepare_notification_checked(
         &self,
         session_id: &str,
+        memory_source: Option<RunId>,
         route: &ReturnRoute,
         identity: &str,
         render: impl FnOnce(Language) -> String,
@@ -308,6 +316,15 @@ impl Owner {
         {
             return Ok(None);
         }
+        let pins = if let Some(run) = memory_source
+            && self.is_baka_memory_session(session_id)
+            && matches!(route.backend, NotificationBackend::Executor { .. })
+            && !self.has_isolated_origin(run, Some(session_id)).await?
+        {
+            PinCapture::BakaWake
+        } else {
+            PinCapture::Excluded
+        };
         // A current native scope owns preparation. The stored route only selects data;
         // current Session/workspace gates and the issuer determine actual authority.
         let native = self
@@ -322,7 +339,7 @@ impl Owner {
                 session_id,
                 Some(route.backend.preference()),
                 identity.to_owned(),
-                crate::owner::send::PinCapture::Excluded,
+                pins,
                 native.scope(),
             )
             .await;

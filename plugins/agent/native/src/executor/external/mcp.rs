@@ -217,6 +217,7 @@ impl Endpoint {
         let sessions_stop = CancellationToken::new();
         let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
+            finish: tools.finish_signal(),
             tools,
             endpoint: Arc::downgrade(self),
             catalog: definitions,
@@ -346,6 +347,7 @@ pub(super) struct Bridge {
     catalog: Vec<Value>,
     state: Mutex<Admission>,
     changed: Notify,
+    pub finish: CancellationToken,
     pub cancelled: CancellationToken,
     pub failed: CancellationToken,
     pub listed: CancellationToken,
@@ -449,25 +451,6 @@ impl Bridge {
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
     }
-    pub async fn finish_turn(&self) {
-        self.tools.finish_signal().cancelled().await;
-        // Let successful calls return before the native interrupt closes their transport.
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self
-                .state
-                .lock()
-                .expect("MCP admission lock poisoned")
-                .idle()
-            {
-                return;
-            }
-            changed.await;
-        }
-    }
-
     pub fn admit(&self) -> Result<(), Error> {
         let mut state = self.state.lock().expect("MCP admission lock poisoned");
         if state.phase == Phase::Closed {
@@ -568,6 +551,11 @@ impl Bridge {
                     "Host tool admission closed",
                     None,
                 ));
+            }
+            if self.finish.is_cancelled() {
+                return Ok(
+                    CallToolResult::error(vec![ContentBlock::text(super::TURN_ENDED)]).into(),
+                );
             }
             state.pending += 1;
             let bridge = self.clone();

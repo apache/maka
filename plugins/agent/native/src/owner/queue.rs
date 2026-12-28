@@ -996,11 +996,14 @@ impl Owner {
             let mut contents = Vec::new();
             let guard = guard;
             use maka_agent_facts::memory::MemoryAdmission;
-            if queued.spec.budget_basis.is_none()
-                && matches!(
-                    queued.spec.memory_admission,
-                    MemoryAdmission::Enabled | MemoryAdmission::Disabled
-                )
+            let scheduled_wake = matches!(queued.spec.trigger, Trigger::Schedule { .. })
+                && queued.spec.memory_admission == MemoryAdmission::Enabled;
+            if scheduled_wake
+                || (queued.spec.budget_basis.is_none()
+                    && matches!(
+                        queued.spec.memory_admission,
+                        MemoryAdmission::Enabled | MemoryAdmission::Disabled
+                    ))
             {
                 queued.spec.memory_projection = None;
                 if self.is_baka_memory_session(session) && self.memory_read_enabled().await? {
@@ -1037,8 +1040,8 @@ impl Owner {
                         queued.spec.memory_projection = Some(blob.reference().clone());
                         contents.push(blob);
                     }
-                } else {
-                    queued.spec.memory_admission = MemoryAdmission::Disabled;
+                } else if queued.spec.memory_admission == MemoryAdmission::Enabled {
+                    queued.spec.memory_admission = MemoryAdmission::Excluded;
                 }
             }
             let mut admission = Admission::new(queued.spec, at, contents).with_queue(Consume {
