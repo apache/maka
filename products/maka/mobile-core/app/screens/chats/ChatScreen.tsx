@@ -4618,7 +4618,7 @@ export function ChatScreen(
             transcriptOffset = offset.y;
             stroke?.scroll(offset.y);
             if (ctrl.isRoom() && !openedTranscript) return;
-            if (props.bakaHome) scrollY.set(offset.y);
+            if (props.bakaHome || fontScale() >= 2) scrollY.set(offset.y);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -5097,7 +5097,14 @@ export function ChatScreen(
                         !foldedStatus() &&
                         hostOnline() &&
                         !ctrl.forking() &&
-                        (folded() || !subtitleLine())
+                        (folded() ||
+                          !subtitleLine() ||
+                          (fontScale() >= 2 &&
+                            !props.bakaHome &&
+                            !ctrl.isRoom() &&
+                            !pending &&
+                            !side() &&
+                            scrollY() > 1))
                           ? 0
                           : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
