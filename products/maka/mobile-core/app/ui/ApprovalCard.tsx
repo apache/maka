@@ -27,6 +27,7 @@ import {
   signal,
   Text,
   View,
+  type JSX,
   type ViewRef,
   token,
   windowSize,
@@ -265,7 +266,8 @@ export function ApprovalCard(props: {
   focusOutcome?: () => boolean;
   badge: string;
   timestamp?: string;
-  sourceLine: string;
+  sourceLine?: string;
+  children?: JSX.Element;
   title: string;
   detail?: string;
   monospaceDetail?: boolean;
@@ -354,19 +356,20 @@ export function ApprovalCard(props: {
               {props.sourceLine}
             </Text>
           </If>
-          <Text
-            ref={props.headingRef}
-            role={props.inline ? 'header' : undefined}
-            style={{
-              ...type.headline,
-              color: token('foreground'),
-              numberOfLines: props.inline ? undefined : 2,
-              textOverflow: props.inline ? undefined : 'ellipsis',
-            }}
-          >
-            {props.title}
-          </Text>
-
+          <If when={props.title}>
+            <Text
+              ref={props.headingRef}
+              role={props.inline ? 'header' : undefined}
+              style={{
+                ...type.headline,
+                color: token('foreground'),
+                numberOfLines: props.inline ? undefined : 2,
+                textOverflow: props.inline ? undefined : 'ellipsis',
+              }}
+            >
+              {props.title}
+            </Text>
+          </If>
           <If when={props.detail}>
             <View
               style={{
@@ -389,6 +392,7 @@ export function ApprovalCard(props: {
           </If>
         </View>
 
+        {props.children}
         <If
           when={props.accepted !== undefined}
           else={

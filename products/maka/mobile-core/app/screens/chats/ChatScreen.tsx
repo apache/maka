@@ -74,7 +74,7 @@ import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { BakaChoiceCard } from '../../ui/BakaChoiceCard';
-import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
+import { ApprovalDeck, type ApprovalReceipt, type PendingCardAnchor } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import {
@@ -127,7 +127,7 @@ import {
   savedHosts,
   showToast,
 } from '../../state/hostPool';
-import { BakaTitle } from './BakaHome';
+import { BakaTitle, chatsButton, pendingButton } from './BakaHome';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
@@ -276,7 +276,9 @@ import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
-import { ChatFamily, type FamilyTarget } from './ChatFamily';
+import { insertWorkerReferenceDraft } from '../../../../workbench/app/bakaWorkerStatus';
+import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
+import { activeTaskRows } from './familyRows';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './selectionStroke';
@@ -754,7 +756,11 @@ export function ChatScreen(
   props: {
     item: ScopedSession;
     backToChat?: boolean;
-    bakaHome?: { switchComputer: (rootId: string) => void; pending: () => void };
+    bakaHome?: {
+      settings: () => void;
+      switchComputer: (rootId: string) => void;
+      pending: () => void;
+    };
     zoomSource?: string;
     active: Accessor<boolean>;
     covered?: boolean;
@@ -875,7 +881,14 @@ export function ChatScreen(
         session().parentSessionId || childrenCatalog.sessions()?.length || childrenCatalog.error(),
       ),
   );
-  const familyOpen = signal(false);
+  const familyOpen = signal<'all' | 'active' | null>(null);
+  const taskGroup = computed(() =>
+    activeTaskRows(
+      props.bakaHome && !childrenCatalog.error() ? (childrenCatalog.sessions() ?? []) : [],
+      sessionId,
+    ),
+  );
+  const bakaTasks = () => taskGroup().rows;
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -906,6 +919,7 @@ export function ChatScreen(
         (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
       ),
   );
+  const assistantName = () => (isBaka() ? 'Baka' : 'Maka');
   const subtitleLine = () =>
     resolveChatSubtitleLine({
       forking: ctrl.forking(),
@@ -1043,6 +1057,25 @@ export function ChatScreen(
     inputRef.setSelection(range.start, range.end);
     inputRef.insertText(insertion.insert);
     return insertion.value;
+  };
+  const referenceTask = (task: AgentSession) => {
+    if (
+      !props.active() ||
+      !props.bakaHome ||
+      !hostOnline() ||
+      session().archived ||
+      !inputRef ||
+      composing() ||
+      dictation.active() ||
+      ctrl.sending() ||
+      selection.active()
+    )
+      return;
+    const source = composerSource();
+    const { next, inserted } = insertWorkerReferenceDraft(source, task);
+    const end = composerText().length;
+    inputRef.focus();
+    if (inserted) insertComposer({ start: end, end }, next.slice(source.length));
   };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
   const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
@@ -1453,7 +1486,7 @@ export function ChatScreen(
     );
   };
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
-    const reference = historyQuote(row, text);
+    const reference = historyQuote(row, text, assistantName());
     const anchor = combined
       ? combined.every(rowAnchor)
         ? replyAnchor(combined)
@@ -1512,7 +1545,9 @@ export function ChatScreen(
           anchor,
           preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
         },
-        selection ? draftQuote(row.key, historyQuote(row, selection), anchor) : undefined,
+        selection
+          ? draftQuote(row.key, historyQuote(row, selection, assistantName()), anchor)
+          : undefined,
       )
     );
   };
@@ -2560,7 +2595,7 @@ export function ChatScreen(
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
-              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              sender={props.turn.role === 'user' ? tr('You') : assistantName()}
               position={selection.index(key)! + 1}
               overlay={!editingLayout()}
               selected={selection.selected(message())}
@@ -2632,6 +2667,7 @@ export function ChatScreen(
             style={{ width: '100%', gap: 4 }}
           >
             <ReplyActions
+              sender={assistantName()}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
@@ -2817,6 +2853,16 @@ export function ChatScreen(
       const actions = runActions();
       const previewAction = computerAction();
       return [
+        ...(!pending && platform.os === 'ios'
+          ? [
+              {
+                id: 'new-chat',
+                label: tr('New Chat'),
+                icon: 'square.and.pencil',
+                disabled: !hostOnline(),
+              },
+            ]
+          : []),
         {
           id: 'search',
           label: tr('Search in Chat'),
@@ -2919,6 +2965,10 @@ export function ChatScreen(
   );
   const selectNavigationAction = (id: string, zoomSource?: string) => {
     if (!props.active() || selection.active()) return;
+    if (id === 'new-chat' && !props.pendingSide && hostOnline()) {
+      inputRef?.blur();
+      return props.onNewChat();
+    }
     if (id === 'search') {
       if (dictation.active()) return;
       openedTranscript = true;
@@ -2948,7 +2998,7 @@ export function ChatScreen(
         computer.set(computer() ? null : previewRun());
         return;
       case 'family':
-        if (familyAvailable()) familyOpen.set(true);
+        if (familyAvailable()) familyOpen.set('all');
         return;
       case 'fork':
         return fork(null);
@@ -2994,6 +3044,8 @@ export function ChatScreen(
   };
   const titleStatus = computed(() => {
     if (!hostOnline()) return hostStatusText(rootId);
+    if (props.bakaHome && (choices().length || inlineInteractions().length))
+      return tr('Waiting for your response');
     const run = ctrl.runTarget();
     if (!run) return null;
     return ctrl.pendingInteractions().some(({ execution }) => execution.runId === run.runId)
@@ -3008,20 +3060,14 @@ export function ChatScreen(
   const nativeHeader = computed(() => ({
     zoomTransition: reduceMotion() ? undefined : props.zoomSource,
     headerLeftItems:
-      props.bakaHome && !selection.active()
-        ? [
-            {
-              key: 'pending',
-              symbol: 'tray',
-              label: tr('Pending'),
-              onPress: props.bakaHome.pending,
-            },
-          ]
+      props.bakaHome && !props.pendingSide && !selection.active()
+        ? [chatsButton(props.onShowChats)]
         : undefined,
     headerRightItems:
       sideDraft || selection.active()
         ? []
         : [
+            ...(props.bakaHome ? [pendingButton(props.bakaHome.pending)] : []),
             ...(ctrl.isRoom()
               ? [
                   {
@@ -3164,10 +3210,11 @@ export function ChatScreen(
       title={headerTitle()}
       headerBackTitle={backTitle()}
       headerTitle={
-        props.bakaHome && savedHosts().length > 1 && !dropHint() && !selection.active() ? (
+        props.bakaHome && !dropHint() && !selection.active() ? (
           <BakaTitle
             rootId={rootId}
             choose={props.bakaHome.switchComputer}
+            settings={props.bakaHome.settings}
             status={fitsTitleStatus() ? titleStatus() : null}
           />
         ) : !dropHint() && fitsTitleStatus() && titleStatus() ? (
@@ -3207,7 +3254,8 @@ export function ChatScreen(
       onBackPress={selection.active() ? selection.cancel : undefined}
       headerVisible={!roomSpace.pluginSpaceActive()}
       statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
-      hidesBottomBarWhenPushed={!props.bakaHome}
+      animation={props.bakaHome ? 'none' : undefined}
+      hidesBottomBarWhenPushed
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -3240,7 +3288,11 @@ export function ChatScreen(
         items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
       }
       // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
-      const children = supportsFamily() && !childrenCatalog.error() && childrenCatalog.sessions();
+      const children =
+        !props.bakaHome &&
+        supportsFamily() &&
+        !childrenCatalog.error() &&
+        childrenCatalog.sessions();
       if (children && children.length) {
         let waiting = 0;
         const running: AgentSession[] = [];
@@ -3249,18 +3301,18 @@ export function ChatScreen(
           if (child.activity === 'working') running.push(child);
         }
         working = running.length;
-        items.push({
-          id: 'family',
-          zoomSource: familySource,
-          title: tr('Subagents') + ' (' + formatCount(children.length) + ')',
-          detail:
-            [
+        if (waiting || working)
+          items.push({
+            id: 'family',
+            zoomSource: familySource,
+            title: tr('Subagents'),
+            detail: [
               waiting && tr('{count} waiting', { count: waiting }),
               working && tr('{count} running', { count: working }),
             ]
               .filter(Boolean)
-              .join(' · ') || children[0].title,
-        });
+              .join(' · '),
+          });
         for (const [index, child] of running.entries()) {
           items.push({
             id: `child:${child.id}`,
@@ -3350,7 +3402,7 @@ export function ChatScreen(
       return count;
     });
     const latestControl = computed(() => {
-      if (compact() || !showLatest()) return 'absent';
+      if (compact() || !showLatest() || showPending()) return 'absent';
       return newMessages() ? 'unread' : 'arrow';
     });
     const showJumps = () =>
@@ -3761,7 +3813,7 @@ export function ChatScreen(
       if (queueEditor() && pageHeight() < 400 && composerSheet() === null)
         composerSheet.set('pending');
     });
-    const bottomGap = () => (compact() ? 6 : props.bakaHome && !keyboardHeight() ? 14 : 8);
+    const bottomGap = () => (compact() ? 6 : 8);
     const composerMinHeight = () => Math.max(48, composerInputHeight() + 12);
     const composerHeight = () => {
       const measured = composerLayout();
@@ -4146,6 +4198,66 @@ export function ChatScreen(
       />
     );
 
+    const canShowBakaBar = () =>
+      !!props.bakaHome &&
+      familyEnabled() &&
+      hostOnline() &&
+      !selection.active() &&
+      !searching() &&
+      !compact() &&
+      !keyboardHeight() &&
+      !hasReferences() &&
+      !attachmentCount() &&
+      !hasQueueDock() &&
+      !hasDeliveryDock() &&
+      !dictation.active() &&
+      !suggestions.visible() &&
+      !dropHint();
+    const pendingCount = () => choices().length + inlineInteractions().length;
+    const choiceAnchor = signal<PendingCardAnchor>();
+    const deckAnchor = signal<PendingCardAnchor>();
+    const footerHeight = signal(0);
+    const contentHeight = signal(0);
+    const scrollY = signal(0);
+    const firstPending = () => (choices().length ? choiceAnchor() : deckAnchor());
+    // Footer children report positions relative to the footer, not to the List.
+    const footerTop = () => contentHeight() - transcriptBottom() - tailGap() - footerHeight();
+    const pendingDirection = computed(() => {
+      if (!canShowBakaBar() || !pendingCount()) return;
+      const anchor = firstPending();
+      if (!anchor) return;
+      const top = footerTop() + anchor.top - scrollY();
+      if (top < transcriptTop() - 1) return 'up';
+      if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
+    });
+    const showPending = () => !!pendingDirection();
+    const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
+    const pendingLabel = () =>
+      tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
+    const jumpToPending = () => {
+      const list = transcriptRef();
+      const anchor = firstPending();
+      if (!list || !anchor || !showPending()) return;
+      pagingDrag = undefined;
+      cancelJump();
+      clearSections();
+      followLatest.set(false);
+      const animated = !reduceMotion() && !screenReaderEnabled();
+      const index = transcript().length - 1;
+      // Pin to the last row's trailing edge so measuring virtual rows can't move the target.
+      if (index >= 0) {
+        list.scrollToIndex({
+          index,
+          viewPosition: 1,
+          viewOffset: transcriptTop() - pageHeight() - transcriptGap - anchor.top,
+          animated,
+        });
+      } else {
+        list.scrollToOffset({ offset: footerTop() + anchor.top - transcriptTop(), animated });
+      }
+      const heading = anchor.heading();
+      if (heading && screenReaderEnabled()) setAccessibilityFocus(heading);
+    };
     function BottomDock(dock: { children?: JSX.Element }) {
       return (
         <View
@@ -4281,6 +4393,7 @@ export function ChatScreen(
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
+            if (props.bakaHome) contentHeight.set(size.height);
             stroke?.layout();
             folded.set(reading.contentHeight(folded(), size.height));
           }}
@@ -4302,6 +4415,7 @@ export function ChatScreen(
             transcriptOffset = offset.y;
             stroke?.scroll(offset.y);
             if (ctrl.isRoom() && !openedTranscript) return;
+            if (props.bakaHome) scrollY.set(offset.y);
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -4451,7 +4565,12 @@ export function ChatScreen(
             </View>
           }
           footer={
-            <View style={{ gap: 16 }}>
+            <View
+              onLayout={
+                props.bakaHome ? ({ bounds }) => footerHeight.set(bounds.size.height) : undefined
+              }
+              style={{ gap: 16 }}
+            >
               <If when={ctrl.roomWindow()?.page.after}>
                 {(id) => (
                   <ActionButton
@@ -4516,8 +4635,9 @@ export function ChatScreen(
                 of={choices()}
                 key={(card) => card.generation + ':' + card.sequence + ':' + card.choices.id}
               >
-                {(card) => (
+                {(card, index) => (
                   <BakaChoiceCard
+                    onAnchor={props.bakaHome && index() === 0 ? choiceAnchor.set : undefined}
                     rootId={rootId}
                     sessionId={sessionId}
                     card={card()}
@@ -4537,6 +4657,7 @@ export function ChatScreen(
                 )}
               </Each>
               <ApprovalDeck
+                onAnchor={props.bakaHome ? deckAnchor.set : undefined}
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
@@ -4929,13 +5050,54 @@ export function ChatScreen(
               compact={compact()}
             />
           </If>
+          <If when={showPending()}>
+            <Button
+              testID="baka-pending"
+              accessibilityLabel={pendingLabel()}
+              onPress={jumpToPending}
+              style={{
+                ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                minHeight: platform.os === 'android' ? 48 : spacing.rowMinHeight,
+                paddingHorizontal: 14,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                marginBottom: 6,
+              }}
+            >
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  flexShrink: 1,
+                  color: token('glass-foreground'),
+                }}
+              >
+                {pendingLabel()}
+              </Text>
+              <View
+                style={{ transform: [{ rotate: pendingDirection() === 'up' ? '180deg' : '0deg' }] }}
+              >
+                <Icon name="arrowDown" size={15} color={token('glass-muted')} />
+              </View>
+            </Button>
+          </If>
+          <If when={showTasks()}>
+            <BakaTaskButton group={taskGroup()} onPress={() => familyOpen.set('active')} />
+          </If>
           <If when={hasChatSettings()}>
             <PredictionRow
               rootId={rootId}
               sessionId={sessionId}
               ctrl={ctrl}
               active={props.active()}
-              occupied={hasContent() || dictation.active() || suggestions.visible()}
+              occupied={
+                hasContent() ||
+                dictation.active() ||
+                suggestions.visible() ||
+                !!showTasks() ||
+                (!!props.bakaHome && hasInteractions())
+              }
               insert={editComposer}
             />
           </If>
@@ -5432,7 +5594,12 @@ export function ChatScreen(
             rootId={rootId}
             session={session()}
             childrenCatalog={childrenCatalog}
-            sides={canBranch() ? sideCatalog : undefined}
+            sides={familyOpen() === 'all' && canBranch() ? sideCatalog : undefined}
+            tasks={
+              familyOpen() === 'active'
+                ? { group: taskGroup(), reference: referenceTask }
+                : undefined
+            }
             onOpenSide={openContextSide}
             onOpen={(target) => {
               // The picker row disappears with its sheet. Only children have a card on this page.
@@ -5440,7 +5607,7 @@ export function ChatScreen(
                 target.kind === 'session' && target.session.parentSessionId === sessionId;
               props.onFamily!(target, child ? contextSource('family') : undefined);
             }}
-            onClose={() => familyOpen.set(false)}
+            onClose={() => familyOpen.set(null)}
           />
         </If>
         <If when={canBranch() || sideDraft?.uncertain()}>

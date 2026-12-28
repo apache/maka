@@ -202,7 +202,10 @@ function DeckHeader(props: {
   );
 }
 
+export type PendingCardAnchor = { top: number; heading: () => ViewRef | undefined };
+
 export function ApprovalDeck(props: {
+  onAnchor?: (anchor: PendingCardAnchor) => void;
   pending: readonly AgentInteractionRecord[];
   receipts: readonly ApprovalReceipt[];
   sourceLine: string;
@@ -261,7 +264,18 @@ export function ApprovalDeck(props: {
         )}
       </Each>
       <If when={rows().length > 0}>
-        <View style={{ marginVertical: stacked() ? 8 : 0 }}>
+        <View
+          onLayout={({ bounds }) =>
+            props.onAnchor?.({
+              top: bounds.origin.y,
+              heading: () => {
+                const id = focus().requestId;
+                return id === null ? undefined : headings.get(id);
+              },
+            })
+          }
+          style={{ marginVertical: stacked() ? 8 : 0 }}
+        >
           <If when={props.submitting}>
             <Text role="status" style={{ ...type.footnote, color: token('muted-foreground') }}>
               {tr('Sending…')}
