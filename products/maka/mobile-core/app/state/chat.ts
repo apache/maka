@@ -80,10 +80,17 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { currentObservation, templateDelivery, type TemplateSource } from './chatObservation';
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
-import { dismissInboxRequest, refreshHostInbox } from './inbox';
+import {
+  dismissInboxRequest,
+  inboxRequestKey,
+  isInboxItemBusy,
+  refreshHostInbox,
+  withInboxResponse,
+} from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   isHostBakaSession,
@@ -223,11 +230,11 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
   return merged;
 }
 
-export function historyQuote(row: HistoryRow, text: string): QuoteRef {
+export function historyQuote(row: HistoryRow, text: string, assistant: string): QuoteRef {
   const { messageId, turnId, role } = row.first;
   return {
     text: trimHostWhitespace(text),
-    label: role === 'user' ? tr('You') : 'Maka',
+    label: role === 'user' ? tr('You') : assistant,
     sourceMessageId: messageId ?? undefined,
     sourceTurnId: turnId ?? undefined,
   };
@@ -876,12 +883,10 @@ export function createConversationController(
 ) {
   const sessionId = initialSession.id;
   const observed = signal<{ generation: number; value: AgentObservation } | null>(null);
-  const observation = () => {
-    const snapshot = observed();
-    return snapshot && snapshot.generation === activeHostInfo(rootId)?.generation
-      ? snapshot.value
-      : null;
-  };
+  const watchObserveTip = signal<{ generation: number; through: number }>();
+  const observation = () => currentObservation(observed(), activeHostInfo(rootId)?.generation);
+  const settledObservation = () =>
+    currentObservation(observed(), activeHostInfo(rootId)?.generation, watchObserveTip());
   const selectedBackend = () => {
     const current = observation();
     return current?.session.backend ?? current?.rememberedBackend ?? null;
@@ -1064,7 +1069,12 @@ export function createConversationController(
   });
   const pendingInteractions = computed(() => interactions().rows);
   const models = signal<ModelChoice[]>([]);
-  const responding = () => interactions().responding;
+  const responding = () =>
+    interactions().responding ??
+    interactions().rows.find((record) =>
+      isInboxItemBusy(inboxRequestKey(rootId, sessionId, record.requestId)),
+    ) ??
+    null;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {
     const state = interactionSync();
@@ -2233,9 +2243,11 @@ export function createConversationController(
   };
   const canSendTemplate = () =>
     active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
-  const sendTemplate = async (text: string) => {
+  const sendTemplate = async (source: TemplateSource, text: string) => {
     if (!canSendTemplate()) return false;
-    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, 'steer');
+    const delivery = templateDelivery(source, settledObservation());
+    if (!delivery) return false;
+    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, delivery);
   };
   const failedSend = (id: number) =>
     composerSends().find(
@@ -2359,18 +2371,7 @@ export function createConversationController(
     }
   };
 
-  const watchObserveTip = signal<{ generation: number; through: number }>();
   const completedEventTurn = signal<string | null>(null);
-  const predictionObservation = () => {
-    const obs = observation();
-    const tip = watchObserveTip();
-    return obs &&
-      tip &&
-      tip.generation === activeHostInfo(rootId)?.generation &&
-      obs.through < tip.through
-      ? null
-      : obs;
-  };
   const predictionDismissed = (turnId: string) => {
     const turn = predictionTurns.get(key);
     return turn?.turnId === turnId && turn.kind === 'dismissed';
@@ -2736,9 +2737,15 @@ export function createConversationController(
     answer: Record<string, unknown>,
   ) => {
     const generation = activeGeneration;
-    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+    if (
+      !active() ||
+      !isCurrent(generation) ||
+      responding() ||
+      !canSubmitInteraction(interactions(), record)
+    )
       return null;
     const { requestId } = record;
+    const key = inboxRequestKey(rootId, sessionId, requestId);
     interactions.update((queue) => ({ ...queue, responding: record }));
     const remove = () => {
       interactions.update((queue) => ({
@@ -2748,41 +2755,46 @@ export function createConversationController(
       dismissInboxRequest(rootId, sessionId, requestId);
     };
     try {
-      const result = await hostMutate<AgentInteractionResult>(
-        'agent',
-        'respond',
-        { sessionId, requestId, answer },
-        { rootId, generation },
-      );
-      if (!isCurrent(generation)) return null;
-      if (result.kind === 'rejected') {
-        if (result.reason === 'closed') remove();
-        throw approvalRejectionError(result.reason);
-      }
-      const outcome = matchingOutcome(record, result.record);
-      if (!outcome) throw new Error(tr('Request is unavailable'));
-      remove();
-      refreshHostInbox(rootId);
-      void loadInteractions();
-      void loadObserve();
-      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
-      if (!active()) return null;
-      const accepted = approvalOutcome(outcome);
+      const receipt = await withInboxResponse(key, async () => {
+        try {
+          const result = await hostMutate<AgentInteractionResult>(
+            'agent',
+            'respond',
+            { sessionId, requestId, answer },
+            { rootId, generation },
+          );
+          if (!isCurrent(generation)) return null;
+          if (result.kind === 'rejected') {
+            if (result.reason === 'closed') remove();
+            throw approvalRejectionError(result.reason);
+          }
+          const outcome = matchingOutcome(record, result.record);
+          if (!outcome) throw new Error(tr('Request is unavailable'));
+          remove();
+          refreshHostInbox(rootId);
+          void loadInteractions();
+          void loadObserve();
+          void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+          return result.record;
+        } catch (cause) {
+          if (isCurrent(generation)) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+            if (active()) {
+              hapticNotification('error');
+              showToast(message);
+            }
+            void loadInteractions();
+          }
+          return null;
+        }
+      });
+      if (!receipt || !active()) return null;
+      const accepted = approvalOutcome(receipt.outcome);
       hapticNotification(accepted === false ? 'warning' : 'success');
       return accepted;
-    } catch (cause) {
-      if (isCurrent(generation)) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
-        if (active()) {
-          hapticNotification('error');
-          showToast(message);
-        }
-        void loadInteractions();
-      }
-      return null;
     } finally {
-      if (!disposed && responding() === record)
+      if (!disposed && interactions().responding === record)
         interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
@@ -3028,7 +3040,7 @@ export function createConversationController(
     forking,
     observation,
     lastObservation,
-    predictionObservation,
+    settledObservation,
     completedEventTurn,
     predictionDismissed,
     dismissPrediction,

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, signal, Text, token, View } from 'nsh';
+import { cleanup, signal, Text, token, View, type ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
 import {
   canSubmitChoice,
@@ -32,6 +32,7 @@ import { choiceRequest, type Choice } from '../state/bakaChoices';
 import { settleBakaChoice } from '../state/sessions';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
+import type { PendingCardAnchor } from './ApprovalDeck';
 import { Button } from './Button';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
@@ -40,6 +41,7 @@ export function BakaChoiceCard(props: {
   rootId: string;
   sessionId: string;
   card: Choice & { generation: number };
+  onAnchor?: (anchor: PendingCardAnchor) => void;
   onSettled: (generation: number, title: string, accepted: boolean) => void;
   disabled: boolean;
 }) {
@@ -50,6 +52,7 @@ export function BakaChoiceCard(props: {
   const busy = signal(false);
   const composing = signal(false);
   const error = signal<ReturnType<typeof mapBakaChoiceErrorKey>>();
+  let heading: ViewRef | undefined;
   let mounted = true;
   cleanup(() => {
     mounted = false;
@@ -86,6 +89,7 @@ export function BakaChoiceCard(props: {
   };
   return (
     <View
+      onLayout={({ bounds }) => props.onAnchor?.({ top: bounds.origin.y, heading: () => heading })}
       style={{
         backgroundColor: token('inline-card'),
         borderRadius: spacing.groupRadius,
@@ -96,7 +100,7 @@ export function BakaChoiceCard(props: {
         <Text style={{ ...type.caption, color: token('glass-muted') }}>
           {prompt().mode === 'multi' ? tr('Multiple choice') : tr('Single choice')}
         </Text>
-        <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
+        <Text ref={heading} role="header" style={{ ...type.headline, color: token('foreground') }}>
           {prompt().prompt}
         </Text>
       </View>

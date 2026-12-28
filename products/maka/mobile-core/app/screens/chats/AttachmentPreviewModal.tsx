@@ -141,27 +141,34 @@ function createPreviewActions(props: PreviewProps) {
     return state?.kind === 'ready' ? state.url : null;
   };
   type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
+  let activeGallery: ReturnType<AttachmentPreview['documentGallery']>;
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
   const document = signal<Session | null>(null);
   const action = signal<
     'preview' | 'share' | 'previewFailed' | 'shareFailed' | { issue: string } | null
   >(null);
   const sharing = () => action() === 'share' || action() === 'preview';
-  const present = async (
-    session: Session,
-    source: string,
-    gallery?: ReturnType<AttachmentPreview['documentGallery']>,
-  ) => {
+  const present = async (session: Session, source: string) => {
     action.set('preview');
     const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
     let failure: { cause: unknown } | undefined;
+    let gallery: ReturnType<AttachmentPreview['documentGallery']>;
     try {
+      const state = preview.state();
+      gallery =
+        !image && state?.kind === 'ready' && state.request.messageItems
+          ? preview.documentGallery(
+              (mime) => iosAttachments.supportsDocument(mime),
+              (index, url, mime, name) => session.handle.supply(index, url, mime, name),
+            )
+          : undefined;
+      activeGallery = gallery;
       const result = await session.present(
         source,
         url,
         gallery
           ? session.handle
-              .presentGallery(source, gallery.index, gallery.count, gallery.request)
+              .presentGallery(source, gallery.index, gallery.count, gallery.request, tr('Loading…'))
               .then(() => null)
           : session.handle.present(source),
         props.markup,
@@ -173,6 +180,11 @@ function createPreviewActions(props: PreviewProps) {
       }
     } catch (cause) {
       failure = { cause };
+    } finally {
+      if (activeGallery === gallery) {
+        gallery?.dispose();
+        activeGallery = undefined;
+      }
     }
     const next = documentResult(
       document(),
@@ -215,20 +227,13 @@ function createPreviewActions(props: PreviewProps) {
       document.set(session);
       cleanup(() => {
         document.set(null);
+        activeGallery?.dispose();
+        activeGallery = undefined;
         session.dispose();
       });
-    }
-    route.set(next.kind);
-    if (session && next.kind === 'native') {
-      const gallery = state.request.messageItems
-        ? preview.documentGallery(
-            (mime) => iosAttachments.supportsDocument(mime),
-            (index, url, mime, name) => session.handle.supply(index, url, mime, name),
-          )
-        : undefined;
-      if (gallery) cleanup(() => gallery.dispose());
-      void present(session, next.url, gallery);
-    }
+      route.set(next.kind);
+      if (next.kind === 'native') void present(session, next.url);
+    } else route.set(next.kind);
   });
   return { route, document, action, sharing, quickLook };
 }

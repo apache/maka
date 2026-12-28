@@ -923,11 +923,12 @@ impl Statement for RemoveMembersStatement {
             notification: if changed {
                 Notification::METADATA
                     .with_sessions([self.session.clone()])
-                    .with_sessions(
-                        removed
-                            .iter()
-                            .filter_map(|m| m.strip_prefix("guest_human_").map(core::member_route)),
-                    )
+                    .with_sessions(removed.iter().map(|member| {
+                        match member.strip_prefix("guest_human_") {
+                            Some(id) => core::member_route(id),
+                            None => core::local_member_route(&self.session, member),
+                        }
+                    }))
             } else {
                 Notification::NONE
             },
