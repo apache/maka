@@ -313,38 +313,28 @@ mod tests {
     }
 
     #[test]
-    fn root_glob_denies_every_descendant() {
-        let mut policy = Policy::uniform(Access::Write);
-        policy.deny_globs.push(root().to_str().unwrap().to_owned());
-        let compiled = policy.compile().unwrap();
+    fn normalized_ancestor_globs_match_platform_roots_and_names() {
+        let deny = |pattern: &str| {
+            let mut policy = Policy::uniform(Access::Read);
+            policy.deny_globs.push(pattern.into());
+            policy.compile().unwrap()
+        };
+        let compiled = deny(root().to_str().unwrap());
         assert_eq!(compiled.access(&root()), Access::Deny);
         assert_eq!(compiled.access(&root().join("nested/file")), Access::Deny);
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn unc_share_denial_covers_mixed_case_descendants() {
-        let mut policy = Policy::uniform(Access::Read);
-        policy.deny_globs.push(r"\\server\share".into());
-        let compiled = policy.compile().unwrap();
+        #[cfg(windows)]
+        {
+            let unc = deny(r"\\server\share");
+            assert_eq!(
+                unc.access(Path::new(r"\\SERVER\Share\dir/file")),
+                Access::Deny
+            );
+            assert_eq!(unc.access(Path::new(r"\\SERVER\Share2\file")), Access::Read);
+        }
+        #[cfg(target_os = "macos")]
         assert_eq!(
-            compiled.access(Path::new(r"\\SERVER\Share\dir/file")),
-            Access::Deny
-        );
-        assert_eq!(
-            compiled.access(Path::new(r"\\SERVER\Share2\file")),
-            Access::Read
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn decomposed_ancestor_matches_composed_glob() {
-        let mut policy = Policy::uniform(Access::Read);
-        policy.deny_globs.push("/café".into());
-        let compiled = policy.compile().unwrap();
-        assert_eq!(
-            compiled.access(Path::new("/cafe\u{301}/file")),
+            deny("/café").access(Path::new("/cafe\u{301}/file")),
             Access::Deny
         );
     }
