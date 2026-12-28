@@ -226,10 +226,10 @@ fn ensure_ort_environment(dylib_path: &Path) -> Result<Environment, VoiceError> 
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(loaded) = guard.as_ref() {
         if loaded.dylib_path != dylib_path {
-            tracing::debug!(
+            tracing::warn!(
                 loaded = %loaded.dylib_path.display(),
                 requested = %dylib_path.display(),
-                "Reusing already initialized process-global ONNX Runtime environment"
+                "Reusing already initialized process-global ONNX Runtime environment from a different dylib path"
             );
         }
         return Ok(loaded.environment.clone());
@@ -324,16 +324,17 @@ impl<B: SileroInferenceBackend> VadDetector for SileroVadDetector<B> {
             self.input_buf[SILERO_V5_CONTEXT_SAMPLES + copy_len..SILERO_V5_INPUT_LEN].fill(0.0);
         }
 
-        // Advance rolling context to the tail 64 samples of the current frame.
-        self.context.copy_from_slice(
-            &self.input_buf[SILERO_V5_INPUT_LEN - SILERO_V5_CONTEXT_SAMPLES..SILERO_V5_INPUT_LEN],
-        );
-
         match self
             .backend
             .infer_step(&self.input_buf, &mut self.state, SILERO_V5_SAMPLE_RATE_HZ)
         {
             Ok(raw_prob) => {
+                // Only advance rolling context after a successful inference step so
+                // context and recurrent hidden state stay synchronized on transient errors.
+                self.context.copy_from_slice(
+                    &self.input_buf
+                        [SILERO_V5_INPUT_LEN - SILERO_V5_CONTEXT_SAMPLES..SILERO_V5_INPUT_LEN],
+                );
                 self.consecutive_errors = 0;
                 let confidence = if raw_prob.is_finite() {
                     raw_prob.clamp(0.0, 1.0)
@@ -431,6 +432,8 @@ fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String>
         }
     }
 
+    // Trusted local/test override only: production installs load the SHA-256-verified
+    // `onnxruntime` asset managed by `VoiceAssetManager` above.
     if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH")
         && !env_path.is_empty()
     {
@@ -596,6 +599,7 @@ mod tests {
             Ok(0.20),
             Ok(f32::NAN),
             Err(VoiceError::Backend("transient ort error".into())),
+            Ok(0.10),
             Ok(1.42),
         ]);
         let mut vad = SileroVadDetector::with_backend(backend, 0.5).unwrap();
@@ -618,16 +622,26 @@ mod tests {
         assert!(!d3.is_speech);
         assert_eq!(d3.confidence, 0.0);
 
-        // Frame 4: backend error fails closed and increments consecutive_errors.
-        let d4 = vad.detect(&frame2);
+        // Frame 4: backend error fails closed, increments consecutive_errors, and does NOT
+        // advance rolling context (verified by feeding a distinct frame afterwards).
+        let error_frame = vec![-24_000i16; 512];
+        let d4 = vad.detect(&error_frame);
         assert!(!d4.is_speech);
         assert_eq!(d4.confidence, 0.0);
         assert_eq!(vad.consecutive_errors(), 1);
 
+        // Next call after error must still receive frame2's context (0.5), NOT error_frame's.
+        let _ = vad.detect(&frame2);
+        let calls_after_err = &vad.backend().calls;
+        assert_eq!(calls_after_err.len(), 5);
+        for &sample in calls_after_err[4].0.iter().take(64) {
+            assert!((sample - 0.5).abs() < 1e-6);
+        }
+
         // Verify recorded inputs and state carry.
         {
             let calls = &vad.backend().calls;
-            assert_eq!(calls.len(), 4);
+            assert_eq!(calls.len(), 5);
             // Call 0: zero context, zero initial state, 16 kHz.
             assert_eq!(calls[0].2, 16_000);
             assert!(calls[0].0[..64].iter().all(|&v| v == 0.0));
@@ -651,7 +665,7 @@ mod tests {
         let d5 = vad.detect(&frame2);
         assert!(d5.is_speech);
         assert_eq!(d5.confidence, 1.0);
-        let after_reset = &vad.backend().calls[4];
+        let after_reset = &vad.backend().calls[5];
         assert!(after_reset.0[..64].iter().all(|&v| v == 0.0));
         assert!(after_reset.1.iter().all(|&v| v == 0.0));
     }

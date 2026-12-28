@@ -382,11 +382,21 @@ impl<D: VadDetector> EndpointTracker<D> {
         &self.config
     }
 
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
+    }
+
+    pub fn pending_residual_len(&self) -> usize {
+        self.residual.len()
+    }
+
+    pub fn total_samples(&self) -> u64 {
+        self.processed_samples
+            .saturating_add(self.residual.len() as u64)
+    }
+
     pub fn processed_duration_ms(&self) -> u64 {
-        samples_to_ms(
-            self.processed_samples
-                .saturating_add(self.residual.len() as u64),
-        )
+        samples_to_ms(self.total_samples())
     }
 
     /// Feed 16 kHz mono PCM16 samples and collect all state transitions triggered.

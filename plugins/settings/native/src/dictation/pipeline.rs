@@ -22,10 +22,13 @@
 //!
 //! Guarantees:
 //! - Single-actor serialized event ordering (`SequencedVoiceEvent::seq` strictly monotonic)
-//! - Bounded command and event channels for explicit backpressure
-//! - Chunk-size invariance across arbitrary incoming PCM frame sizes
-//! - Cancel-safe and drop-safe shutdown (interrupting in-flight `finish()` immediately,
-//!   releasing buffered PCM audio, and never committing stale transcripts)
+//! - Bounded command and event channels for explicit backpressure, paired with a dedicated
+//!   non-blocking terminal delivery slot so slow consumers never deadlock `finish()`/`cancel()`
+//!   and never silently lose the final `Final` / `Cancelled` / `Failed` event
+//! - Atomic terminal commitment ensuring `finish()` return value, `coordinator.state()`,
+//!   and the terminal event stream are 100% consistent under concurrent cancellation
+//! - Sample-accurate VAD boundary slicing for `streaming && !built_in_vad` engines so
+//!   multi-utterance chunks stay strictly chunk-size invariant
 //! - Zero regression to existing single-shot dictation (`execute_transcription()`)
 
 use super::ResolvedEndpoint;
@@ -35,8 +38,9 @@ use super::silero_vad::{
     ActiveVadInfo, DEFAULT_SILERO_SPEECH_THRESHOLD, VadSelectionPolicy, resolve_vad_detector,
 };
 use super::streaming::{
-    AudioChunk, TranscriptEvent, UtteranceRangeMs, VoiceBackendTier, VoiceEngine,
-    VoiceEngineCapabilities, VoiceError, VoiceSession, VoiceSessionConfig, VoiceSessionState,
+    AudioChunk, AudioFormat, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, UtteranceRangeMs,
+    VOICE_SAMPLE_RATE_HZ, VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError,
+    VoiceSession, VoiceSessionConfig, VoiceSessionState,
 };
 use super::vad::{EndpointEvent, EndpointReason, EndpointTracker, VadDetector};
 use serde::{Deserialize, Serialize};
@@ -164,24 +168,60 @@ impl VoiceCancellationHandle {
     }
 }
 
-/// Receiver half of the bounded, strictly ordered streaming voice event channel.
+/// Receiver half of the bounded, strictly ordered streaming voice event stream.
+///
+/// Drains all buffered non-terminal events from the bounded `mpsc` queue first, then
+/// yields the guaranteed terminal event (`Final`, `Cancelled`, or `Failed`) from the
+/// dedicated terminal slot once the coordinator exits.
 pub struct StreamingEventReceiver {
     rx: mpsc::Receiver<SequencedVoiceEvent>,
+    terminal_rx: Option<oneshot::Receiver<SequencedVoiceEvent>>,
+    rx_closed: bool,
 }
 
 impl StreamingEventReceiver {
     pub async fn recv(&mut self) -> Option<SequencedVoiceEvent> {
-        self.rx.recv().await
+        if !self.rx_closed {
+            if let Some(ev) = self.rx.recv().await {
+                return Some(ev);
+            }
+            self.rx_closed = true;
+        }
+        if let Some(term_rx) = self.terminal_rx.take() {
+            return term_rx.await.ok();
+        }
+        None
     }
 
     pub fn try_recv(&mut self) -> Result<SequencedVoiceEvent, mpsc::error::TryRecvError> {
-        self.rx.try_recv()
+        if !self.rx_closed {
+            match self.rx.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    return Err(mpsc::error::TryRecvError::Empty);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.rx_closed = true;
+                }
+            }
+        }
+        if let Some(mut term_rx) = self.terminal_rx.take() {
+            match term_rx.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    self.terminal_rx = Some(term_rx);
+                    return Err(mpsc::error::TryRecvError::Empty);
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {}
+            }
+        }
+        Err(mpsc::error::TryRecvError::Disconnected)
     }
 
-    /// Drain all remaining events until the coordinator closes the channel.
+    /// Drain all remaining events (including the terminal slot) until the stream completes.
     pub async fn collect_all(mut self) -> Vec<SequencedVoiceEvent> {
         let mut events = Vec::new();
-        while let Some(ev) = self.rx.recv().await {
+        while let Some(ev) = self.recv().await {
             events.push(ev);
         }
         events
@@ -201,6 +241,11 @@ enum CoordinatorCommand {
     },
 }
 
+enum FinishOutcome {
+    Committed(Result<TranscriptEvent, VoiceError>),
+    Cancelled,
+}
+
 /// Owning control handle for an active streaming voice session.
 ///
 /// Dropping the coordinator automatically signals cancellation so the background
@@ -210,7 +255,7 @@ pub struct StreamingVoiceCoordinator {
     engine_id: String,
     tier: VoiceBackendTier,
     vad_info: Option<ActiveVadInfo>,
-    format: super::streaming::AudioFormat,
+    format: AudioFormat,
     cmd_tx: mpsc::Sender<CoordinatorCommand>,
     cancel_token: CancellationToken,
     state_rx: watch::Receiver<VoiceSessionState>,
@@ -283,10 +328,14 @@ impl StreamingVoiceCoordinator {
         let caps = engine.capabilities();
         let engine_id = engine.engine_id().to_owned();
         let format = config.session.format;
+        let effective_max_bytes = config.session.max_audio_bytes.min(caps.max_audio_bytes);
+        let effective_max_duration_ms = config.session.max_duration_ms.min(caps.max_duration_ms);
+        let effective_max_samples = format.samples_for_duration_ms(effective_max_duration_ms);
         let session = engine.start_session(config.session).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(config.command_channel_capacity);
         let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);
+        let (terminal_tx, terminal_rx) = oneshot::channel();
         let cancel_token = CancellationToken::new();
         let (state_tx, state_rx) = watch::channel(VoiceSessionState::Active);
 
@@ -304,9 +353,15 @@ impl StreamingVoiceCoordinator {
         let task_handle = tokio::spawn(run_coordinator_loop(CoordinatorActor {
             session,
             capabilities: caps,
+            format,
+            effective_max_bytes,
+            effective_max_samples,
+            accepted_bytes: 0,
+            accepted_samples: 0,
             tracker,
             cmd_rx,
             event_tx,
+            terminal_tx: Some(terminal_tx),
             cancel_token: cancel_token.clone(),
             state_tx,
             next_seq: 2,
@@ -323,7 +378,11 @@ impl StreamingVoiceCoordinator {
                 state_rx,
                 task_handle: Some(task_handle),
             },
-            StreamingEventReceiver { rx: event_rx },
+            StreamingEventReceiver {
+                rx: event_rx,
+                terminal_rx: Some(terminal_rx),
+                rx_closed: false,
+            },
         ))
     }
 
@@ -403,7 +462,7 @@ impl StreamingVoiceCoordinator {
     pub async fn finish(&mut self) -> Result<TranscriptEvent, VoiceError> {
         if self.cancel_token.is_cancelled() {
             let _ = self.await_task().await;
-            return Err(VoiceError::SessionCancelled);
+            return Err(self.closed_error());
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let send_ok = tokio::select! {
@@ -461,9 +520,17 @@ impl Drop for StreamingVoiceCoordinator {
 struct CoordinatorActor {
     session: Box<dyn VoiceSession>,
     capabilities: VoiceEngineCapabilities,
+    format: AudioFormat,
+    effective_max_bytes: usize,
+    effective_max_samples: usize,
+    accepted_bytes: usize,
+    accepted_samples: usize,
     tracker: Option<EndpointTracker<Box<dyn VadDetector>>>,
     cmd_rx: mpsc::Receiver<CoordinatorCommand>,
     event_tx: mpsc::Sender<SequencedVoiceEvent>,
+    /// Dedicated non-blocking terminal delivery slot so slow consumers never deadlock
+    /// terminal emission and never lose the unique terminal event.
+    terminal_tx: Option<oneshot::Sender<SequencedVoiceEvent>>,
     cancel_token: CancellationToken,
     state_tx: watch::Sender<VoiceSessionState>,
     next_seq: u64,
@@ -477,20 +544,38 @@ impl CoordinatorActor {
     }
 
     async fn emit_cancellable(&mut self, event: StreamingVoiceEvent) -> Result<(), ()> {
-        let envelope = self.next_envelope(event);
-        tokio::select! {
+        // Reserve a channel slot BEFORE allocating a sequence number so cancellation while
+        // backpressured never burns an unsent seq and keeps delivered sequences contiguous 1..=N.
+        let permit = tokio::select! {
             biased;
-            _ = self.cancel_token.cancelled() => Err(()),
-            res = self.event_tx.send(envelope) => {
-                let _ = res;
-                Ok(())
-            }
-        }
+            _ = self.cancel_token.cancelled() => return Err(()),
+            res = self.event_tx.reserve() => match res {
+                Ok(permit) => permit,
+                Err(_) => return Ok(()),
+            },
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        permit.send(SequencedVoiceEvent { seq, event });
+        Ok(())
     }
 
-    async fn emit_terminal(&mut self, event: StreamingVoiceEvent) {
+    /// Atomically commit the single terminal event into the non-blocking terminal slot.
+    fn commit_terminal(&mut self, event: StreamingVoiceEvent) -> bool {
+        let Some(tx) = self.terminal_tx.take() else {
+            return false;
+        };
         let envelope = self.next_envelope(event);
-        let _ = self.event_tx.send(envelope).await;
+        let _ = tx.send(envelope);
+        true
+    }
+
+    fn commit_terminal_failed(&mut self, err: &VoiceError) {
+        let _ = self.state_tx.send(VoiceSessionState::Failed);
+        self.commit_terminal(StreamingVoiceEvent::Failed {
+            code: err.code().to_owned(),
+            message: err.to_string(),
+        });
     }
 
     fn finalize_cancelled(&mut self) -> Option<TranscriptEvent> {
@@ -498,37 +583,75 @@ impl CoordinatorActor {
             tracker.reset();
         }
         let cancelled = self.session.cancel();
-        let _ = self.state_tx.send(self.session.state());
+        let _ = self.state_tx.send(VoiceSessionState::Cancelled);
         if let Some(ref ev) = cancelled {
-            // Use try_send so a slow or paused consumer can never deadlock cancel().
-            let envelope = self.next_envelope(StreamingVoiceEvent::Transcript(ev.clone()));
-            let _ = self.event_tx.try_send(envelope);
+            self.commit_terminal(StreamingVoiceEvent::Transcript(ev.clone()));
+        } else {
+            self.commit_terminal(StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled));
         }
         cancelled
     }
 
+    async fn push_slice_to_session(
+        &mut self,
+        samples: Vec<i16>,
+        timestamp_ms: Option<u64>,
+    ) -> Result<bool, VoiceError> {
+        let sample_count = samples.len();
+        let byte_len = sample_count.saturating_mul(PCM16_BYTES_PER_SAMPLE);
+        let chunk = AudioChunk::new(self.format, samples, timestamp_ms)?;
+        let session_events = tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+            res = self.session.push_audio(chunk) => res?,
+        };
+        self.accepted_samples = self.accepted_samples.saturating_add(sample_count);
+        self.accepted_bytes = self.accepted_bytes.saturating_add(byte_len);
+
+        let mut emitted_endpoint = false;
+        for ev in session_events {
+            if matches!(ev, TranscriptEvent::Endpoint { .. }) {
+                emitted_endpoint = true;
+            }
+            if self
+                .emit_cancellable(StreamingVoiceEvent::Transcript(ev))
+                .await
+                .is_err()
+            {
+                return Err(VoiceError::SessionCancelled);
+            }
+        }
+        Ok(emitted_endpoint)
+    }
+
     async fn handle_push_audio(&mut self, chunk: AudioChunk) -> Result<(), VoiceError> {
+        if self.capabilities.streaming && !self.capabilities.built_in_vad && self.tracker.is_some()
+        {
+            return self.handle_push_audio_streaming_external_vad(chunk).await;
+        }
+        self.handle_push_audio_standard(chunk).await
+    }
+
+    /// Standard path for batch engines or engines with built-in VAD / no external tracker.
+    async fn handle_push_audio_standard(&mut self, chunk: AudioChunk) -> Result<(), VoiceError> {
         let samples_for_vad = self.tracker.as_ref().map(|_| chunk.samples().to_vec());
+        let sample_count = chunk.samples().len();
+        let byte_len = chunk.byte_len();
 
         let session_events = tokio::select! {
             biased;
             _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
             res = self.session.push_audio(chunk) => res?,
         };
+        self.accepted_samples = self.accepted_samples.saturating_add(sample_count);
+        self.accepted_bytes = self.accepted_bytes.saturating_add(byte_len);
 
         let vad_events = match (&mut self.tracker, samples_for_vad) {
             (Some(tracker), Some(samples)) => tracker.push_samples(&samples),
             _ => Vec::new(),
         };
 
-        // Preserve exact chronological order of VAD transitions even when a large chunk spans
-        // multiple utterances. Emit session transcript events (e.g. Partial) before the first
-        // VAD endpoint in this chunk, or after any SpeechStarted when no endpoint occurred.
-        let session_already_emitted_endpoint = session_events
-            .iter()
-            .any(|ev| matches!(ev, TranscriptEvent::Endpoint { .. }));
         let mut pending_session_events = Some(session_events);
-
         for ev in vad_events {
             match ev {
                 EndpointEvent::SpeechStarted { start_ms } => {
@@ -559,24 +682,6 @@ impl CoordinatorActor {
                     {
                         return Err(VoiceError::SessionCancelled);
                     }
-                    if self.capabilities.streaming
-                        && !self.capabilities.built_in_vad
-                        && !session_already_emitted_endpoint
-                    {
-                        let flushed = tokio::select! {
-                            biased;
-                            _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
-                            res = self.session.flush_endpoint() => res?,
-                        };
-                        if let Some(ep_ev) = flushed
-                            && self
-                                .emit_cancellable(StreamingVoiceEvent::Transcript(ep_ev))
-                                .await
-                                .is_err()
-                        {
-                            return Err(VoiceError::SessionCancelled);
-                        }
-                    }
                 }
             }
         }
@@ -591,6 +696,166 @@ impl CoordinatorActor {
                     return Err(VoiceError::SessionCancelled);
                 }
             }
+        }
+
+        let _ = self.state_tx.send(self.session.state());
+        Ok(())
+    }
+
+    /// Sample-accurate VAD-sliced push path for `streaming: true && !built_in_vad`.
+    ///
+    /// Advances the external `EndpointTracker` frame-by-frame so that when a chunk spans
+    /// one or more utterance boundaries (e.g. `[speech1, silence, speech2]`), only the
+    /// samples belonging to utterance 1 are pushed before `flush_endpoint()`, preserving
+    /// strict chunk-size invariance without mixing subsequent speech into the closed utterance.
+    async fn handle_push_audio_streaming_external_vad(
+        &mut self,
+        chunk: AudioChunk,
+    ) -> Result<(), VoiceError> {
+        if chunk.format() != self.format || chunk.is_empty() {
+            let _ = tokio::select! {
+                biased;
+                _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+                res = self.session.push_audio(chunk) => res?,
+            };
+            let _ = self.state_tx.send(self.session.state());
+            return Ok(());
+        }
+
+        // Reject ceiling violations upfront via the session before mutating tracker state.
+        let attempted_bytes = self.accepted_bytes.saturating_add(chunk.byte_len());
+        let attempted_samples = self.accepted_samples.saturating_add(chunk.samples().len());
+        if attempted_bytes > self.effective_max_bytes
+            || attempted_samples > self.effective_max_samples
+        {
+            let _ = tokio::select! {
+                biased;
+                _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+                res = self.session.push_audio(chunk) => res?,
+            };
+            let _ = self.state_tx.send(self.session.state());
+            return Ok(());
+        }
+
+        let base_ts = chunk.timestamp_ms();
+        let samples = chunk.into_samples();
+        let mut cursor = 0usize;
+        let mut pending_pcm: Vec<i16> = Vec::new();
+        let mut pending_start_offset = 0usize;
+
+        while cursor < samples.len() {
+            let (step, sub_start_abs, vad_events) = {
+                let tracker = self
+                    .tracker
+                    .as_mut()
+                    .expect("tracker verified present before entering external-VAD path");
+                let frame_len = tracker.frame_samples();
+                let residual = tracker.pending_residual_len();
+                let to_frame_end = frame_len.saturating_sub(residual).max(1);
+                let step = to_frame_end.min(samples.len() - cursor);
+                let sub_start_abs = tracker.total_samples();
+                let vad_events = tracker.push_samples(&samples[cursor..cursor + step]);
+                (step, sub_start_abs, vad_events)
+            };
+            let sub = &samples[cursor..cursor + step];
+            let sub_end_abs = sub_start_abs.saturating_add(step as u64);
+
+            let has_endpoint = vad_events
+                .iter()
+                .any(|ev| matches!(ev, EndpointEvent::EndpointReached { .. }));
+            if !has_endpoint {
+                for ev in vad_events {
+                    if let EndpointEvent::SpeechStarted { start_ms } = ev
+                        && self
+                            .emit_cancellable(StreamingVoiceEvent::SpeechStarted { start_ms })
+                            .await
+                            .is_err()
+                    {
+                        return Err(VoiceError::SessionCancelled);
+                    }
+                }
+                pending_pcm.extend_from_slice(sub);
+                cursor += step;
+                continue;
+            }
+
+            let mut sub_consumed = 0usize;
+            for ev in vad_events {
+                match ev {
+                    EndpointEvent::SpeechStarted { start_ms } => {
+                        if self
+                            .emit_cancellable(StreamingVoiceEvent::SpeechStarted { start_ms })
+                            .await
+                            .is_err()
+                        {
+                            return Err(VoiceError::SessionCancelled);
+                        }
+                    }
+                    EndpointEvent::EndpointReached { range_ms, reason } => {
+                        let ep_abs_raw = range_ms
+                            .end_ms
+                            .saturating_mul(u64::from(VOICE_SAMPLE_RATE_HZ))
+                            / 1000;
+                        let ep_abs = ep_abs_raw.clamp(
+                            sub_start_abs.saturating_add(sub_consumed as u64),
+                            sub_end_abs,
+                        );
+                        let ep_local = (ep_abs - sub_start_abs) as usize;
+                        pending_pcm.extend_from_slice(&sub[sub_consumed..ep_local]);
+                        sub_consumed = ep_local;
+
+                        let mut session_emitted_endpoint = false;
+                        if !pending_pcm.is_empty() {
+                            let seg = std::mem::take(&mut pending_pcm);
+                            let seg_ts = base_ts.map(|ts| {
+                                ts.saturating_add(
+                                    self.format.duration_ms_for_samples(pending_start_offset),
+                                )
+                            });
+                            session_emitted_endpoint =
+                                self.push_slice_to_session(seg, seg_ts).await?;
+                        }
+
+                        if self
+                            .emit_cancellable(StreamingVoiceEvent::VadEndpoint { range_ms, reason })
+                            .await
+                            .is_err()
+                        {
+                            return Err(VoiceError::SessionCancelled);
+                        }
+
+                        if !session_emitted_endpoint {
+                            let flushed = tokio::select! {
+                                biased;
+                                _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+                                res = self.session.flush_endpoint() => res?,
+                            };
+                            if let Some(ep_ev) = flushed
+                                && self
+                                    .emit_cancellable(StreamingVoiceEvent::Transcript(ep_ev))
+                                    .await
+                                    .is_err()
+                            {
+                                return Err(VoiceError::SessionCancelled);
+                            }
+                        }
+
+                        pending_start_offset = cursor + sub_consumed;
+                    }
+                }
+            }
+
+            if sub_consumed < sub.len() {
+                pending_pcm.extend_from_slice(&sub[sub_consumed..]);
+            }
+            cursor += step;
+        }
+
+        if !pending_pcm.is_empty() {
+            let seg_ts = base_ts.map(|ts| {
+                ts.saturating_add(self.format.duration_ms_for_samples(pending_start_offset))
+            });
+            let _ = self.push_slice_to_session(pending_pcm, seg_ts).await?;
         }
 
         let _ = self.state_tx.send(self.session.state());
@@ -625,7 +890,7 @@ impl CoordinatorActor {
         Ok(flushed)
     }
 
-    async fn handle_finish(&mut self) -> Result<TranscriptEvent, VoiceError> {
+    async fn handle_finish(&mut self) -> FinishOutcome {
         if let Some(tracker) = &mut self.tracker
             && let Some(EndpointEvent::EndpointReached { range_ms, reason }) = tracker.flush()
             && self
@@ -633,31 +898,33 @@ impl CoordinatorActor {
                 .await
                 .is_err()
         {
-            return Err(VoiceError::SessionCancelled);
+            return FinishOutcome::Cancelled;
         }
 
         let _ = self.state_tx.send(VoiceSessionState::Finishing);
         let outcome = tokio::select! {
             biased;
-            _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+            _ = self.cancel_token.cancelled() => return FinishOutcome::Cancelled,
             res = self.session.finish() => res,
         };
 
+        // Atomic commit point: if cancellation won before commitment, abort cleanly without
+        // emitting Final/Failed; otherwise commit atomically so state, event, and return match.
+        if self.cancel_token.is_cancelled() {
+            return FinishOutcome::Cancelled;
+        }
+
         match outcome {
             Ok(final_event) => {
-                let _ = self.state_tx.send(self.session.state());
-                self.emit_terminal(StreamingVoiceEvent::Transcript(final_event.clone()))
-                    .await;
-                Ok(final_event)
+                let _ = self.state_tx.send(VoiceSessionState::Finished);
+                self.commit_terminal(StreamingVoiceEvent::Transcript(final_event.clone()));
+                FinishOutcome::Committed(Ok(final_event))
             }
             Err(err) => {
-                let _ = self.state_tx.send(self.session.state());
-                self.emit_terminal(StreamingVoiceEvent::Failed {
-                    code: err.code().to_owned(),
-                    message: err.to_string(),
-                })
-                .await;
-                Err(err)
+                // Always converge session state to Failed on finish() errors (including EmptyAudio
+                // where the underlying session may still report Active).
+                self.commit_terminal_failed(&err);
+                FinishOutcome::Committed(Err(err))
             }
         }
     }
@@ -685,32 +952,53 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                 let res = actor.handle_push_audio(chunk).await;
                 let cancelled = matches!(res, Err(VoiceError::SessionCancelled))
                     || actor.cancel_token.is_cancelled();
-                let _ = reply.send(res);
                 if cancelled {
-                    return actor.finalize_cancelled();
+                    let cancelled_ev = actor.finalize_cancelled();
+                    let _ = reply.send(Err(VoiceError::SessionCancelled));
+                    return cancelled_ev;
                 }
+                if let Err(ref err) = res {
+                    let st = actor.session.state();
+                    let _ = actor.state_tx.send(st);
+                    if st == VoiceSessionState::Failed {
+                        actor.commit_terminal_failed(err);
+                        let _ = reply.send(res);
+                        return None;
+                    }
+                }
+                let _ = reply.send(res);
             }
             CoordinatorCommand::FlushEndpoint { reply } => {
                 let res = actor.handle_flush_endpoint().await;
                 let cancelled = matches!(res, Err(VoiceError::SessionCancelled))
                     || actor.cancel_token.is_cancelled();
-                let _ = reply.send(res);
                 if cancelled {
-                    return actor.finalize_cancelled();
+                    let cancelled_ev = actor.finalize_cancelled();
+                    let _ = reply.send(Err(VoiceError::SessionCancelled));
+                    return cancelled_ev;
                 }
+                if let Err(ref err) = res {
+                    let st = actor.session.state();
+                    let _ = actor.state_tx.send(st);
+                    if st == VoiceSessionState::Failed {
+                        actor.commit_terminal_failed(err);
+                        let _ = reply.send(res);
+                        return None;
+                    }
+                }
+                let _ = reply.send(res);
             }
-            CoordinatorCommand::Finish { reply } => {
-                let res = actor.handle_finish().await;
-                if matches!(res, Err(VoiceError::SessionCancelled))
-                    || actor.cancel_token.is_cancelled()
-                {
+            CoordinatorCommand::Finish { reply } => match actor.handle_finish().await {
+                FinishOutcome::Committed(res) => {
+                    let _ = reply.send(res);
+                    return None;
+                }
+                FinishOutcome::Cancelled => {
                     let cancelled = actor.finalize_cancelled();
                     let _ = reply.send(Err(VoiceError::SessionCancelled));
                     return cancelled;
                 }
-                let _ = reply.send(res);
-                return None;
-            }
+            },
         }
     }
 }
@@ -722,9 +1010,7 @@ mod tests {
         SILERO_V5_FRAME_SAMPLES, SILERO_V5_INPUT_LEN, SILERO_V5_STATE_LEN, SileroInferenceBackend,
         SileroVadDetector, VadBackendKind,
     };
-    use crate::dictation::streaming::{
-        VOICE_SAMPLE_RATE_HZ, VoiceEngineCapabilities, VoiceSessionStateMachine,
-    };
+    use crate::dictation::streaming::{VoiceEngineCapabilities, VoiceSessionStateMachine};
     use crate::dictation::vad::VadConfig;
     use futures_util::future::BoxFuture;
     use maka_agent_facts::configuration::policy::{DictationAudioDestination, DictationProtocol};
@@ -886,11 +1172,13 @@ mod tests {
 
     struct SlowFinishEngine {
         cancel_count: Arc<AtomicUsize>,
+        finish_delay: Duration,
     }
 
     struct SlowFinishSession {
         lifecycle: VoiceSessionStateMachine,
         cancel_count: Arc<AtomicUsize>,
+        finish_delay: Duration,
     }
 
     impl VoiceEngine for SlowFinishEngine {
@@ -916,6 +1204,7 @@ mod tests {
             config: VoiceSessionConfig,
         ) -> BoxFuture<'_, Result<Box<dyn VoiceSession>, VoiceError>> {
             let cancel_count = Arc::clone(&self.cancel_count);
+            let finish_delay = self.finish_delay;
             Box::pin(async move {
                 let lifecycle = VoiceSessionStateMachine::new(
                     config.format,
@@ -925,6 +1214,7 @@ mod tests {
                 Ok(Box::new(SlowFinishSession {
                     lifecycle,
                     cancel_count,
+                    finish_delay,
                 }) as Box<dyn VoiceSession>)
             })
         }
@@ -972,11 +1262,14 @@ mod tests {
         }
 
         fn finish(&mut self) -> BoxFuture<'_, Result<TranscriptEvent, VoiceError>> {
+            let delay = self.finish_delay;
             Box::pin(async move {
                 self.lifecycle.begin_finish()?;
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 self.lifecycle
-                    .complete_finish("should never commit".into(), true)
+                    .complete_finish("completed transcript".into(), true)
             })
         }
 
@@ -994,6 +1287,7 @@ mod tests {
         let cancel_count = Arc::new(AtomicUsize::new(0));
         let engine = SlowFinishEngine {
             cancel_count: Arc::clone(&cancel_count),
+            finish_delay: Duration::from_secs(30),
         };
         let (mut coordinator, rx) = StreamingVoiceCoordinator::start_with_engine(
             &engine,
@@ -1020,7 +1314,6 @@ mod tests {
         assert_eq!(finish_err, VoiceError::SessionCancelled);
         assert_eq!(coordinator.state(), VoiceSessionState::Cancelled);
         assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
-        // Subsequent cancel is idempotent and returns None.
         assert_eq!(coordinator.cancel().await, None);
 
         let events = rx.collect_all().await;
@@ -1036,6 +1329,404 @@ mod tests {
             events.last().unwrap().event,
             StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled)
         );
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_never_deadlocks_finish_or_cancel_and_always_delivers_terminal() {
+        // 1. Capacity-1 event channel completely full (SessionStarted already occupies slot 1):
+        //    finish() completes without blocking AND slow consumer still receives Final in order!
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let fast_engine = SlowFinishEngine {
+            cancel_count: Arc::clone(&cancel_count),
+            finish_delay: Duration::ZERO,
+        };
+        let cfg = StreamingPipelineConfig {
+            session: VoiceSessionConfig {
+                vad: None,
+                ..Default::default()
+            },
+            event_channel_capacity: 1,
+            command_channel_capacity: 4,
+            ..Default::default()
+        };
+        let (mut coord, rx) = StreamingVoiceCoordinator::start_with_engine(&fast_engine, cfg, None)
+            .await
+            .unwrap();
+
+        let final_ev = tokio::time::timeout(Duration::from_secs(1), coord.finish())
+            .await
+            .expect("finish() must never deadlock when bounded event queue is full")
+            .unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "completed transcript".into(),
+                refined: true,
+            }
+        );
+        assert_eq!(coord.state(), VoiceSessionState::Finished);
+
+        // Slow consumer draining afterwards must see SessionStarted followed by Final.
+        let events = rx.collect_all().await;
+        assert_strictly_monotonic_seq(&events);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].event, StreamingVoiceEvent::Transcript(final_ev));
+
+        // 2. Full queue + backpressured push_audio + concurrent cancel -> no deadlock AND Cancelled delivered!
+        let slow_engine = SlowFinishEngine {
+            cancel_count: Arc::clone(&cancel_count),
+            finish_delay: Duration::from_secs(30),
+        };
+        let cfg2 = StreamingPipelineConfig {
+            event_channel_capacity: 2,
+            command_channel_capacity: 4,
+            ..Default::default()
+        };
+        let (mut coord2, rx2) =
+            StreamingVoiceCoordinator::start_with_engine(&slow_engine, cfg2, None)
+                .await
+                .unwrap();
+
+        let cancel_handle = coord2.cancellation_handle();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_handle.cancel();
+        });
+
+        let push_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            coord2.push_audio(AudioChunk::pcm_16khz_mono(vec![10_000i16; 1600], Some(0)).unwrap()),
+        )
+        .await
+        .expect("backpressured push_audio must unblock immediately on cancel");
+        assert_eq!(push_res.unwrap_err(), VoiceError::SessionCancelled);
+        cancel_task.await.unwrap();
+
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), coord2.cancel())
+            .await
+            .expect("cancel must never deadlock on full event channel");
+        assert_eq!(cancelled, Some(TranscriptEvent::Cancelled));
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+
+        // Even though event queue was completely full when cancelled, terminal slot MUST deliver Cancelled!
+        let events2 = rx2.collect_all().await;
+        assert_strictly_monotonic_seq(&events2);
+        assert_eq!(
+            events2.last().unwrap().event,
+            StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_vs_concurrent_cancel_race_keeps_return_state_and_events_consistent() {
+        for delay_us in [0u64, 50, 200, 500, 1000, 2000] {
+            let cancel_count = Arc::new(AtomicUsize::new(0));
+            let engine = SlowFinishEngine {
+                cancel_count,
+                finish_delay: Duration::from_micros(500),
+            };
+            let (mut coord, rx) = StreamingVoiceCoordinator::start_with_engine(
+                &engine,
+                StreamingPipelineConfig {
+                    session: VoiceSessionConfig {
+                        vad: None,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            let cancel_handle = coord.cancellation_handle();
+            let racer = tokio::spawn(async move {
+                if delay_us > 0 {
+                    tokio::time::sleep(Duration::from_micros(delay_us)).await;
+                }
+                cancel_handle.cancel();
+            });
+
+            let finish_res = coord.finish().await;
+            racer.await.unwrap();
+            let final_state = coord.state();
+            let events = rx.collect_all().await;
+            assert_strictly_monotonic_seq(&events);
+            let terminal = &events.last().unwrap().event;
+
+            match finish_res {
+                Ok(final_ev) => {
+                    assert_eq!(final_state, VoiceSessionState::Finished);
+                    assert_eq!(terminal, &StreamingVoiceEvent::Transcript(final_ev));
+                    assert_eq!(coord.cancel().await, None);
+                }
+                Err(VoiceError::SessionCancelled) => {
+                    assert_eq!(final_state, VoiceSessionState::Cancelled);
+                    assert_eq!(
+                        terminal,
+                        &StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled)
+                    );
+                    assert_eq!(coord.cancel().await, None);
+                }
+                other => panic!("unexpected finish race outcome: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_audio_finish_and_http_error_converge_state_and_events_to_failed() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (mut empty_coord, empty_rx) = StreamingVoiceCoordinator::start_with_batch_endpoint(
+            loopback_endpoint(addr),
+            maka_network::Policy::default(),
+            StreamingPipelineConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let empty_err = empty_coord.finish().await.unwrap_err();
+        assert_eq!(empty_err, VoiceError::EmptyAudio);
+        // Must converge to Failed (never remain Active!) so state and Failed event match.
+        assert_eq!(empty_coord.state(), VoiceSessionState::Failed);
+        assert_eq!(empty_coord.cancel().await, None);
+        let empty_events = empty_rx.collect_all().await;
+        assert_strictly_monotonic_seq(&empty_events);
+        assert!(matches!(
+            empty_events.last().unwrap().event,
+            StreamingVoiceEvent::Failed { ref code, .. } if code == "voice_empty_audio"
+        ));
+
+        // Remote HTTP 500 error also converges to Failed.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await.unwrap();
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let (mut batch_coord, rx) = StreamingVoiceCoordinator::start_with_batch_endpoint(
+            loopback_endpoint(http_addr),
+            maka_network::Policy::default(),
+            StreamingPipelineConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        batch_coord
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![6_000i16; 3200], Some(0)).unwrap())
+            .await
+            .unwrap();
+        let err = batch_coord.finish().await.unwrap_err();
+        assert_eq!(err.code(), "dictation_service_unavailable");
+        assert_eq!(batch_coord.state(), VoiceSessionState::Failed);
+        assert_eq!(batch_coord.cancel().await, None);
+
+        let events = rx.collect_all().await;
+        assert_strictly_monotonic_seq(&events);
+        assert!(matches!(
+            events.last().unwrap().event,
+            StreamingVoiceEvent::Failed { ref code, .. } if code == "dictation_service_unavailable"
+        ));
+        server.await.unwrap();
+    }
+
+    /// Mock streaming engine without built-in VAD that fingerprints the exact PCM samples
+    /// received in each utterance before `flush_endpoint()` to prove chunk-size invariance.
+    struct UtteranceFingerprintEngine;
+    struct UtteranceFingerprintSession {
+        lifecycle: VoiceSessionStateMachine,
+        active_samples: Vec<i16>,
+        utterances: Vec<String>,
+    }
+
+    impl VoiceEngine for UtteranceFingerprintEngine {
+        fn engine_id(&self) -> &str {
+            "mock_utterance_fingerprint"
+        }
+
+        fn capabilities(&self) -> VoiceEngineCapabilities {
+            VoiceEngineCapabilities {
+                tier: VoiceBackendTier::FastCpu,
+                streaming: true,
+                built_in_vad: false,
+                second_pass_refinement: false,
+                vocabulary_biasing: false,
+                on_demand_runtime: false,
+                max_audio_bytes: 4 * 1024 * 1024,
+                max_duration_ms: 60_000,
+            }
+        }
+
+        fn start_session(
+            &self,
+            config: VoiceSessionConfig,
+        ) -> BoxFuture<'_, Result<Box<dyn VoiceSession>, VoiceError>> {
+            Box::pin(async move {
+                let lifecycle = VoiceSessionStateMachine::new(
+                    config.format,
+                    config.max_audio_bytes,
+                    config.max_duration_ms,
+                )?;
+                Ok(Box::new(UtteranceFingerprintSession {
+                    lifecycle,
+                    active_samples: Vec::new(),
+                    utterances: Vec::new(),
+                }) as Box<dyn VoiceSession>)
+            })
+        }
+    }
+
+    impl VoiceSession for UtteranceFingerprintSession {
+        fn state(&self) -> VoiceSessionState {
+            self.lifecycle.state()
+        }
+
+        fn push_audio(
+            &mut self,
+            chunk: AudioChunk,
+        ) -> BoxFuture<'_, Result<Vec<TranscriptEvent>, VoiceError>> {
+            Box::pin(async move {
+                if !self.lifecycle.accept_chunk(&chunk)? {
+                    return Ok(Vec::new());
+                }
+                self.active_samples.extend_from_slice(chunk.samples());
+                Ok(Vec::new())
+            })
+        }
+
+        fn latest_partial(&self) -> Option<TranscriptEvent> {
+            None
+        }
+
+        fn flush_endpoint(&mut self) -> BoxFuture<'_, Result<Option<TranscriptEvent>, VoiceError>> {
+            Box::pin(async move {
+                self.lifecycle.ensure_active()?;
+                let samples = std::mem::take(&mut self.active_samples);
+                let active_non_zero: usize = samples.iter().filter(|&&s| s != 0).count();
+                let max_amp: i16 = samples.iter().copied().max().unwrap_or(0);
+                let text = format!(
+                    "len={}:nz={}:max={}",
+                    samples.len(),
+                    active_non_zero,
+                    max_amp
+                );
+                self.utterances.push(text.clone());
+                let ep = self.lifecycle.emit_endpoint(
+                    text,
+                    false,
+                    UtteranceRangeMs {
+                        start_ms: 0,
+                        end_ms: self.lifecycle.total_duration_ms(),
+                    },
+                )?;
+                Ok(Some(ep))
+            })
+        }
+
+        fn finish(&mut self) -> BoxFuture<'_, Result<TranscriptEvent, VoiceError>> {
+            Box::pin(async move {
+                self.lifecycle.begin_finish()?;
+                let joined = self.utterances.join("|");
+                self.lifecycle.complete_finish(joined, false)
+            })
+        }
+
+        fn cancel(&mut self) -> Option<TranscriptEvent> {
+            self.active_samples.clear();
+            self.lifecycle.cancel()
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_external_vad_multi_utterance_chunk_is_strictly_chunk_size_invariant() {
+        let vad_cfg = VadConfig {
+            frame_duration_ms: 20,
+            speech_threshold: 0.02,
+            min_speech_ms: 60,
+            silence_hangover_ms: 160,
+            max_utterance_ms: 10_000,
+        };
+
+        // Two distinct utterances with different amplitudes (5000 vs 15000) so any bleed of
+        // speech2 into utterance 1 would immediately alter max_amp and sample counts!
+        let mut two_utterances = Vec::new();
+        two_utterances.extend(vec![5_000i16; 3200]); // 200 ms speech #1 (amp 5000)
+        two_utterances.extend(vec![0i16; 4800]); // 300 ms silence -> endpoint #1
+        two_utterances.extend(vec![15_000i16; 4800]); // 300 ms speech #2 (amp 15000)
+        two_utterances.extend(vec![0i16; 4800]); // 300 ms silence -> endpoint #2
+
+        let mut baseline_endpoints: Option<Vec<String>> = None;
+        let mut baseline_final: Option<TranscriptEvent> = None;
+
+        // Compare one giant single chunk containing both utterances against fine arbitrary chunks.
+        for chunk_size in [two_utterances.len(), 113, 320, 777, 2500] {
+            let (mut coordinator, rx) = StreamingVoiceCoordinator::start_with_engine(
+                &UtteranceFingerprintEngine,
+                StreamingPipelineConfig {
+                    session: VoiceSessionConfig {
+                        vad: Some(vad_cfg.clone()),
+                        ..Default::default()
+                    },
+                    vad_policy: VadSelectionPolicy::ForceEnergy,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            for slice in two_utterances.chunks(chunk_size) {
+                coordinator
+                    .push_audio(AudioChunk::pcm_16khz_mono(slice.to_vec(), None).unwrap())
+                    .await
+                    .unwrap();
+            }
+
+            let final_ev = coordinator.finish().await.unwrap();
+            let events = rx.collect_all().await;
+            assert_strictly_monotonic_seq(&events);
+
+            let endpoints: Vec<String> = events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    StreamingVoiceEvent::Transcript(TranscriptEvent::Endpoint { text, .. }) => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(endpoints.len(), 2);
+            // Utterance 1 MUST have max=5000 (proving zero bleed from speech2's amp=15000!).
+            assert!(
+                endpoints[0].ends_with(":max=5000"),
+                "utterance 1 leaked speech2 samples for chunk_size={chunk_size}: {}",
+                endpoints[0]
+            );
+            assert!(
+                endpoints[1].ends_with(":max=15000"),
+                "utterance 2 did not capture speech2 for chunk_size={chunk_size}: {}",
+                endpoints[1]
+            );
+
+            if let Some(ref expected) = baseline_endpoints {
+                assert_eq!(
+                    &endpoints, expected,
+                    "endpoint payloads must be identical across chunk_size={chunk_size}"
+                );
+            } else {
+                baseline_endpoints = Some(endpoints);
+            }
+
+            if let Some(ref expected_final) = baseline_final {
+                assert_eq!(&final_ev, expected_final);
+            } else {
+                baseline_final = Some(final_ev);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1056,6 +1747,7 @@ mod tests {
         let cancel_count = Arc::new(AtomicUsize::new(0));
         let engine = SlowFinishEngine {
             cancel_count: Arc::clone(&cancel_count),
+            finish_delay: Duration::from_secs(30),
         };
         let vad = SileroVadDetector::with_backend(MockSilero, 0.5).unwrap();
         let vad_info = ActiveVadInfo {
@@ -1083,7 +1775,6 @@ mod tests {
                 .await
                 .unwrap();
 
-        // Feed speech + hangover silence via raw PCM16 LE bytes to exercise byte decoding path.
         let mut raw_pcm = Vec::new();
         for s in synth_pcm_utterance() {
             raw_pcm.extend_from_slice(&s.to_le_bytes());
@@ -1093,7 +1784,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Drop the coordinator without finishing -> must cancel session and close channel cleanly.
+        // Drop the coordinator without finishing -> must cancel session and deliver Cancelled.
         drop(coordinator);
         let events = rx.collect_all().await;
         assert_strictly_monotonic_seq(&events);
@@ -1118,85 +1809,6 @@ mod tests {
             events.last().unwrap().event,
             StreamingVoiceEvent::Transcript(TranscriptEvent::Cancelled)
         );
-        let _ = VOICE_SAMPLE_RATE_HZ;
-    }
-
-    #[tokio::test]
-    async fn slow_consumer_backpressure_never_deadlocks_cancel_and_http_error_emits_failed() {
-        // 1. Bounded event channel (capacity = 2) filled without reading -> cancel completes immediately.
-        let cancel_count = Arc::new(AtomicUsize::new(0));
-        let engine = SlowFinishEngine {
-            cancel_count: Arc::clone(&cancel_count),
-        };
-        let cfg = StreamingPipelineConfig {
-            event_channel_capacity: 2,
-            command_channel_capacity: 4,
-            ..Default::default()
-        };
-        let (mut coordinator, _paused_rx) =
-            StreamingVoiceCoordinator::start_with_engine(&engine, cfg, None)
-                .await
-                .unwrap();
-
-        // Trigger backpressure by emitting 2 events into a capacity-2 channel already holding
-        // SessionStarted (slot 1), then cancel concurrently to verify immediate unblock with zero deadlock.
-        let cancel_handle = coordinator.cancellation_handle();
-        let cancel_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            cancel_handle.cancel();
-        });
-
-        let push_res = tokio::time::timeout(
-            Duration::from_secs(1),
-            coordinator
-                .push_audio(AudioChunk::pcm_16khz_mono(vec![10_000i16; 1600], Some(0)).unwrap()),
-        )
-        .await
-        .expect("backpressured push_audio must unblock immediately on cancel");
-        assert_eq!(push_res.unwrap_err(), VoiceError::SessionCancelled);
-        cancel_task.await.unwrap();
-
-        let cancelled = tokio::time::timeout(Duration::from_secs(1), coordinator.cancel())
-            .await
-            .expect("cancel must never deadlock on full event channel");
-        assert_eq!(cancelled, Some(TranscriptEvent::Cancelled));
-        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
-
-        // 2. Remote HTTP 500 error converges session to Failed and emits terminal Failed event.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut req = [0u8; 4096];
-            let _ = socket.read(&mut req).await.unwrap();
-            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
-            socket.write_all(resp.as_bytes()).await.unwrap();
-        });
-
-        let (mut batch_coord, rx) = StreamingVoiceCoordinator::start_with_batch_endpoint(
-            loopback_endpoint(addr),
-            maka_network::Policy::default(),
-            StreamingPipelineConfig::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        batch_coord
-            .push_audio(AudioChunk::pcm_16khz_mono(vec![6_000i16; 3200], Some(0)).unwrap())
-            .await
-            .unwrap();
-        let err = batch_coord.finish().await.unwrap_err();
-        assert_eq!(err.code(), "dictation_service_unavailable");
-        assert_eq!(batch_coord.state(), VoiceSessionState::Failed);
-        assert_eq!(batch_coord.cancel().await, None);
-
-        let events = rx.collect_all().await;
-        assert_strictly_monotonic_seq(&events);
-        assert!(matches!(
-            events.last().unwrap().event,
-            StreamingVoiceEvent::Failed { ref code, .. } if code == "dictation_service_unavailable"
-        ));
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1227,7 +1839,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Two distinct utterances inside a single chunk.
         let mut two_utterances = Vec::new();
         two_utterances.extend(vec![10_000i16; 3200]); // 200 ms speech #1
         two_utterances.extend(vec![0i16; 4800]); // 300 ms silence -> endpoint #1

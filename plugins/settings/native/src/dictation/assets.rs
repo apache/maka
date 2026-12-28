@@ -26,9 +26,14 @@
 //!
 //! Security and durability guarantees:
 //! - Strict ASF Category A license allowlist on catalog entries (rejects GPL/AGPL)
-//! - Path traversal and symlink escape protection on every read, install, and delete
-//! - Streaming download into a unique `.staging/` tempfile with incremental SHA-256
-//!   verification, byte ceiling enforcement, `sync_all()`, and atomic rename
+//! - HTTPS-only default trust boundary rejecting loopback, private, link-local,
+//!   unspecified, multicast, and cross-origin redirect targets
+//! - Path traversal, Windows reserved device name, and symlink escape protection
+//!   (including Unix `O_NOFOLLOW | O_NONBLOCK` on opens and `create_new` staging)
+//! - Off-executor blocking file I/O into a unique `.staging/` tempfile with
+//!   incremental SHA-256 verification, byte ceiling enforcement, `sync_all()`,
+//!   and atomic replacement (with rollback-safe backup swap on Windows)
+//! - In-flight staging tracking so `cleanup_staging()` never deletes active downloads
 //! - RAII cleanup on cancellation, stream failure, checksum mismatch, or drop
 
 use super::is_loopback_url;
@@ -36,10 +41,11 @@ use futures_util::future::BoxFuture;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +85,11 @@ const ALLOWED_ASF_CATEGORY_A_LICENSES: &[&str] = &[
     "MIT-0",
     "Unlicense",
     "Zlib",
+];
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Category of an on-demand local voice asset.
@@ -215,7 +226,7 @@ pub struct VoiceAssetSpec {
     pub license: String,
     /// Relative POSIX path under the voice assets root directory.
     pub relative_path: String,
-    /// Download URL (must be `https://`, or loopback `http://` only when explicitly allowed).
+    /// Download URL (must be public `https://` by default; loopback `http://` only when explicitly permitted).
     pub download_url: String,
     /// Lowercase 64-char hex SHA-256 digest of the expected file bytes.
     pub sha256: String,
@@ -226,8 +237,17 @@ pub struct VoiceAssetSpec {
 }
 
 impl VoiceAssetSpec {
-    /// Validate manifest invariants fail-closed.
+    /// Validate manifest invariants fail-closed (defaulting to strict public HTTPS URLs).
     pub fn validate(&self) -> Result<(), AssetError> {
+        self.validate_inner(false)
+    }
+
+    /// Validate manifest invariants while permitting loopback URLs (for local tests).
+    pub fn validate_with_loopback_allowed(&self) -> Result<(), AssetError> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, allow_loopback_http: bool) -> Result<(), AssetError> {
         validate_asset_id(&self.id)?;
         if self.display_name.trim().is_empty()
             || self.display_name.chars().count() > 128
@@ -258,7 +278,7 @@ impl VoiceAssetSpec {
                 "expected_bytes must be between 1 and {MAX_VOICE_ASSET_BYTES}"
             )));
         }
-        validate_download_url(&self.download_url, true)?;
+        validate_download_url(&self.download_url, allow_loopback_http)?;
         Ok(())
     }
 
@@ -388,7 +408,7 @@ impl VoiceAssetCatalog {
         catalog
     }
 
-    /// Construct a catalog from an explicit list of specs, validating every entry fail-closed.
+    /// Construct a catalog from an explicit list of specs, enforcing strict public HTTPS URLs.
     pub fn from_specs(specs: impl IntoIterator<Item = VoiceAssetSpec>) -> Result<Self, AssetError> {
         let mut catalog = Self::new();
         for spec in specs {
@@ -397,9 +417,27 @@ impl VoiceAssetCatalog {
         Ok(catalog)
     }
 
-    /// Register or replace a validated asset specification.
+    /// Construct a catalog allowing loopback URLs (explicit opt-in for local tests).
+    pub fn from_specs_allowing_loopback(
+        specs: impl IntoIterator<Item = VoiceAssetSpec>,
+    ) -> Result<Self, AssetError> {
+        let mut catalog = Self::new();
+        for spec in specs {
+            catalog.register_allowing_loopback(spec)?;
+        }
+        Ok(catalog)
+    }
+
+    /// Register or replace a validated asset specification (public HTTPS URLs only).
     pub fn register(&mut self, spec: VoiceAssetSpec) -> Result<(), AssetError> {
         spec.validate()?;
+        self.specs.insert(spec.id.clone(), spec);
+        Ok(())
+    }
+
+    /// Register or replace a validated asset specification allowing loopback test URLs.
+    pub fn register_allowing_loopback(&mut self, spec: VoiceAssetSpec) -> Result<(), AssetError> {
+        spec.validate_with_loopback_allowed()?;
         self.specs.insert(spec.id.clone(), spec);
         Ok(())
     }
@@ -605,10 +643,15 @@ pub trait AssetSource: Send + Sync {
 }
 
 /// Production HTTP/HTTPS asset downloader honoring `maka_network::Policy`.
+///
+/// Enforces same-origin redirects by default (unless explicit trusted redirect
+/// hostnames are configured), rejects HTTPS-to-HTTP downgrades, and blocks
+/// loopback / private / link-local / unspecified / multicast IP targets.
 #[derive(Clone)]
 pub struct HttpAssetSource {
     network_policy: maka_network::Policy,
     allow_loopback_http: bool,
+    allowed_redirect_hosts: Vec<String>,
     connect_timeout: Duration,
     request_timeout: Duration,
 }
@@ -618,6 +661,7 @@ impl HttpAssetSource {
         Self {
             network_policy,
             allow_loopback_http: false,
+            allowed_redirect_hosts: Vec::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_DOWNLOAD_TIMEOUT,
         }
@@ -631,20 +675,49 @@ impl HttpAssetSource {
         }
     }
 
-    fn build_client(&self, url: &Url) -> Result<reqwest::Client, AssetError> {
-        let is_loopback = is_loopback_url(url);
+    /// Explicitly allow HTTPS redirects to a curated list of trusted hostnames
+    /// (for example, CDN asset hosts like `objects.githubusercontent.com`).
+    /// Redirect targets are still validated against HTTPS and public-IP rules.
+    pub fn with_allowed_redirect_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_redirect_hosts = hosts
+            .into_iter()
+            .map(|h| h.into().trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self
+    }
+
+    fn build_client(&self, initial_url: &Url) -> Result<reqwest::Client, AssetError> {
         let allow_loopback = self.allow_loopback_http;
+        let initial_origin = UrlOrigin::from_url(initial_url);
+        let initial_scheme = initial_url.scheme().to_owned();
+        let allowed_hosts = self.allowed_redirect_hosts.clone();
+
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
                 return attempt.error("Too many HTTP redirects while downloading voice asset");
             }
-            if validate_download_url(attempt.url().as_str(), allow_loopback).is_err() {
-                return attempt.error("Redirect target violates voice asset URL trust boundary");
+            if let Err(err) = validate_redirect_target(
+                &initial_origin,
+                &initial_scheme,
+                attempt.url(),
+                allow_loopback,
+                &allowed_hosts,
+            ) {
+                return attempt.error(err.to_string());
             }
             attempt.follow()
         });
 
-        let builder = if is_loopback {
+        // Only bypass proxy policy on explicit local loopback HTTP test transport.
+        let use_loopback_test_client = self.allow_loopback_http
+            && initial_url.scheme() == "http"
+            && is_loopback_url(initial_url);
+
+        let builder = if use_loopback_test_client {
             reqwest::Client::builder()
                 .no_proxy()
                 .retry(reqwest::retry::never())
@@ -747,7 +820,7 @@ impl AssetSource for LocalFileAssetSource {
     fn fetch<'a>(
         &'a self,
         spec: &'a VoiceAssetSpec,
-        mut writer: StagingWriter,
+        writer: StagingWriter,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<StagingWriter, AssetError>> {
         Box::pin(async move {
@@ -756,30 +829,34 @@ impl AssetSource for LocalFileAssetSource {
             let rel_path = spec.relative_path.clone();
             let chunk_bytes = self.chunk_bytes;
 
-            let canonical_mirror = fs::canonicalize(&mirror_root).map_err(|err| {
-                AssetError::DownloadFailed(format!("Mirror root unavailable: {err}"))
-            })?;
-            let source_path =
-                ensure_descendant_without_symlinks(&canonical_mirror, &rel_path, true)?;
-            let mut file = File::open(&source_path).map_err(|err| {
-                AssetError::DownloadFailed(format!("Mirror asset unreadable: {err}"))
-            })?;
-            let mut buf = vec![0u8; chunk_bytes];
+            tokio::task::spawn_blocking(move || -> Result<StagingWriter, AssetError> {
+                let canonical_mirror = fs::canonicalize(&mirror_root).map_err(|err| {
+                    AssetError::DownloadFailed(format!("Mirror root unavailable: {err}"))
+                })?;
+                let source_path =
+                    ensure_descendant_without_symlinks(&canonical_mirror, &rel_path, true)?;
+                let mut file = open_regular_file_nofollow(&source_path).map_err(|err| {
+                    AssetError::DownloadFailed(format!("Mirror asset unreadable: {err}"))
+                })?;
+                let mut writer = writer;
+                let mut buf = vec![0u8; chunk_bytes];
 
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(AssetError::Cancelled);
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(AssetError::Cancelled);
+                    }
+                    let read = file
+                        .read(&mut buf)
+                        .map_err(|err| AssetError::Io(format!("Mirror read failed: {err}")))?;
+                    if read == 0 {
+                        break;
+                    }
+                    writer.write_chunk(&buf[..read])?;
                 }
-                let read = file
-                    .read(&mut buf)
-                    .map_err(|err| AssetError::Io(format!("Mirror read failed: {err}")))?;
-                if read == 0 {
-                    break;
-                }
-                writer.write_chunk(&buf[..read])?;
-                tokio::task::yield_now().await;
-            }
-            Ok(writer)
+                Ok(writer)
+            })
+            .await
+            .map_err(|_| AssetError::Io("Mirror asset copy task panicked".into()))?
         })
     }
 }
@@ -790,7 +867,9 @@ pub struct VoiceAssetManager {
     root_dir: PathBuf,
     catalog: VoiceAssetCatalog,
     source: Arc<dyn AssetSource>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// Tracks active asset operations and their live `.staging/` file paths so
+    /// `cleanup_staging()` never deletes an in-progress download.
+    in_flight: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
 }
 
 impl VoiceAssetManager {
@@ -803,7 +882,7 @@ impl VoiceAssetManager {
             root_dir: root_dir.into(),
             catalog,
             source,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -856,7 +935,8 @@ impl VoiceAssetManager {
     /// Download, verify SHA-256, and atomically install a cataloged asset.
     ///
     /// Guarantees zero leftover temporary files in `.staging/` on error, checksum
-    /// mismatch, cancellation, or future drop.
+    /// mismatch, cancellation, or future drop, and runs all blocking filesystem I/O
+    /// off Tokio worker threads.
     pub async fn install(
         &self,
         asset_id: &str,
@@ -864,21 +944,38 @@ impl VoiceAssetManager {
         on_progress: Option<ProgressCallback>,
     ) -> Result<InstalledAsset, AssetError> {
         let spec = self.spec(asset_id)?.clone();
-        spec.validate()?;
+        // Re-validate core manifest invariants (URL trust boundary is also enforced by AssetSource).
+        spec.validate_with_loopback_allowed()?;
 
-        let _in_flight_guard = self.acquire_in_flight(&spec.id)?;
-        let canonical_root = self.ensure_root_dir()?;
-        let _ = ensure_descendant_without_symlinks(&canonical_root, &spec.relative_path, false)?;
+        let in_flight_guard = self.acquire_in_flight(&spec.id)?;
+        let root_dir = self.root_dir.clone();
+        let spec_id_for_stage = spec.id.clone();
+        let rel_path_for_stage = spec.relative_path.clone();
 
-        let staging_dir = canonical_root.join(STAGING_DIR_NAME);
-        ensure_no_symlink_dir(&staging_dir)?;
-        fs::create_dir_all(&staging_dir)
-            .map_err(|err| AssetError::Io(format!("Failed creating staging dir: {err}")))?;
+        let (canonical_root, staging_path, temp_file) = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&root_dir).map_err(|err| {
+                AssetError::Io(format!("Failed creating voice asset root: {err}"))
+            })?;
+            let canonical_root = fs::canonicalize(&root_dir).map_err(|err| {
+                AssetError::Io(format!("Failed resolving voice asset root: {err}"))
+            })?;
+            let _ =
+                ensure_descendant_without_symlinks(&canonical_root, &rel_path_for_stage, false)?;
 
-        let temp_name = format!("{}-{}.part", spec.id, Uuid::new_v4());
-        let staging_path = staging_dir.join(temp_name);
-        let temp_file = File::create(&staging_path)
-            .map_err(|err| AssetError::Io(format!("Failed creating staging file: {err}")))?;
+            let staging_dir = canonical_root.join(STAGING_DIR_NAME);
+            ensure_no_symlink_dir(&staging_dir)?;
+            fs::create_dir_all(&staging_dir)
+                .map_err(|err| AssetError::Io(format!("Failed creating staging dir: {err}")))?;
+
+            let temp_name = format!("{spec_id_for_stage}-{}.part", Uuid::new_v4());
+            let staging_path = staging_dir.join(temp_name);
+            let temp_file = create_staging_file_exclusive(&staging_path)?;
+            Ok::<_, AssetError>((canonical_root, staging_path, temp_file))
+        })
+        .await
+        .map_err(|_| AssetError::Io("Staging setup task panicked".into()))??;
+
+        in_flight_guard.set_staging_path(staging_path.clone());
         let mut temp_guard = StagingTempGuard::new(staging_path.clone());
 
         let writer = StagingWriter::new(
@@ -906,15 +1003,22 @@ impl VoiceAssetManager {
             });
         }
 
-        // Re-verify target directory chain right before atomic rename.
-        let final_path =
-            ensure_descendant_without_symlinks(&canonical_root, &spec.relative_path, false)?;
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                AssetError::Io(format!("Failed creating asset parent directory: {err}"))
-            })?;
-        }
-        atomic_replace_file(&staging_path, &final_path)?;
+        let rel_path_for_commit = spec.relative_path.clone();
+        let staging_path_for_commit = staging_path.clone();
+        let final_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, AssetError> {
+            // Re-verify target directory chain right before atomic rename.
+            let final_path =
+                ensure_descendant_without_symlinks(&canonical_root, &rel_path_for_commit, false)?;
+            if let Some(parent) = final_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    AssetError::Io(format!("Failed creating asset parent directory: {err}"))
+                })?;
+            }
+            atomic_replace_file(&staging_path_for_commit, &final_path)?;
+            Ok(final_path)
+        })
+        .await
+        .map_err(|_| AssetError::Io("Staging commit task panicked".into()))??;
         temp_guard.disarm();
 
         if let Some(cb) = &on_progress {
@@ -1046,7 +1150,8 @@ impl VoiceAssetManager {
         })
     }
 
-    /// Clean up any orphaned files inside `.staging/` and return reclaimed bytes.
+    /// Clean up orphaned files inside `.staging/`, strictly skipping files belonging to
+    /// currently in-flight downloads, and return reclaimed bytes.
     pub fn cleanup_staging(&self) -> Result<u64, AssetError> {
         if !self.root_dir.exists() {
             return Ok(0);
@@ -1058,6 +1163,15 @@ impl VoiceAssetManager {
             return Ok(0);
         }
         ensure_no_symlink_dir(&staging_dir)?;
+
+        let active_staging_paths: HashSet<PathBuf> = {
+            let guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().flatten().cloned().collect()
+        };
+
         let mut reclaimed = 0u64;
         for entry in fs::read_dir(&staging_dir)
             .map_err(|err| AssetError::Io(format!("Failed listing staging dir: {err}")))?
@@ -1065,6 +1179,9 @@ impl VoiceAssetManager {
             let entry = entry
                 .map_err(|err| AssetError::Io(format!("Failed reading staging entry: {err}")))?;
             let path = entry.path();
+            if active_staging_paths.contains(&path) {
+                continue;
+            }
             let meta = fs::symlink_metadata(&path)
                 .map_err(|err| AssetError::Io(format!("Failed stat staging entry: {err}")))?;
             if meta.is_file() && !meta.file_type().is_symlink() {
@@ -1076,6 +1193,7 @@ impl VoiceAssetManager {
     }
 
     /// Report disk usage across all installed catalog assets and staging files.
+    /// Fails closed if `.staging/` has been replaced by a symlink or non-directory.
     pub fn disk_usage(&self) -> Result<VoiceAssetsDiskUsage, AssetError> {
         let mut assets = Vec::new();
         let mut installed_bytes = 0u64;
@@ -1093,7 +1211,8 @@ impl VoiceAssetManager {
         }
         let staging_bytes = if self.root_dir.exists() {
             let staging_dir = self.root_dir.join(STAGING_DIR_NAME);
-            if staging_dir.exists() && ensure_no_symlink_dir(&staging_dir).is_ok() {
+            ensure_no_symlink_dir(&staging_dir)?;
+            if staging_dir.exists() {
                 sum_regular_files_non_recursive(&staging_dir)
             } else {
                 0
@@ -1129,9 +1248,10 @@ impl VoiceAssetManager {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.insert(asset_id.to_owned()) {
+        if guard.contains_key(asset_id) {
             return Err(AssetError::AlreadyInProgress(asset_id.to_owned()));
         }
+        guard.insert(asset_id.to_owned(), None);
         Ok(InFlightGuard {
             asset_id: asset_id.to_owned(),
             in_flight: Arc::clone(&self.in_flight),
@@ -1141,7 +1261,19 @@ impl VoiceAssetManager {
 
 struct InFlightGuard {
     asset_id: String,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    in_flight: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
+}
+
+impl InFlightGuard {
+    fn set_staging_path(&self, path: PathBuf) {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.get_mut(&self.asset_id) {
+            *slot = Some(path);
+        }
+    }
 }
 
 impl Drop for InFlightGuard {
@@ -1200,7 +1332,8 @@ pub fn validate_asset_id(asset_id: &str) -> Result<(), AssetError> {
     Ok(())
 }
 
-/// Validate that a relative POSIX path cannot traverse outside the voice asset root.
+/// Validate that a relative POSIX path cannot traverse outside the voice asset root
+/// and is safe across macOS, Linux, and Windows filesystems.
 pub fn validate_relative_asset_path(relative_path: &str) -> Result<(), AssetError> {
     if relative_path.is_empty() || relative_path.len() > MAX_RELATIVE_PATH_CHARS {
         return Err(AssetError::UnsafePath(format!(
@@ -1211,9 +1344,12 @@ pub fn validate_relative_asset_path(relative_path: &str) -> Result<(), AssetErro
         || relative_path.chars().any(char::is_control)
         || relative_path.contains('\\')
         || relative_path.contains(':')
+        || relative_path.starts_with('/')
+        || relative_path.ends_with('/')
+        || relative_path.contains("//")
     {
         return Err(AssetError::UnsafePath(
-            "relative_path contains forbidden path characters".into(),
+            "relative_path contains forbidden path characters or empty segments".into(),
         ));
     }
     let path = Path::new(relative_path);
@@ -1222,17 +1358,33 @@ pub fn validate_relative_asset_path(relative_path: &str) -> Result<(), AssetErro
             "relative_path must be relative".into(),
         ));
     }
-    let mut components = path.components().peekable();
-    let Some(first) = components.peek() else {
-        return Err(AssetError::UnsafePath("relative_path is empty".into()));
-    };
-    if matches!(first, Component::Normal(seg) if *seg == STAGING_DIR_NAME) {
+    let segments: Vec<&str> = relative_path.split('/').collect();
+    if segments.first().copied() == Some(STAGING_DIR_NAME) {
         return Err(AssetError::UnsafePath(
             "relative_path may not target internal staging directory".into(),
         ));
     }
+    for segment in &segments {
+        if segment.is_empty() || *segment == "." || *segment == ".." {
+            return Err(AssetError::UnsafePath(
+                "relative_path contains disallowed path segment".into(),
+            ));
+        }
+        if segment.ends_with(' ') || segment.ends_with('.') {
+            return Err(AssetError::UnsafePath(
+                "relative_path segment must not end with space or dot".into(),
+            ));
+        }
+        let stem = segment.split('.').next().unwrap_or(segment);
+        let upper = stem.to_ascii_uppercase();
+        if WINDOWS_RESERVED_DEVICE_NAMES.contains(&upper.as_str()) {
+            return Err(AssetError::UnsafePath(format!(
+                "relative_path segment '{segment}' uses a Windows reserved device name"
+            )));
+        }
+    }
     let mut normal_count = 0usize;
-    for comp in components {
+    for comp in path.components() {
         match comp {
             Component::Normal(seg) if !seg.is_empty() => {
                 normal_count += 1;
@@ -1244,9 +1396,9 @@ pub fn validate_relative_asset_path(relative_path: &str) -> Result<(), AssetErro
             }
         }
     }
-    if normal_count == 0 {
+    if normal_count != segments.len() {
         return Err(AssetError::UnsafePath(
-            "relative_path must contain at least one path segment".into(),
+            "relative_path normalization mismatch".into(),
         ));
     }
     Ok(())
@@ -1266,6 +1418,55 @@ pub fn validate_sha256_hex(digest: &str) -> Result<(), AssetError> {
     Ok(())
 }
 
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_benchmark
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_disallowed_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn is_non_public_or_loopback_host(url: &Url) -> bool {
+    if is_loopback_url(url) {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        };
+    }
+    false
+}
+
 fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Url, AssetError> {
     let url = Url::parse(raw)
         .map_err(|_| AssetError::UntrustedUrl("Invalid voice asset download URL".into()))?;
@@ -1274,13 +1475,86 @@ fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Url, As
             "Voice asset download URL must not embed credentials".into(),
         ));
     }
+    let is_loopback = is_loopback_url(&url);
     match url.scheme() {
-        "https" => Ok(url),
-        "http" if allow_loopback_http && is_loopback_url(&url) => Ok(url),
+        "https" => {
+            if is_non_public_or_loopback_host(&url) && !(allow_loopback_http && is_loopback) {
+                return Err(AssetError::UntrustedUrl(
+                    "Voice asset downloads forbid loopback, private, link-local, or reserved hosts"
+                        .into(),
+                ));
+            }
+            Ok(url)
+        }
+        "http" if allow_loopback_http && is_loopback => Ok(url),
         _ => Err(AssetError::UntrustedUrl(
-            "Voice asset downloads require HTTPS (or authorized loopback HTTP in tests)".into(),
+            "Voice asset downloads require public HTTPS (or authorized loopback HTTP in tests)"
+                .into(),
         )),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UrlOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl UrlOrigin {
+    fn from_url(url: &Url) -> Self {
+        Self {
+            scheme: url.scheme().to_ascii_lowercase(),
+            host: url
+                .host_str()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_ascii_lowercase(),
+            port: url.port_or_known_default(),
+        }
+    }
+}
+
+fn validate_redirect_target(
+    initial_origin: &UrlOrigin,
+    initial_scheme: &str,
+    target: &Url,
+    allow_loopback_http: bool,
+    allowed_redirect_hosts: &[String],
+) -> Result<(), AssetError> {
+    // Never permit HTTPS -> HTTP downgrade even when loopback HTTP is enabled for tests.
+    if initial_scheme == "https" && target.scheme() != "https" {
+        return Err(AssetError::UntrustedUrl(
+            "Refusing HTTPS-to-HTTP downgrade redirect for voice asset".into(),
+        ));
+    }
+
+    // Re-validate full URL trust boundary (including private/loopback IP blocking).
+    let allow_loopback_for_hop = allow_loopback_http && initial_scheme == "http";
+    validate_download_url(target.as_str(), allow_loopback_for_hop)?;
+
+    // Same-origin redirects are allowed once trust checks pass.
+    if UrlOrigin::from_url(target) == *initial_origin {
+        return Ok(());
+    }
+
+    // Cross-origin redirects require an explicit trusted HTTPS host allowlist.
+    if target.scheme() == "https"
+        && !is_non_public_or_loopback_host(target)
+        && let Some(host) = target.host_str()
+    {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if allowed_redirect_hosts
+            .iter()
+            .any(|allowed| allowed == &normalized)
+        {
+            return Ok(());
+        }
+    }
+
+    Err(AssetError::UntrustedUrl(
+        "Cross-origin redirect denied for voice asset download".into(),
+    ))
 }
 
 fn ensure_no_symlink_dir(path: &Path) -> Result<(), AssetError> {
@@ -1342,6 +1616,70 @@ fn ensure_descendant_without_symlinks(
     Ok(cursor)
 }
 
+fn create_staging_file_exclusive(path: &Path) -> Result<File, AssetError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+        .open(path)
+        .map_err(|err| AssetError::Io(format!("Failed creating staging file: {err}")))
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File, AssetError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| AssetError::Io(format!("Failed opening asset file: {err}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| AssetError::Io(format!("Failed inspecting open asset file: {err}")))?;
+    if !meta.is_file() {
+        return Err(AssetError::UnsafePath(
+            "Asset target is not a regular file".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(any(windows, test))]
+fn replace_file_with_backup(staging_path: &Path, final_path: &Path) -> Result<(), AssetError> {
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let backup_path = final_path.with_file_name(format!(".{file_name}.{}.bak", Uuid::new_v4()));
+
+    fs::rename(final_path, &backup_path).map_err(|err| {
+        AssetError::Io(format!(
+            "Failed moving existing asset aside for atomic swap: {err}"
+        ))
+    })?;
+
+    match fs::rename(staging_path, final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(err) => {
+            // Roll back the original asset so replacement failure never destroys a valid file.
+            let _ = fs::rename(&backup_path, final_path);
+            Err(AssetError::Io(format!(
+                "Failed moving staged asset into place (rolled back): {err}"
+            )))
+        }
+    }
+}
+
 fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), AssetError> {
     match fs::rename(staging_path, final_path) {
         Ok(()) => Ok(()),
@@ -1349,12 +1687,7 @@ fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), Ass
             #[cfg(windows)]
             {
                 if final_path.exists() {
-                    fs::remove_file(final_path).map_err(|rm_err| {
-                        AssetError::Io(format!("Failed replacing existing asset: {rm_err}"))
-                    })?;
-                    return fs::rename(staging_path, final_path).map_err(|ren_err| {
-                        AssetError::Io(format!("Failed moving staged asset into place: {ren_err}"))
-                    });
+                    return replace_file_with_backup(staging_path, final_path);
                 }
             }
             Err(AssetError::Io(format!(
@@ -1365,8 +1698,7 @@ fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), Ass
 }
 
 fn hash_file_streaming(path: &Path, max_bytes: u64) -> Result<(u64, String), AssetError> {
-    let mut file = File::open(path)
-        .map_err(|err| AssetError::Io(format!("Failed opening asset for verification: {err}")))?;
+    let mut file = open_regular_file_nofollow(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
     let mut total = 0u64;
@@ -1446,7 +1778,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalog_and_spec_validation_enforce_license_and_path_boundaries() {
+    fn builtin_catalog_and_spec_validation_enforce_license_path_and_ssrf_boundaries() {
         let catalog = VoiceAssetCatalog::builtin();
         let silero = catalog
             .get(SILERO_VAD_V5_ASSET_ID)
@@ -1464,7 +1796,7 @@ mod tests {
             AssetError::DisallowedLicense { .. }
         ));
 
-        // Path traversal, absolute paths, Windows separators, and .staging target are rejected.
+        // Path traversal, duplicate/trailing slashes, Windows reserved names, trailing dot/space.
         for bad_path in [
             "../escape.onnx",
             "vad/../../escape.onnx",
@@ -1472,6 +1804,14 @@ mod tests {
             "vad\\model.onnx",
             ".staging/hijack.onnx",
             "C:/model.onnx",
+            "vad//model.onnx",
+            "vad/model.onnx/",
+            "vad/CON.onnx",
+            "vad/nul",
+            "vad/com1.bin",
+            "vad/lpt9.onnx",
+            "vad/model. ",
+            "vad/model.",
             "",
         ] {
             assert!(
@@ -1488,11 +1828,210 @@ mod tests {
             );
         }
 
-        // Plaintext remote HTTP URLs are rejected; HTTPS is allowed.
-        assert!(validate_download_url("http://example.com/model.onnx", false).is_err());
+        // Default validate() rejects loopback, private, link-local, unspecified, and multicast URLs.
+        for bad_url in [
+            "http://example.com/model.onnx",
+            "http://127.0.0.1:8080/model.onnx",
+            "https://127.0.0.1/model.onnx",
+            "https://[::1]/model.onnx",
+            "https://localhost/model.onnx",
+            "https://sub.localhost/model.onnx",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/model.onnx",
+            "https://172.16.0.1/model.onnx",
+            "https://192.168.1.10/model.onnx",
+            "https://0.0.0.0/model.onnx",
+            "https://224.0.0.1/model.onnx",
+            "https://[::ffff:127.0.0.1]/model.onnx",
+            "https://user:pass@example.com/model.onnx",
+        ] {
+            assert!(
+                validate_download_url(bad_url, false).is_err(),
+                "default policy must reject '{bad_url}'"
+            );
+        }
+
+        let mut loopback_spec = silero.clone();
+        loopback_spec.download_url = "http://127.0.0.1:8080/model.onnx".into();
+        assert!(loopback_spec.validate().is_err());
+        assert!(loopback_spec.validate_with_loopback_allowed().is_ok());
+
+        // Public HTTPS passes default validation; private non-loopback fails even with loopback enabled.
         assert!(validate_download_url("https://example.com/model.onnx", false).is_ok());
-        assert!(validate_download_url("http://127.0.0.1:8080/model.onnx", false).is_err());
         assert!(validate_download_url("http://127.0.0.1:8080/model.onnx", true).is_ok());
+        assert!(validate_download_url("https://169.254.169.254/model.onnx", true).is_err());
+        assert!(validate_download_url("https://10.0.0.1/model.onnx", true).is_err());
+    }
+
+    #[test]
+    fn redirect_trust_boundary_blocks_cross_origin_downgrade_and_ssrf_targets() {
+        let initial = Url::parse("https://models.example.com/v1/silero_vad.onnx").unwrap();
+        let origin = UrlOrigin::from_url(&initial);
+
+        // Same-origin HTTPS redirect is allowed.
+        let same_origin = Url::parse("https://models.example.com/v2/silero_vad.onnx").unwrap();
+        assert!(validate_redirect_target(&origin, "https", &same_origin, false, &[]).is_ok());
+
+        // Cross-origin redirect is rejected unless host is explicitly allowlisted.
+        let cross_origin = Url::parse("https://cdn.other.example/silero_vad.onnx").unwrap();
+        assert!(validate_redirect_target(&origin, "https", &cross_origin, false, &[]).is_err());
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "https",
+                &cross_origin,
+                false,
+                &["cdn.other.example".into()],
+            )
+            .is_ok()
+        );
+
+        // HTTPS -> HTTP downgrade is always rejected, even on same host or with allow_loopback.
+        let downgrade = Url::parse("http://models.example.com/v2/silero_vad.onnx").unwrap();
+        assert!(validate_redirect_target(&origin, "https", &downgrade, true, &[]).is_err());
+
+        // Redirects to loopback / metadata / private IPs are always rejected.
+        for ssrf_target in [
+            "https://127.0.0.1/secret",
+            "http://127.0.0.1:8080/secret",
+            "https://[::1]/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/internal",
+            "https://192.168.1.1/admin",
+        ] {
+            let target = Url::parse(ssrf_target).unwrap();
+            assert!(
+                validate_redirect_target(&origin, "https", &target, true, &["127.0.0.1".into()])
+                    .is_err(),
+                "redirect to '{ssrf_target}' must be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_redirect_enforcement_over_real_loopback_blocks_cross_origin_and_excess_hops() {
+        let payload = b"same-origin-redirect-asset-payload!".repeat(16);
+
+        // Server A serves:
+        // 1) /same -> 302 to /final (same origin -> succeeds)
+        // 2) /cross -> 302 to Server B (different port = different origin -> rejected)
+        // 3) /loop -> 302 to /loop (exceeds MAX_HTTP_REDIRECTS -> rejected)
+        // 4) /ssrf -> 302 to https://169.254.169.254/x -> rejected
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let body_a = payload.clone();
+        let server_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener_a.accept().await else {
+                    break;
+                };
+                let body = body_a.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/same" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr_a}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/final" => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                            return;
+                        }
+                        "/cross" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/loop" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr_a}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/ssrf" => "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/meta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let root = TempDir::new().unwrap();
+        let specs = [
+            test_spec(
+                "same-origin",
+                "vad/same/model.onnx",
+                format!("http://{addr_a}/same"),
+                &payload,
+            ),
+            test_spec(
+                "cross-origin",
+                "vad/cross/model.onnx",
+                format!("http://{addr_a}/cross"),
+                &payload,
+            ),
+            test_spec(
+                "redirect-loop",
+                "vad/loop/model.onnx",
+                format!("http://{addr_a}/loop"),
+                &payload,
+            ),
+            test_spec(
+                "redirect-ssrf",
+                "vad/ssrf/model.onnx",
+                format!("http://{addr_a}/ssrf"),
+                &payload,
+            ),
+        ];
+        let manager = VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs_allowing_loopback(specs).unwrap(),
+            Arc::new(HttpAssetSource::with_loopback_allowed(
+                maka_network::Policy::default(),
+            )),
+        );
+
+        // Same-origin redirect succeeds and verifies SHA-256.
+        let installed = manager
+            .install("same-origin", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(installed.size_bytes, payload.len() as u64);
+
+        // Cross-origin redirect to Server B is blocked without ever touching Server B.
+        let err_cross = manager
+            .install("cross-origin", CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_cross, AssetError::DownloadFailed(_)));
+        assert_eq!(manager.installed_path("cross-origin").unwrap(), None);
+
+        // Excess redirect hops are blocked.
+        let err_loop = manager
+            .install("redirect-loop", CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_loop, AssetError::DownloadFailed(_)));
+
+        // Redirect to link-local metadata IP is blocked.
+        let err_ssrf = manager
+            .install("redirect-ssrf", CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_ssrf, AssetError::DownloadFailed(_)));
+        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+
+        server_a.abort();
+        drop(listener_b);
     }
 
     #[tokio::test]
@@ -1673,7 +2212,7 @@ mod tests {
         let spec = test_spec("http-vad", "vad/http/model.onnx", url, &payload);
         let manager = VoiceAssetManager::new(
             root.path(),
-            VoiceAssetCatalog::from_specs([spec]).unwrap(),
+            VoiceAssetCatalog::from_specs_allowing_loopback([spec]).unwrap(),
             Arc::new(HttpAssetSource::with_loopback_allowed(
                 maka_network::Policy::default(),
             )),
@@ -1700,7 +2239,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_escape_inside_asset_root_is_rejected_fail_closed() {
+    fn symlink_escape_inside_asset_root_and_staging_dir_are_rejected_fail_closed() {
         let root = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("secret.bin");
@@ -1729,10 +2268,44 @@ mod tests {
             manager.remove("sym-test").unwrap_err(),
             AssetError::UnsafePath(_)
         ));
+
+        // Symlinked .staging directory must fail closed in disk_usage() instead of returning 0.
+        let root2 = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root2.path().join(STAGING_DIR_NAME)).unwrap();
+        let manager2 = VoiceAssetManager::new(
+            root2.path(),
+            VoiceAssetCatalog::new(),
+            Arc::new(LocalFileAssetSource::new(outside.path())),
+        );
+        assert!(matches!(
+            manager2.disk_usage().unwrap_err(),
+            AssetError::UnsafePath(_)
+        ));
+    }
+
+    #[test]
+    fn replace_file_with_backup_swaps_atomically_and_rolls_back_on_error() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("model.onnx");
+        let staged = dir.path().join("staged.part");
+        fs::write(&existing, b"old-valid-model").unwrap();
+        fs::write(&staged, b"new-valid-model").unwrap();
+
+        // Successful swap replaces content and leaves no .bak residue.
+        replace_file_with_backup(&staged, &existing).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"new-valid-model");
+        assert!(!staged.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Failed swap (missing staged path) rolls back existing file intact and leaves no .bak.
+        let missing_staged = dir.path().join("does-not-exist.part");
+        assert!(replace_file_with_backup(&missing_staged, &existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"new-valid-model");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
-    async fn concurrent_install_rejected_truncated_payload_fails_and_cleanup_staging_reclaims() {
+    async fn cleanup_staging_preserves_active_install_and_concurrent_install_rejected() {
         struct SlowSource {
             bytes: Vec<u8>,
             started: Arc<tokio::sync::Notify>,
@@ -1747,13 +2320,16 @@ mod tests {
                 cancel: CancellationToken,
             ) -> BoxFuture<'a, Result<StagingWriter, AssetError>> {
                 Box::pin(async move {
+                    // Write half before pausing so the active .part file has non-zero bytes on disk.
+                    let mid = self.bytes.len() / 2;
+                    writer.write_chunk(&self.bytes[..mid])?;
                     self.started.notify_one();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(AssetError::Cancelled),
                         _ = self.release.notified() => {}
                     }
-                    writer.write_chunk(&self.bytes)?;
+                    writer.write_chunk(&self.bytes[mid..])?;
                     Ok(writer)
                 })
             }
@@ -1786,6 +2362,7 @@ mod tests {
         });
         started.notified().await;
 
+        // Duplicate concurrent install of same asset_id is rejected.
         let dup_err = manager
             .install("concurrent-vad", CancellationToken::new(), None)
             .await
@@ -1795,14 +2372,20 @@ mod tests {
             AssetError::AlreadyInProgress("concurrent-vad".into())
         );
 
-        release.notify_one();
-        first.await.unwrap().unwrap();
-
-        // Orphaned staging file is accounted in disk_usage and reclaimed by cleanup_staging().
+        // Place an orphaned .part file alongside the active download's .part file.
         let orphan = root.path().join(STAGING_DIR_NAME).join("stale.part");
         fs::write(&orphan, vec![0u8; 512]).unwrap();
-        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 512);
-        assert_eq!(manager.cleanup_staging().unwrap(), 512);
+
+        // cleanup_staging() MUST reclaim ONLY the orphan (512 B) and preserve the active .part file!
+        let reclaimed = manager.cleanup_staging().unwrap();
+        assert_eq!(reclaimed, 512);
+        assert!(!orphan.exists());
+
+        // Releasing the active install must succeed and pass full SHA-256 verification.
+        release.notify_one();
+        let installed = first.await.unwrap().unwrap();
+        assert_eq!(installed.size_bytes, 1024);
+        assert!(manager.verify("concurrent-vad").unwrap().valid);
         assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
 
         // Short/truncated mirror payload fails with SizeMismatch and leaves no target file.

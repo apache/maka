@@ -8458,6 +8458,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "hex",
+ "libc",
  "maka-agent-api",
  "maka-agent-facts",
  "maka-agent-ports",
