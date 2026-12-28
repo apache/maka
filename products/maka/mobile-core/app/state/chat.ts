@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { sessionMentions } from './sessionMentions';
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
@@ -36,6 +35,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { copySteerIfCurrent, indexSteers } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -802,7 +802,7 @@ type SendAttempt = {
   address?: ReturnType<typeof roomAddress>;
 };
 
-type ComposerSend = ComposerSubmission &
+export type ComposerSend = ComposerSubmission &
   (
     | { state: 'sending'; attempt: SendAttempt; messageId?: string }
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
@@ -866,15 +866,6 @@ onRecoveredSend((receipt) => {
   });
 });
 
-export function sendPreview(draft: DraftContent) {
-  return (
-    trimHostWhitespace(sessionMentions(draft.input.text).text) ||
-    draft.quotes[0]?.reference.text ||
-    draft.links[0]?.title ||
-    ''
-  );
-}
-
 export function createConversationController(
   rootId: string,
   initialSession: AgentSession,
@@ -910,6 +901,7 @@ export function createConversationController(
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
   };
   const error = signal<string | null>(null);
+  const pageEpoch = signal(0);
   const queueSnapshot = signal<QueueSnapshot | null>(null);
   const queue = () => {
     const snapshot = queueSnapshot();
@@ -919,6 +911,11 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
+  const queuedSteers = computed(() =>
+    indexSteers(queue(), activeHostInfo(rootId)?.generation, rootId, sessionId, pageEpoch()),
+  );
+  const editableMessage = (id: string) =>
+    queuedSteers().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
@@ -1096,10 +1093,9 @@ export function createConversationController(
     }
   };
   const historyFence = signal<HistoryFence>();
-  let pageEpoch = 0;
   effect(() => {
     if (active()) return;
-    pageEpoch++;
+    pageEpoch.update((epoch) => epoch + 1);
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let stopSubscription: ReturnType<typeof watchConversation> | undefined;
@@ -1198,11 +1194,11 @@ export function createConversationController(
     fence: HistoryFence,
     wanted: () => boolean,
   ) => {
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       activeHostInfo(rootId)?.generation === fence.generation &&
       wanted();
     let position: HistoryPosition = { kind: 'row', position: anchor.position, field: anchor.field };
@@ -1389,8 +1385,8 @@ export function createConversationController(
           // earlier rows survived projection. Re-read that boundary at its
           // new fence; only splice untouched history beyond the Run.
           const boundaryRun = projectionKey(tail[0]);
-          const epoch = pageEpoch;
-          const reading = () => current() && active() && epoch === pageEpoch;
+          const epoch = pageEpoch();
+          const reading = () => current() && active() && epoch === pageEpoch();
           preserve = false;
           if (generation !== undefined && before != null && reading()) {
             const flight = { kind: 'loading', generation } as const;
@@ -1667,9 +1663,7 @@ export function createConversationController(
       queueSnapshot.set({ generation, value });
       // A watched steer is authoritative even if Confirm's reply never arrives.
       // Retain its local draft until delivery or cancellation is known.
-      const steering = new Set(
-        value.entries.filter((entry) => entry.kind === 'steering').map((entry) => entry.messageId),
-      );
+      const steering = queuedSteers();
       if (steering.size)
         updateSends((sends) =>
           sends.map((send) => {
@@ -1966,11 +1960,11 @@ export function createConversationController(
       if (!disposed && earlierState() === flight) earlierState.set(null);
     };
     signal?.addEventListener('abort', release);
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       earlierState() === flight &&
       (!seek || seek.current()) &&
       visibleEarlier() === edge &&
@@ -2671,6 +2665,23 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
+        if (edit.kind === 'retract') {
+          batch(() => {
+            forgetSteering(new Set([edit.messageId]));
+            updateSends((sends) => sends.filter((send) => send.messageId !== edit.messageId));
+          });
+        } else if (edit.kind === 'update') {
+          updateSends((sends) =>
+            sends.map((send) =>
+              send.messageId === edit.messageId && sendText(send.draft) !== edit.message
+                ? {
+                    ...send,
+                    draft: { ...send.draft, input: { text: edit.message }, links: [] },
+                  }
+                : send,
+            ),
+          );
+        }
         if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
@@ -2718,7 +2729,7 @@ export function createConversationController(
       if (
         result.kind === 'ready' &&
         result.revision === queue()?.revision &&
-        queuedMessages().some((item) => item.messageId === messageId)
+        editableMessage(messageId)
       )
         return { ...result, generation };
       reportQueueError(generation, result.kind === 'missing' ? queueMissing() : queueChanged());
@@ -3078,6 +3089,8 @@ export function createConversationController(
     error,
     queue,
     queuedMessages,
+    queuedSteers,
+    editableMessage,
     steeringMessages,
     pendingSends,
     editPendingSend,
@@ -3114,6 +3127,13 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    copyQueuedSteer: (messageId: string, key: string, copy: (message: string) => void) =>
+      copySteerIfCurrent(
+        key,
+        () => (!disposed && active() ? queuedSteers().get(messageId)?.menuKey : undefined),
+        () => readQueuedMessage(messageId),
+        copy,
+      ),
     canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
     moveQueuedMessage: (request: QueueMove) => {
       if (disposed || queueBusy()) return;
