@@ -241,7 +241,7 @@ fn ensure_ort_environment(dylib_path: &Path) -> Result<Environment, VoiceError> 
             dylib_path.display()
         ))
     })?;
-    let environment = builder.build().map_err(|err| {
+    let environment = builder.with_telemetry(false).build().map_err(|err| {
         VoiceError::Backend(format!(
             "Failed initializing ONNX Runtime environment: {err}"
         ))
@@ -251,6 +251,21 @@ fn ensure_ort_environment(dylib_path: &Path) -> Result<Environment, VoiceError> 
         dylib_path: dylib_path.to_path_buf(),
         environment: environment.clone(),
     });
+
+    // Release OrtEnv during process teardown in LIFO order BEFORE dyld runs
+    // libonnxruntime's C++ static destructors (avoids macOS mutex-destroy abort).
+    #[cfg(unix)]
+    {
+        extern "C" fn release_ort_env_at_exit() {
+            if let Ok(mut slot) = ORT_ENV_STATE.lock() {
+                let _ = slot.take();
+            }
+        }
+        unsafe {
+            libc::atexit(release_ort_env_at_exit);
+        }
+    }
+
     Ok(environment)
 }
 

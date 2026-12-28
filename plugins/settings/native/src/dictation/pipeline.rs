@@ -300,7 +300,8 @@ enum VadWorkerCommand {
 /// threads while avoiding per-frame task spawning by processing entire chunks in order on
 /// one persistent blocking task for the lifetime of the session.
 struct VadWorker {
-    tx: mpsc::UnboundedSender<VadWorkerCommand>,
+    tx: Option<mpsc::UnboundedSender<VadWorkerCommand>>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl VadWorker {
@@ -309,7 +310,7 @@ impl VadWorker {
         cancel_token: CancellationToken,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<VadWorkerCommand>();
-        tokio::task::spawn_blocking(move || {
+        let handle = tokio::task::spawn_blocking(move || {
             while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
                     VadWorkerCommand::PushStandard { samples, reply } => {
@@ -329,42 +330,54 @@ impl VadWorker {
                     }
                 }
             }
+            drop(tracker);
         });
-        Self { tx }
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
     }
 
     async fn push_standard(&self, samples: Vec<i16>) -> Option<Vec<SampleEndpointEvent>> {
+        let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(VadWorkerCommand::PushStandard {
-                samples,
-                reply: reply_tx,
-            })
-            .ok()?;
+        tx.send(VadWorkerCommand::PushStandard {
+            samples,
+            reply: reply_tx,
+        })
+        .ok()?;
         reply_rx.await.ok()
     }
 
     async fn slice_streaming(&self, samples: Vec<i16>) -> Option<Vec<VadSliceOp>> {
+        let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(VadWorkerCommand::SliceStreaming {
-                samples,
-                reply: reply_tx,
-            })
-            .ok()?;
+        tx.send(VadWorkerCommand::SliceStreaming {
+            samples,
+            reply: reply_tx,
+        })
+        .ok()?;
         reply_rx.await.ok()
     }
 
     async fn flush(&self) -> Option<SampleEndpointEvent> {
+        let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(VadWorkerCommand::Flush { reply: reply_tx })
-            .ok()?;
+        tx.send(VadWorkerCommand::Flush { reply: reply_tx }).ok()?;
         reply_rx.await.ok().flatten()
     }
 
     fn reset(&self) {
-        let _ = self.tx.send(VadWorkerCommand::Reset);
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(VadWorkerCommand::Reset);
+        }
     }
 }
 
@@ -842,10 +855,17 @@ impl CoordinatorActor {
         );
     }
 
-    fn finalize_cancelled(&mut self) -> Option<TranscriptEvent> {
+    async fn shutdown_vad_worker(&mut self) {
+        if let Some(worker) = self.vad_worker.take() {
+            worker.shutdown().await;
+        }
+    }
+
+    async fn finalize_cancelled(&mut self) -> Option<TranscriptEvent> {
         if let Some(worker) = &self.vad_worker {
             worker.reset();
         }
+        self.shutdown_vad_worker().await;
         let cancelled = self.session.cancel();
         let _ = self.state_tx.send(VoiceSessionState::Cancelled);
         let ev = cancelled.clone().unwrap_or(TranscriptEvent::Cancelled);
@@ -1165,13 +1185,13 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
         let cmd = tokio::select! {
             biased;
             _ = actor.cancel_token.cancelled() => {
-                return actor.finalize_cancelled();
+                return actor.finalize_cancelled().await;
             }
             maybe_cmd = actor.cmd_rx.recv() => {
                 match maybe_cmd {
                     Some(cmd) => cmd,
                     None => {
-                        return actor.finalize_cancelled();
+                        return actor.finalize_cancelled().await;
                     }
                 }
             }
@@ -1183,7 +1203,7 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                 let cancelled = matches!(res, Err(VoiceError::SessionCancelled))
                     || actor.cancel_token.is_cancelled();
                 if cancelled {
-                    let cancelled_ev = actor.finalize_cancelled();
+                    let cancelled_ev = actor.finalize_cancelled().await;
                     let _ = reply.send(Err(VoiceError::SessionCancelled));
                     return cancelled_ev;
                 }
@@ -1191,6 +1211,7 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                     let st = actor.session.state();
                     let _ = actor.state_tx.send(st);
                     if st == VoiceSessionState::Failed {
+                        actor.shutdown_vad_worker().await;
                         actor.commit_terminal_failed(None, err);
                         let _ = reply.send(res);
                         return None;
@@ -1203,7 +1224,7 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                 let cancelled = matches!(res, Err(VoiceError::SessionCancelled))
                     || actor.cancel_token.is_cancelled();
                 if cancelled {
-                    let cancelled_ev = actor.finalize_cancelled();
+                    let cancelled_ev = actor.finalize_cancelled().await;
                     let _ = reply.send(Err(VoiceError::SessionCancelled));
                     return cancelled_ev;
                 }
@@ -1211,6 +1232,7 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                     let st = actor.session.state();
                     let _ = actor.state_tx.send(st);
                     if st == VoiceSessionState::Failed {
+                        actor.shutdown_vad_worker().await;
                         actor.commit_terminal_failed(None, err);
                         let _ = reply.send(res);
                         return None;
@@ -1220,11 +1242,12 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
             }
             CoordinatorCommand::Finish { reply } => match actor.handle_finish().await {
                 FinishOutcome::Committed(res) => {
+                    actor.shutdown_vad_worker().await;
                     let _ = reply.send(res);
                     return None;
                 }
                 FinishOutcome::Cancelled => {
-                    let cancelled = actor.finalize_cancelled();
+                    let cancelled = actor.finalize_cancelled().await;
                     let _ = reply.send(Err(VoiceError::SessionCancelled));
                     return cancelled;
                 }
