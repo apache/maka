@@ -1,5 +1,7 @@
 {
   "Switch to {name}": "切換到 {name}",
+  "Enter fullscreen": "全螢幕",
+  "Exit fullscreen": "退出全螢幕",
   "Me": "我的",
   "Connect your computer to chat and track tasks.": "連接電腦後，隨時聊天、查看進度。",
   "Start": "開始",
@@ -1130,7 +1132,7 @@
   "Find conversations": "尋找對話",
   "Inspect conversation": "檢視對話",
   "Create conversation": "建立對話",
-  "Send message to agent": "傳訊息給協作者",
+  "Send message to agent": "傳訊息給 Agent",
   "Stop conversation run": "停止對話執行",
   "Manage conversation": "管理對話",
   "Respond to a request": "回應請求",

@@ -1178,8 +1178,12 @@ mod tests {
             const roomId={room:?};
             const before=await tools.RoomSpaceObserve({{roomId}});
             const after=await tools.RoomSpaceAct({{roomId,action:"ready"}});
+            const batch=await tools.RoomSpaceObserve({{roomId}});
+            const empty=await tools.RoomSpaceObserve({{roomId}});
             const post=await tools.PostToRoom({{sessionId:roomId,message:"ready"}});
-            text([before.seatId,after.ok,after.view,post.kind]);
+            text([before.seatId,after.ok,after.view,post.kind,before.droppedEventCount,
+                batch.droppedEventCount,batch.events.map(e=>[e.kind,e.payload.seq]),
+                empty.events,empty.droppedEventCount]);
             return true;
         "#
         );
@@ -1228,7 +1232,11 @@ mod tests {
             )
         );
         let seat = format!("home:{}", maka_agent_state::room::core::agent_id(room, &id));
-        assert_eq!(observation, json!([seat, true, [seat, "ready"], "posted"]));
+        let retained = (2..=65).map(|seq| json!(["move", seq])).collect::<Vec<_>>();
+        assert_eq!(
+            observation,
+            json!([seat, true, [seat, "ready"], "posted", 0, 1, retained, [], 0])
+        );
         assert_eq!(out[0], json!([]));
         assert_eq!(out[1], "created");
         assert_eq!(out[2], true);
