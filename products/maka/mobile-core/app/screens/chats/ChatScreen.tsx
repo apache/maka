@@ -1689,7 +1689,7 @@ export function ChatScreen(
   const liveActivity = computed<ActivityEntry[]>(() => {
     const preview = ctrl.livePreview();
     if (preview.runId !== ctrl.runTarget()?.runId) return [];
-    if (isBot()) return bakaLiveSteps(preview, tr);
+    if (isBaka()) return bakaLiveSteps(preview, tr);
     return preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
@@ -2759,7 +2759,7 @@ export function ChatScreen(
                 activity={activity()}
                 history={{
                   summary: historyActivitySummary(props.turn),
-                  bakaTurn: isBot() ? props.turn : undefined,
+                  bakaTurn: isBaka() ? props.turn : undefined,
                   expanded: expanded(),
                   detail: detail(),
                   onToggle: () => toggleActivity(props.turn.activityKey),
@@ -4719,9 +4719,9 @@ export function ChatScreen(
                       <CollapsibleActivity
                         activity={liveActivity()}
                         live={{
-                          compact: isBot(),
+                          compact: isBaka(),
                           workStatus: status(),
-                          detail: isBot()
+                          detail: isBaka()
                             ? ''
                             : currentThinkingSummary(
                                 status(),
