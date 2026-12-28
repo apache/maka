@@ -51,7 +51,7 @@ import {
 } from './bakaChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { bakaPartPrefix, describeBakaReplyMessages } from './bakaTranscriptCore';
-import { firstVisibleBakaGroupHeader } from './compactTurnHeaderCore';
+import { firstVisibleBakaGroupHeader, resolveBakaHeaderLayout } from './compactTurnHeaderCore';
 import type { BakaTranscriptMessage } from './bakaTranscript';
 import { MessageTextView } from './LinkContextMenu';
 import { chatMarkdownBlockGap, chatMarkdownStyles } from './MarkdownBody';
@@ -119,6 +119,7 @@ export type MergedBakaHeaderProps = {
   timestamp: () => string;
   timestampTooltip: () => string | undefined;
   paneWidth?: () => number;
+  highlighted?: () => boolean;
 };
 
 export function isBakaReplyMessageVisible(
@@ -146,36 +147,41 @@ export function createMergedBakaHeaderProps(options: {
     open(): void;
   };
   paneWidth?: () => number;
+  highlighted?: (firstVisibleSequence: number | null) => boolean;
 }): MergedBakaHeaderProps {
   const isVisible = (message: BakaTranscriptMessage) =>
     isBakaReplyMessageVisible(message, options.hasSessionId);
-  const firstGroup = () => firstVisibleBakaGroupHeader(options.messages(), isVisible);
-  const worker = () => {
+  const firstGroup = computed(() => firstVisibleBakaGroupHeader(options.messages(), isVisible));
+  const worker = computed(() => {
     const id = firstGroup()?.workerSessionId;
     return id ? options.resolveWorker?.(id) : undefined;
-  };
+  });
+  const timestamp = computed(() => {
+    const value = firstGroup()?.firstVisibleAt;
+    return isValidMessageTimestamp(value) ? messageTime(value) : '';
+  });
   return {
     showRecord: () => Boolean(worker()?.exists()) && !firstGroup()?.groupHasDiscovery,
     recordLabel: () => formatBakaRecordLabel(worker()?.title().trim() ?? ''),
     workerTitle: () => worker()?.title().trim() ?? '',
     openWorker: () => worker()?.open(),
-    timestamp: () => {
-      const value = firstGroup()?.firstVisibleAt;
-      return isValidMessageTimestamp(value) ? messageTime(value) : '';
-    },
+    timestamp,
     timestampTooltip: () => {
       const value = firstGroup()?.firstVisibleAt;
       return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
     },
     paneWidth: options.paneWidth,
+    highlighted: options.highlighted
+      ? () => options.highlighted!(firstGroup()?.firstVisibleSequence ?? null)
+      : undefined,
   };
 }
 
 export function BakaReplyHeader(
   props: MergedBakaHeaderProps & {
     inlineSummary?: () => JSX.Element;
-    keepInlineSummaryVisible?: () => boolean;
-    trailing?: () => JSX.Element;
+    showTrailing?: () => boolean;
+    trailing?: (options: { iconOnly: () => boolean }) => JSX.Element;
   },
 ) {
   const measuredWidth = signal<number | null>(null);
@@ -187,10 +193,17 @@ export function BakaReplyHeader(
       Math.max(0, windowSize().width - 32)
     );
   };
-  const stackRecord = () => props.showRecord() && effectiveWidth() < 340;
   const hasInlineSummary = () => props.inlineSummary !== undefined;
-  const inlineSummaryClass = () =>
-    hoverRevealClass({ keepVisible: Boolean(props.keepInlineSummaryVisible?.()) });
+  const hasTrailing = () =>
+    props.trailing !== undefined && (props.showTrailing ? props.showTrailing() : true);
+  const headerLayout = computed(() =>
+    resolveBakaHeaderLayout({
+      width: effectiveWidth(),
+      showRecord: props.showRecord(),
+      hasInlineSummary: hasInlineSummary(),
+      hasTrailing: hasTrailing(),
+    }),
+  );
   const recordButton = () => (
     <Button
       accessibilityLabel={props.recordLabel()}
@@ -206,6 +219,7 @@ export function BakaReplyHeader(
         borderRadius: radius(6),
         minWidth: 0,
         flexShrink: 1,
+        maxWidth: hasInlineSummary() && !headerLayout().stackRecord ? 180 : undefined,
         backgroundColor: 'transparent',
       }}
       hoverStyle={{ backgroundColor: stateLayer('quiet') }}
@@ -233,7 +247,6 @@ export function BakaReplyHeader(
   );
   return (
     <View
-      class={hasInlineSummary() ? 'group' : undefined}
       onLayout={({ bounds }) => {
         const width = bounds.size.width;
         if (width > 0 && measuredWidth() !== width) measuredWidth.set(width);
@@ -272,7 +285,7 @@ export function BakaReplyHeader(
             {tr('Baka')}
           </Text>
         </View>
-        <If when={props.showRecord() && !stackRecord()}>{recordButton()}</If>
+        <If when={props.showRecord() && !headerLayout().stackRecord}>{recordButton()}</If>
         <If when={Boolean(props.timestamp())}>
           <Text
             tooltip={textTooltip(props.timestampTooltip)}
@@ -286,32 +299,19 @@ export function BakaReplyHeader(
             {props.timestamp()}
           </Text>
         </If>
-        <If when={hasInlineSummary()}>
+        <If when={hasInlineSummary() && !headerLayout().stackSummary}>
           <View
-            class={inlineSummaryClass()}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 3,
-              marginLeft: -2,
               minWidth: 0,
               flexShrink: 2,
             }}
           >
-            <Text
-              style={{
-                fontSize: fontSizes.small,
-                lineHeight: 18,
-                color: C.muted,
-                flexShrink: 0,
-              }}
-            >
-              {'·'}
-            </Text>
             {props.inlineSummary!()}
           </View>
         </If>
-        <If when={props.trailing !== undefined}>
+        <If when={hasTrailing()}>
           <View
             style={{
               marginLeft: 'auto',
@@ -319,23 +319,36 @@ export function BakaReplyHeader(
               alignItems: 'center',
               gap: 6,
               flexShrink: 0,
-              maxWidth: '48%',
+              maxWidth: '45%',
             }}
           >
-            {props.trailing!()}
+            {props.trailing!({ iconOnly: () => headerLayout().compactTrailing })}
           </View>
         </If>
       </View>
-      <If when={stackRecord()}>
+      <If when={headerLayout().stackRecord || headerLayout().stackSummary}>
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
+            gap: 8,
             width: '100%',
             minWidth: 0,
           }}
         >
-          {recordButton()}
+          <If when={headerLayout().stackRecord}>{recordButton()}</If>
+          <If when={headerLayout().stackSummary && hasInlineSummary()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                minWidth: 0,
+                flexShrink: 1,
+              }}
+            >
+              {props.inlineSummary!()}
+            </View>
+          </If>
         </View>
       </If>
     </View>
@@ -349,6 +362,8 @@ export function BakaReply(props: {
   bakaChat?(): boolean;
   /** Suppress the first visible group header when merged into the preceding summary row. */
   hideFirstGroupHeader?(): boolean;
+  /** True when the hoisted merged header directly touches this reply (collapsed), so highlights join seamlessly. */
+  mergedHeaderCollapsed?(): boolean;
   /** Current reading pane width (px) so narrow headers avoid a first-frame layout jump. */
   paneWidth?(): number;
   retrySpec?: {
@@ -439,6 +454,14 @@ export function BakaReply(props: {
         paddingBottom: props.metrics || useBakaHeader() ? 0 : 8,
         gap: props.metrics ? 0 : useBakaHeader() ? 0 : 16,
         borderRadius: radius(12),
+        borderTopLeftRadius:
+          props.highlighted?.() && props.hideFirstGroupHeader?.() && props.mergedHeaderCollapsed?.()
+            ? 0
+            : radius(12),
+        borderTopRightRadius:
+          props.highlighted?.() && props.hideFirstGroupHeader?.() && props.mergedHeaderCollapsed?.()
+            ? 0
+            : radius(12),
         backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
       }}
     >

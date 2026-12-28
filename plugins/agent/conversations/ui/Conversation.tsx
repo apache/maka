@@ -351,6 +351,8 @@ import {
 } from '../../../../products/maka/workbench/app/BakaReply';
 import {
   firstVisibleBakaGroupHeader,
+  isTurnSummaryMergeable,
+  resolveMergedScrollTargetKey,
   resolveMergedSummaryHeaders,
 } from '../../../../products/maka/workbench/app/compactTurnHeaderCore';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
@@ -2128,6 +2130,8 @@ export function Conversation(props: ConversationProps) {
         key: string;
         rowId: string;
         turnKey?: string;
+        work?: boolean;
+        nested?: boolean;
         repeats?: number;
         citations?: InlineCitation[];
         sources?: AnswerSource[];
@@ -2458,8 +2462,14 @@ export function Conversation(props: ConversationProps) {
             result.push(item.item);
             break;
           case 'work':
-            if (item.nested && item.item.kind === 'process') {
-              result.push({ ...item.item, nested: true });
+            if (item.item.kind === 'process') {
+              result.push(item.nested ? { ...item.item, nested: true } : item.item);
+            } else if (item.item.kind === 'row') {
+              result.push({
+                ...item.item,
+                work: true,
+                ...(item.nested ? { nested: true } : {}),
+              });
             } else {
               result.push(item.item);
             }
@@ -2911,9 +2921,13 @@ export function Conversation(props: ConversationProps) {
       enabled: bakaMainChat(),
       hasVisibleBakaReply: (turnId) =>
         firstVisibleBakaGroupHeader(baka.forTurn(turnId), isBakaMessageVisibleInChat) !== null,
-      isSummaryFoldable: (turnKey) => {
+      isSummaryMergeable: (turnKey) => {
         const turn = projectedTurn(turnKey);
-        return turn !== undefined && workFold(turn) !== 'unavailable';
+        if (!turn) return false;
+        return isTurnSummaryMergeable({
+          foldable: workFold(turn) !== 'unavailable',
+          outcome: turnOutcome(turn),
+        });
       },
       hasBoundaryBeforeEntry: (entryKey) => dayDividers().has(entryKey) || unreadKey() === entryKey,
     }),
@@ -2932,6 +2946,9 @@ export function Conversation(props: ConversationProps) {
           })
         : undefined,
       paneWidth: () => readingSize().width,
+      highlighted: (firstSeq) =>
+        highlightedAnchor() === `baka/${turnId}` ||
+        (firstSeq !== null && highlightedBakaSequence() === firstSeq),
     });
   };
   const beginReadVisit = async () => {
@@ -3005,7 +3022,11 @@ export function Conversation(props: ConversationProps) {
     if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
   };
   const showAnchor = (key: string, highlight: boolean) => {
-    const index = displayKeys().indexOf(key);
+    const scrollKey = resolveMergedScrollTargetKey(key, mergedSummaryHeaders(), (turnId) => {
+      const turn = projectedTurn(turnId);
+      return turn !== undefined && turnExpanded(turn);
+    });
+    const index = displayKeys().indexOf(scrollKey);
     if (index < 0 || !list) return false;
     historyScrollInput = 'idle';
     batch(() => {
@@ -10206,12 +10227,10 @@ export function Conversation(props: ConversationProps) {
               }
               return false;
             });
-            const mergedHeader = computed(() => mergedBakaHeaderFor(initial.key));
             return (
               <QuietRunSummary
                 groupKey={initial.key}
                 joinsNext={joinsNext()}
-                mergedHeader={mergedHeader}
                 turns={groupTurns}
                 groupsForTurn={groupsForTurn}
                 row={currentRow}
@@ -10397,6 +10416,7 @@ export function Conversation(props: ConversationProps) {
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
                 }}
+                hasToc={() => turnHasInlineSections(initial.turnKey)}
                 toc={({ iconOnly }) => (
                   <If when={turnHasInlineSections(initial.turnKey)}>
                     <InlineSections
@@ -10522,6 +10542,10 @@ export function Conversation(props: ConversationProps) {
                 hideFirstGroupHeader={() =>
                   mergedSummaryHeaders().bakaTurnIdToSummaryKey.has(initial.turnId)
                 }
+                mergedHeaderCollapsed={() => {
+                  const turn = projectedTurn(initial.turnId);
+                  return turn !== undefined && !turnExpanded(turn);
+                }}
                 paneWidth={() => readingSize().width}
                 retrySpec={bakaRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}

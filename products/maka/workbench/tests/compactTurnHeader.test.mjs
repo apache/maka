@@ -19,13 +19,16 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  firstVisibleBakaGroupHeader,
-  resolveInlineSummaryVisibility,
-  resolveMergedSummaryHeaders,
-} from '../app/compactTurnHeaderCore.ts';
 import { groupBakaChatTurns, quietGroupKey } from '../app/bakaQuietRuns.ts';
 import { describeBakaReplyMessages } from '../app/bakaTranscriptCore.ts';
+import {
+  firstVisibleBakaGroupHeader,
+  isTurnSummaryMergeable,
+  resolveBakaHeaderLayout,
+  resolveInlineSummaryEmphasis,
+  resolveMergedScrollTargetKey,
+  resolveMergedSummaryHeaders,
+} from '../app/compactTurnHeaderCore.ts';
 
 function bakaMessage(sequence, overrides = {}) {
   return {
@@ -45,16 +48,18 @@ const isVisibleMessage = (message) =>
   Boolean(message.discovery) ||
   Boolean(message.choices);
 
-test('merges foldable single-turn summary with immediately following Baka reply in both collapsed and expanded states', () => {
+test('merges single-turn summary with following Baka reply across collapsed and expanded states including folded work rows', () => {
   const collapsed = [
     { kind: 'row', key: 'row/u1', rowId: 'u1' },
     { kind: 'summary', key: 'turn/t1', turnKey: 't1' },
     { kind: 'baka', key: 'baka/t1', turnId: 't1' },
   ];
-  const expanded = [
+  const expandedWithProcessAndFoldedRows = [
     { kind: 'row', key: 'row/u1', rowId: 'u1' },
     { kind: 'summary', key: 'turn/t1', turnKey: 't1' },
     { kind: 'process', key: 'proc/t1/1', group: { turnKey: 't1' }, nested: false },
+    { kind: 'row', key: 'row/t1/failure', turnKey: 't1', work: true },
+    { kind: 'row', key: 'row/t1/intermediate', turnKey: 't1', work: true },
     { kind: 'process', key: 'proc/t1/2', group: { turnKey: 't1' }, nested: false },
     { kind: 'baka', key: 'baka/t1', turnId: 't1' },
   ];
@@ -62,17 +67,17 @@ test('merges foldable single-turn summary with immediately following Baka reply 
   const options = {
     enabled: true,
     hasVisibleBakaReply: () => true,
-    isSummaryFoldable: () => true,
+    isSummaryMergeable: () => true,
   };
 
-  for (const entries of [collapsed, expanded]) {
+  for (const entries of [collapsed, expandedWithProcessAndFoldedRows]) {
     const merged = resolveMergedSummaryHeaders(entries, options);
     assert.equal(merged.summaryToBakaTurnId.get('turn/t1'), 't1');
     assert.equal(merged.bakaTurnIdToSummaryKey.get('t1'), 'turn/t1');
   }
 });
 
-test('merges quietSummary with its trailing Baka reply across collapsed, expanded, and nested sub-turn states', () => {
+test('keeps multi-turn quietSummary standalone so earlier silent wakes never inherit the final reply header', () => {
   const groupKey = quietGroupKey('t1');
   const slices = [
     {
@@ -114,61 +119,52 @@ test('merges quietSummary with its trailing Baka reply across collapsed, expande
       return item;
     });
 
-  const options = {
-    enabled: true,
-    hasVisibleBakaReply: (turnId) => turnId === 't2',
-    isSummaryFoldable: () => true,
-  };
-
   for (const [groupOpen, subTurnOpen] of [
     [false, false],
     [true, false],
     [true, true],
   ]) {
     const entries = buildEntries(groupOpen, subTurnOpen);
-    const merged = resolveMergedSummaryHeaders(entries, options);
-    assert.equal(merged.summaryToBakaTurnId.get(groupKey), 't2');
-    assert.equal(merged.bakaTurnIdToSummaryKey.get('t2'), groupKey);
+    const merged = resolveMergedSummaryHeaders(entries, {
+      enabled: true,
+      hasVisibleBakaReply: (turnId) => turnId === 't2',
+      isSummaryMergeable: () => true,
+    });
+    assert.equal(merged.summaryToBakaTurnId.has(groupKey), false);
+    assert.equal(merged.bakaTurnIdToSummaryKey.has('t2'), false);
   }
 });
 
-test('keeps pure-process turns and invisible Baka replies unmerged so collapse/expand trigger stays visible', () => {
+test('unifies failed and aborted turn merge eligibility across live and persisted folded turns', () => {
+  assert.equal(isTurnSummaryMergeable({ foldable: true, outcome: 'completed' }), true);
+  assert.equal(isTurnSummaryMergeable({ foldable: true, outcome: null }), true);
+  assert.equal(isTurnSummaryMergeable({ foldable: false, outcome: 'completed' }), false);
+  assert.equal(isTurnSummaryMergeable({ foldable: true, outcome: 'failed' }), false);
+  assert.equal(isTurnSummaryMergeable({ foldable: true, outcome: 'aborted' }), false);
+});
+
+test('keeps pure-process turns, invisible Baka replies, and unmergeable boundaries standalone', () => {
   const entries = [
     { kind: 'summary', key: 'turn/pure', turnKey: 'pure' },
     { kind: 'summary', key: 'turn/unanswered', turnKey: 'unanswered' },
     { kind: 'bakaNote', key: 'baka/unanswered/note', turnId: 'unanswered' },
-    { kind: 'quietSummary', key: 'quiet/q1', turnKeys: ['q1', 'q2'] },
     { kind: 'summary', key: 'turn/empty', turnKey: 'empty' },
     { kind: 'baka', key: 'baka/empty', turnId: 'empty' },
-  ];
-
-  const merged = resolveMergedSummaryHeaders(entries, {
-    enabled: true,
-    hasVisibleBakaReply: (turnId) => turnId !== 'empty',
-    isSummaryFoldable: () => true,
-  });
-
-  assert.equal(merged.summaryToBakaTurnId.size, 0);
-  assert.equal(merged.bakaTurnIdToSummaryKey.size, 0);
-});
-
-test('does not merge when disabled, non-foldable, turn mismatched, separated by visible row, or separated by boundary', () => {
-  const base = [
     { kind: 'summary', key: 'turn/nonfold', turnKey: 'nonfold' },
     { kind: 'baka', key: 'baka/nonfold', turnId: 'nonfold' },
     { kind: 'summary', key: 'turn/mismatch', turnKey: 'mismatch' },
     { kind: 'baka', key: 'baka/other', turnId: 'other' },
     { kind: 'summary', key: 'turn/midrow', turnKey: 'midrow' },
-    { kind: 'row', key: 'row/mid', rowId: 'mid' },
+    { kind: 'row', key: 'row/mid', turnKey: 'midrow' },
     { kind: 'baka', key: 'baka/midrow', turnId: 'midrow' },
     { kind: 'summary', key: 'turn/divider', turnKey: 'divider' },
     { kind: 'baka', key: 'baka/divider', turnId: 'divider' },
   ];
 
-  const merged = resolveMergedSummaryHeaders(base, {
+  const merged = resolveMergedSummaryHeaders(entries, {
     enabled: true,
-    hasVisibleBakaReply: () => true,
-    isSummaryFoldable: (turnKey) => turnKey !== 'nonfold',
+    hasVisibleBakaReply: (turnId) => turnId !== 'empty',
+    isSummaryMergeable: (turnKey) => turnKey !== 'nonfold',
     hasBoundaryBeforeEntry: (entryKey) => entryKey === 'baka/divider',
   });
   assert.equal(merged.summaryToBakaTurnId.size, 0);
@@ -182,10 +178,41 @@ test('does not merge when disabled, non-foldable, turn mismatched, separated by 
     {
       enabled: false,
       hasVisibleBakaReply: () => true,
-      isSummaryFoldable: () => true,
+      isSummaryMergeable: () => true,
     },
   );
   assert.equal(disabled.summaryToBakaTurnId.size, 0);
+});
+
+test('resolves merged anchor scroll targets to the hoisted header while collapsed and keeps body target when expanded', () => {
+  const merged = resolveMergedSummaryHeaders(
+    [
+      { kind: 'summary', key: 'turn/t1', turnKey: 't1' },
+      { kind: 'baka', key: 'baka/t1', turnId: 't1' },
+    ],
+    {
+      enabled: true,
+      hasVisibleBakaReply: () => true,
+      isSummaryMergeable: () => true,
+    },
+  );
+
+  assert.equal(
+    resolveMergedScrollTargetKey('baka/t1', merged, () => false),
+    'turn/t1',
+  );
+  assert.equal(
+    resolveMergedScrollTargetKey('baka/t1', merged, () => true),
+    'baka/t1',
+  );
+  assert.equal(
+    resolveMergedScrollTargetKey('baka/other', merged, () => false),
+    'baka/other',
+  );
+  assert.equal(
+    resolveMergedScrollTargetKey('row/u1', merged, () => false),
+    'row/u1',
+  );
 });
 
 test('multi-message single turn merges only the first visible group header and preserves subsequent group headers', () => {
@@ -199,6 +226,7 @@ test('multi-message single turn merges only the first visible group header and p
   const firstHeader = firstVisibleBakaGroupHeader(messages, isVisibleMessage);
   assert.deepEqual(firstHeader, {
     groupIndex: 1,
+    firstVisibleSequence: 2,
     workerSessionId: 'worker-a',
     groupHasDiscovery: false,
     firstVisibleAt: 1_000,
@@ -215,71 +243,114 @@ test('multi-message single turn merges only the first visible group header and p
   assert.deepEqual(shownHeaders, [4]);
 });
 
-test('inline summary visibility hides by default on desktop completed collapsed state and stays visible when expanded, streaming, settling, failed, aborted, or touch', () => {
+test('inline summary emphasis stays muted at rest on desktop and emphasizes on expand, streaming, settling, failure, abort, or touch', () => {
   assert.equal(
-    resolveInlineSummaryVisibility({
+    resolveInlineSummaryEmphasis({
       expanded: false,
       running: false,
       settling: false,
       outcome: 'completed',
       touchOrTerminal: false,
     }),
-    'hover-reveal',
+    'muted',
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: true,
-      running: false,
-      outcome: 'completed',
+  for (const state of [
+    { expanded: true, running: false, outcome: 'completed' },
+    { expanded: false, running: true, outcome: null },
+    { expanded: false, running: false, settling: true, outcome: 'completed' },
+    { expanded: false, running: false, outcome: 'failed' },
+    { expanded: false, running: false, outcome: 'aborted' },
+    { expanded: false, running: false, outcome: 'completed', touchOrTerminal: true },
+  ]) {
+    assert.equal(resolveInlineSummaryEmphasis(state), 'emphasized');
+  }
+});
+
+test('narrow-width header layout stacks recordButton and summary cleanly across 340px-632px widths', () => {
+  // Unmerged header preserves 340px recordButton stacking threshold
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 380,
+      showRecord: true,
+      hasInlineSummary: false,
+      hasTrailing: false,
     }),
-    'always',
+    { stackRecord: false, stackSummary: false, compactTrailing: false },
+  );
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 330,
+      showRecord: true,
+      hasInlineSummary: false,
+      hasTrailing: false,
+    }),
+    { stackRecord: true, stackSummary: false, compactTrailing: false },
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: false,
-      running: true,
-      outcome: null,
+  // 380px with inline summary only: stays on one clean row
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 380,
+      showRecord: false,
+      hasInlineSummary: true,
+      hasTrailing: false,
     }),
-    'always',
+    { stackRecord: false, stackSummary: false, compactTrailing: false },
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: false,
-      running: false,
-      settling: true,
-      outcome: 'completed',
+  // 380px with recordButton + inlineSummary (no trailing): recordButton drops to row 2, summary stays on row 1
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 380,
+      showRecord: true,
+      hasInlineSummary: true,
+      hasTrailing: false,
     }),
-    'always',
+    { stackRecord: true, stackSummary: false, compactTrailing: false },
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: false,
-      running: false,
-      outcome: 'failed',
+  // 380px with recordButton + inlineSummary + trailing: record stacks to row 2, summary stays inline on row 1, trailing compacts
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 380,
+      showRecord: true,
+      hasInlineSummary: true,
+      hasTrailing: true,
     }),
-    'always',
+    { stackRecord: true, stackSummary: false, compactTrailing: true },
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: false,
-      running: false,
-      outcome: 'aborted',
+  // Ultra-narrow (<340px) with recordButton + inlineSummary + trailing: summary also stacks cleanly
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 320,
+      showRecord: true,
+      hasInlineSummary: true,
+      hasTrailing: true,
     }),
-    'always',
+    { stackRecord: true, stackSummary: true, compactTrailing: true },
   );
 
-  assert.equal(
-    resolveInlineSummaryVisibility({
-      expanded: false,
-      running: false,
-      outcome: 'completed',
-      touchOrTerminal: true,
+  // 480px with recordButton + inlineSummary + trailing: record stacks, summary stays inline, trailing compacts
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 480,
+      showRecord: true,
+      hasInlineSummary: true,
+      hasTrailing: true,
     }),
-    'always',
+    { stackRecord: true, stackSummary: false, compactTrailing: true },
+  );
+
+  // 632px wide pane: everything fits inline on one row
+  assert.deepEqual(
+    resolveBakaHeaderLayout({
+      width: 632,
+      showRecord: true,
+      hasInlineSummary: true,
+      hasTrailing: true,
+    }),
+    { stackRecord: false, stackSummary: false, compactTrailing: false },
   );
 });

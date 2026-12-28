@@ -39,6 +39,13 @@ export type CompactHeaderDisplayEntry =
       readonly group: { readonly turnKey: string };
       readonly nested?: boolean;
     }
+  | {
+      readonly kind: 'row';
+      readonly key: string;
+      readonly turnKey?: string;
+      readonly work?: boolean;
+      readonly nested?: boolean;
+    }
   | { readonly kind: 'baka'; readonly key: string; readonly turnId: string }
   | { readonly kind: string; readonly key: string };
 
@@ -49,12 +56,19 @@ export type MergedSummaryHeaderMap = {
 
 export type BakaReplyFirstGroupHeader = {
   readonly groupIndex: number;
+  readonly firstVisibleSequence: number;
   readonly workerSessionId: string | undefined;
   readonly groupHasDiscovery: boolean;
   readonly firstVisibleAt: number | undefined;
 };
 
-export type InlineSummaryVisibility = 'always' | 'hover-reveal';
+export type InlineSummaryEmphasis = 'muted' | 'emphasized';
+
+export type BakaHeaderLayout = {
+  readonly stackRecord: boolean;
+  readonly stackSummary: boolean;
+  readonly compactTrailing: boolean;
+};
 
 const EMPTY_MERGED_HEADERS: MergedSummaryHeaderMap = {
   summaryToBakaTurnId: new Map(),
@@ -72,6 +86,7 @@ export function firstVisibleBakaGroupHeader(
     if (!layout?.isFirstVisibleInGroup) continue;
     return {
       groupIndex: layout.groupIndex,
+      firstVisibleSequence: message.sequence,
       workerSessionId: layout.workerSessionId,
       groupHasDiscovery: layout.groupHasDiscovery,
       firstVisibleAt: layout.groupFirstVisibleAt,
@@ -80,12 +95,30 @@ export function firstVisibleBakaGroupHeader(
   return null;
 }
 
+export function isTurnSummaryMergeable(input: {
+  readonly foldable: boolean;
+  readonly outcome: string | null;
+}): boolean {
+  if (!input.foldable) return false;
+  return input.outcome !== 'failed' && input.outcome !== 'aborted';
+}
+
+function isOwnedExpandedWorkEntry(entry: CompactHeaderDisplayEntry, turnKey: string): boolean {
+  if (entry.kind === 'process' && 'group' in entry) {
+    return entry.group.turnKey === turnKey && !entry.nested;
+  }
+  if (entry.kind === 'row' && 'work' in entry) {
+    return entry.work === true && entry.turnKey === turnKey && !entry.nested;
+  }
+  return false;
+}
+
 export function resolveMergedSummaryHeaders(
   entries: readonly CompactHeaderDisplayEntry[],
   options: {
     readonly enabled: boolean;
     readonly hasVisibleBakaReply: (turnId: string) => boolean;
-    readonly isSummaryFoldable: (turnKey: string) => boolean;
+    readonly isSummaryMergeable: (turnKey: string) => boolean;
     readonly hasBoundaryBeforeEntry?: (entryKey: string) => boolean;
   },
 ): MergedSummaryHeaderMap {
@@ -96,87 +129,51 @@ export function resolveMergedSummaryHeaders(
 
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
-    if (entry.kind === 'summary' && 'turnKey' in entry) {
-      if (!options.isSummaryFoldable(entry.turnKey)) continue;
-      let cursor = i + 1;
-      while (cursor < entries.length) {
-        const candidate = entries[cursor]!;
-        if (
-          candidate.kind === 'process' &&
-          'group' in candidate &&
-          candidate.group.turnKey === entry.turnKey &&
-          !candidate.nested
-        ) {
-          cursor += 1;
-          continue;
-        }
-        break;
-      }
-      const next = entries[cursor];
-      if (
-        next &&
-        next.kind === 'baka' &&
-        'turnId' in next &&
-        next.turnId === entry.turnKey &&
-        !bakaTurnIdToSummaryKey.has(next.turnId) &&
-        !options.hasBoundaryBeforeEntry?.(next.key) &&
-        options.hasVisibleBakaReply(next.turnId)
-      ) {
-        summaryToBakaTurnId.set(entry.key, next.turnId);
-        bakaTurnIdToSummaryKey.set(next.turnId, entry.key);
-      }
-      continue;
+    if (entry.kind !== 'summary' || !('turnKey' in entry)) continue;
+    if (!options.isSummaryMergeable(entry.turnKey)) continue;
+
+    let cursor = i + 1;
+    while (cursor < entries.length && isOwnedExpandedWorkEntry(entries[cursor]!, entry.turnKey)) {
+      cursor += 1;
     }
 
-    if (entry.kind === 'quietSummary' && 'turnKeys' in entry) {
-      let cursor = i + 1;
-      while (cursor < entries.length) {
-        const candidate = entries[cursor]!;
-        if (
-          candidate.kind === 'quietTurn' &&
-          'groupKey' in candidate &&
-          candidate.groupKey === entry.key
-        ) {
-          cursor += 1;
-          continue;
-        }
-        if (
-          candidate.kind === 'process' &&
-          'group' in candidate &&
-          candidate.nested &&
-          entry.turnKeys.includes(candidate.group.turnKey)
-        ) {
-          cursor += 1;
-          continue;
-        }
-        break;
-      }
-      const next = entries[cursor];
-      if (
-        next &&
-        next.kind === 'baka' &&
-        'turnId' in next &&
-        (next.turnId === entry.followedByBakaTurnId || entry.turnKeys.includes(next.turnId)) &&
-        !bakaTurnIdToSummaryKey.has(next.turnId) &&
-        !options.hasBoundaryBeforeEntry?.(next.key) &&
-        options.hasVisibleBakaReply(next.turnId)
-      ) {
-        summaryToBakaTurnId.set(entry.key, next.turnId);
-        bakaTurnIdToSummaryKey.set(next.turnId, entry.key);
-      }
+    const next = entries[cursor];
+    if (
+      next &&
+      next.kind === 'baka' &&
+      'turnId' in next &&
+      next.turnId === entry.turnKey &&
+      !bakaTurnIdToSummaryKey.has(next.turnId) &&
+      !options.hasBoundaryBeforeEntry?.(next.key) &&
+      options.hasVisibleBakaReply(next.turnId)
+    ) {
+      summaryToBakaTurnId.set(entry.key, next.turnId);
+      bakaTurnIdToSummaryKey.set(next.turnId, entry.key);
     }
   }
 
   return { summaryToBakaTurnId, bakaTurnIdToSummaryKey };
 }
 
-export function resolveInlineSummaryVisibility(input: {
+export function resolveMergedScrollTargetKey(
+  key: string,
+  merged: MergedSummaryHeaderMap,
+  isSummaryExpanded: (turnId: string) => boolean,
+): string {
+  if (!key.startsWith('baka/')) return key;
+  const turnId = key.slice('baka/'.length);
+  const summaryKey = merged.bakaTurnIdToSummaryKey.get(turnId);
+  if (!summaryKey || isSummaryExpanded(turnId)) return key;
+  return summaryKey;
+}
+
+export function resolveInlineSummaryEmphasis(input: {
   readonly expanded: boolean;
   readonly running: boolean;
   readonly settling?: boolean;
   readonly outcome?: string | null;
   readonly touchOrTerminal?: boolean;
-}): InlineSummaryVisibility {
+}): InlineSummaryEmphasis {
   if (
     input.expanded ||
     input.running ||
@@ -185,7 +182,22 @@ export function resolveInlineSummaryVisibility(input: {
     input.outcome === 'aborted' ||
     input.touchOrTerminal
   ) {
-    return 'always';
+    return 'emphasized';
   }
-  return 'hover-reveal';
+  return 'muted';
+}
+
+export function resolveBakaHeaderLayout(input: {
+  readonly width: number;
+  readonly showRecord: boolean;
+  readonly hasInlineSummary: boolean;
+  readonly hasTrailing: boolean;
+}): BakaHeaderLayout {
+  const { width, showRecord, hasInlineSummary, hasTrailing } = input;
+  const recordStackThreshold =
+    hasInlineSummary && hasTrailing ? 540 : hasInlineSummary || hasTrailing ? 460 : 340;
+  const stackRecord = showRecord && width < recordStackThreshold;
+  const stackSummary = hasInlineSummary && hasTrailing && width < 340;
+  const compactTrailing = hasTrailing && (hasInlineSummary ? width < 560 : width < 480);
+  return { stackRecord, stackSummary, compactTrailing };
 }
