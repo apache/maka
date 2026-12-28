@@ -43,7 +43,9 @@ impl Calibration {
         route: &str,
         checkpoint: Option<&str>,
     ) -> Option<Self> {
-        (sample.binding.connection_id == binding.connection_id
+        (sample.binding.host_root_id == binding.host_root_id
+            && sample.binding.connection_id == binding.connection_id
+            && sample.binding.model == binding.model
             && sample.model_id == model
             && sample.route_identity == route
             && sample.previous_checkpoint_id.as_deref() == checkpoint
@@ -1038,3 +1040,52 @@ pub use cell_notification::{
 
 mod cell_knowledge;
 pub use cell_knowledge::project_cell_knowledge;
+
+#[test]
+fn calibration_follows_the_current_model_route_and_checkpoint() {
+    use maka_agent_facts::execution::ModelBinding;
+    use maka_agent_state::session_history::ModelCalibrationSample;
+
+    let binding = ModelBinding {
+        host_root_id: None,
+        connection_id: "primary".into(),
+        connection_slug: "primary".into(),
+        model: "chosen".into(),
+    };
+    let sample = ModelCalibrationSample {
+        binding: binding.clone(),
+        model_id: "served".into(),
+        input_tokens: 84_400,
+        original_estimate: 104_000,
+        route_identity: "route".into(),
+        previous_checkpoint_id: Some("base".into()),
+    };
+    let apply = |binding: &ModelBinding, model: &str, route: &str, checkpoint: &str| {
+        Calibration::for_route(sample.clone(), binding, model, route, Some(checkpoint))
+    };
+    assert_eq!(
+        apply(&binding, "served", "route", "base")
+            .unwrap()
+            .estimate(105_000),
+        85_400
+    );
+    assert!(apply(&binding, "other", "route", "base").is_none());
+    assert!(apply(&binding, "served", "other", "base").is_none());
+    assert!(apply(&binding, "served", "route", "next").is_none());
+    for other in [
+        ModelBinding {
+            host_root_id: Some("remote".into()),
+            ..binding.clone()
+        },
+        ModelBinding {
+            connection_id: "secondary".into(),
+            ..binding.clone()
+        },
+        ModelBinding {
+            model: "other".into(),
+            ..binding
+        },
+    ] {
+        assert!(apply(&other, "served", "route", "base").is_none());
+    }
+}
