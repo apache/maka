@@ -80,6 +80,7 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { currentObservation, templateDelivery, type TemplateSource } from './chatObservation';
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
@@ -882,12 +883,10 @@ export function createConversationController(
 ) {
   const sessionId = initialSession.id;
   const observed = signal<{ generation: number; value: AgentObservation } | null>(null);
-  const observation = () => {
-    const snapshot = observed();
-    return snapshot && snapshot.generation === activeHostInfo(rootId)?.generation
-      ? snapshot.value
-      : null;
-  };
+  const watchObserveTip = signal<{ generation: number; through: number }>();
+  const observation = () => currentObservation(observed(), activeHostInfo(rootId)?.generation);
+  const settledObservation = () =>
+    currentObservation(observed(), activeHostInfo(rootId)?.generation, watchObserveTip());
   const selectedBackend = () => {
     const current = observation();
     return current?.session.backend ?? current?.rememberedBackend ?? null;
@@ -2244,9 +2243,11 @@ export function createConversationController(
   };
   const canSendTemplate = () =>
     active() && !!activeHostInfo(rootId) && !isRoom() && !sending() && !runControlBusy();
-  const sendTemplate = async (text: string) => {
+  const sendTemplate = async (source: TemplateSource, text: string) => {
     if (!canSendTemplate()) return false;
-    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, 'steer');
+    const delivery = templateDelivery(source, settledObservation());
+    if (!delivery) return false;
+    return submit({ input: { text }, quotes: [], links: [], attachments: [] }, delivery);
   };
   const failedSend = (id: number) =>
     composerSends().find(
@@ -2370,18 +2371,7 @@ export function createConversationController(
     }
   };
 
-  const watchObserveTip = signal<{ generation: number; through: number }>();
   const completedEventTurn = signal<string | null>(null);
-  const predictionObservation = () => {
-    const obs = observation();
-    const tip = watchObserveTip();
-    return obs &&
-      tip &&
-      tip.generation === activeHostInfo(rootId)?.generation &&
-      obs.through < tip.through
-      ? null
-      : obs;
-  };
   const predictionDismissed = (turnId: string) => {
     const turn = predictionTurns.get(key);
     return turn?.turnId === turnId && turn.kind === 'dismissed';
@@ -3050,7 +3040,7 @@ export function createConversationController(
     forking,
     observation,
     lastObservation,
-    predictionObservation,
+    settledObservation,
     completedEventTurn,
     predictionDismissed,
     dismissPrediction,

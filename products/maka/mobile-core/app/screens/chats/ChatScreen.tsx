@@ -223,6 +223,7 @@ import {
   type Selection,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
+import { canUsePinnedPrompts, type TemplateSource } from '../../state/chatObservation';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import {
@@ -277,6 +278,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { insertWorkerReferenceDraft } from '../../../../workbench/app/bakaWorkerStatus';
+import { BakaPrompts } from './BakaPrompts';
 import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
 import { activeTaskRows } from './familyRows';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -1244,7 +1246,10 @@ export function ChatScreen(
     const target = picker();
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
-    void ctrl.sendTemplate(text).then((sent) => {
+    deliverTemplate('picker', text);
+  };
+  const deliverTemplate = (source: TemplateSource, text: string) => {
+    void ctrl.sendTemplate(source, text).then((sent) => {
       if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
@@ -4208,6 +4213,17 @@ export function ChatScreen(
       !dictation.active() &&
       !suggestions.visible() &&
       !dropHint();
+    const predictionVisible = signal(false);
+    const showPins = () =>
+      canShowBakaBar() &&
+      composerAvailable() &&
+      canSendTemplate() &&
+      canUsePinnedPrompts(ctrl.settledObservation()) &&
+      !hasInteractions() &&
+      !showLatest() &&
+      !bakaTasks().length &&
+      !hasContent() &&
+      !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
     const choiceAnchor = signal<PendingCardAnchor>();
     const deckAnchor = signal<PendingCardAnchor>();
@@ -5081,7 +5097,21 @@ export function ChatScreen(
             <BakaTaskButton group={taskGroup()} onPress={() => familyOpen.set('active')} />
           </If>
           <If when={hasChatSettings()}>
+            <If when={props.bakaHome}>
+              <BakaPrompts
+                rootId={rootId}
+                generation={generation()}
+                visible={showPins()}
+                onInsert={(text) => {
+                  if (!inputRef || pickerBlocked() || composerText()) return;
+                  inputRef.focus();
+                  insertComposer({ start: 0, end: 0 }, text);
+                }}
+                onSend={(text) => deliverTemplate('bakaPin', text)}
+              />
+            </If>
             <PredictionRow
+              onVisible={props.bakaHome ? predictionVisible.set : undefined}
               rootId={rootId}
               sessionId={sessionId}
               ctrl={ctrl}
