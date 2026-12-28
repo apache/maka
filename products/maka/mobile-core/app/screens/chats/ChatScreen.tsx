@@ -1681,7 +1681,8 @@ export function ChatScreen(
   };
   const liveActivity = computed<ActivityEntry[]>(() => {
     const preview = ctrl.livePreview();
-    if (isBot()) return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
+    if (isBaka())
+      return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
     return preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
@@ -1689,7 +1690,7 @@ export function ChatScreen(
     );
   });
   const bakaStatus = computed(() => {
-    if (!isBot()) return;
+    if (!isBaka()) return;
     const run = ctrl.observation()?.run;
     if (!run || !isRunning()) return;
     const waiting = ctrl
@@ -2752,7 +2753,7 @@ export function ChatScreen(
                 activity={activity()}
                 history={{
                   summary: historyActivitySummary(props.turn),
-                  bakaTurn: isBot() ? props.turn : undefined,
+                  bakaTurn: isBaka() ? props.turn : undefined,
                   expanded: expanded(),
                   detail: detail(),
                   onToggle: () => toggleActivity(props.turn.activityKey),
@@ -4654,12 +4655,12 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={!isBot() || bakaStatus()}>
+                  <If when={!isBaka() || bakaStatus()}>
                     <CollapsibleActivity
                       activity={liveActivity()}
                       live={{
                         bakaStatus: bakaStatus(),
-                        waiting: isBot()
+                        waiting: isBaka()
                           ? bakaStatus() === 'Waiting for your response'
                           : ctrl.observation()?.run?.state === 'waiting_for_user' ||
                             ctrl.pendingInteractions().length > 0,
