@@ -317,12 +317,10 @@ pub struct EndpointTracker<D: VadDetector> {
     silence_hangover_samples: u64,
     max_utterance_samples: u64,
     state: EndpointState,
-    /// Set after a `MaxUtteranceDuration` split during ongoing speech when the cut
-    /// lands on a frame boundary or inside buffered `residual` samples, so immediately
-    /// following speech continues in `Speaking` without re-entering `SpeechPending`.
-    speech_continuation_armed: bool,
-    /// Exact sample boundary where the continuation utterance starts after a
-    /// `MaxUtteranceDuration` split while `speech_continuation_armed` is set.
+    /// Exact sample boundary retained after a `MaxUtteranceDuration` split on a
+    /// frame boundary (while speaking) or inside an unclassified `residual` frame,
+    /// so the frame's classification (or `flush()`) decides whether speech continues
+    /// at that exact boundary without re-entering `SpeechPending`.
     continuation_start_sample: Option<u64>,
     residual: Vec<i16>,
     processed_samples: u64,
@@ -352,7 +350,6 @@ impl<D: VadDetector> EndpointTracker<D> {
             silence_hangover_samples,
             max_utterance_samples,
             state: EndpointState::Silence,
-            speech_continuation_armed: false,
             continuation_start_sample: None,
             residual: Vec::with_capacity(frame_samples),
             processed_samples: 0,
@@ -430,14 +427,13 @@ impl<D: VadDetector> EndpointTracker<D> {
                     reason: EndpointReason::ExplicitFlush,
                 })
             }
-            EndpointState::Silence if self.speech_continuation_armed => {
+            EndpointState::Silence if self.continuation_start_sample.is_some() => {
                 self.flush_armed_residual_tail(end_sample)
             }
             EndpointState::Silence | EndpointState::SpeechPending => None,
         };
         self.processed_samples = end_sample;
         self.state = EndpointState::Silence;
-        self.speech_continuation_armed = false;
         self.continuation_start_sample = None;
         self.residual.clear();
         self.consecutive_speech_samples = 0;
@@ -449,7 +445,6 @@ impl<D: VadDetector> EndpointTracker<D> {
     /// Reset all endpointing and detector state back to `Silence`.
     pub fn reset(&mut self) {
         self.state = EndpointState::Silence;
-        self.speech_continuation_armed = false;
         self.continuation_start_sample = None;
         self.residual.clear();
         self.processed_samples = 0;
@@ -471,23 +466,17 @@ impl<D: VadDetector> EndpointTracker<D> {
         match self.state {
             EndpointState::Silence => {
                 if decision.is_speech {
-                    if self.speech_continuation_armed {
-                        // Speech continued immediately after a MaxUtteranceDuration cut;
-                        // skip onset re-confirmation so short tail speech is never dropped.
-                        self.speech_continuation_armed = false;
-                        let start_sample = self
-                            .continuation_start_sample
-                            .take()
-                            .map_or(frame_start_sample, |s| s.max(frame_start_sample));
+                    if let Some(cut_sample) = self.continuation_start_sample.take() {
+                        // Speech continued or resumed across a MaxUtteranceDuration cut;
+                        // start at the exact cut boundary without re-entering SpeechPending.
+                        let start_sample = cut_sample.max(frame_start_sample);
                         self.start_speaking(start_sample, frame_end_sample, events);
                     } else {
-                        self.continuation_start_sample = None;
                         self.pending_start_sample = frame_start_sample;
                         self.consecutive_speech_samples = frame_len;
                         self.maybe_confirm_speech(frame_end_sample, events);
                     }
                 } else {
-                    self.speech_continuation_armed = false;
                     self.continuation_start_sample = None;
                 }
             }
@@ -538,7 +527,6 @@ impl<D: VadDetector> EndpointTracker<D> {
         events: &mut Vec<EndpointEvent>,
     ) {
         self.state = EndpointState::Speaking;
-        self.speech_continuation_armed = false;
         self.continuation_start_sample = None;
         self.utterance_start_sample = start_sample;
         self.consecutive_speech_samples = 0;
@@ -552,15 +540,20 @@ impl<D: VadDetector> EndpointTracker<D> {
     /// Enforce `max_utterance_ms` immediately when buffered residual samples reach or
     /// cross the hard sample ceiling, so a subsequent `flush()` never emits a single
     /// segment longer than `max_utterance_ms`.
+    ///
+    /// Retains `deadline_sample` for both `Speaking` and `TrailingSilence` because
+    /// the pending residual frame spanning the cut has not been classified yet; once
+    /// that frame fills (or on `flush()`), its classification decides whether speech
+    /// continues from `deadline_sample`.
     fn enforce_max_utterance_on_residual(&mut self, events: &mut Vec<EndpointEvent>) {
-        if self.residual.is_empty() {
+        if self.residual.is_empty()
+            || !matches!(
+                self.state,
+                EndpointState::Speaking | EndpointState::TrailingSilence
+            )
+        {
             return;
         }
-        let arm_speech_continuation = match self.state {
-            EndpointState::Speaking => true,
-            EndpointState::TrailingSilence => false,
-            EndpointState::Silence | EndpointState::SpeechPending => return,
-        };
         let buffered_end_sample = self
             .processed_samples
             .saturating_add(self.residual.len() as u64);
@@ -571,7 +564,7 @@ impl<D: VadDetector> EndpointTracker<D> {
             self.emit_endpoint_to_silence(
                 deadline_sample,
                 EndpointReason::MaxUtteranceDuration,
-                arm_speech_continuation,
+                true,
                 events,
             );
         }
@@ -684,7 +677,7 @@ impl<D: VadDetector> EndpointTracker<D> {
                 // Remaining samples in this frame (> deadline_sample) continue seamlessly.
                 self.utterance_start_sample = deadline_sample;
                 self.state = EndpointState::Speaking;
-                self.speech_continuation_armed = false;
+                self.continuation_start_sample = None;
                 self.consecutive_speech_samples = 0;
                 self.trailing_silence_samples = 0;
                 events.push(EndpointEvent::SpeechStarted { start_ms: split_ms });
@@ -714,7 +707,6 @@ impl<D: VadDetector> EndpointTracker<D> {
             reason,
         });
         self.state = EndpointState::Silence;
-        self.speech_continuation_armed = arm_speech_continuation;
         self.continuation_start_sample = arm_speech_continuation.then_some(end_sample);
         self.consecutive_speech_samples = 0;
         self.trailing_silence_samples = 0;
@@ -1276,5 +1268,112 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(tracker_after_pause.flush(), None);
+    }
+
+    #[test]
+    fn endpoint_tracker_resume_before_max_utterance_is_chunk_size_invariant() {
+        let config = VadConfig {
+            frame_duration_ms: 32,
+            speech_threshold: 0.05,
+            min_speech_ms: 64,
+            silence_hangover_ms: 600,
+            max_utterance_ms: 30_000,
+        };
+
+        let collect_ranges =
+            |pcm: &[i16], chunk_samples: usize| -> Vec<(UtteranceRangeMs, EndpointReason)> {
+                let mut tracker = EndpointTracker::new(
+                    config.clone(),
+                    EnergyVadDetector::from_config(&config).unwrap(),
+                )
+                .unwrap();
+                let mut ranges = Vec::new();
+                for chunk in pcm.chunks(chunk_samples) {
+                    for event in tracker.push_samples(chunk) {
+                        if let EndpointEvent::EndpointReached { range_ms, reason } = event {
+                            ranges.push((range_ms, reason));
+                        }
+                    }
+                }
+                if let Some(EndpointEvent::EndpointReached { range_ms, reason }) = tracker.flush() {
+                    ranges.push((range_ms, reason));
+                }
+                ranges
+            };
+
+        // 29,856 ms tone + 128 ms silence (TrailingSilence) + 96 ms tone resuming at 29,984 ms.
+        let mut pcm_96ms_resume = Vec::new();
+        pcm_96ms_resume.extend_from_slice(&tone_samples(29_856, 9_000));
+        pcm_96ms_resume.extend_from_slice(&silence_samples(128));
+        pcm_96ms_resume.extend_from_slice(&tone_samples(96, 9_000));
+
+        let expected_96ms = vec![
+            (
+                UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 30_000,
+                },
+                EndpointReason::MaxUtteranceDuration,
+            ),
+            (
+                UtteranceRangeMs {
+                    start_ms: 30_000,
+                    end_ms: 30_080,
+                },
+                EndpointReason::ExplicitFlush,
+            ),
+        ];
+        let ranges_512 = collect_ranges(&pcm_96ms_resume, 512);
+        let ranges_1600 = collect_ranges(&pcm_96ms_resume, 1_600);
+        assert_eq!(ranges_512, expected_96ms);
+        assert_eq!(ranges_1600, ranges_512);
+
+        // Shortening the final tone to 32 ms (29,984..30,016 ms) must preserve [30_000, 30_016]
+        // under both 512-sample and 1,600-sample chunking without losing the final 16 ms.
+        let mut pcm_32ms_resume = Vec::new();
+        pcm_32ms_resume.extend_from_slice(&tone_samples(29_856, 9_000));
+        pcm_32ms_resume.extend_from_slice(&silence_samples(128));
+        pcm_32ms_resume.extend_from_slice(&tone_samples(32, 9_000));
+
+        let expected_32ms = vec![
+            (
+                UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 30_000,
+                },
+                EndpointReason::MaxUtteranceDuration,
+            ),
+            (
+                UtteranceRangeMs {
+                    start_ms: 30_000,
+                    end_ms: 30_016,
+                },
+                EndpointReason::ExplicitFlush,
+            ),
+        ];
+        assert_eq!(collect_ranges(&pcm_32ms_resume, 512), expected_32ms);
+        assert_eq!(collect_ranges(&pcm_32ms_resume, 1_600), expected_32ms);
+
+        // Pure silence continuing across the cut (29,856 ms tone + 160 ms silence) must
+        // never emit a second utterance under either chunk size.
+        let mut pcm_silence_across_cut = Vec::new();
+        pcm_silence_across_cut.extend_from_slice(&tone_samples(29_856, 9_000));
+        pcm_silence_across_cut.extend_from_slice(&silence_samples(160));
+
+        let expected_silence = vec![(
+            UtteranceRangeMs {
+                start_ms: 0,
+                end_ms: 30_000,
+            },
+            EndpointReason::MaxUtteranceDuration,
+        )];
+        assert_eq!(
+            collect_ranges(&pcm_silence_across_cut, 512),
+            expected_silence
+        );
+        assert_eq!(
+            collect_ranges(&pcm_silence_across_cut, 1_600),
+            expected_silence
+        );
     }
 }
