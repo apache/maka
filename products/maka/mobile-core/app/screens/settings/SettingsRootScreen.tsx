@@ -77,6 +77,7 @@ const DOMAIN_ORDER = [
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'roles', badgeToken: 'indigo' },
+  { domain: 'memory', badgeToken: 'purple' },
   { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
@@ -300,7 +301,7 @@ export function HostSettingsRows(props: {
     const endpoints = activeHostInfo(props.rootId)?.endpoints;
     return DOMAIN_ORDER.filter(({ domain }) => {
       if (!endpoints?.includes(HOST_SETTING_DOMAINS[domain].endpoint)) return false;
-      if (domain === 'general') return endpoints.includes('agent');
+      if (domain === 'general' || domain === 'memory') return endpoints.includes('agent');
       if (domain === 'channels') return endpoints.includes('management');
       return true;
     });

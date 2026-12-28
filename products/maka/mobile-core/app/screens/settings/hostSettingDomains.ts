@@ -24,6 +24,7 @@ export type HostSettingDomain =
   | 'general'
   | 'models'
   | 'roles'
+  | 'memory'
   | 'channels'
   | 'plugins'
   | 'mcp'
@@ -52,6 +53,11 @@ export const HOST_SETTING_DOMAINS: Record<HostSettingDomain, DomainMeta> = {
     title: () => tr('Roles'),
     icon: 'users',
     endpoint: 'agent',
+  },
+  memory: {
+    title: () => tr('Memory'),
+    icon: 'pin',
+    endpoint: 'settings',
   },
   channels: {
     title: () => tr('Channels'),
