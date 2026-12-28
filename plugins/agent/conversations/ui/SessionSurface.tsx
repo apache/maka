@@ -69,6 +69,8 @@ import {
   fileInvocation,
   interleavePeerGroups,
   matchesBakaMentionQuery,
+  PEER_MENTION_LIMIT,
+  peerSessionMentions,
   sessionInvocation,
   stripSessionReference,
 } from '../../composer/ui/composerCompletionSyntax';
@@ -6218,16 +6220,10 @@ function projectComposerCompletion(
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
-            const found = await directory!.searchAgents(root.rootId, query);
-            const peerBakaId = peerBakaIds.get(root.rootId) ?? null;
-            return found
-              .filter((session) => session.id !== peerBakaId)
-              .map((session) => ({
-                ...session,
-                rootId: root.rootId,
-                rootName: root.name,
-              }));
-          } catch {
+            const { recent, mounted } = await directory!.mentionWindow(root.rootId);
+            return peerSessionMentions(recent, root, query, peerBakaIds.get(root.rootId), mounted);
+          } catch (reason) {
+            console.warn('Could not list conversation references:', root.rootId, reason);
             return [];
           }
         }),
@@ -6235,11 +6231,12 @@ function projectComposerCompletion(
       const filteredLocalConversations = ownBakaId
         ? conversations.filter((session) => session.id !== ownBakaId)
         : conversations;
-      const mergedConversations = interleavePeerGroups(
-        [filteredLocalConversations, ...peerLists],
-        12,
-      );
-      return [...bakaCandidates, ...rooms, ...mergedConversations];
+      return [
+        ...bakaCandidates,
+        ...rooms,
+        ...filteredLocalConversations,
+        ...interleavePeerGroups(peerLists, PEER_MENTION_LIMIT),
+      ];
     },
     async notes(query) {
       try {
