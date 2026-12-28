@@ -37,7 +37,7 @@ export type ToolRead = {
   content: string;
   offset: number;
   returnedLines: number;
-  totalLines: number;
+  totalLines: number | null;
   partialLine: boolean;
   hasMore: boolean;
 };
@@ -274,7 +274,7 @@ export function toolResult(kind: ToolFamily, input: unknown): ToolProjection | n
       typeof value.content !== 'string' ||
       !integer(value.offset) ||
       !integer(value.returnedLines) ||
-      !integer(value.totalLines) ||
+      (value.totalLines !== undefined && value.totalLines !== null && !integer(value.totalLines)) ||
       (value.partialLine !== undefined && typeof value.partialLine !== 'boolean')
     )
       return null;
@@ -284,7 +284,7 @@ export function toolResult(kind: ToolFamily, input: unknown): ToolProjection | n
         content: value.content,
         offset: value.offset,
         returnedLines: value.returnedLines,
-        totalLines: value.totalLines,
+        totalLines: integer(value.totalLines) ? value.totalLines : null,
         partialLine: value.partialLine === true,
         hasMore: value.next !== null && value.next !== undefined,
       },

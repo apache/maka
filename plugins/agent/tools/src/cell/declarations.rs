@@ -24,7 +24,7 @@ use serde_json::Value;
 /// Bounds apply to traversal as well as output: recursive refs and wide DAGs
 /// cannot turn a small catalog into an unbounded prompt.
 const READ_RETURN_TS: &str = r#"
-  | { kind: "completed"; value: { content: string; offset: number; returnedLines: number; totalLines: number; partialLine?: boolean; next: { path: string } | null; metadata?: Record<string, unknown> } }
+  | { kind: "completed"; value: { content: string; offset: number; returnedLines: number; totalLines?: number; partialLine?: boolean; next: { path: string } | null; metadata?: Record<string, unknown> } }
   | { kind: "image"; mimeType: string; ref: { kind: "session_file"; sessionId: string; relativePath: string }; detail?: "auto" | "low" | "high" | "original" }
   | { kind: "failed"; message: string }"#;
 const SHELL_RETURN_TS: &str = r#"({ "kind": "completed"; "value": { "kind": string; "status": string; "exitCode"?: number | null; "durationMs"?: number; "ref"?: string; "output"?: { "stdout": string; "stderr": string; "stdoutTruncated": boolean; "stderrTruncated": boolean } } }) | ({ "kind": "failed"; "message": string })"#;

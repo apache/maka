@@ -1765,13 +1765,16 @@ async fn write_context_entry(
             }
             ExcludedToolResultAction::Default => {}
         }
-        let mut buf = Vec::new();
-        write_context_entry_raw(header, data, item, row, &mut buf, stop).await?;
-        let text = String::from_utf8(buf)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
-            stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
+        let mut sanitizer = StreamingExcludedToolResultWriter::new(writer);
+        let write_result =
+            write_context_entry_raw(header, data, item, row, &mut sanitizer, stop).await;
+        if let Err(error) = write_result {
+            if sanitizer.is_suppressed() {
+                return Ok(());
+            }
+            return Err(error);
         }
+        sanitizer.finish(stop).await?;
         return Ok(());
     }
     write_context_entry_raw(header, data, item, row, writer, stop).await
@@ -1887,11 +1890,276 @@ pub(crate) struct ExternalHistoryResume {
     pub(crate) in_row_byte_offset: usize,
 }
 
+const EXCLUDED_TOOL_RESULT_PROBE_BYTES: usize = 64 * 1024;
+const EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES: usize = 64 * 1024;
+const EXCLUDED_SUPPRESSED_SENTINEL: &str = "__maka_excluded_tool_result_suppressed__";
+const STREAM_CHANNEL_CAPACITY: usize = 2;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamingLineMode {
+    Buffering,
+    PassThroughUntilNewline,
+    DropUntilNewline,
+}
+
+enum ExcludedSanitizerState {
+    Probing(Vec<u8>),
+    Streaming {
+        line_buf: Vec<u8>,
+        mode: StreamingLineMode,
+    },
+    Suppressed,
+}
+
+/// Bounded streaming sanitizer for `MemoryAdmission::Excluded` tool results.
+///
+/// Entries <= 64 KiB run through `sanitize_excluded_tool_result_entry` verbatim.
+/// Larger entries switch to bounded line-by-line recall-fact filtering without
+/// buffering the entire tool result in memory.
+struct StreamingExcludedToolResultWriter<'a> {
+    inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    state: ExcludedSanitizerState,
+    outgoing: Vec<u8>,
+    outgoing_pos: usize,
+}
+
+impl<'a> StreamingExcludedToolResultWriter<'a> {
+    fn new(inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send)) -> Self {
+        Self {
+            inner,
+            state: ExcludedSanitizerState::Probing(Vec::new()),
+            outgoing: Vec::new(),
+            outgoing_pos: 0,
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        matches!(self.state, ExcludedSanitizerState::Suppressed)
+    }
+
+    fn is_recall_memory_line(line: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim_start();
+        trimmed.starts_with("Memory fact: ")
+            || trimmed.starts_with("Continue facts with facts_after=")
+    }
+
+    fn probe_indicates_manage_memory(text: &str) -> bool {
+        if text.contains("Current pinned: [") {
+            return true;
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Result: ") {
+                let trimmed = rest.trim();
+                if trimmed.starts_with('{')
+                    && trimmed.contains("\"maxPinned\"")
+                    && serde_json::from_str::<serde_json::Value>(trimmed)
+                        .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn push_streaming_bytes(
+        line_buf: &mut Vec<u8>,
+        mode: &mut StreamingLineMode,
+        outgoing: &mut Vec<u8>,
+        mut slice: &[u8],
+    ) {
+        while !slice.is_empty() {
+            match *mode {
+                StreamingLineMode::PassThroughUntilNewline => {
+                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                        outgoing.extend_from_slice(&slice[..=pos]);
+                        slice = &slice[pos + 1..];
+                        *mode = StreamingLineMode::Buffering;
+                    } else {
+                        outgoing.extend_from_slice(slice);
+                        break;
+                    }
+                }
+                StreamingLineMode::DropUntilNewline => {
+                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                        slice = &slice[pos + 1..];
+                        *mode = StreamingLineMode::Buffering;
+                    } else {
+                        break;
+                    }
+                }
+                StreamingLineMode::Buffering => {
+                    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                        line_buf.extend_from_slice(&slice[..=pos]);
+                        if !Self::is_recall_memory_line(line_buf) {
+                            outgoing.extend_from_slice(line_buf);
+                        }
+                        line_buf.clear();
+                        slice = &slice[pos + 1..];
+                    } else {
+                        line_buf.extend_from_slice(slice);
+                        if line_buf.len() >= EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES {
+                            let text = String::from_utf8_lossy(line_buf);
+                            let trimmed = text.trim_start();
+                            if trimmed.starts_with("Memory fact: ")
+                                || trimmed.starts_with("Continue facts with facts_after=")
+                            {
+                                line_buf.clear();
+                                *mode = StreamingLineMode::DropUntilNewline;
+                            } else if !trimmed.is_empty() {
+                                // Flush on a valid UTF-8 boundary so multi-byte scalars never split.
+                                let flush_len = match std::str::from_utf8(line_buf) {
+                                    Ok(_) => line_buf.len(),
+                                    Err(err) if err.error_len().is_none() => err.valid_up_to(),
+                                    Err(_) => line_buf.len(),
+                                };
+                                outgoing.extend_from_slice(&line_buf[..flush_len]);
+                                line_buf.drain(..flush_len);
+                                *mode = StreamingLineMode::PassThroughUntilNewline;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_drain_outgoing(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.outgoing_pos < self.outgoing.len() {
+            let remaining = &self.outgoing[self.outgoing_pos..];
+            match std::pin::Pin::new(&mut *self.inner).poll_write(cx, remaining) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write sanitized tool result bytes",
+                    )));
+                }
+                std::task::Poll::Ready(Ok(n)) => self.outgoing_pos += n,
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            }
+        }
+        self.outgoing.clear();
+        self.outgoing_pos = 0;
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    async fn finish(mut self, stop: &tokio_util::sync::CancellationToken) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        match std::mem::replace(&mut self.state, ExcludedSanitizerState::Suppressed) {
+            ExcludedSanitizerState::Suppressed => return Ok(()),
+            ExcludedSanitizerState::Probing(buf) => {
+                let text = String::from_utf8(buf)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
+                    stream::write_sanitized_bytes(self.inner, sanitized.as_bytes(), stop).await?;
+                }
+                return Ok(());
+            }
+            ExcludedSanitizerState::Streaming { line_buf, mode } => {
+                if !line_buf.is_empty()
+                    && matches!(mode, StreamingLineMode::Buffering)
+                    && !Self::is_recall_memory_line(&line_buf)
+                {
+                    self.outgoing.extend_from_slice(&line_buf);
+                }
+            }
+        }
+        if self.outgoing_pos < self.outgoing.len() {
+            stream::write_sanitized_bytes(self.inner, &self.outgoing[self.outgoing_pos..], stop)
+                .await?;
+            self.outgoing.clear();
+            self.outgoing_pos = 0;
+        }
+        self.inner.flush().await.map_err(|error| error.to_string())
+    }
+}
+
+impl tokio::io::AsyncWrite for StreamingExcludedToolResultWriter<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        if matches!(self.state, ExcludedSanitizerState::Suppressed) {
+            return std::task::Poll::Ready(Err(std::io::Error::other(
+                EXCLUDED_SUPPRESSED_SENTINEL,
+            )));
+        }
+        let this = self.get_mut();
+        match &mut this.state {
+            ExcludedSanitizerState::Suppressed => {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    EXCLUDED_SUPPRESSED_SENTINEL,
+                )));
+            }
+            ExcludedSanitizerState::Probing(probe) => {
+                if probe.len() + buf.len() <= EXCLUDED_TOOL_RESULT_PROBE_BYTES {
+                    probe.extend_from_slice(buf);
+                    return std::task::Poll::Ready(Ok(buf.len()));
+                }
+                let mut combined = std::mem::take(probe);
+                combined.extend_from_slice(buf);
+                let probe_prefix = String::from_utf8_lossy(
+                    &combined[..combined.len().min(EXCLUDED_TOOL_RESULT_PROBE_BYTES)],
+                );
+                if Self::probe_indicates_manage_memory(&probe_prefix) {
+                    this.state = ExcludedSanitizerState::Suppressed;
+                    return std::task::Poll::Ready(Err(std::io::Error::other(
+                        EXCLUDED_SUPPRESSED_SENTINEL,
+                    )));
+                }
+                let mut line_buf = Vec::new();
+                let mut mode = StreamingLineMode::Buffering;
+                Self::push_streaming_bytes(&mut line_buf, &mut mode, &mut this.outgoing, &combined);
+                this.state = ExcludedSanitizerState::Streaming { line_buf, mode };
+            }
+            ExcludedSanitizerState::Streaming { line_buf, mode } => {
+                Self::push_streaming_bytes(line_buf, mode, &mut this.outgoing, buf);
+            }
+        }
+        if let std::task::Poll::Ready(Err(err)) = this.poll_drain_outgoing(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExternalHistoryPageStats {
     pub(crate) rows_loaded: usize,
     pub(crate) bytes_processed: usize,
+    pub(crate) max_retained_chunks: usize,
 }
 
 pub(crate) struct ExternalHistoryPageOutput {
@@ -1901,55 +2169,114 @@ pub(crate) struct ExternalHistoryPageOutput {
     pub(crate) stats: ExternalHistoryPageStats,
 }
 
-struct EmittedRowSpan {
-    address: wire::HistoryRowAddress,
-    start_byte: usize,
-    end_byte: usize,
-    completed: bool,
+#[derive(Clone, Debug)]
+struct StreamChunk {
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    bytes: Vec<u8>,
+    row_completed_after: bool,
 }
 
-const PAGE_SATISFIED_SENTINEL: &str = "__maka_external_history_page_satisfied__";
+enum StreamMessage {
+    Chunk(StreamChunk),
+    #[cfg(test)]
+    RowsLoaded(usize),
+    #[cfg(test)]
+    BytesSkipped(usize),
+    Error(String),
+}
 
-/// Stream one bounded page of canonical context starting from an incremental
-/// row-level checkpoint, stopping immediately once the requested page is full
-/// instead of rescanning or hashing the entire history on every `Read.next`.
+struct AbortOnDrop {
+    stop: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.handle.abort();
+    }
+}
+
+/// Bounded-memory sequential stream producer paused at the end of the previous page.
+///
+/// Reused across sequential `Read.next` calls so multi-page reads through a single
+/// huge message or streamed tool result run in O(N) total work and O(1) memory without
+/// re-opening the underlying blob or regenerating already-read prefixes.
+pub(crate) struct ActiveExternalHistoryStream {
+    cursor_byte: usize,
+    pending: std::collections::VecDeque<StreamChunk>,
+    rx: tokio::sync::mpsc::Receiver<StreamMessage>,
+    eof: bool,
+    _producer: AbortOnDrop,
+}
+
+impl ActiveExternalHistoryStream {
+    fn spawn(
+        history: SessionHistory,
+        cut: HistoryCut,
+        after_run: Option<RunId>,
+        exclude_memory_tools: bool,
+        resume: ExternalHistoryResume,
+        budget: usize,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let producer_stop = stop.clone();
+        let start_byte = resume.position.byte;
+        let handle = tokio::spawn(async move {
+            let outcome = produce_external_history_chunks(
+                history,
+                cut,
+                after_run,
+                exclude_memory_tools,
+                resume,
+                budget,
+                tx.clone(),
+                producer_stop,
+            )
+            .await;
+            if let Err(error) = outcome {
+                let _ = tx.send(StreamMessage::Error(error)).await;
+            }
+        });
+        Self {
+            cursor_byte: start_byte,
+            pending: std::collections::VecDeque::new(),
+            rx,
+            eof: false,
+            _producer: AbortOnDrop { stop, handle },
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Incremental history pagination binds snapshot capability, cut, admission filter, read request, resume checkpoint and cancellation"
+    reason = "Producer task owns immutable snapshot capability, cut, admission flag, resume anchor, channel and cancellation"
 )]
-pub(crate) async fn readable_context_page(
-    history: &SessionHistory,
-    cut: &HistoryCut,
+async fn produce_external_history_chunks(
+    history: SessionHistory,
+    cut: HistoryCut,
     after_run: Option<RunId>,
     exclude_memory_tools: bool,
-    request: &maka_agent_facts::read::ReadRequest,
+    resume: ExternalHistoryResume,
     budget: usize,
-    snapshot_digest: &str,
-    resume: &ExternalHistoryResume,
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<ExternalHistoryPageOutput, String> {
-    let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
-        request,
-        budget,
-        snapshot_digest,
-        resume.position,
-    )
-    .map_err(|error| error.to_string())?;
-    let tree = open_context_tree(history, cut, after_run).await?;
-    let mut tree_anchor = resume.anchor.clone();
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let tree = open_context_tree(&history, &cut, after_run).await?;
+    let mut tree_anchor = resume.anchor;
     let mut include_first_anchor = resume.anchor_inclusive;
     let mut skip_first_row_bytes = resume.in_row_byte_offset;
+    let mut logical_byte = resume.position.byte;
     let mut cache = source::Cache::default();
-    #[cfg(test)]
-    let mut stats = ExternalHistoryPageStats::default();
-    let mut row_spans: Vec<EmittedRowSpan> = Vec::new();
-    let mut reached_eof = true;
     let position_batch: u32 = if budget <= 16_384 { 8 } else { 16 };
     const LOAD_SUB_BATCH: usize = 4;
 
-    'outer: loop {
-        if stop.is_cancelled() {
-            return Err("agent_history_cancelled".into());
+    loop {
+        if stop.is_cancelled() || tx.is_closed() {
+            return Ok(());
         }
         let positions = tree
             .positions(tree_anchor.clone(), false, false, position_batch)
@@ -1984,11 +2311,18 @@ pub(crate) async fn readable_context_page(
                 break;
             }
             #[cfg(test)]
+            if tx
+                .send(StreamMessage::RowsLoaded(chunk.len()))
+                .await
+                .is_err()
             {
-                stats.rows_loaded += chunk.len();
+                return Ok(());
             }
-            let loaded = source::load_context_page(&tree, chunk, &mut cache, stop).await?;
+            let loaded = source::load_context_page(&tree, chunk, &mut cache, &stop).await?;
             for selected in loaded {
+                if stop.is_cancelled() || tx.is_closed() {
+                    return Ok(());
+                }
                 let source::Selected {
                     data, item, row, ..
                 } = selected;
@@ -1998,56 +2332,338 @@ pub(crate) async fn readable_context_page(
                 let row_addr = row.chunk.position.clone();
                 let header = format_context_entry_header(&data, &item, &row).await?;
                 let row_skip = std::mem::take(&mut skip_first_row_bytes);
-                let row_start_byte = page.byte_offset().saturating_sub(row_skip);
-                let mut row_bytes_processed = 0usize;
-                let mut row_writer = IncrementalRowWriter {
-                    page: &mut page,
-                    skip_remaining: row_skip,
-                    bytes_processed: &mut row_bytes_processed,
-                    satisfied: false,
-                };
+                let row_start_byte = logical_byte.saturating_sub(row_skip);
+                let mut writer = ChannelRowWriter::new(
+                    tx.clone(),
+                    row_addr,
+                    row_start_byte,
+                    logical_byte,
+                    row_skip,
+                );
                 let write_res = write_context_entry(
                     &header,
                     &data,
                     &item,
                     row,
                     exclude_memory_tools,
-                    &mut row_writer,
-                    stop,
+                    &mut writer,
+                    &stop,
                 )
                 .await;
-                let satisfied = row_writer.satisfied || page.is_satisfied();
-                #[cfg(test)]
-                {
-                    stats.bytes_processed += row_bytes_processed;
-                }
-                let row_end_byte = page.byte_offset();
-                if row_end_byte > row_start_byte {
-                    row_spans.push(EmittedRowSpan {
-                        address: row_addr,
-                        start_byte: row_start_byte,
-                        end_byte: row_end_byte,
-                        completed: !satisfied,
-                    });
-                }
-                if stop.is_cancelled() {
-                    return Err("agent_history_cancelled".into());
-                }
-                if satisfied {
-                    reached_eof = false;
-                    break 'outer;
+                if writer.channel_closed || stop.is_cancelled() || tx.is_closed() {
+                    return Ok(());
                 }
                 write_res?;
+                logical_byte = writer.finish_row().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ChannelRowWriter {
+    tx: tokio::sync::mpsc::Sender<StreamMessage>,
+    row_address: wire::HistoryRowAddress,
+    row_start_byte: usize,
+    chunk_start_byte: usize,
+    skip_remaining: usize,
+    #[cfg(test)]
+    skipped_bytes: usize,
+    emitted_any: bool,
+    buf: Vec<u8>,
+    in_flight: Option<futures_util::future::BoxFuture<'static, Result<(), ()>>>,
+    channel_closed: bool,
+}
+
+impl ChannelRowWriter {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<StreamMessage>,
+        row_address: wire::HistoryRowAddress,
+        row_start_byte: usize,
+        chunk_start_byte: usize,
+        skip_remaining: usize,
+    ) -> Self {
+        Self {
+            tx,
+            row_address,
+            row_start_byte,
+            chunk_start_byte,
+            skip_remaining,
+            #[cfg(test)]
+            skipped_bytes: 0,
+            emitted_any: false,
+            buf: Vec::new(),
+            in_flight: None,
+            channel_closed: false,
+        }
+    }
+
+    fn poll_in_flight(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(fut) = self.in_flight.as_mut() {
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(())) => {
+                    self.in_flight = None;
+                }
+                std::task::Poll::Ready(Err(())) => {
+                    self.in_flight = None;
+                    self.channel_closed = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "external history stream consumer closed",
+                    )));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    async fn finish_row(mut self) -> Result<usize, String> {
+        if let Some(fut) = self.in_flight.take()
+            && fut.await.is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        #[cfg(test)]
+        if self.skipped_bytes > 0
+            && self
+                .tx
+                .send(StreamMessage::BytesSkipped(self.skipped_bytes))
+                .await
+                .is_err()
+        {
+            return Ok(self.chunk_start_byte);
+        }
+        if !self.buf.is_empty() || self.emitted_any {
+            let end_byte = self.chunk_start_byte + self.buf.len();
+            let chunk = StreamChunk {
+                row_address: self.row_address,
+                row_start_byte: self.row_start_byte,
+                chunk_start_byte: self.chunk_start_byte,
+                bytes: std::mem::take(&mut self.buf),
+                row_completed_after: true,
+            };
+            let _ = self.tx.send(StreamMessage::Chunk(chunk)).await;
+            return Ok(end_byte);
+        }
+        Ok(self.chunk_start_byte)
+    }
+}
+
+impl tokio::io::AsyncWrite for ChannelRowWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Err(err) = std::task::ready!(self.poll_in_flight(cx)) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        let slice = if self.skip_remaining > 0 {
+            let skip = self.skip_remaining.min(data.len());
+            self.skip_remaining -= skip;
+            #[cfg(test)]
+            {
+                self.skipped_bytes += skip;
+            }
+            &data[skip..]
+        } else {
+            data
+        };
+        if !slice.is_empty() {
+            self.buf.extend_from_slice(slice);
+            if self.buf.len() >= STREAM_CHUNK_BYTES {
+                let bytes = std::mem::take(&mut self.buf);
+                let chunk_start = self.chunk_start_byte;
+                self.chunk_start_byte += bytes.len();
+                self.emitted_any = true;
+                let chunk = StreamChunk {
+                    row_address: self.row_address.clone(),
+                    row_start_byte: self.row_start_byte,
+                    chunk_start_byte: chunk_start,
+                    bytes,
+                    row_completed_after: false,
+                };
+                let tx = self.tx.clone();
+                self.in_flight = Some(Box::pin(async move {
+                    tx.send(StreamMessage::Chunk(chunk)).await.map_err(|_| ())
+                }));
+                if let std::task::Poll::Ready(Err(err)) = self.poll_in_flight(cx) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_in_flight(cx)
+    }
+}
+
+/// Stream one bounded page of canonical context, reusing a paused sequential
+/// producer stream when continuing from the previous page's cursor so both
+/// multi-row histories and single oversized messages/tool results paginate in
+/// O(N) total work and O(1) memory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Incremental history pagination binds snapshot capability, cut, admission filter, read request, resume checkpoint, active stream and cancellation"
+)]
+pub(crate) async fn readable_context_page(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    request: &maka_agent_facts::read::ReadRequest,
+    budget: usize,
+    snapshot_digest: &str,
+    resume: &ExternalHistoryResume,
+    active_stream: &mut Option<ActiveExternalHistoryStream>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ExternalHistoryPageOutput, String> {
+    let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+        request,
+        budget,
+        snapshot_digest,
+        resume.position,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let can_reuse = active_stream
+        .as_ref()
+        .is_some_and(|stream| stream.cursor_byte == resume.position.byte);
+    if !can_reuse {
+        *active_stream = Some(ActiveExternalHistoryStream::spawn(
+            history.clone(),
+            cut.clone(),
+            after_run,
+            exclude_memory_tools,
+            resume.clone(),
+            budget,
+        ));
+    }
+
+    #[cfg(test)]
+    let mut stats = ExternalHistoryPageStats::default();
+    let mut retained_chunks: Vec<StreamChunk> = Vec::new();
+    let mut reached_eof = false;
+
+    loop {
+        if page.is_satisfied() {
+            break;
+        }
+        let stream = active_stream
+            .as_mut()
+            .expect("active external history stream initialized");
+        let chunk = if let Some(chunk) = stream.pending.pop_front() {
+            chunk
+        } else if stream.eof {
+            reached_eof = true;
+            break;
+        } else {
+            let received = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    *active_stream = None;
+                    return Err("agent_history_cancelled".into());
+                }
+                msg = stream.rx.recv() => msg,
+            };
+            match received {
+                None => {
+                    stream.eof = true;
+                    reached_eof = true;
+                    break;
+                }
+                Some(StreamMessage::Error(error)) => {
+                    *active_stream = None;
+                    return Err(error);
+                }
+                #[cfg(test)]
+                Some(StreamMessage::RowsLoaded(count)) => {
+                    stats.rows_loaded += count;
+                    continue;
+                }
+                #[cfg(test)]
+                Some(StreamMessage::BytesSkipped(count)) => {
+                    stats.bytes_processed += count;
+                    continue;
+                }
+                Some(StreamMessage::Chunk(chunk)) => {
+                    #[cfg(test)]
+                    {
+                        stats.bytes_processed += chunk.bytes.len();
+                    }
+                    chunk
+                }
+            }
+        };
+
+        let started_before = page.has_started();
+        if !chunk.bytes.is_empty()
+            && let Err(error) = page.push(&chunk.bytes)
+        {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+        let started_after = page.has_started();
+        stream.cursor_byte = chunk.chunk_start_byte + chunk.bytes.len();
+
+        // Drop chunks strictly preceding the requested range start so cold seeks
+        // to distant offsets retain only O(1) spans covering the returned page.
+        if started_before || started_after {
+            retained_chunks.push(chunk);
+            #[cfg(test)]
+            {
+                stats.max_retained_chunks = stats.max_retained_chunks.max(retained_chunks.len());
             }
         }
     }
 
-    let result = page
-        .finish(reached_eof)
-        .map_err(|error| error.to_string())?;
-    let next_resume = result
-        .next_cursor
-        .map(|next_pos| resolve_next_resume(next_pos, &row_spans, resume));
+    let result = match page.finish(reached_eof) {
+        Ok(result) => result,
+        Err(error) => {
+            *active_stream = None;
+            return Err(error.to_string());
+        }
+    };
+
+    let next_resume = if let Some(next_pos) = result.next_cursor {
+        let next_resume = resolve_next_resume_from_chunks(next_pos, &retained_chunks, resume);
+        if let Some(stream) = active_stream.as_mut() {
+            for mut chunk in retained_chunks.into_iter().rev() {
+                let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+                if chunk_end > next_pos.byte {
+                    if chunk.chunk_start_byte < next_pos.byte {
+                        let trim = next_pos.byte - chunk.chunk_start_byte;
+                        chunk.bytes.drain(..trim);
+                        chunk.chunk_start_byte = next_pos.byte;
+                    }
+                    stream.pending.push_front(chunk);
+                }
+            }
+            stream.cursor_byte = next_pos.byte;
+        }
+        Some(next_resume)
+    } else {
+        // Reached EOF or explicit line limit without continuation: release producer immediately.
+        *active_stream = None;
+        None
+    };
+
     Ok(ExternalHistoryPageOutput {
         result,
         next_resume,
@@ -2056,31 +2672,31 @@ pub(crate) async fn readable_context_page(
     })
 }
 
-fn resolve_next_resume(
+fn resolve_next_resume_from_chunks(
     next_pos: maka_agent_facts::read::StreamPosition,
-    row_spans: &[EmittedRowSpan],
+    chunks: &[StreamChunk],
     fallback: &ExternalHistoryResume,
 ) -> ExternalHistoryResume {
-    if let Some(span) = row_spans.iter().find(|span| {
-        span.start_byte <= next_pos.byte
-            && (next_pos.byte < span.end_byte
-                || (!span.completed && next_pos.byte == span.end_byte))
+    if let Some(chunk) = chunks.iter().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.chunk_start_byte <= next_pos.byte
+            && (next_pos.byte < chunk_end
+                || (!chunk.row_completed_after && next_pos.byte == chunk_end))
     }) {
         return ExternalHistoryResume {
             position: next_pos,
-            anchor: Some(span.address.clone()),
+            anchor: Some(chunk.row_address.clone()),
             anchor_inclusive: true,
-            in_row_byte_offset: next_pos.byte - span.start_byte,
+            in_row_byte_offset: next_pos.byte - chunk.row_start_byte,
         };
     }
-    if let Some(span) = row_spans
-        .iter()
-        .rev()
-        .find(|span| span.completed && next_pos.byte >= span.end_byte)
-    {
+    if let Some(chunk) = chunks.iter().rev().find(|chunk| {
+        let chunk_end = chunk.chunk_start_byte + chunk.bytes.len();
+        chunk.row_completed_after && next_pos.byte >= chunk_end
+    }) {
         return ExternalHistoryResume {
             position: next_pos,
-            anchor: Some(span.address.clone()),
+            anchor: Some(chunk.row_address.clone()),
             anchor_inclusive: false,
             in_row_byte_offset: 0,
         };
@@ -2090,58 +2706,6 @@ fn resolve_next_resume(
         anchor: fallback.anchor.clone(),
         anchor_inclusive: fallback.anchor_inclusive,
         in_row_byte_offset: fallback.in_row_byte_offset,
-    }
-}
-
-struct IncrementalRowWriter<'a, 'b> {
-    page: &'a mut maka_agent_facts::read::IncrementalUtf8Page<'b>,
-    skip_remaining: usize,
-    bytes_processed: &'a mut usize,
-    satisfied: bool,
-}
-
-impl tokio::io::AsyncWrite for IncrementalRowWriter<'_, '_> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        if self.satisfied || self.page.is_satisfied() {
-            self.satisfied = true;
-            return std::task::Poll::Ready(Err(std::io::Error::other(PAGE_SATISFIED_SENTINEL)));
-        }
-        *self.bytes_processed += buf.len();
-        let slice = if self.skip_remaining > 0 {
-            let skip = self.skip_remaining.min(buf.len());
-            self.skip_remaining -= skip;
-            &buf[skip..]
-        } else {
-            buf
-        };
-        if !slice.is_empty() {
-            if let Err(error) = self.page.push(slice) {
-                return std::task::Poll::Ready(Err(error));
-            }
-            if self.page.is_satisfied() {
-                self.satisfied = true;
-                return std::task::Poll::Ready(Err(std::io::Error::other(PAGE_SATISFIED_SENTINEL)));
-            }
-        }
-        std::task::Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
     }
 }
 

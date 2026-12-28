@@ -85,6 +85,8 @@ pub(crate) struct ExternalHistorySnapshot {
     pub(crate) digest: String,
     pub(crate) fully_read: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<std::sync::Mutex<ExternalHistoryReadState>>,
+    active_stream:
+        Arc<tokio::sync::Mutex<Option<crate::service::history::ActiveExternalHistoryStream>>>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,13 @@ struct ExternalHistoryReadState {
 }
 
 impl ExternalHistorySnapshot {
+    pub(crate) fn active_stream(
+        &self,
+    ) -> &Arc<tokio::sync::Mutex<Option<crate::service::history::ActiveExternalHistoryStream>>>
+    {
+        &self.active_stream
+    }
+
     pub(crate) fn select_resume(
         &self,
         request: &maka_agent_facts::read::ReadRequest,
@@ -535,6 +544,7 @@ impl RunAccess {
             digest,
             fully_read: Arc::clone(&fully_read),
             state: Arc::new(std::sync::Mutex::new(ExternalHistoryReadState::default())),
+            active_stream: Arc::new(tokio::sync::Mutex::new(None)),
         });
         fully_read
     }

@@ -489,6 +489,7 @@ impl BoundCall {
         let exclude_memory_tools = self.access.spec().memory_admission
             == maka_agent_facts::memory::MemoryAdmission::Excluded;
         let resume = snapshot.select_resume(request);
+        let mut active_stream = snapshot.active_stream().lock().await;
         let output = crate::service::history::readable_context_page(
             &history,
             &snapshot.cut,
@@ -498,10 +499,12 @@ impl BoundCall {
             budget,
             &snapshot.digest,
             &resume,
+            &mut active_stream,
             cancellation,
         )
         .await
         .map_err(ToolError::Failed)?;
+        drop(active_stream);
         snapshot.record_progress(
             output.next_resume,
             output.result.start_utf16,

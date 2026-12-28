@@ -540,6 +540,10 @@ impl<'a> IncrementalUtf8Page<'a> {
         })
     }
 
+    pub fn has_started(&self) -> bool {
+        self.scan.has_started()
+    }
+
     pub fn is_satisfied(&self) -> bool {
         self.scan.is_satisfied()
     }

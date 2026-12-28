@@ -153,7 +153,10 @@ pub struct ReadPage {
     pub content: String,
     pub offset: usize,
     pub returned_lines: usize,
-    pub total_lines: usize,
+    /// Exact total line count when the source has been scanned to EOF; omitted
+    /// when an incremental stream stopped before EOF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial_line: bool,
     pub next: Option<ReadInput>,
@@ -372,7 +375,7 @@ impl TextPageScan<'_> {
                 content: self.content[..stop.byte.saturating_sub(start.byte)].into(),
                 offset,
                 returned_lines,
-                total_lines,
+                total_lines: Some(total_lines),
                 partial_line: partial || (offset < total_lines && start.byte > start.line_start),
                 next: (!complete).then(|| ReadInput {
                     path: format!(
@@ -393,7 +396,7 @@ impl TextPageScan<'_> {
             content: String::new(),
             offset,
             returned_lines: 0,
-            total_lines,
+            total_lines: Some(total_lines),
             partial_line: offset < total_lines && start.byte > start.line_start,
             next: Some(ReadInput {
                 path: format!(
@@ -606,6 +609,10 @@ impl ReadRequest {
 }
 
 impl IncrementalPageScan<'_> {
+    pub fn has_started(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub fn is_satisfied(&self) -> bool {
         self.past_target || self.end.is_some() || (self.start.is_some() && self.full)
     }
@@ -702,10 +709,11 @@ impl IncrementalPageScan<'_> {
             Start::Line(offset) => offset,
             Start::Continuation { .. } => start.line,
         };
-        let total_lines = self.position.line + 1;
+        let observed_lines = self.position.line + 1;
+        let exact_total_lines = reached_eof.then_some(observed_lines);
         let last_line = offset
-            .saturating_add(self.request.limit.map_or(total_lines, NonZeroUsize::get))
-            .min(total_lines);
+            .saturating_add(self.request.limit.map_or(observed_lines, NonZeroUsize::get))
+            .min(observed_lines);
         let end = self.end.unwrap_or(self.position);
         let reached_range_end = reached_eof || self.end.is_some();
         let digest = self.snapshot_digest.as_str();
@@ -714,7 +722,7 @@ impl IncrementalPageScan<'_> {
             let next_line = offset.max(stop.line);
             let boundary = stop.before_newline && stop.line == next_line;
             let partial = !complete && !boundary;
-            let returned_lines = if offset >= total_lines {
+            let returned_lines = if offset >= observed_lines {
                 0
             } else if complete {
                 last_line - offset
@@ -743,8 +751,8 @@ impl IncrementalPageScan<'_> {
                 content: self.content[..stop.byte.saturating_sub(start.byte)].into(),
                 offset,
                 returned_lines,
-                total_lines,
-                partial_line: partial || (offset < total_lines && start.byte > start.line_start),
+                total_lines: exact_total_lines,
+                partial_line: partial || (offset < observed_lines && start.byte > start.line_start),
                 next: next_cursor.map(|cursor| ReadInput {
                     path: format!(
                         "{PREFIX}{}?at={}&sha={digest}",
@@ -850,7 +858,7 @@ mod incremental_tests {
         let mut cursor = StreamPosition::default();
         let mut reconstructed = String::new();
         let mut pages = 0usize;
-        let mut prev_partial = false;
+        let mut prev_end_line: Option<usize> = None;
         loop {
             let request = input.resolve().unwrap();
             let mut scan = request
@@ -871,28 +879,133 @@ mod incremental_tests {
                 }
             }
             let result = scan.finish(reached_eof).unwrap();
-            if pages > 0 && !prev_partial {
+            if let Some(end_line) = prev_end_line
+                && result.page.offset > end_line
+            {
                 reconstructed.push('\n');
             }
             reconstructed.push_str(&result.page.content);
-            prev_partial = result.page.partial_line && result.page.next.is_some();
+            prev_end_line = Some(result.page.offset + result.page.content.matches('\n').count());
             pages += 1;
             match (result.page.next, result.next_cursor) {
                 (Some(next), Some(next_cursor)) => {
                     assert!(!result.reached_eof);
+                    if pages == 1 {
+                        assert_eq!(
+                            result.page.total_lines, None,
+                            "early-stopped incremental page must omit totalLines"
+                        );
+                    } else {
+                        assert!(
+                            result.page.total_lines.is_none()
+                                || result.page.total_lines == Some(41),
+                            "totalLines must be None before EOF or the exact EOF total (41), got {:?}",
+                            result.page.total_lines
+                        );
+                    }
                     input = next;
                     cursor = next_cursor;
                 }
                 (None, None) => {
                     assert!(result.reached_eof);
+                    assert_eq!(result.page.total_lines, Some(41));
                     break;
                 }
                 _ => panic!("next and next_cursor must agree"),
             }
         }
         assert!(pages >= 8, "expected multiple pages, got {pages}");
-        // Strip single trailing newline from full when comparing with Read semantics
-        // (Read omits the delimiter newline before an empty trailing line unless emitted).
+        assert_eq!(reconstructed, full);
+    }
+
+    #[test]
+    fn incremental_scan_consecutive_long_lines_and_limit_distinguish_unknown_total_lines() {
+        // Two consecutive long lines each larger than the page budget ensure a page
+        // starts mid-line (partial_line = true) yet ends cleanly at a '\n' delimiter
+        // whose newline is skipped by the next cursor.
+        let full = format!("{}\n{}\nshort-tail", "a".repeat(310), "b".repeat(310));
+        let path =
+            "maka://runtime/external-history/11111111-1111-4111-8111-111111111111".to_owned();
+
+        // limit = 1 stops at the first newline without reaching EOF -> totalLines must be None.
+        let limited_req = ReadInput {
+            path: path.clone(),
+            offset: Some(0),
+            limit: NonZeroUsize::new(1),
+        }
+        .resolve()
+        .unwrap();
+        let mut limited_scan = limited_req
+            .incremental_scan_with_budget(1024, DIGEST, StreamPosition::default())
+            .unwrap();
+        limited_scan.push(&full);
+        assert!(limited_scan.is_satisfied());
+        let limited_res = limited_scan.finish(false).unwrap();
+        assert_eq!(limited_res.page.content, "a".repeat(310));
+        assert_eq!(limited_res.page.returned_lines, 1);
+        assert_eq!(limited_res.page.next, None);
+        assert_eq!(limited_res.page.total_lines, None);
+        assert!(!limited_res.reached_eof);
+        let limited_json = serde_json::to_value(&limited_res.page).unwrap();
+        assert!(limited_json.get("totalLines").is_none());
+
+        // Paginate across consecutive long lines with a tight budget so mid-line -> '\n' occurs.
+        let mut input = ReadInput {
+            path,
+            offset: None,
+            limit: None,
+        };
+        let mut cursor = StreamPosition::default();
+        let mut reconstructed = String::new();
+        let mut prev_end_line: Option<usize> = None;
+        let mut saw_midline_to_newline_page = false;
+        let mut prev_partial_line = false;
+        let mut page_idx = 0usize;
+        loop {
+            let req = input.resolve().unwrap();
+            let mut scan = req
+                .incremental_scan_with_budget(340, DIGEST, cursor)
+                .unwrap();
+            scan.push(&full[cursor.byte..]);
+            let result = scan.finish(true).unwrap();
+            if let Some(end_line) = prev_end_line
+                && result.page.offset > end_line
+            {
+                if prev_partial_line {
+                    saw_midline_to_newline_page = true;
+                }
+                reconstructed.push('\n');
+            }
+            reconstructed.push_str(&result.page.content);
+            prev_end_line = Some(result.page.offset + result.page.content.matches('\n').count());
+            prev_partial_line = result.page.partial_line;
+            page_idx += 1;
+            match (result.page.next, result.next_cursor) {
+                (Some(next), Some(next_cursor)) => {
+                    if page_idx == 1 {
+                        assert_eq!(result.page.total_lines, None);
+                    } else {
+                        assert!(
+                            result.page.total_lines.is_none() || result.page.total_lines == Some(3),
+                            "got {:?}",
+                            result.page.total_lines
+                        );
+                    }
+                    input = next;
+                    cursor = next_cursor;
+                }
+                (None, None) => {
+                    assert!(result.reached_eof);
+                    assert_eq!(result.page.total_lines, Some(3));
+                    break;
+                }
+                _ => panic!("next and next_cursor must agree"),
+            }
+        }
+        assert!(
+            saw_midline_to_newline_page,
+            "expected a page starting mid-line (partial_line=true) and ending at a newline delimiter"
+        );
         assert_eq!(reconstructed, full);
     }
 
