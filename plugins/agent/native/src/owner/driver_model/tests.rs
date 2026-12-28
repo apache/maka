@@ -176,7 +176,9 @@ async fn open_host(
                         "create",
                         "send",
                         "work",
-                        "workReadiness"
+                        "workReadiness",
+                        "imports",
+                        "import"
                     ],
                     "recovery": false
                 }
@@ -233,6 +235,13 @@ async fn open_host(
                     composition: None,
                 },
             );
+            // The agent doesn't start with an import root that is missing.
+            let sources = dir.join("sources");
+            let import_roots = if sources.is_dir() {
+                json!([{"label": "Sources", "path": sources.to_string_lossy()}])
+            } else {
+                json!([])
+            };
             let deployment = Uuid::new_v4();
             let source = store
                 .commit_application(
@@ -246,6 +255,7 @@ async fn open_host(
                                 "usePackage": "host",
                                 "configuration": {
                                     "values": {
+                                        "importRoots": import_roots,
                                         "permissions": {
                                             "access": "read_only",
                                             "requestPermissions": false
@@ -2833,6 +2843,252 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .unwrap();
 }
 
+/// Copies a Codex chat into Maka, sends one more message there and returns the request that
+/// the provider gets for it.
+async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> Value {
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let requests = sent.clone();
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            requests.lock().unwrap().push(req.raw_body.clone());
+            TurnPlan::text("fine")
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    let source = dir.path().join("sources/.codex");
+    std::fs::create_dir_all(&ws_path).unwrap();
+    std::fs::create_dir_all(source.join("sessions")).unwrap();
+    let chat: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(source.join("sessions/rollout-chat.jsonl"), chat).unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "imported",
+            provider,
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({"contextWindow": 128_000, "codeMode": false, "apiProtocol": protocol}),
+            )],
+        }],
+    )
+    .await;
+
+    let (opened, _) = open_host(dir.path(), &ws_path, None).await;
+    let saved = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "save_source",
+            "revision": 0,
+            "id": null,
+            "name": "Codex",
+            "location": {"kind": "codex", "path": source.to_string_lossy()}
+        }),
+    )
+    .await;
+    let preview = query(
+        &opened.services,
+        "imports",
+        json!({
+            "kind": "preview",
+            "source": {"id": saved["sources"][0]["id"], "revision": saved["revision"]},
+            "entry": {"sessionId": rows[0]["payload"]["id"], "path": "sessions/rollout-chat.jsonl"},
+            "digest": null,
+            "after": 0
+        }),
+    )
+    .await;
+    assert_eq!(preview["kind"], "preview", "{preview}");
+    let copied = mutate(
+        &opened.services,
+        "import",
+        json!({
+            "kind": "copy",
+            "selection": preview["preview"]["selection"],
+            "path": ws_path.to_string_lossy(),
+            "title": "Imported"
+        }),
+    )
+    .await;
+    let session_id = copied["session"]["id"].as_str().unwrap();
+    let message = mutate(
+        &opened.services,
+        "send",
+        json!({
+            "sessionId": session_id,
+            "message": "Go on",
+            "backend": {
+                "kind": "model",
+                "connectionId": conn_ids[0],
+                "modelId": "fixture-default"
+            }
+        }),
+    )
+    .await;
+    wait_run(
+        &opened.services,
+        session_id,
+        message["messageId"].as_str().unwrap(),
+    )
+    .await;
+    close_opened_host(opened).await;
+    let mut sent = std::mem::take(&mut *sent.lock().unwrap());
+    sent.pop().expect("a request")
+}
+
+#[tokio::test]
+async fn imported_custom_calls_are_sent_as_custom_calls() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_codex_chat(
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "What does the file say?"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "list",
+                "name": "exec",
+                "input": "ls"
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "list", "output": "a.txt"})),
+            item(json!({
+                "type": "function_call",
+                "call_id": "read",
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.txt\"}"
+            })),
+            item(json!({"type": "function_call_output", "call_id": "read", "output": "hello"})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let calls: Vec<Value> = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("call_id").is_some())
+        .map(|item| {
+            json!([
+                item["type"],
+                item["call_id"],
+                item["input"],
+                item["arguments"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        json!(calls),
+        json!([
+            ["custom_tool_call", "list", "ls", null],
+            ["custom_tool_call_output", "list", null, null],
+            ["function_call", "read", null, "{\"path\":\"a.txt\"}"],
+            ["function_call_output", "read", null, null],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_codex_chat(
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Run async exec"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "exec_1",
+                "name": "exec",
+                "input": "await Promise.all([a(), b()])"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "call_id": "exec_1",
+                "output": "{\"status\":\"running\",\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call",
+                "call_id": "wait_1",
+                "name": "wait",
+                "arguments": "{\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call_output",
+                "call_id": "wait_1",
+                "output": "waiting"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_2",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10001,\"exit\":0,\"out\":\"\"}"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_3",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
+            })),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let input = request["input"].as_array().unwrap();
+    let call_items: Vec<Value> = input
+        .iter()
+        .filter(|entry| entry.get("call_id").is_some())
+        .map(|entry| json!([entry["type"], entry["call_id"]]))
+        .collect();
+    assert_eq!(
+        json!(call_items),
+        json!([
+            ["custom_tool_call", "exec_1"],
+            ["custom_tool_call_output", "exec_1"],
+            ["function_call", "wait_1"],
+            ["function_call_output", "wait_1"],
+        ])
+    );
+    let wait_output_pos = input
+        .iter()
+        .position(|entry| entry["type"] == "function_call_output" && entry["call_id"] == "wait_1")
+        .expect("wait_1 output must be present");
+    let trailing_user_texts: Vec<&str> = input[wait_output_pos + 1..]
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10001,\"exit\":0,\"out\":\"\"}"),
+        "expected first follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10002,\"exit\":0,\"out\":\"done\"}"),
+        "expected second follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+}
+
 #[tokio::test]
 async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     let turns = Arc::new(AtomicUsize::new(0));
@@ -2949,4 +3205,296 @@ async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     assert_eq!(turns.load(Ordering::SeqCst), 2);
     drop(state);
     close_opened_host(reopened).await;
+}
+
+#[tokio::test]
+async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_and_frozen_wire() {
+    let resources = ModelPreparationResources::new(
+        maka_capabilities::model_preparation::PreparationPolicy::default(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (prep_root, prep_lease, io) = test_preparation_io(dir.path()).await;
+    let mut provider = test_chat_provider_config();
+    provider.kind = maka_model::ProviderKind::OpenaiResponses;
+    provider.model = "gpt-6.1-sol".into();
+    let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+    let settings = maka_agent_engine::preparation::PromptSettings {
+        operation: maka_agent_facts::context::ModelOperation::Inference,
+        codex: None,
+        language: maka_agent_facts::language::Language::EN,
+        provider: &provider,
+        options: &options,
+        context_window: None,
+        tool_choice: maka_agent_facts::model::request::ToolChoiceMode::Auto,
+    };
+    let cancel = CancellationToken::new();
+    let encoding =
+        maka_model::WireEncoding::new(settings.language, settings.provider, settings.options, &[])
+            .unwrap();
+    let owner = maka_agent_facts::durable::RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+    };
+
+    // Turn 1: seed StepPromptPrefix BEFORE appending ephemeral open-choices and effort directive.
+    let mut b1 = preparation::PromptBuilder::new(io.clone(), resources.clone(), &cancel)
+        .await
+        .unwrap();
+    b1.append(maka_model::prompt::Message::user("quick ping"))
+        .await
+        .unwrap();
+    let prefix_state = b1
+        .snapshot_prefix()
+        .await
+        .unwrap()
+        .expect("prompt prefix snapshot");
+
+    b1.append(maka_model::prompt::Message::user(
+        "[Open user action cards]\n- id=D1",
+    ))
+    .await
+    .unwrap();
+    let low_directive = maka_model::reasoning::ephemeral_effort_directive(
+        &provider.kind,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Low,
+    )
+    .expect("low directive differs from high anchor");
+    b1.append(low_directive).await.unwrap();
+
+    let (mut p1, snap1) = preparation::prepare_dispatch_prompt(
+        b1,
+        &settings,
+        &cancel,
+        Arc::new("You are Baka.".into()),
+    )
+    .await
+    .unwrap();
+    let snap1 = snap1.expect("shared snapshot");
+    let wire1 = snap1
+        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 2, &cancel)
+        .await
+        .unwrap()
+        .expect("turn 1 reusable wire");
+    assert_eq!(
+        wire1.messages(),
+        2,
+        "only system + canonical user message belong in reusable wire prefix"
+    );
+    let frozen1 = FrozenWire::capture(&p1.model()).expect("capture turn 1 FrozenWire");
+    frozen1
+        .validate(&p1.model())
+        .expect("validate turn 1 FrozenWire");
+    let root1 = snap1
+        .prefix_identity(wire1.messages())
+        .await
+        .unwrap()
+        .expect("turn 1 prefix identity");
+    let handoff = wire_prefix::WirePrefixHandoff::from_parts(
+        owner.clone(),
+        "sess-effort".into(),
+        wire1,
+        root1,
+    );
+
+    // Turn 2: restore StepPromptPrefix (no stale ephemeral messages), append canonical turn 2 + medium directive.
+    let mut b2 = preparation::PromptBuilder::try_from_prefix(
+        io.clone(),
+        resources.clone(),
+        &cancel,
+        &prefix_state,
+    )
+    .await
+    .unwrap()
+    .expect("restore StepPromptPrefix");
+    b2.append(maka_model::prompt::Message::Assistant {
+        content: vec![maka_model::prompt::AssistantPart::Text {
+            text: "pong".into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    })
+    .await
+    .unwrap();
+    b2.append(maka_model::prompt::Message::user("check logs"))
+        .await
+        .unwrap();
+    let med_directive = maka_model::reasoning::ephemeral_effort_directive(
+        &provider.kind,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Medium,
+    )
+    .expect("medium directive differs from high anchor");
+    b2.append(med_directive).await.unwrap();
+
+    let (mut p2, snap2) = preparation::prepare_dispatch_prompt(
+        b2,
+        &settings,
+        &cancel,
+        Arc::new("You are Baka.".into()),
+    )
+    .await
+    .unwrap();
+    let snap2 = snap2.expect("shared snapshot");
+    let prior = handoff
+        .extend(&owner, "sess-effort", encoding.codec(), &snap2)
+        .await
+        .unwrap()
+        .expect("WirePrefixHandoff must reuse committed prefix across effort changes");
+    let wire2 = snap2
+        .prepare_chat_wire_with_ephemeral_tail(&mut p2, &settings, &[], Some(prior), 1, &cancel)
+        .await
+        .unwrap()
+        .expect("turn 2 reusable wire");
+    assert_eq!(wire2.reused_messages(), 2);
+    assert_eq!(wire2.messages(), 4);
+    let frozen2 = FrozenWire::capture(&p2.model()).expect("capture turn 2 FrozenWire");
+    frozen2
+        .validate(&p2.model())
+        .expect("validate turn 2 FrozenWire");
+
+    // Verify wire bytes end with configuration_update("medium") and contain no leaked turn-1 ephemeral tail.
+    let model2 = p2.model();
+    let prepared_wire = model2
+        .wire(maka_model::prompt::WireFormat::Responses)
+        .expect("prepared Responses wire");
+    let mut cursor = prepared_wire.open(0);
+    let mut items: Vec<Value> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    while let Some(chunk) = cursor.next().await.unwrap() {
+        if chunk.item_start {
+            current = Some(Vec::new());
+        }
+        if let Some(buf) = current.as_mut() {
+            buf.extend_from_slice(&chunk.bytes);
+        }
+        if chunk.item_end
+            && let Some(buf) = current.take()
+            && !buf.is_empty()
+        {
+            items.push(serde_json::from_slice(&buf).expect("valid Responses wire item"));
+        }
+    }
+    assert_eq!(items.len(), 5);
+    assert!(
+        !items[..4].iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("configuration_update")
+                || item.to_string().contains("[Open user action cards]")
+        }),
+        "turn 1 ephemeral tail must not leak into turn 2 prefix: {items:?}"
+    );
+    assert_eq!(
+        items[4],
+        json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
+    );
+
+    drop(snap1);
+    drop(snap2);
+    p1.close().await.unwrap();
+    p2.close().await.unwrap();
+    drop(prep_lease);
+    drop(prep_root);
+}
+
+#[test]
+fn select_step_effort_skips_attempt_and_signal_scans_when_inactive() {
+    use crate::owner::decisions::effort::StepEscalationSignals;
+    use maka_agent_facts::execution::ThinkingLevel;
+    use maka_agent_facts::model::request::ProviderKind;
+
+    let full = [
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+    ];
+    let openai_high = json!({ "openai": { "reasoningEffort": "high" } });
+    // Inactive (requested = None) must return early without scanning attempts or tools.
+    assert!(
+        select_step_effort(
+            None,
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when requested is None"),
+            || panic!("signals scan must not run when requested is None"),
+        )
+        .is_none()
+    );
+
+    // Non-canonical / unsupported endpoint (ephemeral_effort = false) must return early without scanning.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            false,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || panic!("attempt steering scan must not run when ephemeral_effort is false"),
+            || panic!("signals scan must not run when ephemeral_effort is false"),
+        )
+        .is_none()
+    );
+
+    // Explicit Off anchor must return early before scanning attempts or signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (
+                &ProviderKind::OpenaiResponses,
+                &json!({ "openai": { "reasoningEffort": "none" } }),
+            ),
+            Some(ThinkingLevel::Off),
+            &full,
+            || panic!("attempt steering scan must not run when anchor is Off"),
+            || panic!("signals scan must not run when anchor is Off"),
+        )
+        .is_none()
+    );
+
+    // Zero-level model must return early before scanning attempts or tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            None,
+            &[],
+            || panic!("attempt steering scan must not run when model declares no thinking levels"),
+            || panic!("signals scan must not run when model declares no thinking levels"),
+        )
+        .is_none()
+    );
+
+    // Prior model steering cancels the turn recommendation before scanning tool/attempt signals.
+    assert!(
+        select_step_effort(
+            Some(ThinkingLevel::Low),
+            true,
+            (&ProviderKind::OpenaiResponses, &openai_high),
+            Some(ThinkingLevel::High),
+            &full,
+            || false,
+            || panic!("signals scan must not run when turn is ineligible due to prior steering"),
+        )
+        .is_none()
+    );
+
+    // Active canonical request computes signals and returns the expected directive.
+    let (level, _) = select_step_effort(
+        Some(ThinkingLevel::Low),
+        true,
+        (&ProviderKind::OpenaiResponses, &openai_high),
+        Some(ThinkingLevel::High),
+        &full,
+        || true,
+        || StepEscalationSignals {
+            prior_steps: 2,
+            ..Default::default()
+        },
+    )
+    .expect("active canonical request resolves step effort");
+    assert_eq!(level, ThinkingLevel::Medium);
 }

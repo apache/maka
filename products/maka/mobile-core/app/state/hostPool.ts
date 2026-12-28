@@ -105,6 +105,7 @@ let manualWebSocketRoot: string | undefined;
 
 type DeepLink =
   | SessionLink
+  | { target: 'restoreMirror'; generation: number; saved: string }
   | { target: 'roomInvite'; uri: string }
   | { target: 'activity' | 'chats' | 'newChat' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
@@ -112,6 +113,18 @@ const deepLinkRequest = signal<DeepLink | null>(null);
 
 export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
   deepLinkRequest.set({ target: 'session', ...target });
+}
+
+export function resumeConversation(saved: string | null, server: HostStateSnapshot['server']) {
+  const last = restoreConversation(saved, savedHosts(), server);
+  if (last?.target === 'restoreMirror') {
+    deepLinkRequest.set(last);
+    return;
+  }
+  deepLinkRequest.set(
+    last?.sessionId && !manualHostConnection(last.rootId) ? { target: 'session', ...last } : null,
+  );
+  return last?.rootId;
 }
 
 export const currentDeepLink = () => deepLinkRequest();
@@ -391,29 +404,36 @@ export function openChatLink(
   const [rootId, preview] = workspace;
   const link = sessionLink(url, rootId);
   if (link) return deepLinkRequest.set(link);
-  if (/^maka:/i.test(url)) return;
-  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  const target = chatLinkTarget(url);
+  if (target === 'invalid') return showToast(tr('Invalid file'));
+  if (target === 'external') return void openUrl(url);
+  if (target !== 'ignored') preview(target.path);
+}
+
+export function chatLinkTarget(url: string): 'ignored' | 'invalid' | 'external' | { path: string } {
+  if (/^maka:/i.test(url)) return 'ignored';
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return 'invalid';
   const raw = url.split(/[?#]/, 1)[0]!;
-  if (!raw) return;
+  if (!raw) return 'ignored';
   // Match Workbench: Cargo.toml:15 and Makefile:9 are files, tel:12345 is a URI.
   const target = raw.replace(/:0*[1-9]\d*(?::0*[1-9]\d*)?$/, '');
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
   if (scheme && (target !== scheme || !(scheme.includes('.') || /^[A-Z]/.test(scheme))))
-    return void openUrl(url);
+    return 'external';
   let path: string;
   try {
     path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
   } catch (cause) {
     if (!(cause instanceof URIError)) throw cause;
-    return showToast(tr('Invalid file'));
+    return 'invalid';
   }
   if (
     !path ||
     /[\\\0]/.test(path) ||
     path.split('/').some((part) => !part || part === '..' || part === '.')
   )
-    return showToast(tr('Invalid file'));
-  preview(path);
+    return 'invalid';
+  return { path };
 }
 
 export function handleIncomingUrl(url: string) {
@@ -936,11 +956,9 @@ export function startHostPool() {
     ([{ pendingUri, ...initial }, saved]) => {
       applySnapshot(initial);
       savedConversation = saved;
-      const last = restoreConversation(saved, savedHosts());
-      launchComputer = last?.rootId;
       if (pendingUri) handleIncomingUrl(pendingUri);
-      else if (!currentDeepLink() && last?.sessionId && !manualHostConnection(last.rootId))
-        deepLinkRequest.set({ target: 'session', ...last });
+      else if (!currentDeepLink() && !isPairingModalOpen() && !isAdvancedSheetOpen())
+        launchComputer = resumeConversation(saved, initial.server);
       bootstrapped.set(true);
       refreshDirectory();
     },

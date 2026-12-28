@@ -134,19 +134,19 @@ impl Owner {
         self.session(target_session_id).await.map(|_| ())
     }
 
-    /// Validates and prepares zero-byte `CopyArtifact` projections for a Bot `SendUser`
+    /// Validates and prepares zero-byte `CopyArtifact` projections for a Baka `SendUser`
     /// message without mutating storage. Callers commit the returned copies only after
     /// every message in the `SendUser` batch passes validation.
-    pub(super) async fn prepare_bot_outbox_attachments(
+    pub(super) async fn prepare_baka_outbox_attachments(
         &self,
-        bot_session_id: &str,
+        baka_session_id: &str,
         ids: &[String],
         call_digest: &str,
         msg_index: usize,
         at: u64,
     ) -> Result<
         (
-            Vec<crate::contract::BotAttachment>,
+            Vec<crate::contract::BakaAttachment>,
             Vec<maka_agent_state::artifacts::CopyArtifact>,
         ),
         String,
@@ -158,7 +158,7 @@ impl Owner {
         let artifacts = self.durable.artifacts();
         let target_scope = SessionScope {
             owner: self.run_owner(),
-            session: bot_session_id.to_owned(),
+            session: baka_session_id.to_owned(),
         };
         let mut seen = std::collections::BTreeSet::new();
         let mut delivered = Vec::with_capacity(ids.len());
@@ -170,9 +170,9 @@ impl Owner {
                 return Err("attachments must not contain empty references".into());
             }
             let (source_session, id_or_prefix) =
-                match parse_explicit_attachment_input(trimmed, bot_session_id)? {
+                match parse_explicit_attachment_input(trimmed, baka_session_id)? {
                     Some((src, id)) => {
-                        self.authorize_session_attachment_read(bot_session_id, &src)
+                        self.authorize_session_attachment_read(baka_session_id, &src)
                             .await?;
                         (src, id)
                     }
@@ -180,7 +180,7 @@ impl Owner {
                         if maka_agent_facts::interaction::entity_id(trimmed).is_err() {
                             return Err(format!("invalid attachment reference: {trimmed}"));
                         }
-                        (bot_session_id.to_owned(), trimmed.to_owned())
+                        (baka_session_id.to_owned(), trimmed.to_owned())
                     }
                 };
             let src_scope = SessionScope {
@@ -216,11 +216,11 @@ impl Owner {
             }
             let kind = AttachmentKind::from_metadata(&mime_type, &name);
 
-            let bot_artifact_id = if source.is_session_registration_in(bot_session_id) {
+            let baka_artifact_id = if source.is_session_registration_in(baka_session_id) {
                 art_id
             } else {
                 let mut hasher = Sha256::new();
-                hasher.update(b"bot_outbox_copy_v1\0");
+                hasher.update(b"baka_outbox_copy_v1\0");
                 hasher.update(call_digest.as_bytes());
                 hasher.update(b"\0");
                 hasher.update((msg_index as u64).to_be_bytes());
@@ -229,7 +229,7 @@ impl Owner {
                 hasher.update(b"\0");
                 hasher.update(art_id.as_bytes());
                 let digest = hex::encode(hasher.finalize());
-                let copy_key = format!("bot_outbox_{}", &digest[..32]);
+                let copy_key = format!("baka_outbox_{}", &digest[..32]);
                 let copy = maka_agent_state::artifacts::CopyArtifact::new(
                     source,
                     target_scope.clone(),
@@ -241,8 +241,8 @@ impl Owner {
                 id
             };
 
-            delivered.push(crate::contract::BotAttachment {
-                id: bot_artifact_id,
+            delivered.push(crate::contract::BakaAttachment {
+                id: baka_artifact_id,
                 name,
                 mime_type,
                 bytes: size_bytes,

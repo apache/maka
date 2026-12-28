@@ -32,7 +32,7 @@ const reservedTriggers = collectReservedSlashTriggers([
   'resume',
   'find',
   'new',
-  'bot',
+  'baka',
   'workspace',
   'model',
   'settings',
@@ -60,8 +60,7 @@ export function templateDraft(original?: PromptTemplate) {
 }
 export type TemplateDraft = ReturnType<typeof templateDraft>;
 
-export function templateDirty(draft: TemplateDraft | null) {
-  if (!draft) return false;
+export function templateDirty(draft: TemplateDraft) {
   const { original, name, title, content, pinAction } = draft;
   return (
     normalizePromptTemplateName(name) !== (original?.name ?? '') ||
@@ -89,6 +88,14 @@ export function onPromptTemplatesChanged(listener: Listener) {
   };
 }
 
+export function publishPromptTemplates(
+  rootId: string,
+  generation: number,
+  templates: PromptTemplate[],
+) {
+  for (const notify of listeners) notify(rootId, generation, templates);
+}
+
 export async function savePromptTemplates(
   rpc: SettingsRpc,
   rootId: string,
@@ -100,8 +107,6 @@ export async function savePromptTemplates(
     expectedRevision,
     mutation: { kind: 'prompt_templates', templates },
   });
-  if (result.kind === 'committed') {
-    for (const notify of listeners) notify(rootId, generation, templates);
-  }
+  if (result.kind === 'committed') publishPromptTemplates(rootId, generation, templates);
   return result;
 }

@@ -40,7 +40,7 @@ import type {
   AgentAttachmentImageRead,
   AgentHistoryAttachment,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { BotTranscriptMessage } from './botTranscript';
+import type { BakaTranscriptMessage } from './bakaTranscript';
 import type {
   ComposerAttachments,
   ComposerUploadRow,
@@ -937,7 +937,7 @@ export function HistoryAttachments(props: {
 
 export function ArtifactAttachments(props: {
   sessionId: string;
-  attachments: Readonly<NonNullable<BotTranscriptMessage['attachments']>>;
+  attachments: Readonly<NonNullable<BakaTranscriptMessage['attachments']>>;
   preview?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;

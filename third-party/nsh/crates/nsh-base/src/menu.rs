@@ -2501,6 +2501,9 @@ pub enum ContextMenuEvents {
     /// platforms, whose drawn menu reports through its items' `onSelect`.
     #[args(id)]
     Select(SharedString),
+    /// iOS: a text link action other than `open`, after dismissal.
+    #[args(id, url)]
+    LinkSelect(SharedString, SharedString),
     /// iOS only: the user pressed the system's preview (`preview`); the
     /// menu has closed. Not sent on the other platforms.
     PreviewPress,
@@ -2708,9 +2711,15 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
 pub struct ContextMenuProps {
     /// iOS: target only inline text links under the finger. Shows the web
     /// origin (otherwise the menu title), never loading the destination.
-    /// Supply one Open item; both it and the preview press the original link.
+    /// The preview and the `open` item press the link; other items emit `onLinkSelect`.
     #[prop(default)]
     pub open_text_link: Prop<bool>,
+    /// iOS: replace `items` for HTTP(S) text links.
+    #[prop(default)]
+    pub web_link_items: Prop<Vec<MenuButtonItem>>,
+    /// iOS: replace `items` for relative text links.
+    #[prop(default)]
+    pub relative_link_items: Prop<Vec<MenuButtonItem>>,
     /// Open (controlled): the app owns the value and changes it in
     /// `onOpenChange`. Without it the menu keeps its own state. Set true
     /// by the app itself (a key of its own, a list with the focus asking
@@ -3147,6 +3156,8 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                     when(system, move || {
                         system_menu(
                             props.open_text_link,
+                            props.web_link_items,
+                            props.relative_link_items,
                             items,
                             title,
                             disabled,
@@ -3284,6 +3295,8 @@ const PREVIEW_ASIDE: f32 = 100_000.0;
 #[allow(clippy::too_many_arguments)]
 fn system_menu(
     open_text_link: Prop<bool>,
+    web_link_items: Prop<Vec<MenuButtonItem>>,
+    relative_link_items: Prop<Vec<MenuButtonItem>>,
     items: Prop<Vec<MenuButtonItem>>,
     title: Prop<Option<SharedString>>,
     disabled: Prop<bool>,
@@ -3304,6 +3317,12 @@ fn system_menu(
         .when(android, |v| v.inset_0())
         .when(!android, |v| v.size_0())
         .pointer_events(PointerEvents::None)
+        .prop("webLinkItems", move || {
+            web_link_items.with(|items| menu_json(items))
+        })
+        .prop("relativeLinkItems", move || {
+            relative_link_items.with(|items| menu_json(items))
+        })
         .prop("openTextLink", move || {
             JsonValue::Bool(open_text_link.get())
         })
@@ -3353,20 +3372,30 @@ fn system_menu(
                         cx.emit(ContextMenuEvents::Select(SharedString::from(id.to_owned())));
                     }
                 }
-                "select" => {
-                    if let Some(id) = event.data.as_str() {
-                        // As a drawn menu's item: closing with the choice,
-                        // the choice, then gone. A choice told after its
-                        // dismissal still reaches the app, alone.
-                        let was = shown.replace(false);
-                        if was {
-                            preview.menu_up(false);
-                            change(false, OpenChangeReason::Select);
-                        }
-                        cx.emit(ContextMenuEvents::Select(SharedString::from(id.to_owned())));
-                        if was {
-                            cx.emit(ContextMenuEvents::Close);
-                        }
+                "select" | "linkSelect" => {
+                    let choice = if let Some(id) = event.data.as_str() {
+                        ContextMenuEvents::Select(SharedString::from(id.to_owned()))
+                    } else if let (Some(id), Some(url)) =
+                        (event.data["id"].as_str(), event.data["url"].as_str())
+                    {
+                        ContextMenuEvents::LinkSelect(
+                            SharedString::from(id.to_owned()),
+                            SharedString::from(url.to_owned()),
+                        )
+                    } else {
+                        return;
+                    };
+                    // As a drawn menu's item: closing with the choice,
+                    // the choice, then gone. A choice told after its
+                    // dismissal still reaches the app, alone.
+                    let was = shown.replace(false);
+                    if was {
+                        preview.menu_up(false);
+                        change(false, OpenChangeReason::Select);
+                    }
+                    cx.emit(choice);
+                    if was {
+                        cx.emit(ContextMenuEvents::Close);
                     }
                 }
                 // The preview pressed: as a choice, before the closing.

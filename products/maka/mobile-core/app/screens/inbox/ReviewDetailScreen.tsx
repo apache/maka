@@ -49,8 +49,8 @@ import {
   type AgentDeliveryPage,
   type AgentInteractionRecord,
 } from '../../bridge';
-import { ApprovalActions, ApprovalOutcome } from '../../ui/ApprovalCard';
-import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
+import { ApprovalActions, ApprovalOutcome, stackApprovalActions } from '../../ui/ApprovalCard';
+import { QuestionFields, QuestionSubmit, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
 import {
   activeHostInfo,
@@ -63,11 +63,12 @@ import {
 import {
   dismissInboxRequest,
   isInboxItemBusy,
+  pendingInboxResponse,
   respondInboxItem,
   type InboxItem,
 } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { BannerNotice } from '../../ui/BannerNotice';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
@@ -139,13 +140,18 @@ export function ReviewDetailScreen(props: {
       const request = ++read;
       sync.set({ kind: 'loading' });
       try {
-        const latest = await hostQuery<AgentInteractionRecord | null>(
-          'agent',
-          'interaction',
-          { sessionId, requestId },
-          rootId,
-          generation,
-        );
+        const pending = pendingInboxResponse(props.item.key);
+        const receipt = pending && (await pending);
+        if (read !== request) return;
+        const latest =
+          receipt ??
+          (await hostQuery<AgentInteractionRecord | null>(
+            'agent',
+            'interaction',
+            { sessionId, requestId },
+            rootId,
+            generation,
+          ));
         if (read !== request || connection()?.generation !== generation) return;
         const original = props.item.record?.execution;
         if (
@@ -157,7 +163,8 @@ export function ReviewDetailScreen(props: {
           sync.set({ kind: 'missing' });
           return;
         }
-        if (!latest || latest.outcome) dismissInboxRequest(rootId, sessionId, requestId);
+        if (receipt) local.set(true);
+        else if (!latest || latest.outcome) dismissInboxRequest(rootId, sessionId, requestId);
         liveRecord.set(latest);
         sync.set(latest ? { kind: 'ready', generation } : { kind: 'missing' });
       } catch (cause) {
@@ -200,14 +207,7 @@ export function ReviewDetailScreen(props: {
   const controls = () => approvalControls(req());
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
-    if (
-      !props.active() ||
-      lifecycle() !== 'active' ||
-      !ready() ||
-      busy() ||
-      (questions() && !draft.canSubmit())
-    )
-      return;
+    if (!props.active() || lifecycle() !== 'active' || !ready() || busy()) return;
     const result = await respondInboxItem(props.item, payload, props.active);
     if (disposed) return;
     if (!result) {
@@ -247,25 +247,38 @@ export function ReviewDetailScreen(props: {
   function ReviewContent() {
     const insets = safeAreaInsets();
     const detailsRef = signal<ScrollRef | undefined>(undefined);
-    const actionsHeight = signal(0);
+    const inlineActions = () => stackApprovalActions() && !questions();
+    const decisions = () => (
+      <ApprovalActions
+        floating={!inlineActions()}
+        allowLabel={controls().primary?.label}
+        denyLabel={tr('Deny')}
+        busy={busy()}
+        onAllow={
+          controls().primary ? () => void submitAnswer(controls().primary!.answer) : undefined
+        }
+        onDeny={controls().deny ? () => void submitAnswer(controls().deny!) : undefined}
+        onAllowSession={
+          controls().session ? () => void submitAnswer(controls().session!) : undefined
+        }
+      />
+    );
     effect(() => {
       if (resolved() || sync().kind === 'missing' || sync().kind === 'failed')
-        untracked(() => detailsRef()?.scrollTo({ y: -insets().top, animated: !reduceMotion() }));
+        untracked(() => detailsRef()?.scrollTo({ y: 0, animated: !reduceMotion() }));
     });
-    const keyboardHeight = () => keyboardFrame().height;
-    const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           ref={(ref) => detailsRef.set(ref)}
           testID="review-details"
-          style={{ flex: 1 }}
+          style={{ flex: 1, minHeight: 0 }}
           keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 12,
             paddingLeft: Math.max(0, insets().left - spacing.pageX),
             paddingRight: Math.max(0, insets().right - spacing.pageX),
-            paddingBottom: bottom() + (showActions() ? actionsHeight() + 8 : 12),
+            paddingBottom: showActions() && !inlineActions() ? 8 : insets().bottom + 20,
           }}
         >
           <If when={resolved()}>
@@ -397,53 +410,37 @@ export function ReviewDetailScreen(props: {
               surface="grouped"
             />
           </If>
+          <If when={showActions() && inlineActions()}>
+            <View
+              testID="review-actions"
+              style={{ paddingHorizontal: spacing.pageX, marginTop: 14 }}
+            >
+              {decisions()}
+            </View>
+          </If>
         </Scroll>
-        <If when={showActions()}>
+        <If when={showActions() && !inlineActions()}>
           <View
             testID="review-actions"
-            ios={{
-              scrollEdgeElement: detailsRef()
-                ? { scrollView: detailsRef()!, edge: 'bottom' }
-                : undefined,
-            }}
-            onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
               ...glassSurfaceStyle(20),
-              position: 'absolute',
-              left: Math.max(spacing.pageX, insets().left),
-              right: Math.max(spacing.pageX, insets().right),
-              bottom: 8,
-              marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+              flexShrink: 0,
+              marginLeft: Math.max(spacing.pageX, insets().left),
+              marginRight: Math.max(spacing.pageX, insets().right),
+              marginBottom:
+                keyboardFrame().height > 0
+                  ? 'calc(env(keyboard-inset-height) + 8px)'
+                  : insets().bottom + 8,
               padding: 6,
             }}
           >
-            <If
-              when={questions()}
-              else={
-                <ApprovalActions
-                  floating
-                  allowLabel={controls().primary?.label}
-                  denyLabel={tr('Deny')}
-                  busy={busy()}
-                  onAllow={
-                    controls().primary
-                      ? () => void submitAnswer(controls().primary!.answer)
-                      : undefined
-                  }
-                  onDeny={controls().deny ? () => void submitAnswer(controls().deny!) : undefined}
-                  onAllowSession={
-                    controls().session ? () => void submitAnswer(controls().session!) : undefined
-                  }
-                />
-              }
-            >
-              <ActionButton
-                title={tr('Submit Answer')}
-                variant="glassPrimary"
+            <If when={questions()} else={decisions()}>
+              <QuestionSubmit
                 compact
-                minHeight={spacing.rowMinHeight}
-                disabled={busy() || !draft.canSubmit()}
-                onPress={() => void submitAnswer(draft.answer(questions()!.length))}
+                draft={draft}
+                count={questions()!.length}
+                busy={busy()}
+                submit={submitAnswer}
               />
             </If>
           </View>

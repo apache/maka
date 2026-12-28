@@ -19,11 +19,11 @@
 
 import {
   activeChoices,
-  botHead,
+  bakaHead,
   type choiceRequest,
-  type BotHead,
+  type BakaHead,
   type ChoiceResult,
-} from './botChoices';
+} from './bakaChoices';
 import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
@@ -96,16 +96,16 @@ type SessionWindow =
   | (SessionRetry & { snapshot?: SessionSnapshot });
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
-type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
-const botsByHost = signal<Record<string, BotHead>>({});
+type BakaOutbox = ServiceMethods['agent']['bakaOutbox']['output'];
+const bakasByHost = signal<Record<string, BakaHead>>({});
 
-export function botChoices(rootId: string, sessionId: string) {
-  return activeChoices(botsByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
+export function bakaChoices(rootId: string, sessionId: string) {
+  return activeChoices(bakasByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
 }
 
 const pendingChoices = new Set<string>();
 
-export async function settleBotChoice(
+export async function settleBakaChoice(
   rootId: string,
   generation: number,
   request: NonNullable<ReturnType<typeof choiceRequest>>,
@@ -114,7 +114,7 @@ export async function settleBotChoice(
   const key = JSON.stringify([rootId, generation, sessionId, sequence]);
   const current = () =>
     activeHostInfo(rootId)?.generation === generation &&
-    botChoices(rootId, sessionId).some(
+    bakaChoices(rootId, sessionId).some(
       (card) => card.sequence === sequence && card.choices.id === choiceId,
     );
   if (pendingChoices.has(key) || !current()) return;
@@ -128,11 +128,11 @@ export async function settleBotChoice(
     );
     if (
       activeHostInfo(rootId)?.generation !== generation ||
-      botsByHost()[rootId]?.activeSessionId !== sessionId
+      bakasByHost()[rootId]?.activeSessionId !== sessionId
     )
       return;
     if (result.kind !== 'rejected' && current()) {
-      botsByHost.update((hosts) => {
+      bakasByHost.update((hosts) => {
         const head = hosts[rootId]!;
         return {
           ...hosts,
@@ -151,27 +151,47 @@ export async function settleBotChoice(
   }
 }
 
-export function isHostBotSession(rootId: string, sessionId: string): boolean {
-  return botsByHost()[rootId]?.sessionId === sessionId;
+export function isHostBakaSession(rootId: string, sessionId: string): boolean {
+  return bakasByHost()[rootId]?.sessionId === sessionId;
 }
 
-export const scopedBots = computed(() =>
+// A missing live head is unknown; a live head without an active session needs an explicit open.
+export function activeHostBakaSessionId(rootId: string) {
+  const head = bakasByHost()[rootId];
+  if (!head || head.generation !== activeHostInfo(rootId)?.generation) return;
+  return head.activeSessionId ?? null;
+}
+
+export const connectedBakas = computed(() =>
   connectedHosts()
-    .filter(
-      ({ host, connection }) =>
-        hasAgentEndpoint(connection) &&
-        (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
-    )
+    .filter(({ connection }) => hasAgentEndpoint(connection))
     .map(({ host, connection }) => {
-      const outbox = botsByHost()[host.rootId];
-      const session = outbox?.sessionId
-        ? findScopedSession(host.rootId, outbox.sessionId)
-        : undefined;
-      return { host, generation: connection.generation, outbox, session };
+      const { rootId, hostName } = host;
+      const outbox = bakasByHost()[rootId];
+      const pending = pendingHeads()[rootId];
+      const live =
+        outbox?.sessionId && pending?.generation === connection.generation
+          ? pending.page.sessions.find((s) => s.id === outbox.sessionId)
+          : undefined;
+      const session = live
+        ? { key: rootId + '::' + live.id, rootId, hostName, session: live }
+        : outbox?.sessionId
+          ? findScopedSession(rootId, outbox.sessionId)
+          : undefined;
+      const unread =
+        (outbox?.through ?? 0) > (outbox?.readThrough ?? 0) || !!session?.session.hasUnread;
+      return { host, generation: connection.generation, outbox, session, unread };
     }),
 );
 
-export async function markHostBotRead(target: {
+export const scopedBakas = computed(() => {
+  const scope = selectedScopeRootId();
+  return scope === null
+    ? connectedBakas()
+    : connectedBakas().filter(({ host }) => host.rootId === scope);
+});
+
+export async function markHostBakaRead(target: {
   rootId: string;
   generation: number;
   sessionId: string;
@@ -180,19 +200,37 @@ export async function markHostBotRead(target: {
 }) {
   const { rootId, generation, sessionId, through, messageId } = target;
   await Promise.all([
-    through && hostMutate('agent', 'markBotRead', { sessionId, through }, { rootId, generation }),
+    through && hostMutate('agent', 'markBakaRead', { sessionId, through }, { rootId, generation }),
     messageId && markSessionRead(rootId, generation, sessionId, messageId),
   ]);
 }
 
-export async function openHostBot(
+export async function openHostBaka(
   rootId: string,
   hostName: string,
   generation = activeHostInfo(rootId)?.generation,
 ): Promise<ScopedSession> {
-  const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
+  const sub = activeSubscriptions.get(rootId);
+  if (sub && sub.connectionGeneration === generation && sub.restartingBaka) {
+    const item = await sub.restartingBaka;
+    if (
+      activeSubscriptions.get(rootId) === sub &&
+      activeHostBakaSessionId(rootId) === item.session.id
+    )
+      return item;
+  }
+  return requestHostBaka(rootId, hostName, generation);
+}
+
+async function requestHostBaka(
+  rootId: string,
+  hostName: string,
+  generation: number | undefined,
+): Promise<ScopedSession> {
+  const previous = untracked(bakasByHost)[rootId];
+  const result = await hostMutate<ServiceMethods['agent']['openBaka']['output']>(
     'agent',
-    'openBot',
+    'openBaka',
     {},
     { rootId, generation },
   );
@@ -206,10 +244,21 @@ export async function openHostBot(
     generation,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
+  // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
+  const heads = untracked(bakasByHost);
+  if (
+    previous?.activeSessionId &&
+    previous.generation === generation &&
+    previous.activeSessionId !== result.sessionId &&
+    heads[rootId] === previous
+  ) {
+    const { [rootId]: _, ...rest } = heads;
+    bakasByHost.set(rest);
+  }
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
 }
 
-export async function restartHostBot(
+export async function restartHostBaka(
   target: {
     rootId: string;
     hostName: string;
@@ -220,8 +269,8 @@ export async function restartHostBot(
   stillCurrent: () => boolean,
 ): Promise<ScopedSession> {
   const { rootId, hostName, generation, sessionId, expectedRevision } = target;
-  // Only an unscoped head identifies the session openBot would reuse.
-  const head = await hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId, generation);
+  // Only an unscoped head identifies the session openBaka would reuse.
+  const head = await hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId, generation);
   if (!stillCurrent() || head.activeSessionId !== sessionId)
     throw new Error(tr('Refresh and try again.'));
   const result = await submitSessionChange(rootId, generation, {
@@ -232,13 +281,21 @@ export async function restartHostBot(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
-  try {
-    const next = await openHostBot(rootId, hostName, generation);
+  const sub = activeSubscriptions.get(rootId);
+  // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
+  const opening = Promise.resolve().then(async () => {
+    const next = await requestHostBaka(rootId, hostName, generation);
     if (next.session.id === sessionId || next.session.archived)
       throw new Error(tr('Could not open the conversation.'));
     return next;
+  });
+  if (sub && sub.connectionGeneration === generation) sub.restartingBaka = opening;
+  try {
+    return await opening;
   } catch (cause) {
     throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  } finally {
+    if (sub?.restartingBaka === opening) sub.restartingBaka = undefined;
   }
 }
 
@@ -249,9 +306,10 @@ interface SessionSubscription {
   connectionGeneration: number;
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  stopBot: HostWatch;
+  stopBaka: HostWatch;
   headRequest?: { watchRevision?: string };
-  botRequest?: object;
+  bakaRequest?: object;
+  restartingBaka?: Promise<ScopedSession>;
   roomsRequest?: Promise<JoinedRooms>;
 }
 
@@ -362,10 +420,10 @@ export const scopedCatalogComplete = computed(() => scopedCatalog().complete);
 
 export const catalogSessions = computed(() => {
   const archived = showArchived();
-  const bots = botsByHost();
+  const bakas = bakasByHost();
   return scopedCatalog().rows.filter(
     ({ rootId, session }) =>
-      bots[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+      bakas[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
   );
 });
 
@@ -384,11 +442,11 @@ export const runningChats = computed(() => {
       )
         return [];
       const { sessions } = 'page' in head ? head.page : head.catalog;
-      const botSessionId = botsByHost()[rootId]?.sessionId;
+      const bakaSessionId = bakasByHost()[rootId]?.sessionId;
       const rows: ScopedSession[] = [];
       for (const session of sessions) {
         if (
-          session.id === botSessionId ||
+          session.id === bakaSessionId ||
           session.archived ||
           chatSection({ session }) !== 'working'
         )
@@ -423,10 +481,10 @@ export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
 }
 
 export function mentionDirectory(rootId: string, generation: number) {
-  const bot = botsByHost()[rootId];
+  const baka = bakasByHost()[rootId];
   const snapshot = sessionsByHost()[rootId]?.snapshot;
   return {
-    bot: bot?.generation === generation ? bot.sessionId : undefined,
+    bakaId: baka?.generation === generation ? baka.sessionId : undefined,
     items: snapshot?.generation === generation ? snapshot.items : [],
   };
 }
@@ -797,7 +855,7 @@ export async function refreshHostSessions(
   }
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
-  sub.botRequest = request;
+  sub.bakaRequest = request;
   const current = () =>
     activeSubscriptions.get(rootId) === sub &&
     activeHostInfo(rootId)?.generation === sub.connectionGeneration;
@@ -849,16 +907,16 @@ export async function refreshHostSessions(
           console.warn('Could not refresh sessions', cause);
         }
       }),
-    hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
+    hostQuery<BakaOutbox>('agent', 'bakaOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
-        if (current() && sub.botRequest === request)
-          botsByHost.update((prev) => ({
+        if (current() && sub.bakaRequest === request)
+          bakasByHost.update((prev) => ({
             ...prev,
-            [rootId]: botHead(prev[rootId], outbox, sub.connectionGeneration),
+            [rootId]: bakaHead(prev[rootId], outbox, sub.connectionGeneration),
           }));
       })
       .catch((cause) => {
-        if (current()) console.warn('Bot outbox unavailable', cause);
+        if (current()) console.warn('Baka outbox unavailable', cause);
       }),
   ]);
 }
@@ -1072,11 +1130,11 @@ export async function editCatalogSession(
 ): Promise<'changed' | 'unchanged'> {
   const sessionId = session.id;
   const expectedRevision = session.revision;
-  // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
+  // The catalog can arrive before the Baka outbox. Archiving a Baka also archives its descendants.
   if (session.kind === 'agent') {
-    const head = await hostQuery<BotOutbox>(
+    const head = await hostQuery<BakaOutbox>(
       'agent',
-      'botOutbox',
+      'bakaOutbox',
       { sessionId, limit: 0 },
       rootId,
       generation,
@@ -1437,7 +1495,7 @@ export function startSessionsStore() {
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {
       sub.stopCatalog?.setAvailable(available);
-      sub.stopBot.setAvailable(available);
+      sub.stopBaka.setAvailable(available);
     }
   });
 
@@ -1450,7 +1508,7 @@ export function startSessionsStore() {
       if (roots.has(rootId) && roots.get(rootId) === sub.connectionGeneration) continue;
       activeSubscriptions.delete(rootId);
       sub.stopCatalog?.();
-      sub.stopBot();
+      sub.stopBaka();
       const window = untracked(() => sessionsByHost()[rootId]);
       if (window?.kind === 'extending' || window?.kind === 'loadingHead') {
         setWindow(rootId, {
@@ -1465,7 +1523,7 @@ export function startSessionsStore() {
     const saved = new Set(savedHosts().map(({ rootId }) => rootId));
     pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
-    pruneForgottenHosts(botsByHost, saved);
+    pruneForgottenHosts(bakasByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
       host: { rootId, hostName },
@@ -1475,20 +1533,20 @@ export function startSessionsStore() {
       const sub: SessionSubscription = {
         connectionGeneration: generation,
         catalogWatchError: signal<string | null>(null),
-        stopBot: watchHost<BotOutbox>(
+        stopBaka: watchHost<BakaOutbox>(
           rootId,
           generation,
-          'bot:' + rootId + ':' + ++subSeq,
-          'watchBotOutbox',
+          'baka:' + rootId + ':' + ++subSeq,
+          'watchBakaOutbox',
           { limit: 0 },
           (outbox) => {
-            sub.botRequest = undefined;
-            botsByHost.update((prev) => ({
+            sub.bakaRequest = undefined;
+            bakasByHost.update((prev) => ({
               ...prev,
-              [rootId]: botHead(prev[rootId], outbox, generation),
+              [rootId]: bakaHead(prev[rootId], outbox, generation),
             }));
           },
-          (cause) => console.warn('Could not watch Bot outbox', cause),
+          (cause) => console.warn('Could not watch Baka outbox', cause),
         ),
       };
       activeSubscriptions.set(rootId, sub);

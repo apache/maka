@@ -25,7 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
-  BotChoiceAutoExpire,
+  BakaChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -299,7 +299,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                 description={tr(
                   'Automatically close unanswered Baka choice cards after this period without waking Baka.',
                 )}
-                value={facts()?.botChoiceAutoExpire ?? 'off'}
+                value={facts()?.bakaChoiceAutoExpire ?? 'off'}
                 disabled={owner.disabled()}
                 choices={[
                   { value: 'off', title: tr('Off') },
@@ -308,9 +308,9 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                   { value: '7d', title: tr('7 days') },
                 ]}
                 change={(value) =>
-                  owner.botChoiceAutoExpire({
+                  owner.bakaChoiceAutoExpire({
                     request: owner.action(),
-                    value: value as BotChoiceAutoExpire,
+                    value: value as BakaChoiceAutoExpire,
                   })
                 }
               />

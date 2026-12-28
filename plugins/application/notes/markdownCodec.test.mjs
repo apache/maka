@@ -419,6 +419,21 @@ test('serializeDocToMarkdown keeps link and image destinations whole', () => {
   assert.ok(html.includes('<a href="a&lt;b&gt;">docs</a>'), html);
 });
 
+test('HTML export embeds Notes images with bracketed filenames', () => {
+  const src = 'note-asset://' + 'a'.repeat(64) + '.png';
+  const data = 'data:image/png;base64,AAAA';
+  const assetDataUris = new Map([[src, data]]);
+  for (const alt of ['plot1.png', 'plot[1.png', 'plot[1].png', 'plot[1][2](copy).png']) {
+    const image = { type: 'image', attrs: { src, alt } };
+    for (const node of [image, { type: 'paragraph', content: [image] }]) {
+      const markdown = serializeDocToMarkdown({ type: 'doc', content: [node] });
+      assert.deepEqual(extractExportImageAssetUris(markdown), [src], alt);
+      const html = buildNoteExportHtml({ markdown, assetDataUris });
+      assert.ok(html.includes(`<img src="${data}" alt="${alt}" />`), alt);
+    }
+  }
+});
+
 test('HTML export keeps wrapped destinations separate from nearby links and code', () => {
   const asset = 'note-asset://' + 'a'.repeat(64) + '.png';
   const markdown = [

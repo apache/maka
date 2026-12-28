@@ -22,8 +22,6 @@ export function dragScope(root: string, session: string, generation: number | un
 }
 
 export function dragReference(key: string) {
-  if (key.startsWith('file:') && key.length > 'file:'.length)
-    return { kind: 'file' as const, path: key.slice('file:'.length) };
   if (key.startsWith('message:') && key.length > 'message:'.length)
     return { kind: 'message' as const, id: key.slice('message:'.length) };
 }

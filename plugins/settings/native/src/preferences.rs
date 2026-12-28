@@ -69,7 +69,7 @@ pub struct Preferences {
     pub remote_model_sharing: maka_agent_facts::configuration::policy::RemoteModelSharingPolicy,
     pub dictation: maka_agent_facts::configuration::policy::DictationPolicy,
     #[serde(default)]
-    pub bot_choice_auto_expire: maka_agent_facts::configuration::policy::BotChoiceAutoExpire,
+    pub baka_choice_auto_expire: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -131,8 +131,8 @@ pub enum Mutation {
     Dictation {
         value: maka_agent_facts::configuration::policy::DictationPolicy,
     },
-    BotChoiceAutoExpire {
-        value: maka_agent_facts::configuration::policy::BotChoiceAutoExpire,
+    BakaChoiceAutoExpire {
+        value: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
     },
 }
 #[derive(Serialize, JsonSchema)]
@@ -221,7 +221,7 @@ async fn read_preferences(
         storage_lifecycle: snapshot.policy.storage_lifecycle,
         remote_model_sharing: snapshot.policy.remote_model_sharing,
         dictation: snapshot.policy.dictation,
-        bot_choice_auto_expire: snapshot.policy.bot_choice_auto_expire,
+        baka_choice_auto_expire: snapshot.policy.baka_choice_auto_expire,
     })
 }
 
@@ -386,9 +386,9 @@ pub(crate) async fn update(
                 .await
         }
         Mutation::Dictation { value } => store.set_dictation(input.expected_revision, value).await,
-        Mutation::BotChoiceAutoExpire { value } => {
+        Mutation::BakaChoiceAutoExpire { value } => {
             store
-                .set_bot_choice_auto_expire(input.expected_revision, value)
+                .set_baka_choice_auto_expire(input.expected_revision, value)
                 .await
         }
     };

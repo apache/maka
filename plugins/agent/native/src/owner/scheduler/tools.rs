@@ -166,8 +166,8 @@ impl ToolSchedule {
 fn default_timezone() -> String {
     "UTC".into()
 }
-pub(super) fn agent_can_access_plan(is_bot: bool, session_id: &str, plan: &Plan) -> bool {
-    is_bot
+pub(super) fn agent_can_access_plan(is_baka: bool, session_id: &str, plan: &Plan) -> bool {
+    is_baka
         || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
             && plan.task.effect.target().session_id == session_id)
 }
@@ -184,15 +184,15 @@ impl Scheduler {
         let mut tools = vec![ToolRegistration {
             definition: ToolDefinition { provider: None, name: "ScheduledTask".into(),
                 description: concat!(
-                    "Watch for events with a JS condition or set a timer to wake this conversation without spending model tokens on background checks. The Bot can manage automations across conversations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
+                    "Watch for events with a JS condition or set a timer to wake this conversation without spending model tokens on background checks. The Baka can manage automations across conversations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
                     "Async Code Mode scripts inherit the session’s preapproved nestable tools, including Room, plugin and MCP tools (see ALL_TOOLS). ",
-                    "In Bot sessions, scripts bypass the chat’s coordination-only limit and can use all preapproved workspace, Shell, network, plugin and MCP tools within the sandbox (use test_script to inspect live schemas for the full set in ALL_TOOLS). ",
+                    "In Baka sessions, scripts bypass the chat’s coordination-only limit and can use all preapproved workspace, Shell, network, plugin and MCP tools within the sandbox (use test_script to inspect live schemas for the full set in ALL_TOOLS). ",
                     "Interactive and Run-only tools, ScheduledTask and ManageMemory are excluded. Checks default to every 60 seconds and run for up to 30 seconds. Shell is synchronous only, without PTY or extra permissions. ",
                     "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires; discovery script failures are recorded on the plan. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
                     "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
-                    "A new discovery plan waits for user approval. A discovery plan can use a script schedule to watch for source changes: each check runs with the plan's approved discovery tools, and a trigger's summary and data are passed to the investigation. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
+                    "A new discovery plan waits for user approval. A discovery plan can use a script schedule to watch for source changes: each check runs with the plan's approved discovery tools, and a trigger's summary and data are passed to the investigation. While handling an approved discovery's report, the Baka can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
                     "Times are Unix milliseconds; timezone is an IANA name (defaults to UTC) and script startAt is optional (omit to run the first check immediately and repeat every everySeconds; pass a future Unix ms timestamp to delay, or 0 for epoch alignment). List orders active and errored tasks first with revisions; pass nextCursor back as after (if automations change mid-pagination, list returns scheduler_list_changed and should be restarted without after). Use mode get to inspect full task details including script source, scriptState, lastDedupeKey, consecutiveErrors, and runs; use mode update to patch an existing task in place while preserving scriptState.",
                 ).into(),
                 input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Input>)).expect("task tool schema"),
@@ -498,10 +498,10 @@ impl Owner {
                 }
                 return Ok(receipt["result"].clone());
             }
-            if self.settings.bot {
-                self.bot.load().await.map_err(reason)?;
+            if self.settings.baka {
+                self.baka.load().await.map_err(reason)?;
             }
-            let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
+            let is_baka = self.settings.baka && self.baka.is(&context.execution.session_id);
             let mut catalog = self.scheduler.load().await?;
             if let Input::List { after } = &input {
                 let catalog_revision = catalog.revision.unwrap_or(0);
@@ -509,7 +509,7 @@ impl Owner {
                     .plans
                     .values()
                     .filter(|saved| {
-                        agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan)
+                        agent_can_access_plan(is_baka, &context.execution.session_id, &saved.plan)
                     })
                     .collect();
                 let after_id = match after.as_deref() {
@@ -536,7 +536,7 @@ impl Owner {
             }
             if let Input::Get { task_id } = &input {
                 let saved = catalog.plans.get(task_id).ok_or("scheduler_task_missing")?;
-                if !agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan) {
+                if !agent_can_access_plan(is_baka, &context.execution.session_id, &saved.plan) {
                     return Err("scheduler_task_outside_conversation".into());
                 }
                 let mut detail = saved.detail();
@@ -582,10 +582,10 @@ impl Owner {
                                 let thinking_level = accepted.thinking_level;
                                 let effect = match effect {
                                     Target::Discovery => {
-                                        if !self.settings.bot
-                                            || !self.bot.is(&context.execution.session_id)
+                                        if !self.settings.baka
+                                            || !self.baka.is(&context.execution.session_id)
                                         {
-                                            return Err("discovery_requires_bot".into());
+                                            return Err("discovery_requires_baka".into());
                                         }
                                         ScheduledEffect::Discovery {
                                             target: target.clone(),
@@ -713,7 +713,7 @@ impl Owner {
                     if saved.plan.edit_revision != revision {
                         return Err("scheduler_revision_changed".into());
                     }
-                    if !agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan) {
+                    if !agent_can_access_plan(is_baka, &context.execution.session_id, &saved.plan) {
                         return Err("scheduler_task_outside_conversation".into());
                     }
                     let plan = match input {
@@ -800,7 +800,7 @@ impl Owner {
                         Input::Pause { .. } => Some(pause_plan(
                             &saved.plan,
                             now() as i64,
-                            Some(PauseSource::Bot),
+                            Some(PauseSource::Baka),
                         )),
                         Input::Resume { .. } => {
                             let Some(approval) = &saved.plan.authorization else {
@@ -823,7 +823,7 @@ impl Owner {
                                         .await?
                                 }
                                 Approval::Discovery { approval, .. } => {
-                                    if saved.plan.pause_source != Some(PauseSource::Bot) {
+                                    if saved.plan.pause_source != Some(PauseSource::Baka) {
                                         return Err("scheduler_user_resume_required".into());
                                     }
                                     self.prepare_approved_background(
@@ -1056,16 +1056,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automation_bot_runs_workspace_tools_and_delegates_with_remembered_backend() {
+    async fn automation_baka_runs_workspace_tools_and_delegates_with_remembered_backend() {
         let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
         let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, true).await;
-        let bot = fx
+        let baka = fx
             .mutate(
-                "openBot",
+                "openBaka",
                 json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
             )
             .await;
-        let id = bot["sessionId"].as_str().unwrap();
+        let id = baka["sessionId"].as_str().unwrap();
         let sent = fx
             .send(id, json!({"message":"ready","backend":fx.backend()}))
             .await;
@@ -1178,8 +1178,12 @@ mod tests {
             const roomId={room:?};
             const before=await tools.RoomSpaceObserve({{roomId}});
             const after=await tools.RoomSpaceAct({{roomId,action:"ready"}});
+            const batch=await tools.RoomSpaceObserve({{roomId}});
+            const empty=await tools.RoomSpaceObserve({{roomId}});
             const post=await tools.PostToRoom({{sessionId:roomId,message:"ready"}});
-            text([before.seatId,after.ok,after.view,post.kind]);
+            text([before.seatId,after.ok,after.view,post.kind,before.droppedEventCount,
+                batch.droppedEventCount,batch.events.map(e=>[e.kind,e.payload.seq]),
+                empty.events,empty.droppedEventCount]);
             return true;
         "#
         );
@@ -1228,7 +1232,11 @@ mod tests {
             )
         );
         let seat = format!("home:{}", maka_agent_state::room::core::agent_id(room, &id));
-        assert_eq!(observation, json!([seat, true, [seat, "ready"], "posted"]));
+        let retained = (2..=65).map(|seq| json!(["move", seq])).collect::<Vec<_>>();
+        assert_eq!(
+            observation,
+            json!([seat, true, [seat, "ready"], "posted", 0, 1, retained, [], 0])
+        );
         assert_eq!(out[0], json!([]));
         assert_eq!(out[1], "created");
         assert_eq!(out[2], true);
@@ -2520,13 +2528,13 @@ mod tests {
         let file = std::path::Path::new(&fx.ws_path).join("watch.txt");
         tokio::fs::write(&file, "changed").await.unwrap();
         *read_path.lock().await = file.to_string_lossy().into_owned();
-        let bot = fx
+        let baka = fx
             .mutate(
-                "openBot",
+                "openBaka",
                 json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
             )
             .await;
-        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let id = baka["sessionId"].as_str().unwrap().to_owned();
         let observed = fx.query("observe", json!({"sessionId": id})).await;
         let s = &observed["session"];
         let backend = fx.backend();
@@ -2594,6 +2602,33 @@ mod tests {
         .await
         .expect("script-triggered discovery should reach the worker");
         let prompt = seen_prompt.lock().await.clone().unwrap();
+        let origin_json = prompt
+            .lines()
+            .next()
+            .and_then(|line| {
+                maka_agent_facts::language::Language::all()
+                    .into_iter()
+                    .find_map(|lang| {
+                        line.strip_prefix(
+                            maka_agent_facts::message::MessageOrigin::prompt_header_prefix(lang),
+                        )
+                    })
+            })
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| {
+                panic!("expected discovery origin header in worker prompt: {prompt}")
+            });
+        let origin: serde_json::Value = serde_json::from_str(origin_json)
+            .unwrap_or_else(|err| panic!("invalid discovery origin header {origin_json}: {err}"));
+        assert_eq!(
+            origin,
+            json!({
+                "kind": "discovery",
+                "taskId": task_id,
+                "title": "Source watch",
+            }),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("Summary: watch.txt changed to changed shell=undefined"),
             "{prompt}"
@@ -2625,13 +2660,13 @@ mod tests {
     async fn discovery_script_read_only_clears_external_native_access() {
         let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
         let fx = Boundary::open_full(mock, true, "read_only", None, None, true, false).await;
-        let bot = fx
+        let baka = fx
             .mutate(
-                "openBot",
+                "openBaka",
                 json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
             )
             .await;
-        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let id = baka["sessionId"].as_str().unwrap().to_owned();
         let mut config = fx.owner.session(&id).await.unwrap().configuration;
         config.permissions.access = crate::contract::WorkspaceAccess::DangerFullAccess;
         config.native_access_before_external =
@@ -2655,9 +2690,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bot_creates_paused_discovery_script_plan_until_user_approval() {
+    async fn baka_creates_paused_discovery_script_plan_until_user_approval() {
         let mock = mock_ai(Arc::default(), |_, request, _| async move {
-            if last_user(&request) == "create-source-watch" {
+            if crate::owner::settings_test_support::strip_user_message_id_header(last_user(
+                &request,
+            )) == "create-source-watch"
+            {
                 if tools_after_last_user(&request) == 0 {
                     return tool_call(
                         "create".into(),
@@ -2682,13 +2720,13 @@ mod tests {
         })
         .await;
         let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, false).await;
-        let bot = fx
+        let baka = fx
             .mutate(
-                "openBot",
+                "openBaka",
                 json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
             )
             .await;
-        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let id = baka["sessionId"].as_str().unwrap().to_owned();
         let sent = fx
             .send(
                 &id,

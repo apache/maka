@@ -57,7 +57,7 @@ export interface QuickHistoryItem {
 }
 
 export function createQuickQuestion(
-  openBot: () => Promise<string>,
+  openBaka: () => Promise<string>,
   beginSample?: (input: unknown) => Promise<UiMutation>,
   isPromoted?: (threadId: string) => boolean,
   getUiLocale: () => string | null | undefined = () => currentLocale(),
@@ -70,7 +70,7 @@ export function createQuickQuestion(
     getUiLocale,
     formatPrompt: formatQuickQaPrompt,
     normalizeSelection: normalizeQuickQaQuote,
-    openBot,
+    openBaka,
     beginSample,
     isPromoted,
     newId: randomUUID,
@@ -78,15 +78,15 @@ export function createQuickQuestion(
 }
 
 export function createQuickQaStore(agent: UiService) {
-  const openBot = async (): Promise<string> => {
-    const receipt = await agent.mutation('openBot', {});
-    const result = roomResult<Output<'agent', 'openBot'>>(receipt.reply);
+  const openBaka = async (): Promise<string> => {
+    const receipt = await agent.mutation('openBaka', {});
+    const result = roomResult<Output<'agent', 'openBaka'>>(receipt.reply);
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
   let promoted: PromotedThreadRef | null = null;
   const question = createQuickQuestion(
-    openBot,
+    openBaka,
     (input) => agent.beginMutation('sample', input),
     (threadId) => promoted?.threadId === threadId,
   );
@@ -164,8 +164,8 @@ export function createQuickQaStore(agent: UiService) {
       findExistingSessionId: async (threadId) =>
         (await formalQuestions()).find((s) => s.labels.includes('quick:' + threadId))?.id,
       importThread: async (item) => {
-        const sessionId = await openBot();
-        const bot = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
+        const sessionId = await openBaka();
+        const baka = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
         const receipt = await agent.mutation('import', {
           kind: 'quick_question',
           thread: item.id,
@@ -175,8 +175,8 @@ export function createQuickQaStore(agent: UiService) {
             replyInfo,
           })),
           title: [...item.turns[0]!.question].slice(0, 80).join('').replace(/\s+/g, ' ').trim(),
-          path: bot.session.workspace.path,
-          backend: bot.session.backend ?? bot.rememberedBackend,
+          path: baka.session.workspace.path,
+          backend: baka.session.backend ?? baka.rememberedBackend,
         });
         const result = roomResult<Output<'agent', 'import'>>(receipt.reply);
         if (result.kind !== 'imported') throw Error(result.kind);
@@ -218,7 +218,7 @@ export function createQuickQaStore(agent: UiService) {
   };
 
   return {
-    openBot,
+    openBaka,
     question,
     promoting,
     library,

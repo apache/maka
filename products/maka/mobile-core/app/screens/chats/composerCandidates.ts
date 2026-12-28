@@ -32,7 +32,7 @@ import { connectedHosts, hostById } from '../../state/hostPool';
 import { formatInlineMention, roomSessionId } from '../../../../workbench/app/roomMessage';
 import {
   fileInvocation,
-  matchesBotMentionQuery,
+  matchesBakaMentionQuery,
   noteInvocation,
   type CompletionToken,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
@@ -162,14 +162,14 @@ export function otherComputerSessions(rootId: string, query: string): Candidate[
   for (const { host, connection } of connectedHosts()) {
     if (host.rootId === rootId || host.mirrored || host.ephemeral || !hasAgentEndpoint(connection))
       continue;
-    const { bot, items } = mentionDirectory(host.rootId, connection.generation);
+    const { bakaId, items } = mentionDirectory(host.rootId, connection.generation);
     const name = host.hostName.trim() || host.rootId.slice(0, 12);
     const limit = rows.length + (query ? 6 : 3);
-    if (bot && matchesBotMentionQuery(query, name))
-      rows.push(sessionRow({ id: bot, title: 'Baka', kind: 'agent' }, name, host.rootId));
+    if (bakaId && matchesBakaMentionQuery(query, name))
+      rows.push(sessionRow({ id: bakaId, title: 'Baka', kind: 'agent' }, name, host.rootId));
     const matchHost = name.toLowerCase().includes(term);
     for (const { session } of items) {
-      if (session.archived || session.incognito || session.id === bot) continue;
+      if (session.archived || session.incognito || session.id === bakaId) continue;
       const title = session.title || session.id;
       if (!matchHost && !title.toLowerCase().includes(term)) continue;
       rows.push(sessionRow(session, name, host.rootId));
@@ -189,15 +189,17 @@ export function candidateSources(rootId: string, sessionId: string) {
     const { query } = token;
     const sources: Promise<Candidate[]>[] = [];
     if (token.kind === 'file') {
-      const { bot, items } = mentionDirectory(rootId, read.generation);
+      const { bakaId, items } = mentionDirectory(rootId, read.generation);
       const name = hostById(rootId)?.hostName ?? rootId.slice(0, 12);
       const local = (session: MentionSession) => sessionRow(session, name);
       const baka =
-        bot && bot !== sessionId ? local({ id: bot, title: 'Baka', kind: 'agent' }) : undefined;
+        bakaId && bakaId !== sessionId
+          ? local({ id: bakaId, title: 'Baka', kind: 'agent' })
+          : undefined;
       if (!query) {
         const rows: Candidate[] = baka ? [baka] : [];
         for (const { session } of items) {
-          if (session.id !== sessionId && session.id !== bot && !session.archived)
+          if (session.id !== sessionId && session.id !== bakaId && !session.archived)
             rows.push(local(session));
           if (rows.length >= 10) break;
         }
@@ -212,10 +214,10 @@ export function candidateSources(rootId: string, sessionId: string) {
           titleQuery: query,
         });
         const rows: Candidate[] = page.sessions
-          .filter((s) => s.id !== sessionId && s.id !== bot)
+          .filter((s) => s.id !== sessionId && s.id !== bakaId)
           .slice(0, 6)
           .map(local);
-        if (kind === 'agent' && baka && matchesBotMentionQuery(query)) rows.unshift(baka);
+        if (kind === 'agent' && baka && matchesBakaMentionQuery(query)) rows.unshift(baka);
         return rows;
       };
       sources.push(sessions('agent'), sessions('room'));

@@ -18,6 +18,7 @@
  */
 
 import {
+  computed,
   effect,
   platform,
   safeAreaInsets,
@@ -56,8 +57,10 @@ export function SettingsForm(
     ready: boolean;
     initialList?: boolean;
     reload: () => void;
+    refreshable?: boolean;
     dirty?: boolean;
     save?: () => void;
+    saveDisabled?: boolean;
     children?: JSX.Element;
   },
 ) {
@@ -65,7 +68,11 @@ export function SettingsForm(
   let scroll: ScrollRef | undefined;
   const online = () => isHostConnected(props.rootId);
   const saveDisabled = () =>
-    !online() || !props.ready || props.work.busy() || props.dirty === false;
+    !online() ||
+    !props.ready ||
+    props.work.busy() ||
+    props.dirty === false ||
+    props.saveDisabled === true;
   const displayedError = signal(untracked(() => props.work.error()));
   effect(() => {
     const next = props.work.error();
@@ -115,6 +122,8 @@ export function SettingsForm(
       <Scroll
         ref={(ref) => (scroll = ref)}
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        refreshing={props.refreshable && props.work.busy()}
+        onRefresh={props.refreshable ? props.reload : undefined}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         contentStyle={{
@@ -151,7 +160,7 @@ export function SettingsForm(
               onAction={props.reload}
             />
           </If>
-          <If when={props.work.busy()}>
+          <If when={props.work.busy() && !props.refreshable}>
             <If
               when={props.initialList && !props.ready}
               else={
@@ -299,14 +308,20 @@ export function SettingChoice<T extends string>(props: {
   title: string;
   value: T;
   options: readonly MenuOption<T>[];
+  multiline?: boolean;
   disabled?: boolean;
   divider?: boolean;
   change: (value: T) => void;
 }) {
+  const label = computed(() => {
+    const option = props.options.find((item) => item.id === props.value);
+    if (option?.source) return `${option.source.label} · ${option.source.name}`;
+    return option?.label ?? (props.value ? tr('Unavailable') : '');
+  });
   return (
     <MenuButton
       title={props.title}
-      accessibilityLabel={props.title}
+      accessibilityLabel={props.multiline && label() ? `${props.title}, ${label()}` : props.title}
       disabled={props.disabled}
       items={choiceMenuItems(props.options, props.value)}
       onSelect={({ id }) => {
@@ -316,10 +331,9 @@ export function SettingChoice<T extends string>(props: {
     >
       <GroupRow
         title={props.title}
-        value={
-          props.options.find((item) => item.id === props.value)?.label ??
-          (props.value ? tr('Unavailable') : '')
-        }
+        multiline={props.multiline}
+        subtitle={props.multiline ? label() : undefined}
+        value={props.multiline ? undefined : label()}
         divider={props.divider}
         chevron
         disabled={props.disabled}

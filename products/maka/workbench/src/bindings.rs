@@ -1250,7 +1250,7 @@ impl ApplicationHost {
                 write.endpoint == "agent"
                     && matches!(
                         write.method.as_str(),
-                        "create" | "send" | "respond" | "openBot"
+                        "create" | "send" | "respond" | "openBaka"
                     )
             });
             serde_json::to_value(writes).map_err(|error| error.to_string())

@@ -72,9 +72,9 @@ export type WorkspaceBrowserFleet = {
   openRemoteSettings(): void;
   openSettingsOn?(root: RootInfo, page?: string): void;
   openRoomsOn?(root: RootInfo): void;
-  openBotOn?(rootId?: string | null): void;
-  activateWslForBot?(distro: string): void;
-  activatingBotWsl?(): string | null;
+  openBakaOn?(rootId?: string | null): void;
+  activateWslForBaka?(distro: string): void;
+  activatingBakaWsl?(): string | null;
   openAutomationsOn?(rootId?: string | null, sessionFilter?: string | null): void;
   activateWslForAutomations?(distro: string): void;
   activatingAutomationsWsl?(): string | null;

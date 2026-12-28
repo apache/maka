@@ -17,17 +17,18 @@
  * under the License.
  */
 
-import { computed, Scroll, type Signal, signal, token, View } from 'nsh';
-import { Sheet } from 'nsh/base';
+import { computed, type Signal, signal } from 'nsh';
 import {
   deletePromptTemplate,
   matchPromptTemplates,
   type PromptTemplate,
 } from '../../../../workbench/app/promptTemplatesCore';
 import { tr } from '../../locale';
-import { activeHostInfo, hostById } from '../../state/hostPool';
+import { activeHostInfo } from '../../state/hostPool';
 import { type Preferences, templatePreview } from '../../state/promptTemplates';
+import type { PreferencesUpdate } from '../../state/settings/general';
 import {
+  publishPromptTemplates,
   savePromptTemplates,
   templateDirty,
   templateDraft,
@@ -36,41 +37,151 @@ import {
   validateTemplate,
 } from '../../state/settings/promptTemplates';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
-import { spacing } from '../../theme/tokens';
+import { BannerNotice, GroupFooter, GroupRow, InsetGroup, SearchField } from '../../ui';
+import { confirmDiscard } from '../../ui/SheetHeader';
 import {
-  ActionButton,
-  BannerNotice,
-  GroupFooter,
-  GroupRow,
-  InsetGroup,
-  SearchField,
-} from '../../ui';
-import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { confirmSettingAction, SettingChoice, SettingField } from './SettingsForm';
+  confirmSettingAction,
+  SettingChoice,
+  SettingField,
+  SettingsForm,
+  type SettingsPageProps,
+} from './SettingsForm';
 
-export function PromptTemplatesSettingsScreen(props: {
-  rootId: string;
-  active?: () => boolean;
-  generation: number;
-  preferences: Preferences;
-  draft: Signal<TemplateDraft | null>;
-  onUpdate: (preferences: Preferences, generation: number) => void;
-  onClose: () => void;
-}) {
-  const layout = sheetInsets();
+export interface PromptTemplatesTarget {
+  snapshot: () => { preferences: Preferences; generation: number };
+  update: (next: PreferencesUpdate) => void;
+}
+
+export interface PromptTemplateTarget extends PromptTemplatesTarget {
+  original?: PromptTemplate;
+  conflict: Signal<boolean>;
+}
+
+function templatePage(
+  props: SettingsPageProps & { target: PromptTemplatesTarget },
+  conflict: Signal<boolean>,
+) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
+  const stale = () =>
+    conflict() || props.target.snapshot().generation !== activeHostInfo(props.rootId)?.generation;
+  const refresh = (done?: () => void) =>
+    void work.run(async () => {
+      const generation = work.writeGeneration();
+      if (generation === undefined) return;
+      const next = await rpc.query('settings', 'assistantPreferences', {});
+      if (!work.canWrite()) return;
+      props.target.update({ preferences: next, generation });
+      publishPromptTemplates(props.rootId, generation, next.promptTemplates);
+      conflict.set(false);
+      done?.();
+    });
+  return { work, rpc, stale, refresh };
+}
+
+function RefreshNotice(props: { busy: boolean; refresh: () => void }) {
+  return (
+    <BannerNotice
+      tone="warning"
+      title={tr('These settings changed elsewhere. Reload before saving again.')}
+      actionLabel={props.busy ? undefined : tr('Refresh')}
+      onAction={props.refresh}
+    />
+  );
+}
+
+export function PromptTemplatesSettingsScreen(
+  props: SettingsPageProps & {
+    target: PromptTemplatesTarget;
+    open: (target: PromptTemplateTarget) => void;
+  },
+) {
+  const conflict = signal(false);
+  const { work, stale, refresh } = templatePage(props, conflict);
   const query = signal('');
-  const draft = props.draft;
-  const items = () => props.preferences.promptTemplates;
+  const items = () => props.target.snapshot().preferences.promptTemplates;
   const matches = computed(() => matchPromptTemplates(items(), query()));
-  const validation = computed(() => {
-    const edit = draft();
-    return edit && validateTemplate(edit, items());
-  });
+  const open = (original?: PromptTemplate) => {
+    const basis = props.target.snapshot();
+    props.open({
+      original,
+      conflict,
+      snapshot: () => basis,
+      update: (next) => {
+        props.target.update(next);
+        query.set('');
+      },
+    });
+  };
+  return (
+    <SettingsForm
+      rootId={props.rootId}
+      active={props.active}
+      onBack={props.onBack}
+      backLabel={tr('General')}
+      title={tr('Prompt templates')}
+      work={work}
+      ready
+      refreshable
+      reload={() => refresh()}
+    >
+      <If when={stale()}>
+        <RefreshNotice busy={work.busy()} refresh={() => refresh()} />
+      </If>
+      <SearchField
+        value={query()}
+        placeholder={tr('Search prompt templates…')}
+        onChange={query.set}
+      />
+      <InsetGroup>
+        <GroupRow
+          tone="primary"
+          title={tr('New template')}
+          disabled={work.busy() || stale()}
+          onPress={() => open()}
+          divider={matches().length > 0}
+        />
+        <Each of={matches()} key={(item) => item.id}>
+          {(item, index) => (
+            <GroupRow
+              title={'/' + item().name}
+              subtitle={item().title || templatePreview(item().content)}
+              value={
+                item().pinAction === 'send'
+                  ? tr('Pinned · Send')
+                  : item().pinAction === 'insert'
+                    ? tr('Pinned · Insert')
+                    : undefined
+              }
+              disabled={work.busy() || stale()}
+              chevron
+              divider={index() + 1 < matches().length}
+              onPress={() => open(item())}
+            />
+          )}
+        </Each>
+      </InsetGroup>
+      <If when={!matches().length}>
+        <GroupFooter
+          text={
+            items().length ? tr('No matching prompt templates.') : tr('No prompt templates yet.')
+          }
+        />
+      </If>
+    </SettingsForm>
+  );
+}
+
+export function PromptTemplateEditor(props: SettingsPageProps & { target: PromptTemplateTarget }) {
+  const { work, rpc, stale, refresh } = templatePage(props, props.target.conflict);
+  const { preferences, generation } = props.target.snapshot();
+  const items = preferences.promptTemplates;
+  const draft = signal(templateDraft(props.target.original));
+  const dirty = () => templateDirty(draft());
+  const validation = computed(() => validateTemplate(draft(), items));
   const issue = () => {
     const result = validation();
-    if (!result || !draft()?.name.trim()) return;
+    if (!draft().name.trim()) return;
     switch (result.nameIssue) {
       case 'empty':
       case 'invalid':
@@ -83,59 +194,36 @@ export function PromptTemplatesSettingsScreen(props: {
         return tr('/{name} is reserved by a built-in command.', { name: result.name });
     }
   };
-  const conflict = signal(false);
-  const stale = () => conflict() || props.generation !== activeHostInfo(props.rootId)?.generation;
-  const dirty = () => templateDirty(draft());
-  const canDismiss = () => !work.busy() && !dirty();
-  const back = async () => {
+  const reload = async () => {
     if (work.busy()) return;
     const current = work.fence();
     if (dirty() && !(await confirmDiscard())) return;
-    if (!current()) return;
-    work.error.set('');
-    if (draft()) draft.set(null);
-    else props.onClose();
-  };
-  const refresh = async () => {
-    if (work.busy()) return;
-    const current = work.fence();
-    if (dirty() && !(await confirmDiscard())) return;
-    if (!current()) return;
-    await work.run(async () => {
-      const generation = work.writeGeneration();
-      if (generation === undefined) return;
-      const next = await rpc.query('settings', 'assistantPreferences', {});
-      if (!work.canWrite()) return;
-      props.onUpdate(next, generation);
-      conflict.set(false);
-      draft.set(null);
-    });
+    if (current()) refresh(props.onBack);
   };
   const commit = (templates: PromptTemplate[]) => {
     if (work.busy() || stale()) return;
-    const basis = props.preferences;
     void work.run(async () => {
       if (!work.canWrite()) return;
       const result = await savePromptTemplates(
         rpc,
         props.rootId,
-        props.generation,
-        basis.revision,
+        generation,
+        preferences.revision,
         templates,
       );
       if (!work.canWrite()) return;
       if (result.kind === 'revision_conflict') {
-        conflict.set(true);
+        props.target.conflict.set(true);
         return;
       }
       if (result.kind === 'rejected')
         throw new Error(tr('Could not load or save prompt templates.'));
-      props.onUpdate(
-        { ...basis, revision: result.revision, promptTemplates: templates },
-        props.generation,
-      );
-      draft.set(null);
-      query.set('');
+      props.target.update({
+        preferences: { ...preferences, revision: result.revision, promptTemplates: templates },
+        generation,
+        committedFrom: preferences.revision,
+      });
+      props.onBack();
     });
   };
   const remove = async (original: PromptTemplate) => {
@@ -144,187 +232,77 @@ export function PromptTemplatesSettingsScreen(props: {
       tr('Delete /{name}? This cannot be undone.', { name: original.name }),
       tr('Delete'),
     );
-    if (confirmed && current() && draft()?.original === original)
-      commit(deletePromptTemplate(items(), original.id));
+    if (confirmed && current()) commit(deletePromptTemplate(items, original.id));
   };
   const update = (patch: Partial<Omit<TemplateDraft, 'original'>>) =>
-    draft.update((value) => value && { ...value, ...patch });
-  const canSave = () => dirty() && validation()?.valid && !stale() && !work.busy();
-  const computer = () => hostById(props.rootId)?.hostName;
+    draft.update((value) => ({ ...value, ...patch }));
   return (
-    <Sheet
-      open
-      detents={['large']}
-      accessibilityLabel={tr('Prompt templates')}
-      closeOnSwipe={canDismiss()}
-      closeOnEscape={canDismiss()}
-      closeOnBackdropPress={canDismiss()}
-      onOpenChange={({ open }) => {
-        if (!open && canDismiss()) {
-          draft.set(null);
-          props.onClose();
-        }
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{
-        backgroundColor: token('grouped-bg'),
-        ...layout.extraGutters(),
-        ...layout.keyboardBounds(),
-      }}
+    <SettingsForm
+      rootId={props.rootId}
+      active={props.active}
+      onBack={props.onBack}
+      backLabel={tr('Prompt templates')}
+      title={props.target.original ? tr('Edit template') : tr('New template')}
+      work={work}
+      ready
+      reload={() => void reload()}
+      dirty={dirty()}
+      saveDisabled={!validation().valid || stale()}
+      save={() => commit(upsertTemplate(draft(), items))}
     >
-      <SheetHeader
-        title={
-          draft()
-            ? draft()?.original
-              ? tr('Edit template')
-              : tr('New template')
-            : tr('Prompt templates')
-        }
-        action={draft() ? tr('Back') : tr('Done')}
-        disabled={work.busy()}
-        onPress={() => void back()}
-      />
-      <If when={stale() || work.error()}>
-        <BannerNotice
-          tone="warning"
-          source={computer()}
-          title={
-            work.error() || tr('These settings changed elsewhere. Reload before saving again.')
-          }
-          actionLabel={stale() && !work.busy() ? tr('Refresh') : undefined}
-          onAction={() => void refresh()}
-        />
+      <If when={stale()}>
+        <RefreshNotice busy={work.busy()} refresh={() => void reload()} />
       </If>
-      <If when={!draft()}>
-        <SearchField
-          value={query()}
-          placeholder={tr('Search prompt templates…')}
-          onChange={query.set}
+      <InsetGroup footer={issue()}>
+        <SettingField
+          label={tr('Shortcut')}
+          value={draft().name}
+          placeholder="/review"
+          disabled={work.busy()}
+          edit={(name) => update({ name })}
+          divider
         />
-        <Scroll
-          style={{ flex: 1 }}
-          refreshing={work.busy()}
-          onRefresh={() => void refresh()}
-          keyboardDismissMode="interactive"
-          keyboardShouldPersistTaps="handled"
-          contentStyle={{ paddingBottom: layout.bottomPadding() }}
-        >
-          <InsetGroup elevated header={computer()}>
+        <SettingField
+          label={tr('Title (optional)')}
+          value={draft().title}
+          disabled={work.busy()}
+          edit={(title) => update({ title })}
+        />
+      </InsetGroup>
+      <InsetGroup>
+        <SettingField
+          label={tr('Prompt')}
+          value={draft().content}
+          multiline
+          disabled={work.busy()}
+          edit={(content) => update({ content })}
+        />
+      </InsetGroup>
+      <InsetGroup>
+        <SettingChoice
+          title={tr('Pin to Baka bar')}
+          value={draft().pinAction ?? 'off'}
+          options={[
+            { id: 'off', label: tr('Off') },
+            { id: 'insert', label: tr('Insert') },
+            { id: 'send', label: tr('Send') },
+          ]}
+          disabled={work.busy()}
+          change={(action) => update({ pinAction: action === 'off' ? null : action })}
+        />
+      </InsetGroup>
+      <If when={draft().original}>
+        {(original) => (
+          <InsetGroup>
             <GroupRow
-              tone="primary"
-              title={tr('New template')}
+              title={tr('Delete')}
+              tone="destructive"
               disabled={work.busy() || stale()}
-              onPress={() => draft.set(templateDraft())}
-              divider={matches().length > 0}
+              onPress={() => void remove(original())}
             />
-            <Each of={matches()} key={(item) => item.id}>
-              {(item, index) => (
-                <GroupRow
-                  title={'/' + item().name}
-                  subtitle={item().title || templatePreview(item().content)}
-                  value={
-                    item().pinAction === 'send'
-                      ? tr('Pinned · Send')
-                      : item().pinAction === 'insert'
-                        ? tr('Pinned · Insert')
-                        : undefined
-                  }
-                  disabled={work.busy() || stale()}
-                  chevron
-                  divider={index() + 1 < matches().length}
-                  onPress={() => draft.set(templateDraft(item()))}
-                />
-              )}
-            </Each>
           </InsetGroup>
-          <If when={!matches().length}>
-            <GroupFooter
-              text={
-                items().length
-                  ? tr('No matching prompt templates.')
-                  : tr('No prompt templates yet.')
-              }
-            />
-          </If>
-        </Scroll>
-      </If>
-      <If when={draft()}>
-        {(edit) => (
-          <>
-            <Scroll
-              style={{ flex: 1 }}
-              keyboardDismissMode="interactive"
-              keyboardShouldPersistTaps="handled"
-            >
-              <InsetGroup elevated header={computer()} footer={issue()}>
-                <SettingField
-                  label={tr('Shortcut')}
-                  value={edit().name}
-                  placeholder="/review"
-                  disabled={work.busy()}
-                  edit={(name) => update({ name })}
-                  divider
-                />
-                <SettingField
-                  label={tr('Title (optional)')}
-                  value={edit().title}
-                  disabled={work.busy()}
-                  edit={(title) => update({ title })}
-                />
-              </InsetGroup>
-              <InsetGroup elevated>
-                <SettingField
-                  label={tr('Prompt')}
-                  value={edit().content}
-                  multiline
-                  disabled={work.busy()}
-                  edit={(content) => update({ content })}
-                />
-              </InsetGroup>
-              <InsetGroup elevated>
-                <SettingChoice
-                  title={tr('Pin to Baka bar')}
-                  value={edit().pinAction ?? 'off'}
-                  options={[
-                    { id: 'off', label: tr('Off') },
-                    { id: 'insert', label: tr('Insert') },
-                    { id: 'send', label: tr('Send') },
-                  ]}
-                  disabled={work.busy()}
-                  change={(action) => update({ pinAction: action === 'off' ? null : action })}
-                />
-              </InsetGroup>
-              <If when={edit().original}>
-                {(original) => (
-                  <InsetGroup elevated>
-                    <GroupRow
-                      title={tr('Delete')}
-                      tone="destructive"
-                      disabled={work.busy() || stale()}
-                      onPress={() => void remove(original())}
-                    />
-                  </InsetGroup>
-                )}
-              </If>
-            </Scroll>
-            <View
-              style={{
-                paddingHorizontal: spacing.pageX,
-                paddingTop: 8,
-                paddingBottom: layout.bottomPadding(),
-              }}
-            >
-              <ActionButton
-                title={work.busy() ? tr('Working…') : tr('Save')}
-                disabled={!canSave()}
-                onPress={() => {
-                  if (canSave()) commit(upsertTemplate(edit(), items()));
-                }}
-              />
-            </View>
-          </>
         )}
       </If>
-    </Sheet>
+    </SettingsForm>
   );
 }

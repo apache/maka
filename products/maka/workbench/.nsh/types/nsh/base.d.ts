@@ -2469,6 +2469,8 @@ export interface TextViewClasses {
   heading5?: string | null;
   /** Level 6 headings. */
   heading6?: string | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: string | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: string | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -2850,6 +2852,8 @@ export interface TextViewStyles {
   heading5?: StyleProp<TextStyle> | null;
   /** Level 6 headings. */
   heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: StyleProp<TextStyle> | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -3794,8 +3798,12 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
-  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. The preview and the `open` item press the link; other items emit `onLinkSelect`. */
   openTextLink?: boolean;
+  /** iOS: replace `items` for HTTP(S) text links. */
+  webLinkItems?: (MenuButtonItem)[];
+  /** iOS: replace `items` for relative text links. */
+  relativeLinkItems?: (MenuButtonItem)[];
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
@@ -3864,6 +3872,8 @@ export interface ContextMenuProps extends ComponentHostProps {
   onPosition?: (event: { placement: Placement; bounds: Bounds; available: Size }) => void;
   /** iOS only: the user chose the item of this `id` in the system's menu (`items`); the menu has closed. Not sent on the other platforms, whose drawn menu reports through its items' `onSelect`. */
   onSelect?: (event: { id: string }) => void;
+  /** iOS: a text link action other than `open`, after dismissal. */
+  onLinkSelect?: (event: { id: string; url: string }) => void;
   /** iOS only: the user pressed the system's preview (`preview`); the menu has closed. Not sent on the other platforms. */
   onPreviewPress?: () => void;
   /** iOS: the system requested the custom preview for this opening. */
@@ -5959,7 +5969,7 @@ export interface TextViewRef {
   readonly node: ViewRef;
   /** The selected part of a `selectable` view, in `options.format`: its text as a copy gives it (`plain`, the default), or the selected nodes as Markdown or HTML (the source as written when all of it is selected). Empty when nothing is selected; inside another `selectable` view, the outer view holds the selection and this view's is empty. */
   selectedText(options?: TextSelectionOptions | null): Promise<string>;
-  /** Scrolls a virtualized `TextView` (`sourceId` or `contentStyle`) so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
+  /** Scrolls a virtualized `TextView` so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
   scrollToBlock(blockIndex: number, options?: TextViewScrollToBlockOptions | null): Promise<boolean>;
   /** Last laid-out top of a heading block in this document, in points. None before layout, for other blocks, or in virtualized documents (use `scrollToBlock` there). */
   headingOffset(blockIndex: number): Promise<number | null>;
@@ -5993,6 +6003,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   styles?: TextViewStyles;
   /** Padding and spacing of the native document rows, in points. Supplying a value replaces the complete content layout. */
   contentStyle?: ListContentStyle | null;
+  /** Whether blocks virtualize in parent-viewport mode (`ListViewport::Parent`). Defaults to `true` when `source_id` or `content_style` is set, and `false` otherwise (a regular flex-column layout that sizes naturally inside shrink-to-fit containers). Set `false` to keep intrinsic sizing while retaining `source_id` text anchors and `content_style` spacing. */
+  virtualized?: boolean | null;
   /** Its mounted texts share one selection for copying (a long press, or a drag with a pointer), joined by a surrounding selectable View. */
   selectable?: boolean;
   /** Ranges of its plain text (`TextView.plainText`, in UTF-16 code units) to show as search matches: a background behind their glyphs (the `searchMatch` part, a translucent amber), their text and layout as they are. A find bar's results. Ranges in code blocks, formulas and images count but are not drawn; overlapping ranges keep what the ones before leave. They are the text's they were given with: once the text changes they show no more, until new ones are given. */
@@ -6049,7 +6061,7 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   onMarksMatch?: (event: TextViewMarksMatchEvent) => void;
   /** The top-level headings of the parsed document changed: emitted once parsing completes and only when the outline changes. */
   onHeadingsChange?: (event: TextViewHeadingsEvent) => void;
-  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s with `sourceId` or `contentStyle`). */
+  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s). */
   onVisibleBlocksChange?: (event: TextViewVisibleBlocksEvent) => void;
   /** An item of the context menu was chosen (after a built-in one did its part): its id, and the link's URL when it was opened on one. */
   onContextMenuSelect?: (event: TextViewContextMenuSelectEvent) => void;

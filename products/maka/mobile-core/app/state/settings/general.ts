@@ -18,11 +18,15 @@
  */
 
 import { tr } from '../../locale';
-import type {
-  SettingsAssistantPreferences,
-  SettingsPreferencesMutation,
-} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type { SettingsPreferencesMutation } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type { Preferences } from '../promptTemplates';
 import type { SettingsRpc } from './rpc';
+
+export interface PreferencesUpdate {
+  preferences: Preferences;
+  generation: number;
+  committedFrom?: number;
+}
 
 export async function readGeneral(rpc: SettingsRpc) {
   const [preferences, instructions] = await Promise.all([
@@ -48,14 +52,23 @@ export async function saveInstructions(
 
 export async function savePreference(
   rpc: SettingsRpc,
-  basis: SettingsAssistantPreferences,
+  expectedRevision: number,
   mutation: SettingsPreferencesMutation,
 ) {
   const result = await rpc.mutate('settings', 'updateAssistantPreferences', {
-    expectedRevision: basis.revision,
+    expectedRevision,
     mutation,
   });
+  if (result.kind === 'revision_conflict')
+    throw new Error(tr('These settings changed elsewhere. Reload before saving again.'), {
+      cause: result.kind,
+    });
   if (result.kind !== 'committed')
     throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
-  return rpc.query('settings', 'assistantPreferences', {});
+  const preferences = await rpc.query('settings', 'assistantPreferences', {});
+  // Another device can commit between our write and this read.
+  return {
+    preferences,
+    committedFrom: preferences.revision === result.revision ? expectedRevision : undefined,
+  };
 }

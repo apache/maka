@@ -652,6 +652,7 @@ pub(crate) fn catalog(
                     "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions),
                     "sessionList" | "sessionRead" => (None, Group::History),
                     "agentRole" => (Some(Kind::AgentRole), Group::Sessions),
+                    "manageMemory" => (Some(Kind::ManageMemory), Group::Other),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
                     | "saveRole" | "deleteRole" | "roomSpaceObserve" | "roomSpaceAct" => {
                         (None, Group::Sessions)

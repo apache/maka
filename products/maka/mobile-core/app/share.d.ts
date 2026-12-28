@@ -20,8 +20,8 @@
 // The shared UI type generator does not link iOS-only modules.
 declare module 'nsh-extra' {
   export const Share: {
-    show(content: {
-      text: string;
-    }): Promise<{ action: 'shared' | 'dismissed'; target: string | null }>;
+    show(
+      content: { text: string } | { url: string },
+    ): Promise<{ action: 'shared' | 'dismissed'; target: string | null }>;
   };
 }
