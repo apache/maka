@@ -289,6 +289,8 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
           </View>
         ) : undefined
       }
+      headerVisible={!roomSpace.pluginSpaceActive()}
+      statusBar={roomSpace.fullscreen() ? { hidden: true } : undefined}
       hidesBottomBarWhenPushed
       style={{ flex: 1 }}
       ios={nativeHeader()}
@@ -314,24 +316,28 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
-          paddingBottom: keyboardFrame().height || insets().bottom,
         }}
       >
-        <If when={generation() === undefined}>
-          <BannerNotice tone="warning" title={tr('Computer is offline')} />
-        </If>
-        <If when={issue()}>
-          <BannerNotice
-            tone="destructive"
-            title={issue()}
-            actionLabel={tr('Retry')}
-            onAction={() => retry.update((n) => n + 1)}
-          />
-        </If>
         <If
           when={roomSpace.pluginSpaceActive()}
           else={
-            <View style={{ flex: 1 }}>
+            <View
+              style={{
+                flex: 1,
+                paddingBottom: keyboardFrame().height || insets().bottom,
+              }}
+            >
+              <If when={generation() === undefined}>
+                <BannerNotice tone="warning" title={tr('Computer is offline')} />
+              </If>
+              <If when={issue()}>
+                <BannerNotice
+                  tone="destructive"
+                  title={issue()}
+                  actionLabel={tr('Retry')}
+                  onAction={() => retry.update((n) => n + 1)}
+                />
+              </If>
               <If when={roomSpace.escapedFromPlugin()}>
                 <RoomSpaceReturnBanner
                   spaceTitle={roomSpace.primaryTitle()}
@@ -440,17 +446,15 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             </View>
           }
         >
-          <View style={{ flex: 1, paddingLeft: insets().left, paddingRight: insets().right }}>
-            <IosRoomSpaceStage
-              rootId={rootId}
-              roomId={sessionId}
-              spaceId={roomSpace.activeBinding()?.id ?? ''}
-              title={roomSpace.primaryTitle()}
-              active={props.active}
-              onEscape={roomSpace.escapeToChat}
-              onOpenSpaces={roomSpace.openSpaces}
-            />
-          </View>
+          <IosRoomSpaceStage
+            rootId={rootId}
+            roomId={sessionId}
+            space={roomSpace}
+            active={props.active}
+            roomTitle={title}
+            onBack={props.back}
+            onInfo={openInfo}
+          />
         </If>
         <If when={roomSpace.spacesOpen()}>
           <RoomSpacesSheet
