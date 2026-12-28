@@ -5203,5 +5203,11 @@
   "Return to previous position": "Zur vorherigen Position zurückkehren",
   "Clear search to clear finished automations": "Suche leeren, um abgeschlossene Automatisierungen zu löschen",
   "Could not copy to the clipboard. Select the link manually.": "Konnte nicht in die Zwischenablage kopiert werden. Wählen Sie den Link manuell aus.",
-  "Single-file mode": "Einzeldateimodus"
+  "Single-file mode": "Einzeldateimodus",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "Der integrierte Maka Server ist aktiviert. Deaktiviere ihn unter „{advanced}“ → „{server}“.",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "Die Servermitgliedschaft ist ungültig. Wähle unter „{computer}“ die Option „{disconnect}“.",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "Dieser Computer gehört bereits zu einem Server. Wähle unter „{computer}“ die Option „{disconnect}“.",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "Für diesen Link musst du diesen Computer als Host freigeben. Wenn du ihn nicht freigeben möchtest, bitte um einen Einladungslink für ein Gerät.",
+  "Back to Remote Access": "Zurück zum Fernzugriff",
+  "This link requires sharing this computer as a host.": "Für diesen Link musst du diesen Computer als Host freigeben."
 }

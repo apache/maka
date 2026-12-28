@@ -5203,5 +5203,11 @@
   "Return to previous position": "元の位置に戻る",
   "Clear search to clear finished automations": "完了した自動化を一括削除するには検索をクリアしてください",
   "Could not copy to the clipboard. Select the link manually.": "クリップボードにコピーできませんでした。リンクを手動で選択してください。",
-  "Single-file mode": "単一ファイル表示"
+  "Single-file mode": "単一ファイル表示",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "内蔵 Maka Server がオンです。「{advanced}」→「{server}」でオフにしてください。",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "サーバーのメンバーシップが無効です。「{computer}」で「{disconnect}」を選択してください。",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "このコンピューターはすでにサーバーに参加しています。「{computer}」で「{disconnect}」を選択してください。",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。共有せずに接続する場合は、デバイス用の招待リンクを依頼してください。",
+  "Back to Remote Access": "リモートアクセスに戻る",
+  "This link requires sharing this computer as a host.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。"
 }
