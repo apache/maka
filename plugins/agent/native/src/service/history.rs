@@ -1514,9 +1514,12 @@ pub(crate) struct ReadableContextTail {
     /// False when the returned text omits any canonical context, including a
     /// single oversized entry whose body was bounded.
     pub complete: bool,
-    /// Canonical history sequence at which the current external task was cut.
-    /// This is an opaque, session-local watermark used to pin Read resources.
-    pub through: u64,
+}
+
+pub(crate) enum BoundedReadableContext {
+    Empty,
+    Inline(String),
+    Overflowed,
 }
 
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
@@ -1876,6 +1879,89 @@ pub(crate) async fn readable_context_into(
     Ok(())
 }
 
+/// Stream canonical context into memory only while it stays within `max_bytes`.
+/// Aborts immediately upon exceeding the budget so oversized histories do not
+/// format, reverse, or allocate a tail that will be discarded.
+pub(crate) async fn readable_context_bounded(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    max_bytes: usize,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<BoundedReadableContext, String> {
+    let mut writer = BoundedInlineWriter::new(max_bytes);
+    let result = readable_context_into(
+        history,
+        cut,
+        after_run,
+        exclude_memory_tools,
+        &mut writer,
+        stop,
+    )
+    .await;
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    if writer.overflowed {
+        return Ok(BoundedReadableContext::Overflowed);
+    }
+    result?;
+    if writer.buf.is_empty() {
+        return Ok(BoundedReadableContext::Empty);
+    }
+    let text = String::from_utf8(writer.buf)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(BoundedReadableContext::Inline(text))
+}
+
+struct BoundedInlineWriter {
+    limit: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl BoundedInlineWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedInlineWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.buf.len().saturating_add(buf.len()) > self.limit {
+            self.overflowed = true;
+            return std::task::Poll::Ready(Err(std::io::Error::other(
+                "maka_inline_history_overflow",
+            )));
+        }
+        self.buf.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn readable_context_tail(
     history: &SessionHistory,
     cut: &HistoryCut,
@@ -1980,7 +2066,6 @@ pub(crate) async fn readable_context_tail(
         text,
         truncated,
         complete,
-        through: cut.through_sequence,
     })
 }
 
@@ -2664,6 +2749,24 @@ mod readable_context_tail_tests {
         assert_eq!(truncated_tail.text, forward_after_r1);
         assert!(!truncated_tail.text.contains("first-entry"));
         assert!(truncated_tail.text.starts_with("\n[user]\n"));
+
+        let bounded_fit =
+            readable_context_bounded(&fx.history, &cut, None, false, forward_str.len(), &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_fit,
+            BoundedReadableContext::Inline(ref text) if text == &forward_str
+        ));
+
+        let bounded_overflow =
+            readable_context_bounded(&fx.history, &cut, None, false, forward_str.len() - 1, &stop)
+                .await
+                .unwrap();
+        assert!(matches!(
+            bounded_overflow,
+            BoundedReadableContext::Overflowed
+        ));
         assert!(
             truncated_tail
                 .text

@@ -25,8 +25,8 @@ mod source;
 mod tool_result;
 pub use page::{PageBudget, ReadPage, TextPageScan, json_char_utf16_len};
 pub use resource::{
-    QualifiedResourceAddress, ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
-    parse_imported_tool_result_path,
+    EXTERNAL_HISTORY_RESOURCE_PREFIX, QualifiedResourceAddress, ResourceAddress,
+    SESSION_RESOURCE_PREFIX, imported_tool_result_path, parse_imported_tool_result_path,
 };
 pub use shell::{ReadMetadata, read_shell_page};
 pub(crate) use source::projection_page_with_budget_and_prefix;

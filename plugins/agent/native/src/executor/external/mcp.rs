@@ -693,13 +693,13 @@ impl ServerHandler for Handler {
 fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
     match delivery {
         history::HistoryDelivery::File => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool or use `Session*` tools."
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Pass `maka://` resource URIs directly to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) or use `Session*` tools."
         }
         history::HistoryDelivery::InlineOnly => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination, presets, goals, and computer automation. Prior context is bounded inline evidence; use only the tools exposed in this session and do not assume an unavailable Read tool."
         }
         history::HistoryDelivery::InlineOrResource => {
-            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. When the prompt provides a `maka://` history resource, pass it to Maka's `Read` tool and paginate with the returned `next`; otherwise use only tools exposed in this session."
+            "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. When the prompt provides a `maka://` history resource, pass it to Maka's `Read` tool (or `tools.Read(...)` in Code Mode) and paginate with the returned `next`; otherwise use only tools exposed in this session."
         }
     }
 }

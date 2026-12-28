@@ -25,6 +25,7 @@ use maka_agent_authority::computer::{
 use maka_agent_facts::{
     artifact::Artifact,
     interaction::{PermissionSource, SessionGrant, SystemPermissionGrant},
+    tool_call::ToolOrigin,
 };
 use maka_agent_state::artifacts::{ArtifactStore, SessionArtifactWrite, SessionScope};
 use maka_computer_use::ConfirmOutcome;
@@ -407,6 +408,130 @@ impl NativeCallAccess for BoundCall {
                 .await
                 .map_err(ToolError::Failed)
         })
+    }
+    fn read_external_history<'a>(
+        &'a self,
+        task_id: &'a str,
+        request: &'a maka_agent_facts::read::ReadRequest,
+        budget: usize,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>> {
+        Box::pin(async move {
+            self.read_external_history_page(task_id, request, budget, &context.scope().cancellation)
+                .await
+        })
+    }
+}
+
+impl BoundCall {
+    pub(crate) async fn read_external_history_page(
+        &self,
+        task_id: &str,
+        request: &maka_agent_facts::read::ReadRequest,
+        budget: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<maka_agent_facts::read::ReadPage, ToolError> {
+        let requested_task = uuid::Uuid::parse_str(task_id)
+            .ok()
+            .and_then(|id| ExternalTaskId::try_from(id).ok())
+            .ok_or_else(|| ToolError::Failed("Invalid external history task ID".into()))?;
+        let caller_task = match &self.call.call.origin {
+            ToolOrigin::External { task, .. } => Some(*task),
+            ToolOrigin::CodeMode {
+                owner: maka_agent_facts::cells::CellOwner::External { run, key },
+                ..
+            }
+            | ToolOrigin::CodeCell {
+                owner: maka_agent_facts::cells::CellOwner::External { run, key },
+                ..
+            } if *run == self.call.execution.run_id => Some(key.task),
+            _ => None,
+        };
+        match caller_task {
+            None => {
+                return Err(ToolError::Failed(
+                    "External canonical history is only readable by an active external task".into(),
+                ));
+            }
+            Some(task) if task != requested_task => {
+                return Err(ToolError::Failed(
+                    "External canonical history belongs to another task".into(),
+                ));
+            }
+            Some(_) => {}
+        }
+        self.current().await?;
+        self.access.check_live_external_task(requested_task).await?;
+        let snapshot = self
+            .access
+            .external_history_snapshot(requested_task)
+            .ok_or_else(|| {
+                ToolError::Failed(
+                    "External canonical history resource is not active for this task".into(),
+                )
+            })?;
+        let owner = self.access.owner().map_err(ToolError::Failed)?;
+        let data = owner
+            .store
+            .data_writer_for_work(
+                self.access.custody().as_ref(),
+                &self.call.execution.session_id,
+            )
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
+        let state = owner
+            .durable
+            .with_data_writer(data)
+            .map_err(|error| ToolError::Failed(error.to_string()))?;
+        let history = state.session_history(
+            self.access.spec().owner.clone(),
+            self.call.execution.session_id.clone(),
+        );
+        let exclude_memory_tools = self.access.spec().memory_admission
+            == maka_agent_facts::memory::MemoryAdmission::Excluded;
+        let mut writer = Utf8PageWriter(maka_agent_facts::read::Utf8Page::new(request, budget));
+        crate::service::history::readable_context_into(
+            &history,
+            &snapshot.cut,
+            snapshot.after_run,
+            exclude_memory_tools,
+            &mut writer,
+            cancellation,
+        )
+        .await
+        .map_err(ToolError::Failed)?;
+        writer
+            .0
+            .finish()
+            .map_err(|error| ToolError::Failed(error.to_string()))
+    }
+}
+
+struct Utf8PageWriter<'a>(maka_agent_facts::read::Utf8Page<'a>);
+
+impl tokio::io::AsyncWrite for Utf8PageWriter<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.0.push(buf) {
+            Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
+            Err(error) => std::task::Poll::Ready(Err(error)),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }
 struct RetainedPreview {

@@ -3133,4 +3133,491 @@ mod tests {
         );
         assert_eq!(rejected["reason"], "history_unavailable");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_resource_paginates_scrubs_excluded_memory_and_enforces_task_isolation()
+     {
+        use crate::executor::external::{Inputs as _, PreparedHistory};
+        use maka_agent_facts::{
+            durable::Terminal,
+            external_effects::StoredExternalReturn,
+            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
+            tool_output::ToolOutput,
+        };
+
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host.create_session("External History Resource").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+
+        // Seed Run 1: prior conversation with > 36 KiB of regular history, a ManageMemory
+        // tool call/result containing a private secret, and a normal tool call/result.
+        let seed_prompt = format!(
+            "SEED_START_MARKER\n{}\nSEED_END_MARKER",
+            "ordinary-history-line-payload-0123456789\n".repeat(950)
+        );
+        let (seed_run, seed_spec, seed_claim, mut seed_head, seed_task, seed_act, _) = host
+            .admit_external_task(&session_id, &seed_prompt, &empty, 1_000)
+            .await;
+
+        for (idx, (tool_name, output_text)) in [
+            ("ManageMemory", "PRIVATE_LIST_RESULT_SECRET_TOKEN"),
+            ("Shell", "TOOL_OUTPUT_PRESERVED_MARKER"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = Uuid::new_v4();
+            let key = ExternalEffectKey {
+                task: seed_task,
+                operation: op,
+            };
+            let tool_def = ToolDefinition {
+                name: tool_name.into(),
+                description: "test tool".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                provider: None,
+                freeform: None,
+            };
+            let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+            let descriptor = ExternalEffectDescriptor {
+                schema_version: SCHEMA_VERSION,
+                protocol: PROTOCOL.into(),
+                execution: ExecutionIdentity {
+                    session_id: session_id.clone(),
+                    turn_id: seed_spec.turn_id.clone(),
+                    run_id: seed_run,
+                },
+                key,
+                origin: ToolOrigin::External {
+                    task: seed_task,
+                    operation: op,
+                    package_id: "maka.agent.agent".into(),
+                    entry_id: "external".into(),
+                    activation: seed_act.clone(),
+                },
+                operation_id: format!("external:{seed_task}:{op}"),
+                name: tool_name.into(),
+                input: json!({}),
+                definition: tool_def,
+                catalog_digest: empty.reference().digest.clone(),
+                resources: vec![],
+            };
+            let stored_desc = StoredExternalEffectDescriptor::with_definition_ref(
+                &descriptor,
+                def_blob.reference().clone(),
+            );
+            let desc_blob = ContentBlob::json(&stored_desc).expect("desc blob");
+            let (tool_output, projection) = if tool_name == "ManageMemory" {
+                let value = json!({
+                    "ok": true,
+                    "counts": { "total": 1, "pinned": 0, "maxPinned": 10 },
+                    "memories": [{ "id": "mem-1", "content": output_text, "pinned": false }]
+                });
+                (
+                    ToolOutput::Json(value.clone()),
+                    DurableToolProjection::Json { value },
+                )
+            } else {
+                (
+                    ToolOutput::Text(output_text.into()),
+                    DurableToolProjection::Text {
+                        text: output_text.into(),
+                    },
+                )
+            };
+            let ret_blob = ContentBlob::json(&StoredExternalReturn::from_output(
+                &tool_output,
+                false,
+                &projection,
+                vec![],
+                None,
+            ))
+            .expect("return blob");
+            let base_ts = 1_030 + (idx as i64) * 30;
+            seed_head = host
+                .state
+                .append(
+                    &seed_claim,
+                    seed_head,
+                    vec![
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Prepared {
+                                    key,
+                                    descriptor: desc_blob.reference().clone(),
+                                },
+                            },
+                            UnixMillis(base_ts),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Admitted {
+                                    key,
+                                    approval: None,
+                                },
+                            },
+                            UnixMillis(base_ts + 5),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::CleanupObserved {
+                                    key,
+                                    cleanup:
+                                        maka_plugin_core::operation::OperationCleanup::Confirmed,
+                                },
+                            },
+                            UnixMillis(base_ts + 8),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Returned {
+                                    key,
+                                    output: ret_blob.reference().clone(),
+                                    finish_turn: false,
+                                },
+                            },
+                            UnixMillis(base_ts + 10),
+                        ),
+                    ],
+                    vec![def_blob, desc_blob, ret_blob],
+                )
+                .await
+                .expect("seed external tool result")
+                .head;
+        }
+        let _seed_head = host
+            .state
+            .append(
+                &seed_claim,
+                seed_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: seed_task,
+                            outcome: Terminal::Completed,
+                            diagnostic: None,
+                            final_message: None,
+                        },
+                        UnixMillis(1_200),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: seed_task,
+                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(1_205),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(1_210),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect("finish seed run")
+            .head;
+
+        // Admit Run 2 under MemoryAdmission::Excluded with an active external task.
+        let input_blob = message_input_blob("continue after recovery");
+        let session = host.owner.session(&session_id).await.expect("load session");
+        let spec: RunSpec = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": session_id,
+            "owner": host.owner.run_owner(),
+            "turnId": Uuid::new_v4().to_string(),
+            "origin": { "kind": "local" },
+            "trigger": { "kind": "message", "message_id": format!("m-{}", Uuid::new_v4()) },
+            "workspace": session.configuration.workspace.path,
+            "permissionBasis": session.configuration.permission_basis(),
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "descriptor": empty.reference()
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "excluded",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": empty.reference(),
+            "toolSelection": empty.reference(),
+            "input": input_blob.reference(),
+            "budget": { "retries": 0 }
+        }))
+        .expect("excluded external RunSpec");
+        let spec = Arc::new(spec);
+        let run = RunId::new();
+        let head = host
+            .state
+            .admit(Admission::with_identity(
+                run,
+                (*spec).clone(),
+                UnixMillis(2_000),
+                vec![input_blob, empty.clone()],
+            ))
+            .await
+            .expect("admit excluded run")
+            .head;
+        let claim = host.state.claim(run).await.expect("claim excluded run");
+        let task = ExternalTaskId::new();
+        let activation = Uuid::new_v4().to_string();
+        let task_desc = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let head = host
+            .state
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_desc.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis(2_010),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(2_020)),
+                ],
+                vec![task_desc],
+            )
+            .await
+            .expect("admit external task")
+            .head;
+
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec.clone(), claim.clone(), &lease)
+            .expect("run access");
+        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
+            host.owner.clone(),
+            access.clone(),
+            claim.clone(),
+        )
+        .expect("native inputs");
+
+        // Preparing history with a 32 KiB inline threshold overflows and binds the task resource.
+        let prepared = inputs
+            .prepare_inline_or_resource(task, None, 32 * 1024)
+            .await
+            .expect("prepare resource");
+        assert!(matches!(prepared, PreparedHistory::Resource));
+
+        // Record an active external Read effect for this task so native_call authenticates it.
+        let operation = Uuid::new_v4();
+        let key = ExternalEffectKey { task, operation };
+        let operation_id = format!("external:{task}:{operation}");
+        let origin = ToolOrigin::External {
+            task,
+            operation,
+            package_id: "maka.agent.agent".into(),
+            entry_id: "external".into(),
+            activation: activation.clone(),
+        };
+        let read_def = ToolDefinition {
+            name: "Read".into(),
+            description: "read resource".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let read_def_blob = ContentBlob::json(&read_def).expect("read def blob");
+        let effect_descriptor = ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: PROTOCOL.into(),
+            execution: access.execution().clone(),
+            key,
+            origin: origin.clone(),
+            operation_id: operation_id.clone(),
+            name: "Read".into(),
+            input: json!({}),
+            definition: read_def,
+            catalog_digest: empty.reference().digest.clone(),
+            resources: vec![],
+        };
+        let stored_effect = StoredExternalEffectDescriptor::with_definition_ref(
+            &effect_descriptor,
+            read_def_blob.reference().clone(),
+        );
+        let effect_desc_blob = ContentBlob::json(&stored_effect).expect("effect desc blob");
+        let head = host
+            .state
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key,
+                                descriptor: effect_desc_blob.reference().clone(),
+                            },
+                        },
+                        UnixMillis(2_030),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(2_035),
+                    ),
+                ],
+                vec![read_def_blob, effect_desc_blob],
+            )
+            .await
+            .expect("record external Read effect")
+            .head;
+
+        let call_context = ToolCallContext {
+            execution: access.execution().clone(),
+            operation_id: operation_id.clone(),
+            call: ToolCallIdentity {
+                tool_call_id: operation_id,
+                origin,
+            },
+            custody: Some(access.custody().clone()),
+        };
+        let stop = CancellationToken::new();
+        let (_, bound) = access
+            .native_call(call_context, "Read".into(), None, stop.clone(), false)
+            .await
+            .expect("bind external Read call");
+
+        // Paginate the entire oversized history via standard Read.next continuations.
+        let uri = ResourceAddress::ExternalHistory(task.to_string())
+            .canonical_path()
+            .expect("resource URI");
+        let mut next_path = Some(uri);
+        let mut pages = 0usize;
+        let mut combined = String::new();
+        while let Some(path) = next_path.take() {
+            let mut req = ReadInput {
+                path,
+                offset: None,
+                limit: None,
+            }
+            .resolve()
+            .expect("resolve ReadRequest");
+            if !req.is_continuation() {
+                req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+                    .expect("bind resource");
+            }
+            let page = bound
+                .read_external_history_page(&task.to_string(), &req, MAX_PAGE_CHARS, &stop)
+                .await
+                .expect("read external history page");
+            pages += 1;
+            combined.push_str(&page.content);
+            next_path = page.next.map(|cont| cont.path);
+        }
+        assert!(
+            pages >= 4,
+            "expected multi-page Read.next pagination, got {pages}"
+        );
+        assert!(combined.contains("SEED_START_MARKER"));
+        assert!(combined.contains("SEED_END_MARKER"));
+        assert!(combined.contains("TOOL_OUTPUT_PRESERVED_MARKER"));
+        assert!(
+            !combined.contains("PRIVATE_LIST_RESULT_SECRET_TOKEN"),
+            "MemoryAdmission::Excluded must scrub ManageMemory results across all resource pages"
+        );
+
+        // Wrong task ID must be rejected even from an authenticated active external call.
+        let other_task = ExternalTaskId::new();
+        let other_req = ReadInput {
+            path: ResourceAddress::ExternalHistory(other_task.to_string())
+                .canonical_path()
+                .unwrap(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let wrong_err = bound
+            .read_external_history_page(&other_task.to_string(), &other_req, MAX_PAGE_CHARS, &stop)
+            .await
+            .expect_err("wrong task ID must fail");
+        assert!(
+            wrong_err.to_string().contains("belongs to another task"),
+            "{wrong_err}"
+        );
+
+        // Closing the external task must immediately revoke resource read access.
+        let _head = host
+            .state
+            .append(
+                &claim,
+                head,
+                vec![Change::new(
+                    Fact::ExternalTaskClosed {
+                        task,
+                        outcome: Terminal::Completed,
+                        diagnostic: None,
+                        final_message: None,
+                    },
+                    UnixMillis(2_040),
+                )],
+                vec![],
+            )
+            .await
+            .expect("close external task")
+            .head;
+        let same_req = ReadInput {
+            path: ResourceAddress::ExternalHistory(task.to_string())
+                .canonical_path()
+                .unwrap(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .unwrap();
+        let closed_err = bound
+            .read_external_history_page(&task.to_string(), &same_req, MAX_PAGE_CHARS, &stop)
+            .await
+            .expect_err("closed external task must fail");
+        assert!(
+            closed_err
+                .to_string()
+                .contains("agent_external_task_not_running")
+                || closed_err
+                    .to_string()
+                    .contains("agent_external_task_not_running")
+                || closed_err
+                    .to_string()
+                    .contains("not bound to an active external task"),
+            "{closed_err}"
+        );
+    }
 }

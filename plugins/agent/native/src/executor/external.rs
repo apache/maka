@@ -60,7 +60,7 @@ pub(crate) use candidates::{
     AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
 };
 pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
-pub(crate) use history::{HistoryDelivery, Inputs};
+pub(crate) use history::{HistoryDelivery, Inputs, PreparedHistory};
 pub(crate) use runtime::uses_relative_command_context;
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
@@ -1741,7 +1741,6 @@ impl Call {
                     delivery: history_delivery,
                     inputs: inputs.clone(),
                     task_id: request.task_id,
-                    session_id: request.execution.session_id.clone(),
                     material_root: material_root.clone(),
                 })
             } else {
@@ -1750,7 +1749,6 @@ impl Call {
                         inputs.as_ref(),
                         request.task_id,
                         journal.last_delivered_run(),
-                        &request.execution.session_id,
                         &material_root,
                         &mut materials.message,
                     )

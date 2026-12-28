@@ -72,6 +72,14 @@ pub(crate) struct RunAccess {
         Arc<crate::mcp::Catalog>,
         maka_agent_facts::execution::ToolMode,
     )>,
+    external_history: std::sync::Mutex<Option<ExternalHistorySnapshot>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ExternalHistorySnapshot {
+    pub(crate) task: ExternalTaskId,
+    pub(crate) cut: maka_agent_state::session_history::HistoryCut,
+    pub(crate) after_run: Option<RunId>,
 }
 
 struct BindingRequest {
@@ -110,6 +118,7 @@ impl Owner {
             binding_requests: tokio::sync::Mutex::new(Vec::new()),
             model_tools: Default::default(),
             missing_returns: Default::default(),
+            external_history: std::sync::Mutex::new(None),
         }))
     }
 
@@ -418,6 +427,54 @@ impl RunAccess {
         }
         if owner.stop.is_cancelled() {
             return Err("agent_run_owner_closed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_external_history(
+        &self,
+        task: ExternalTaskId,
+        cut: maka_agent_state::session_history::HistoryCut,
+        after_run: Option<RunId>,
+    ) {
+        *self
+            .external_history
+            .lock()
+            .expect("external history lock poisoned") = Some(ExternalHistorySnapshot {
+            task,
+            cut,
+            after_run,
+        });
+    }
+
+    pub(crate) fn external_history_snapshot(
+        &self,
+        task: ExternalTaskId,
+    ) -> Option<ExternalHistorySnapshot> {
+        self.external_history
+            .lock()
+            .expect("external history lock poisoned")
+            .clone()
+            .filter(|snapshot| snapshot.task == task)
+    }
+
+    pub(super) async fn check_live_external_task(
+        &self,
+        task: ExternalTaskId,
+    ) -> Result<(), ToolError> {
+        let view = self.driver_view(false).await.map_err(ToolError::Failed)?;
+        if view.run != self.execution.run_id || view.terminal.is_some() || view.stopped {
+            return Err(ToolError::Failed(
+                "External canonical history is only readable while its task is running".into(),
+            ));
+        }
+        let original = view.external.as_ref().ok_or_else(|| {
+            ToolError::Failed("External canonical history has no active external task".into())
+        })?;
+        if original.task != task || !original.admitted || original.closed.is_some() {
+            return Err(ToolError::Failed(
+                "External canonical history is not bound to an active external task".into(),
+            ));
         }
         Ok(())
     }

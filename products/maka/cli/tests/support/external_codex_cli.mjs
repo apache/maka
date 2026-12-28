@@ -488,8 +488,40 @@ async function acp(id, method, params) {
         throw Error('Missing worker completion registration');
       return reply(id, { stopReason: 'end_turn' });
     }
-    if (job.label.startsWith('ACP-steer-') || job.label === 'ACP-receipt')
+    if (
+      job.label.startsWith('ACP-steer-') ||
+      job.label === 'ACP-receipt' ||
+      job.label.startsWith('ACP-history-seed')
+    )
       return reply(id, { stopReason: 'end_turn' });
+    if (job.label === 'ACP-history-read') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      const historyUri = match[0];
+      const forgedUri = 'maka://runtime/external-history/00000000-0000-4000-8000-000000000001';
+      const readReport = await codeResult(`
+        let request = ${JSON.stringify({ path: historyUri })};
+        let pages = 0, content = '';
+        do {
+          const page = await tools.Read(request);
+          if (page.kind !== 'completed') throw Error('history Read failed: ' + page.message);
+          pages++;
+          content += page.value.content;
+          request = page.value.next;
+        } while (request);
+        const forged = await tools.Read(${JSON.stringify({ path: forgedUri })});
+        text({
+          pages,
+          hasStart: content.includes('HISTORY_START_MARKER'),
+          hasEnd: content.includes('HISTORY_END_MARKER'),
+          forgedKind: forged.kind,
+          forgedMessage: forged.message ?? null,
+        });
+      `);
+      await record('history_read', { thread, historyUri, ...readReport });
+      return reply(id, { stopReason: 'end_turn' });
+    }
     if (job.label === 'ACP-room') {
       const [header] = text.split('\n');
       if (header === text || !header.endsWith(']'))

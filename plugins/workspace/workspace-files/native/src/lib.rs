@@ -551,6 +551,19 @@ async fn execute(
                     cancelled(cancellation)?;
                     return serde_json::to_value(page).map(Output::Json).map_err(failed);
                 }
+                ResourceAddress::ExternalHistory(task_id) => {
+                    if !request.is_continuation() {
+                        request
+                            .bind_resource(&ResourceAddress::ExternalHistory(task_id.clone()))
+                            .map_err(failed)?;
+                    }
+                    let budget = workspace_file_read_page_budget(&tool_context.call.origin);
+                    let page = access
+                        .read_external_history(&task_id, &request, budget, context)
+                        .await?;
+                    cancelled(cancellation)?;
+                    return serde_json::to_value(page).map(Output::Json).map_err(failed);
+                }
                 ResourceAddress::SessionImportedToolResult {
                     session_id,
                     address,

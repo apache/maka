@@ -6102,3 +6102,188 @@ async fn lost_bridge_sessions_can_be_archived_and_removed() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        // Seed > 72 KiB of canonical history so it exceeds both the 32 KiB inline
+        // threshold and a single 64 KiB Code Mode Read page.
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "Antigravity oversized history",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": { "kind": "directory", "path": rig.sandbox.workspace },
+                "backend": {
+                    "kind": "executor",
+                    "selection": {
+                        "executor": "external",
+                        "settings": { "runtime": "antigravity", "model": "default" }
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"].as_str().unwrap().to_owned();
+
+        // Two ~38 KiB turns stay under the test controller's 64 KiB line limit while
+        // producing > 76 KiB of canonical history (exceeding both the 32 KiB inline
+        // threshold and a single 64 KiB Code Mode Read page).
+        for (label, marker) in [
+            ("ACP-history-seed-1", "HISTORY_START_MARKER"),
+            ("ACP-history-seed-2", "HISTORY_END_MARKER"),
+        ] {
+            let seed_message = format!(
+                "{marker}\n{}\nMAKA_EXTERNAL_CASE {}",
+                "oversized-canonical-history-line-0123456789\n".repeat(860),
+                json!({ "label": label })
+            );
+            let seed_sent = mutate(
+                &sdk,
+                "agent",
+                "send",
+                json!({ "sessionId": session, "message": seed_message, "delivery": "queue" }),
+            )
+            .await?;
+            assert_eq!(seed_sent["kind"], "queued", "{seed_sent}");
+            let seed_run = delivered_run(&sdk, &session, &seed_sent["messageId"]).await?;
+            phase(
+                "seed turn completes",
+                terminal_state(&sdk, &session, &seed_run, "completed"),
+            )
+            .await?;
+            phase("seed turn settles", readiness(&sdk, &session, &seed_run)).await?;
+        }
+
+        // Fork the session so Antigravity starts without a prior native session
+        // and must deliver the full > 72 KiB canonical history via Read resource.
+        let rev = session_revision(&sdk, &session).await?;
+        let forked = mutate(
+            &sdk,
+            "agent",
+            "fork",
+            json!({
+                "sessionId": session,
+                "expectedRevision": rev,
+                "position": { "kind": "end" },
+                "title": "Forked oversized history",
+                "labels": [],
+            }),
+        )
+        .await?;
+        assert_eq!(forked["kind"], "forked", "{forked}");
+        let forked_session = forked["session"]["id"].as_str().unwrap().to_owned();
+
+        let read_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-read" })),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(read_sent["kind"], "queued", "{read_sent}");
+        let read_run = delivered_run(&sdk, &forked_session, &read_sent["messageId"]).await?;
+
+        let read_event = match phase(
+            "ACP paginates external-history resource via MCP tools.Read",
+            rig.controller.event("ACP-history-read", "history_read"),
+        )
+        .await
+        {
+            Ok(event) => event,
+            Err(err) => {
+                let events = rig.controller.events();
+                return Err(format!("{err}; controller events: {events:?}"));
+            }
+        };
+        assert!(
+            read_event["pages"].as_u64().unwrap_or(0) >= 2,
+            "expected multi-page Read.next pagination across > 64 KiB history: {read_event}"
+        );
+        assert_eq!(read_event["hasStart"], true, "{read_event}");
+        assert_eq!(read_event["hasEnd"], true, "{read_event}");
+        assert_eq!(read_event["forgedKind"], "failed", "{read_event}");
+
+        let ready = phase(
+            "find ACP prompt event",
+            rig.controller.event("ACP-history-read", "ready"),
+        )
+        .await?;
+        phase(
+            "forked turn completes",
+            terminal_state(&sdk, &forked_session, &read_run, "completed"),
+        )
+        .await?;
+
+        let transcript = phase(
+            "read sealed ACP transcript",
+            rig.transcript(ready["pid"].as_u64().unwrap()),
+        )
+        .await?;
+        let open = transcript
+            .input
+            .iter()
+            .find(|row| row["method"] == "session/new")
+            .ok_or("missing session/new request")?;
+        let instructions = open
+            .pointer("/params/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_str)
+            .ok_or("missing systemPrompt.append")?;
+        assert!(
+            instructions.contains("maka://runtime/external-history/"),
+            "{instructions}"
+        );
+        assert!(instructions.contains("tools.Read(...)"), "{instructions}");
+        assert!(instructions.contains("read_file"), "{instructions}");
+        assert!(
+            !instructions.contains("prior conversation context files"),
+            "{instructions}"
+        );
+
+        let prompt_text = ready["text"].as_str().ok_or("missing ready prompt text")?;
+        assert!(
+            prompt_text.contains("maka://runtime/external-history/"),
+            "{prompt_text}"
+        );
+        assert!(prompt_text.contains("await tools.Read("), "{prompt_text}");
+        assert!(
+            !prompt_text.contains("canonical-history.md"),
+            "{prompt_text}"
+        );
+        assert!(!prompt_text.contains("maka://session/"), "{prompt_text}");
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(result) => {
+            result.expect("antigravity oversized canonical history pagination");
+            assert!(cleanup.is_empty(), "Host cleanup errors: {cleanup:?}");
+        }
+    }
+}

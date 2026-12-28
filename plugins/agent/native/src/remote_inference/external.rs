@@ -270,7 +270,6 @@ impl RemoteExternalCall {
                 self.inputs.as_ref(),
                 self.request.task_id,
                 None,
-                &self.request.execution.session_id,
                 temp_dir.path(),
                 &mut materials.message,
             )
