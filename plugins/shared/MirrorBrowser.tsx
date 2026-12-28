@@ -85,6 +85,7 @@ export function MirrorBrowser(props: {
   open(session: SessionRef): void;
   /** Shown only when the user explicitly paused/disconnected a computer and may resume it. */
   connect?(rootId: string): void;
+  isConnected?(rootId: string): boolean;
   hostName(rootId: string): string;
   read: MirrorReader;
   labels(): Labels;
@@ -150,6 +151,9 @@ export function MirrorBrowser(props: {
   });
   const insets = safeAreaInsets();
   const computer = () => props.session()?.rootId ?? props.rootId;
+  const showComputer = () =>
+    Boolean(props.session() || (props.rootId && !props.isConnected?.(props.rootId)));
+  const hasMetadata = () => showComputer() || lastSynced() !== null;
   const insetLeft = () => (props.embedded ? 0 : Math.max(16, touch ? insets().left : 0));
   const insetRight = () => (props.embedded ? 0 : Math.max(16, touch ? insets().right : 0));
   const formatTime = (ms: number) => formatCompactTime(ms);
@@ -469,10 +473,7 @@ export function MirrorBrowser(props: {
       <If
         when={
           !props.embedded &&
-          (props.hideHeaderTitle
-            ? Boolean(computer() || lastSynced() !== null)
-            : !touch ||
-              Boolean(props.session() || computer() || lastSynced() !== null || project()))
+          (props.hideHeaderTitle ? hasMetadata() : !touch || hasMetadata() || project())
         }
       >
         <View
@@ -504,11 +505,11 @@ export function MirrorBrowser(props: {
                   props.labels().title(desktopSearch())}
               </Text>
             </If>
-            <If when={!desktopSearch() && (computer() || lastSynced() !== null)}>
+            <If when={!desktopSearch() && hasMetadata()}>
               <View
                 style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}
               >
-                <If when={computer()}>
+                <If when={showComputer()}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <If when={!props.session()}>
                       <View

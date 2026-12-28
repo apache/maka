@@ -127,6 +127,8 @@ const SESSION_RELEASES: &[Step] = &[
     Step::Session("DELETE FROM agent_cell_notifications WHERE session=?1"),
     Step::Session("DELETE FROM agent_session_values WHERE session=?1"),
     Step::Session("DELETE FROM agent_session_loaded_tools WHERE session=?1"),
+    Step::Session("DELETE FROM agent_room_members WHERE member_session=?1"),
+    Step::Session("DELETE FROM agent_joined_room_actors WHERE local_session_id=?1"),
     Step::Session("DELETE FROM agent_interaction_capabilities WHERE session=?1"),
     Step::Session(
         "DELETE FROM agent_interaction_heads WHERE session=?1

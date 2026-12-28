@@ -190,9 +190,14 @@ pub struct DecisionsPreferencePatch {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "bool")]
     pub recommend_skills: Option<bool>,
+    /// Enable automatic risk checks for desktop and browser actions.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "bool")]
     pub computer_risk: Option<bool>,
+    /// Enable cache-safe per-turn dynamic reasoning effort selection.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "bool")]
+    pub dynamic_effort: Option<bool>,
 }
 
 fn nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -391,6 +396,14 @@ impl NonSensitivePreferencesPatch {
                     recommend_skills,
                 );
             }
+            if let Some(dynamic_effort) = decisions.dynamic_effort {
+                update_field(
+                    &mut changes,
+                    "decisions.dynamicEffort",
+                    &mut next.decisions.dynamic_effort,
+                    dynamic_effort,
+                );
+            }
         }
 
         RuntimePolicySnapshot {
@@ -425,12 +438,36 @@ mod tests {
                 recommend_tools: false,
                 recommend_skills: false,
                 computer_risk: true,
+                dynamic_effort: false,
             }
         );
         assert_eq!(
             changes,
             [PreferenceChange {
                 field: "decisions.computerRisk",
+                before: json!(false),
+                after: json!(true)
+            }]
+        );
+
+        let effort_patch: NonSensitivePreferencesPatch = serde_json::from_value(json!({
+            "decisions": { "dynamicEffort": true }
+        }))
+        .unwrap();
+        let (with_effort, effort_changes) = effort_patch.apply(&updated).unwrap();
+        assert_eq!(
+            with_effort.decisions,
+            DecisionPolicy {
+                recommend_tools: false,
+                recommend_skills: false,
+                computer_risk: true,
+                dynamic_effort: true,
+            }
+        );
+        assert_eq!(
+            effort_changes,
+            [PreferenceChange {
+                field: "decisions.dynamicEffort",
                 before: json!(false),
                 after: json!(true)
             }]

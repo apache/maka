@@ -83,23 +83,7 @@ impl AssistantBatch {
         let producer = self.producer.take();
         let mut parts = std::mem::take(&mut self.parts);
         let tool_outputs = std::mem::take(&mut self.tool_outputs);
-        let keep_reasoning_only = attempt.is_some_and(|id| {
-            prefix_attempt == Some(id)
-                || view
-                    .attempts
-                    .get(&id)
-                    .and_then(|state| state.closed.as_ref())
-                    .is_some_and(|closed| {
-                        closed.outcome == maka_agent_facts::accounting::Outcome::Success
-                            && closed.protocol.get("finishReason")
-                                != Some(&json!(maka_agent_facts::model::ModelFinishReason::Length))
-                    })
-        });
-        let has_committed_output = !tool_outputs.is_empty()
-            || parts
-                .iter()
-                .any(|part| !matches!(part, AssistantPart::Reasoning { .. }));
-        if !keep_reasoning_only && !has_committed_output {
+        if !should_keep_assistant_batch(attempt, prefix_attempt, view, &parts, &tool_outputs) {
             return Ok(());
         }
         if !parts.is_empty() {
@@ -126,8 +110,34 @@ impl AssistantBatch {
     }
 }
 
+pub(crate) fn should_keep_assistant_batch(
+    attempt: Option<ModelAttemptId>,
+    prefix_attempt: Option<ModelAttemptId>,
+    view: &RunView,
+    parts: &[AssistantPart],
+    tool_outputs: &[Message],
+) -> bool {
+    let keep_reasoning_only = attempt.is_some_and(|id| {
+        prefix_attempt == Some(id)
+            || view
+                .attempts
+                .get(&id)
+                .and_then(|state| state.closed.as_ref())
+                .is_some_and(|closed| {
+                    closed.outcome == maka_agent_facts::accounting::Outcome::Success
+                        && closed.protocol.get("finishReason")
+                            != Some(&json!(maka_agent_facts::model::ModelFinishReason::Length))
+                })
+    });
+    let has_committed_output = !tool_outputs.is_empty()
+        || parts
+            .iter()
+            .any(|part| !matches!(part, AssistantPart::Reasoning { .. }));
+    keep_reasoning_only || has_committed_output
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FailureNote {
+pub(crate) enum FailureNote {
     Include,
     Omit,
 }
@@ -277,6 +287,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 driver.media_projection(modalities),
                                 true,
                                 source.message.origin.as_ref(),
+                                (driver.include_user_message_ids
+                                    && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
                                 &driver.resources,
                                 &driver.cancellation,
                             )
@@ -549,11 +562,13 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
         let cells = self.recorded.cells.values().cloned().collect();
+        let has_steering = !self.recorded.steering.is_empty();
         Ok((
             ReplayedTail {
                 cells,
                 compaction_request: self.compaction_request,
                 last_emitted_attempt: self.assistant.last_emitted_attempt,
+                has_steering,
             },
             self.recorded,
             self.allowed_attempts,
@@ -703,7 +718,9 @@ async fn unaccepted_tool_output(
     })))
 }
 
-fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
+pub(crate) mod readonly;
+
+pub(crate) fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
     let mut message = Message::tool(call.id.clone(), call.name.clone(), output);
     if let Message::Tool { content, .. } = &mut message {
         content[0].provider_options = call.provider_options.clone();
@@ -713,7 +730,7 @@ fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
 
 const MAX_FAILED_TURN_DIAGNOSTIC_CHARS: usize = 512;
 
-fn failed_turn_note(
+pub(crate) fn failed_turn_note(
     language: maka_agent_facts::language::Language,
     diagnostic: Option<&str>,
 ) -> String {
@@ -739,7 +756,7 @@ fn failed_turn_note(
     }
 }
 
-async fn load_recall_output_json(
+pub(crate) async fn load_recall_output_json(
     reader: &HistorySource<'_>,
     run: maka_agent_facts::durable::RunId,
     fact: &maka_agent_facts::durable::RecordedFact,
@@ -772,7 +789,7 @@ fn sanitize_recall_text(text: &str, recall_json: Option<&serde_json::Value>) -> 
     maka_agent_state::recall::strip_recall_memory_facts(text)
 }
 
-fn strip_memory_facts_from_tool_output(
+pub(crate) fn strip_memory_facts_from_tool_output(
     output: &mut ToolOutput,
     recall_json: Option<&serde_json::Value>,
 ) {

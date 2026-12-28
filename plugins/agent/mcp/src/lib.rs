@@ -52,7 +52,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -67,27 +67,36 @@ pub struct RemoteTool {
     pub definition: ToolDefinition,
     pub read_only: bool,
 }
+/// One protocol session and the tools it listed when this value was made.
 #[derive(Clone)]
-pub struct Connection(Arc<Inner>);
-struct Inner {
+pub struct Connection {
+    session: Arc<Session>,
+    listing: Listing,
+}
+#[derive(Clone)]
+struct Listing {
+    tools: Arc<[RemoteTool]>,
+    // The session's `tool_changes` before the list was requested.
+    changes: u64,
+}
+struct Session {
     name: String,
     peer: Peer<RoleClient>,
-    tools: Vec<RemoteTool>,
-    invalid: Arc<AtomicBool>,
+    tool_changes: Arc<AtomicU64>,
     stop: CancellationToken,
     owner: CleanupMaterial,
     timeout: Duration,
     remote: bool,
 }
-impl Drop for Inner {
+impl Drop for Session {
     fn drop(&mut self) {
         self.stop.cancel();
     }
 }
-struct Handler(Arc<AtomicBool>);
+struct Handler(Arc<AtomicU64>);
 impl ClientHandler for Handler {
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
-        self.0.store(true, Ordering::Release);
+        self.0.fetch_add(1, Ordering::Release);
     }
     fn get_info(&self) -> ClientConfig {
         let mut info = ClientConfig::default();
@@ -96,7 +105,7 @@ impl ClientHandler for Handler {
         info
     }
 }
-type Ready = oneshot::Sender<Result<(Peer<RoleClient>, Vec<RemoteTool>), String>>;
+type Ready = oneshot::Sender<Result<(Peer<RoleClient>, Listing), String>>;
 
 /// Actual original cleanup custody, not a connection descriptor or a grant.
 #[derive(Clone)]
@@ -201,16 +210,16 @@ impl Connection {
         }
         let stop = CancellationToken::new();
         let cancel_on_drop = stop.clone().drop_guard();
-        let invalid = Arc::new(AtomicBool::new(false));
+        let tool_changes = Arc::new(AtomicU64::new(0));
         let (ready, received) = oneshot::channel();
         let (finished, done) = watch::channel(None);
         let config = configuration.clone();
         let owner_stop = stop.clone();
-        let owner_invalid = invalid.clone();
+        let owner_changes = tool_changes.clone();
         // Startup and teardown survive a dropped observer. No child or HTTP worker
         // can lose its owner when the activation request is cancelled.
         let task = tokio::spawn(async move {
-            let result = own(config, network, owner_invalid, owner_stop, ready).await;
+            let result = own(config, network, owner_changes, owner_stop, ready).await;
             finished.send_replace(Some(
                 result
                     .as_ref()
@@ -229,7 +238,7 @@ impl Connection {
             _ = cancellation.cancelled() => Err("MCP startup cancelled".to_owned()),
             result = received => result.unwrap_or_else(|_| Err("MCP connection owner disappeared".into())),
         };
-        let (peer, tools) = match result {
+        let (peer, listing) = match result {
             Ok(ready) => ready,
             Err(error) => {
                 stop.cancel();
@@ -248,11 +257,10 @@ impl Connection {
             }
         };
         cancel_on_drop.disarm();
-        Ok(Self(Arc::new(Inner {
+        let session = Arc::new(Session {
             name: configuration.name,
             peer,
-            tools,
-            invalid,
+            tool_changes,
             stop,
             owner: material,
             timeout: Duration::from_millis(configuration.call_timeout_ms),
@@ -260,27 +268,50 @@ impl Connection {
                 configuration.transport,
                 TransportConfiguration::StreamableHttp { .. }
             ),
-        })))
+        });
+        Ok(Self { session, listing })
     }
     pub fn tools(&self) -> &[RemoteTool] {
-        &self.0.tools
+        &self.listing.tools
     }
     pub fn available(&self) -> bool {
-        !self.0.invalid.load(Ordering::Acquire)
-            && !self.0.stop.is_cancelled()
-            && !self.0.peer.is_transport_closed()
+        !self.session.stop.is_cancelled() && !self.session.peer.is_transport_closed()
+    }
+    /// The server announced a change after `tools` was requested. The listed tools
+    /// stay callable; the server answers for any it no longer has.
+    pub fn tools_changed(&self) -> bool {
+        self.session.tool_changes.load(Ordering::Acquire) != self.listing.changes
+    }
+    /// Lists the tools again over the same protocol session. A new session would lose
+    /// the state that made the server change them.
+    pub async fn refresh(
+        &self,
+        configuration: &ServerConfiguration,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, String> {
+        let session = self.session.clone();
+        let timeout = Duration::from_millis(configuration.startup_timeout_ms);
+        let discovery = discover(&session.peer, configuration, &session.tool_changes);
+        let listing = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("MCP tool discovery cancelled".into()),
+            result = tokio::time::timeout(timeout, discovery) => {
+                result.map_err(|_| "MCP tool discovery timed out")??
+            }
+        };
+        Ok(Self { session, listing })
     }
     pub async fn close(&self) -> Result<(), CloseError> {
-        self.0.stop.cancel();
-        match tokio::time::timeout(CLEANUP, self.0.owner.closed()).await {
+        self.session.stop.cancel();
+        match tokio::time::timeout(CLEANUP, self.session.owner.closed()).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(CloseError {
                 message,
-                material: self.0.owner.clone(),
+                material: self.session.owner.clone(),
             }),
             Err(_) => Err(CloseError {
                 message: "MCP cleanup timed out; original owner is still retained".into(),
-                material: self.0.owner.clone(),
+                material: self.session.owner.clone(),
             }),
         }
     }
@@ -290,7 +321,7 @@ impl Connection {
         input: Value,
         cancellation: CancellationToken,
     ) -> Result<ToolSuccess, ToolError> {
-        if !self.available() || !self.0.tools.iter().any(|tool| tool.remote_name == name) {
+        if !self.available() || !self.tools().iter().any(|tool| tool.remote_name == name) {
             return Err(failed(
                 "MCP connection or captured tool catalog is unavailable; reactivate the Agent",
             ));
@@ -320,7 +351,7 @@ impl Connection {
     ) -> Result<ToolSuccess, ToolError> {
         if !self.available() || cancellation.is_cancelled() {
             return Err(failed(
-                "MCP call cancelled or catalog retired before dispatch",
+                "MCP call cancelled or connection retired before dispatch",
             ));
         }
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(
@@ -328,9 +359,9 @@ impl Connection {
         ));
         // The deadline includes admission to the SDK's bounded outbound queue.
         // A blocked writer must not make queueing uncancellable or unbounded.
-        let deadline = tokio::time::Instant::now() + self.0.timeout;
+        let deadline = tokio::time::Instant::now() + self.session.timeout;
         let sent = tokio::select! {
-            result = self.0.peer.send_cancellable_request(request, PeerRequestOptions::no_options()) => result,
+            result = self.session.peer.send_cancellable_request(request, PeerRequestOptions::no_options()) => result,
             _ = cancellation.cancelled() => return self.uncertain("MCP dispatch cancelled").await,
             _ = tokio::time::sleep_until(deadline) => return self.uncertain("MCP dispatch timed out").await,
         };
@@ -360,7 +391,7 @@ impl Connection {
                 // therefore follows the uncertainty path below.
                 let _ = tokio::time::timeout(
                     CLEANUP,
-                    self.0.peer.send_notification(notification.into()),
+                    self.session.peer.send_notification(notification.into()),
                 )
                 .await;
                 match tokio::time::timeout(CLEANUP, &mut response).await {
@@ -383,15 +414,14 @@ impl Connection {
         }
     }
     async fn uncertain(&self, reason: &str) -> Result<ToolSuccess, ToolError> {
-        self.0.invalid.store(true, Ordering::Release);
         self.close()
             .await
             .map_err(|error| ToolError::CleanupUnconfirmed(error.message))?;
         let message = format!(
             "{}: {reason}; external effects are unconfirmed and the connection was retired",
-            self.0.name
+            self.session.name
         );
-        Err(if self.0.remote {
+        Err(if self.session.remote {
             ToolError::CleanupUnconfirmed(message)
         } else {
             ToolError::OutcomeUnknown(message)
@@ -424,7 +454,7 @@ pub(crate) fn resolve_executable(
 async fn own(
     config: ServerConfiguration,
     network: maka_network::Policy,
-    invalid: Arc<AtomicBool>,
+    changes: Arc<AtomicU64>,
     stop: CancellationToken,
     ready: Ready,
 ) -> Result<(), Box<CleanupFailure>> {
@@ -526,7 +556,7 @@ async fn own(
                             let transport =
                                 AsyncRwTransport::<RoleClient, _, _>::new(stdout, stdin)
                                     .with_max_line_length(usize::MAX);
-                            let result = run(transport, &config, invalid, stop, &mut ready).await;
+                            let result = run(transport, &config, changes, stop, &mut ready).await;
                             let cleanup =
                                 match tokio::time::timeout(Duration::from_secs(1), child.wait())
                                     .await
@@ -606,7 +636,7 @@ async fn own(
                     ))
                 })();
                 match setup {
-                    Ok(transport) => run(transport, &config, invalid, stop, &mut ready).await,
+                    Ok(transport) => run(transport, &config, changes, stop, &mut ready).await,
                     Err(error) => {
                         startup_failed(&mut ready, error);
                         Ok(())
@@ -629,14 +659,14 @@ fn startup_failed(ready: &mut Option<Ready>, message: impl Into<String>) {
 async fn run<T: Transport<RoleClient> + 'static>(
     transport: T,
     config: &ServerConfiguration,
-    invalid: Arc<AtomicBool>,
+    changes: Arc<AtomicU64>,
     stop: CancellationToken,
     ready: &mut Option<Ready>,
 ) -> Result<(), Box<CleanupFailure>> {
     let (transport, custody) = owned::track(transport);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.startup_timeout_ms);
     let started = {
-        let startup = Handler(invalid).serve(transport);
+        let startup = Handler(changes.clone()).serve(transport);
         tokio::pin!(startup);
         tokio::select! {
             result = tokio::time::timeout_at(deadline, &mut startup) => result
@@ -656,7 +686,7 @@ async fn run<T: Transport<RoleClient> + 'static>(
             let waiting = service.waiting();
             tokio::pin!(waiting);
             let discovered = {
-                let discovery = discover(&peer, config);
+                let discovery = discover(&peer, config, &changes);
                 tokio::pin!(discovery);
                 tokio::select! {
                     result = tokio::time::timeout_at(deadline, &mut discovery) => result
@@ -670,11 +700,11 @@ async fn run<T: Transport<RoleClient> + 'static>(
                     sdk_stop.cancel();
                     waiting.await
                 }
-                Ok(tools) => {
+                Ok(listing) => {
                     if ready
                         .take()
                         .expect("one startup reply")
-                        .send(Ok((peer, tools)))
+                        .send(Ok((peer, listing)))
                         .is_err()
                     {
                         stop.cancel();
@@ -711,7 +741,9 @@ async fn run<T: Transport<RoleClient> + 'static>(
 async fn discover(
     peer: &Peer<RoleClient>,
     config: &ServerConfiguration,
-) -> Result<Vec<RemoteTool>, String> {
+    changes: &AtomicU64,
+) -> Result<Listing, String> {
+    let changes = changes.load(Ordering::Acquire);
     let mut tools = Vec::new();
     let mut cursor = None;
     let mut cursors = HashSet::new();
@@ -725,7 +757,10 @@ async fn discover(
         tools.extend(page.tools);
         cursor = page.next_cursor;
         if cursor.is_none() {
-            return validation::tools(config, tools);
+            return Ok(Listing {
+                tools: validation::tools(config, tools)?.into(),
+                changes,
+            });
         }
         if !cursors.insert(cursor.clone()) {
             return Err("MCP pagination cursor repeats".into());

@@ -200,19 +200,19 @@ export function beginBatch(
   };
 }
 
-export function botReadTarget(bot: {
+export function bakaReadTarget(baka: {
   host: { rootId: string };
   generation: number;
   outbox?: Pick<
-    ServiceMethods['agent']['botOutbox']['output'],
+    ServiceMethods['agent']['bakaOutbox']['output'],
     'sessionId' | 'through' | 'readThrough'
   >;
   session?: { session: Pick<AgentSession, 'hasUnread' | 'tailMessageId'> };
 }) {
-  const { outbox, generation, host } = bot;
+  const { outbox, generation, host } = baka;
   if (!outbox?.sessionId) return;
   const through = outbox.through > outbox.readThrough ? outbox.through : undefined;
-  const row = bot.session?.session;
+  const row = baka.session?.session;
   const messageId = row?.hasUnread ? row.tailMessageId : undefined;
   if (!through && !messageId) return;
   return { rootId: host.rootId, generation, sessionId: outbox.sessionId, through, messageId };

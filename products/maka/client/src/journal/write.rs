@@ -547,6 +547,12 @@ async fn restore_send(
         }
     }
     for quote in snapshot.draft.quotes {
+        if quote.is_reply {
+            if !quotes.iter().any(|existing| existing.is_reply) {
+                quotes.insert(0, quote);
+            }
+            continue;
+        }
         let present = match &quote.transcript {
             Some(card) => quotes
                 .iter()

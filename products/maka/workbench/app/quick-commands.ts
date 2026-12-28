@@ -39,7 +39,9 @@ const isChoice = (value: unknown): value is CommandChoice => {
 
 const LEGACY_ENTRY_KEYS: readonly (readonly [legacy: string, current: string])[] = [
   ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
-  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
+  ['quick-chat-ui/tool/bot', 'quick-chat-ui/tool/baka'],
+  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/baka'],
+  ['maka.quick-chat/bot', 'maka.quick-chat/baka'],
   ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
   ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
   ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
@@ -69,8 +71,20 @@ export function migrateChoices(choices: CommandChoices): {
     if (next === null) next = { ...choices };
     const legacy = next[legacyKey];
     delete next[legacyKey];
-    if (legacy !== undefined && !Object.hasOwn(next, currentKey)) {
-      next[currentKey] = legacy;
+    if (legacy !== undefined) {
+      const current = next[currentKey];
+      if (current === undefined) {
+        next[currentKey] = legacy;
+      } else {
+        const merged: { shortcut?: string; alias?: string } = {};
+        const shortcut = current.shortcut ?? legacy.shortcut;
+        const alias = current.alias ?? legacy.alias;
+        if (shortcut) merged.shortcut = shortcut;
+        if (alias) merged.alias = alias;
+        if (merged.shortcut || merged.alias) {
+          next[currentKey] = merged;
+        }
+      }
     }
     migrated = true;
   }

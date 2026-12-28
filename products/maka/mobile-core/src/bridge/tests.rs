@@ -792,7 +792,7 @@ async fn stale_ui_anchor_cannot_put_query_mutation_or_subscription_on_the_new_ho
         ws.send(Message::Binary(frame.into())).await.unwrap();
         let state = connecting.await.unwrap().unwrap();
         assert_eq!(state["connections"]["root"]["connection"]["session"], session.to_string());
-        let stale = json!({"rootId":"root","generation": state["connections"]["root"]["connection"]["generation"],"anchorSession":Uuid::new_v4(),"endpoint":"agent","method":"openBot",
+        let stale = json!({"rootId":"root","generation": state["connections"]["root"]["connection"]["generation"],"anchorSession":Uuid::new_v4(),"endpoint":"agent","method":"openBaka",
                            "input":{},"subscriptionId":"watch", "operationId":Uuid::new_v4()});
         let (query, mutation) = tokio::join!(
             attached.bridge.dispatch("ios.hostQuery", stale.clone()),

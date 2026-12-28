@@ -23,9 +23,11 @@ import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
+  directoryStatus,
   hostPath,
   hostStatusKind,
   hostStatusText,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
 } from '../../state/hostPool';
@@ -193,16 +195,26 @@ export function SettingsRootScreen(props: {
                 />
               )}
             </Each>
+            <If when={joinedServer()}>
+              {(server) => (
+                <GroupRow
+                  leading={
+                    <IconBadge name="globe" background={token('indigo')} size={28} iconSize={16} />
+                  }
+                  title={tr('Maka Server')}
+                  subtitle={directoryStatus() ?? server().origin}
+                  chevron
+                  divider
+                  onPress={props.onOpenServer}
+                />
+              )}
+            </If>
             <GroupRow
               leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
               title={tr('Add Computer…')}
               tone="primary"
               onPress={openAddComputerFlow}
             />
-          </InsetGroup>
-
-          <InsetGroup>
-            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
           </InsetGroup>
 
           <InsetGroup header={tr('This iPhone')}>

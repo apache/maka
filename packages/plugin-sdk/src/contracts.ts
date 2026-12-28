@@ -2696,11 +2696,11 @@ export const contracts: {
           },
           resources: {},
         },
-        botOutbox: {
+        bakaOutbox: {
           mode: 'query',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -2736,7 +2736,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -2745,7 +2745,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -2753,15 +2753,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -2774,7 +2774,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -2786,7 +2786,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -2798,20 +2798,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -2843,11 +2843,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -2884,7 +2884,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -2906,15 +2906,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -2951,7 +2951,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -2962,14 +2962,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -2985,15 +2985,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3003,12 +3003,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -3018,7 +3018,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -3029,13 +3029,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -3051,13 +3051,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -3090,7 +3090,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -3098,7 +3098,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -3115,13 +3115,23 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -6635,7 +6645,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -13254,13 +13264,13 @@ export const contracts: {
           },
           resources: {},
         },
-        dismissBotChoice: {
+        dismissBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismiss',
+            title: 'AgentBakaChoiceDismiss',
             description:
-              'Close an open Bot choice card on behalf of the user without waking the Bot.',
+              'Close an open Baka choice card on behalf of the user without waking the Baka.',
             type: 'object',
             properties: {
               sessionId: {
@@ -13287,8 +13297,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceDismissResult',
-            description: 'Atomic settlement outcome for `agent.dismissBotChoice`.',
+            title: 'AgentBakaChoiceDismissResult',
+            description: 'Atomic settlement outcome for `agent.dismissBakaChoice`.',
             oneOf: [
               {
                 description: 'Choice card was dismissed and removed from open_choices.',
@@ -13307,7 +13317,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: 'integer',
@@ -13341,7 +13351,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -13354,9 +13364,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -13393,7 +13403,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -13404,10 +13414,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
             },
           },
@@ -21261,6 +21271,9 @@ export const contracts: {
                       },
                     ],
                   },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -21570,12 +21583,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -21595,8 +21608,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -23960,12 +23972,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -23985,8 +23997,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -24395,6 +24406,1009 @@ export const contracts: {
               RunId: {
                 type: 'string',
                 format: 'uuid',
+              },
+            },
+          },
+          resources: {},
+        },
+        historyRequestContext: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContextRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              position: {
+                description: 'Any original row in the Run being inspected.',
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              attemptId: {
+                $ref: '#/$defs/ModelAttemptId',
+              },
+              section: {
+                $ref: '#/$defs/AgentHistoryRequestContextSection',
+              },
+              cursor: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'through', 'position', 'attemptId', 'section'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              AgentHistoryRequestContextSection: {
+                type: 'string',
+                enum: ['overview', 'messages', 'tools'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContext',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'overview',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  stepId: {
+                    $ref: '#/$defs/StepId',
+                  },
+                  attemptId: {
+                    $ref: '#/$defs/ModelAttemptId',
+                  },
+                  purpose: {
+                    $ref: '#/$defs/ModelPurpose',
+                  },
+                  parameters: {
+                    $ref: '#/$defs/AgentHistoryRequestContextParameters',
+                  },
+                  breakdown: {
+                    $ref: '#/$defs/PreparedContextBreakdown',
+                  },
+                  estimatedInputTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  contextWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  inputLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  declaredWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messageCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemEstimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemPrompt: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestSystemPrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  compaction: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestCompactionInfo',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  usage: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelUsage',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  outcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/UsageOutcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: [
+                  'section',
+                  'fidelity',
+                  'stepId',
+                  'attemptId',
+                  'purpose',
+                  'parameters',
+                  'breakdown',
+                  'estimatedInputTokens',
+                  'messageCount',
+                  'toolCount',
+                  'systemEstimatedTokens',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'messages',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messages: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextMessage',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'messages'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'tools',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCatalogDigest: {
+                    type: 'string',
+                  },
+                  tools: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextTool',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'toolCatalogDigest', 'tools'],
+              },
+            ],
+            $defs: {
+              AgentHistoryRequestContextFidelity: {
+                type: 'string',
+                enum: ['exact', 'reconstructed'],
+              },
+              StepId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelPurpose: {
+                type: 'string',
+                enum: ['main', 'summary'],
+              },
+              AgentHistoryRequestContextParameters: {
+                description:
+                  'Sanitized model request parameters for display only. Never exposes\nprovider credentials, HTTP headers, endpoint URLs, or raw body_overlay.',
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  providerId: {
+                    type: ['string', 'null'],
+                  },
+                  connectionSlug: {
+                    type: 'string',
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ThinkingLevel',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  toolMode: {
+                    type: ['string', 'null'],
+                  },
+                  toolChoice: {
+                    type: ['string', 'null'],
+                  },
+                  maxOutputTokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  protocol: {
+                    type: 'string',
+                  },
+                  wireFormat: {
+                    type: ['string', 'null'],
+                  },
+                  operation: {
+                    type: ['string', 'null'],
+                  },
+                  requestCompression: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['modelId', 'connectionSlug', 'protocol'],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              PreparedContextBreakdown: {
+                description:
+                  'Host-prepared adapter input, not provider tokenization or HTTP wire bytes.',
+                type: 'object',
+                properties: {
+                  system: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  user: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  assistant: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  tool: {
+                    description:
+                      'Messages with the tool role; assistant-embedded results stay in assistant.',
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  toolSchemas: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  counts: {
+                    $ref: '#/$defs/ContextCounts',
+                  },
+                },
+                additionalProperties: false,
+                required: ['system', 'user', 'assistant', 'tool', 'toolSchemas', 'counts'],
+              },
+              ContextBucket: {
+                type: 'object',
+                properties: {
+                  contentBytes: {
+                    description:
+                      'UTF-8 text and compact JSON payload bytes counted by the Host heuristic.\nExcludes file encodings, message metadata, request-level provider options\nand synthetic framing overhead. Tool definitions are counted in full.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    description:
+                      'Heuristic: separately rounded text/JSON bytes / 3, plus message/tool\nframing and 1024 per media part. Never provider-measured tokens.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['contentBytes', 'estimatedTokens'],
+              },
+              ContextCounts: {
+                type: 'object',
+                properties: {
+                  messages: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  media: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCalls: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolResults: {
+                    description: 'Result parts across both tool and assistant roles.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  tools: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['messages', 'media', 'toolCalls', 'toolResults', 'tools'],
+              },
+              AgentHistoryRequestSystemPrompt: {
+                type: 'object',
+                properties: {
+                  rendered: {
+                    type: 'string',
+                  },
+                  blocks: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSystemBlock',
+                    },
+                  },
+                  sources: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSourceRevision',
+                    },
+                  },
+                },
+                required: ['rendered', 'blocks', 'sources'],
+              },
+              AgentHistoryRequestSystemBlock: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    $ref: '#/$defs/AgentHistoryRequestSystemBlockKind',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['kind', 'label', 'text', 'bytes', 'estimatedTokens'],
+              },
+              AgentHistoryRequestSystemBlockKind: {
+                type: 'string',
+                enum: [
+                  'base_instructions',
+                  'global_instructions',
+                  'workspace_instructions',
+                  'skills',
+                  'role',
+                  'session_instructions',
+                  'available_roles',
+                  'dynamic_context',
+                  'other',
+                ],
+              },
+              AgentHistoryRequestSourceRevision: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  packageId: {
+                    type: 'string',
+                  },
+                  entryId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'name', 'packageId', 'entryId', 'revision'],
+              },
+              AgentHistoryRequestCompactionInfo: {
+                type: 'object',
+                properties: {
+                  previousCheckpointId: {
+                    type: ['string', 'null'],
+                  },
+                  compactionRecoveryOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  summaryRepairOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isCompactionRequest: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['isCompactionRequest'],
+              },
+              ModelUsage: {
+                type: 'object',
+                properties: {
+                  input_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  output_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_read_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_write_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reasoning_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+              },
+              UsageOutcome: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['success', 'error', 'aborted'],
+                  },
+                  {
+                    description: 'The admission ended without a recorded provider outcome.',
+                    type: 'string',
+                    const: 'unknown',
+                  },
+                ],
+              },
+              AgentHistoryRequestContextMessage: {
+                type: 'object',
+                properties: {
+                  index: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  role: {
+                    $ref: '#/$defs/AgentHistoryRequestContextRole',
+                  },
+                  isPinnedMemory: {
+                    type: 'boolean',
+                  },
+                  isNativeCheckpoint: {
+                    type: 'boolean',
+                  },
+                  parts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextPart',
+                    },
+                  },
+                },
+                required: ['index', 'role', 'parts'],
+              },
+              AgentHistoryRequestContextRole: {
+                type: 'string',
+                enum: ['system', 'user', 'assistant', 'tool'],
+              },
+              AgentHistoryRequestContextPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'reasoning',
+                      },
+                      text: {
+                        type: ['string', 'null'],
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      opaque: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['kind', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'opaque_compaction',
+                      },
+                      metadata: {
+                        $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                      },
+                    },
+                    required: ['kind', 'metadata'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_call',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      input: {
+                        type: 'string',
+                      },
+                      inputIsJson: {
+                        type: 'boolean',
+                      },
+                      inputTruncated: {
+                        type: 'boolean',
+                      },
+                      inputTotalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      providerExecuted: {
+                        type: ['boolean', 'null'],
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'input', 'inputTotalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_result',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      isError: {
+                        type: 'boolean',
+                      },
+                      isNotification: {
+                        type: 'boolean',
+                      },
+                      parts: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/AgentHistoryRequestContextToolOutputPart',
+                        },
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'parts'],
+                  },
+                ],
+              },
+              AgentHistoryRequestOpaqueMetadata: {
+                type: 'object',
+                properties: {
+                  opaqueType: {
+                    type: 'string',
+                  },
+                  origin: {
+                    type: ['string', 'null'],
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  replayable: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['opaqueType', 'digest', 'bytes', 'replayable'],
+              },
+              AgentHistoryRequestMediaDescriptor: {
+                type: 'object',
+                properties: {
+                  mediaType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  width: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  handling: {
+                    type: 'string',
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                  mediaRef: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestMediaRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: ['mediaType', 'handling'],
+              },
+              AgentHistoryRequestMediaRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'content',
+                      },
+                      digest: {
+                        type: 'string',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'digest', 'bytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'attachment',
+                      },
+                      id: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'id'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextToolOutputPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      isJson: {
+                        type: 'boolean',
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextTool: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  inputSchema: true,
+                  contractDigest: {
+                    type: ['string', 'null'],
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['name', 'description', 'inputSchema', 'estimatedTokens'],
               },
             },
           },
@@ -32946,6 +33960,9 @@ export const contracts: {
                       },
                     ],
                   },
+                  isReply: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -33255,12 +34272,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -33280,8 +34297,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -34644,12 +35660,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -34669,8 +35685,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -35957,11 +36972,11 @@ export const contracts: {
           },
           resources: {},
         },
-        markBotRead: {
+        markBakaRead: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotMarkRead',
+            title: 'AgentBakaMarkRead',
             description:
               'Acknowledge only the outbox sequence actually exposed in the foreground UI.',
             type: 'object',
@@ -35981,7 +36996,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -35989,15 +37004,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -36010,7 +37025,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -36022,7 +37037,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -36034,20 +37049,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -36079,11 +37094,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -36120,7 +37135,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -36142,15 +37157,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -36187,7 +37202,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -36198,14 +37213,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -36221,15 +37236,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -36239,12 +37254,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -36254,7 +37269,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -36265,13 +37280,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -36287,13 +37302,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -36326,7 +37341,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -36334,7 +37349,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -36351,13 +37366,23 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -40170,17 +41195,17 @@ export const contracts: {
           },
           resources: {},
         },
-        openBot: {
+        openBaka: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpen',
-            description: "Open this installation's Bot Session, creating it on first use.",
+            title: 'AgentBakaOpen',
+            description: "Open this installation's Baka Session, creating it on first use.",
             type: 'object',
             properties: {
               workspace: {
                 description:
-                  "Deprecated wire field retained for client compatibility; ignored on Bot creation\nbecause the Bot workspace is always fixed to the user's home directory.",
+                  "Deprecated wire field retained for client compatibility; ignored on Baka creation\nbecause the Baka workspace is always fixed to the user's home directory.",
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentWorkspaceSelection',
@@ -40275,10 +41300,10 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOpened',
+            title: 'AgentBakaOpened',
             oneOf: [
               {
-                description: '`created` is false when the existing Bot Session was returned.',
+                description: '`created` is false when the existing Baka Session was returned.',
                 type: 'object',
                 properties: {
                   kind: {
@@ -40303,7 +41328,7 @@ export const contracts: {
                     const: 'rejected',
                   },
                   reason: {
-                    $ref: '#/$defs/AgentBotRejection',
+                    $ref: '#/$defs/AgentBakaRejection',
                   },
                 },
                 additionalProperties: false,
@@ -40311,10 +41336,10 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotRejection: {
+              AgentBakaRejection: {
                 oneOf: [
                   {
-                    description: 'The Bot mode is not enabled for this Agent.',
+                    description: 'The Baka mode is not enabled for this Agent.',
                     type: 'string',
                     const: 'disabled',
                   },
@@ -42010,7 +43035,7 @@ export const contracts: {
                   'not_certified',
                   'unmanaged',
                   'workspace_omitted',
-                  'bot',
+                  'baka',
                   'checklist',
                   'schedule',
                   'goal',
@@ -42287,12 +43312,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -42312,8 +43337,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -42609,6 +43633,11 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
                   },
                 },
                 additionalProperties: false,
@@ -48208,12 +49237,12 @@ export const contracts: {
           },
           resources: {},
         },
-        respondBotChoice: {
+        respondBakaChoice: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespond',
-            description: "Submit the user's decision for a Bot inline choice card.",
+            title: 'AgentBakaChoiceRespond',
+            description: "Submit the user's decision for a Baka inline choice card.",
             type: 'object',
             properties: {
               sessionId: {
@@ -48247,8 +49276,8 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotChoiceRespondResult',
-            description: 'Atomic settlement outcome for `agent.respondBotChoice`.',
+            title: 'AgentBakaChoiceRespondResult',
+            description: 'Atomic settlement outcome for `agent.respondBakaChoice`.',
             oneOf: [
               {
                 description:
@@ -48268,7 +49297,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   messageId: {
                     type: 'string',
@@ -48307,7 +49336,7 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                   choiceResolutionRevision: {
                     type: ['integer', 'null'],
@@ -48336,9 +49365,9 @@ export const contracts: {
               },
             ],
             $defs: {
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -48375,7 +49404,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -48386,10 +49415,10 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
               AgentSendRejection: {
                 type: 'string',
@@ -52635,6 +53664,11 @@ export const contracts: {
                 items: true,
                 default: [],
               },
+              droppedEventCount: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
             },
             additionalProperties: false,
             required: ['roomId', 'spaceId', 'seatId', 'turn', 'view', 'legalActions'],
@@ -54985,7 +56019,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -55515,7 +56549,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -56089,7 +57123,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -56627,7 +57661,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -58522,6 +59556,11 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  isReply: {
+                    description:
+                      'True when this quote represents a single-target direct reply to a specific message\n(distinct from ordinary multi-passage quotes and comments).',
+                    type: 'boolean',
                   },
                 },
                 additionalProperties: false,
@@ -70600,12 +71639,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -70625,8 +71664,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -71573,6 +72611,108 @@ export const contracts: {
             },
             additionalProperties: false,
             required: ['revision', 'prompt'],
+          },
+          resources: {},
+        },
+        testExternalAcpAgent: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestRead',
+            type: 'object',
+            properties: {
+              executable: {
+                type: 'string',
+                minLength: 1,
+                pattern:
+                  '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+              },
+              args: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: [],
+              },
+              env: {
+                type: 'object',
+                propertyNames: {
+                  type: 'string',
+                  pattern:
+                    '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+                },
+                additionalProperties: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: {},
+              },
+            },
+            additionalProperties: false,
+            required: ['executable'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'connected',
+                  },
+                  protocolVersion: {
+                    type: 'string',
+                  },
+                  agent: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'protocolVersion'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'unsupported',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+            ],
           },
           resources: {},
         },
@@ -73093,12 +74233,12 @@ export const contracts: {
                   },
                   {
                     description:
-                      'A worker conversation created by the Bot finished a run or needs attention.',
+                      'A worker conversation created by Baka finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_worker',
+                        const: 'baka_worker',
                       },
                       sessionId: {
                         type: 'string',
@@ -73118,8 +74258,7 @@ export const contracts: {
                     required: ['kind', 'sessionId'],
                   },
                   {
-                    description:
-                      'A scheduled investigation submitted findings for the Bot to review.',
+                    description: 'A scheduled investigation submitted findings for Baka to review.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -73319,11 +74458,11 @@ export const contracts: {
           },
           resources: {},
         },
-        watchBotOutbox: {
+        watchBakaOutbox: {
           mode: 'subscription',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutboxRead',
+            title: 'AgentBakaOutboxRead',
             type: 'object',
             properties: {
               after: {
@@ -73359,7 +74498,7 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  "Read this Session's records instead of the current Bot's, so a Bot that was\nreplaced can still be read. Reading grants nothing: only the current Bot\nspeaks.",
+                  "Read this Session's records instead of the current Baka's, so a Baka that was\nreplaced can still be read. Reading grants nothing: only the current Baka\nspeaks.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -73368,7 +74507,7 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentBotOutbox',
+            title: 'AgentBakaOutbox',
             type: 'object',
             properties: {
               enabled: {
@@ -73376,15 +74515,15 @@ export const contracts: {
               },
               sessionId: {
                 description:
-                  'The registered Bot Session, including while archived or awaiting replacement.',
+                  'The registered Baka Session, including while archived or awaiting replacement.',
                 type: ['string', 'null'],
               },
               activeSessionId: {
-                description: 'On the unscoped outbox, the Session that openBot would reuse.',
+                description: 'On the unscoped outbox, the Session that openBaka would reuse.',
                 type: ['string', 'null'],
               },
-              isBot: {
-                description: 'Whether the Session that was read is, or once was, a Bot Session.',
+              isBaka: {
+                description: 'Whether the Session that was read is, or once was, a Baka Session.',
                 type: 'boolean',
               },
               through: {
@@ -73397,7 +74536,7 @@ export const contracts: {
                 description: 'Updates existing messages without advancing the unread cursor.',
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotDiscoveryLink',
+                    $ref: '#/$defs/AgentBakaDiscoveryLink',
                   },
                   {
                     type: 'null',
@@ -73409,7 +74548,7 @@ export const contracts: {
                   "Updates an existing message's inline choice resolution without advancing the unread cursor.",
                 anyOf: [
                   {
-                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                    $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                   },
                   {
                     type: 'null',
@@ -73421,20 +74560,20 @@ export const contracts: {
                   'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions (including dismissals) so watch coalescing applies multiple cards losslessly.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  $ref: '#/$defs/AgentBakaChoiceResolutionUpdate',
                 },
               },
               openChoices: {
                 description: 'Currently open choice cards (unresolved), ordered by sequence.',
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotOpenChoice',
+                  $ref: '#/$defs/AgentBakaOpenChoice',
                 },
               },
               messages: {
                 type: 'array',
                 items: {
-                  $ref: '#/$defs/AgentBotMessage',
+                  $ref: '#/$defs/AgentBakaMessage',
                 },
                 maxItems: 100,
               },
@@ -73466,11 +74605,11 @@ export const contracts: {
               },
             },
             additionalProperties: false,
-            required: ['enabled', 'isBot', 'through', 'messages', 'readThrough', 'preview'],
+            required: ['enabled', 'isBaka', 'through', 'messages', 'readThrough', 'preview'],
             $defs: {
-              AgentBotDiscoveryLink: {
+              AgentBakaDiscoveryLink: {
                 description:
-                  'Most recent discovery association added after a Bot message was published.',
+                  'Most recent discovery association added after a Baka message was published.',
                 type: 'object',
                 properties: {
                   revision: {
@@ -73507,7 +74646,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
-              AgentBotChoiceResolutionUpdate: {
+              AgentBakaChoiceResolutionUpdate: {
                 description:
                   'Most recent inline choice resolution written in place without advancing the unread cursor.',
                 type: 'object',
@@ -73529,15 +74668,15 @@ export const contracts: {
                     type: 'string',
                   },
                   resolution: {
-                    $ref: '#/$defs/AgentBotChoiceResolution',
+                    $ref: '#/$defs/AgentBakaChoiceResolution',
                   },
                 },
                 additionalProperties: false,
                 required: ['revision', 'sequence', 'choiceId', 'resolution'],
               },
-              AgentBotChoiceResolution: {
+              AgentBakaChoiceResolution: {
                 description:
-                  'Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).',
+                  'Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).',
                 type: 'object',
                 properties: {
                   selectedOptionIds: {
@@ -73574,7 +74713,7 @@ export const contracts: {
                       'Present when this card was closed without a user decision (optional reason stored in `note`).',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceDismissActor',
+                        $ref: '#/$defs/AgentBakaChoiceDismissActor',
                       },
                       {
                         type: 'null',
@@ -73585,14 +74724,14 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
               },
-              AgentBotChoiceDismissActor: {
-                description: 'Who dismissed an open Bot choice card without submitting a choice.',
+              AgentBakaChoiceDismissActor: {
+                description: 'Who dismissed an open Baka choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user', 'system'],
+                enum: ['baka', 'user', 'system'],
               },
-              AgentBotOpenChoice: {
+              AgentBakaOpenChoice: {
                 description:
-                  'Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.',
+                  'Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.',
                 type: 'object',
                 properties: {
                   sequence: {
@@ -73608,15 +74747,15 @@ export const contracts: {
                     format: 'int64',
                   },
                   choices: {
-                    $ref: '#/$defs/AgentBotChoicePrompt',
+                    $ref: '#/$defs/AgentBakaChoicePrompt',
                   },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'at', 'choices'],
               },
-              AgentBotChoicePrompt: {
+              AgentBakaChoicePrompt: {
                 description:
-                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                  'Non-blocking structured decision prompt attached to a Baka outbox message.',
                 type: 'object',
                 properties: {
                   id: {
@@ -73626,12 +74765,12 @@ export const contracts: {
                     type: 'string',
                   },
                   mode: {
-                    $ref: '#/$defs/AgentBotChoiceMode',
+                    $ref: '#/$defs/AgentBakaChoiceMode',
                   },
                   options: {
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotChoiceOption',
+                      $ref: '#/$defs/AgentBakaChoiceOption',
                     },
                   },
                   allowOther: {
@@ -73641,7 +74780,7 @@ export const contracts: {
                   resolution: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoiceResolution',
+                        $ref: '#/$defs/AgentBakaChoiceResolution',
                       },
                       {
                         type: 'null',
@@ -73652,13 +74791,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'prompt', 'mode', 'options'],
               },
-              AgentBotChoiceMode: {
-                description: 'Selection cardinality for an inline Bot decision prompt.',
+              AgentBakaChoiceMode: {
+                description: 'Selection cardinality for an inline Baka decision prompt.',
                 type: 'string',
                 enum: ['single', 'multi'],
               },
-              AgentBotChoiceOption: {
-                description: 'One selectable option inside a `BotChoicePrompt`.',
+              AgentBakaChoiceOption: {
+                description: 'One selectable option inside a `BakaChoicePrompt`.',
                 type: 'object',
                 properties: {
                   id: {
@@ -73674,13 +74813,13 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['id', 'label'],
               },
-              AgentBotMessage: {
-                description: 'One message the Bot deliberately sent to its user.',
+              AgentBakaMessage: {
+                description: 'One message the Baka deliberately sent to its user.',
                 type: 'object',
                 properties: {
                   discovery: {
                     description:
-                      'Original investigation behind this publication, independent of later Bot Turns.',
+                      'Original investigation behind this publication, independent of later Baka Turns.',
                     anyOf: [
                       {
                         $ref: '#/$defs/AgentDiscoveryPublication',
@@ -73713,7 +74852,7 @@ export const contracts: {
                     description: 'Optional attachments delivered alongside or instead of text.',
                     type: 'array',
                     items: {
-                      $ref: '#/$defs/AgentBotAttachment',
+                      $ref: '#/$defs/AgentBakaAttachment',
                     },
                   },
                   choices: {
@@ -73721,7 +74860,7 @@ export const contracts: {
                       'Optional non-blocking inline choice card attached to this message.',
                     anyOf: [
                       {
-                        $ref: '#/$defs/AgentBotChoicePrompt',
+                        $ref: '#/$defs/AgentBakaChoicePrompt',
                       },
                       {
                         type: 'null',
@@ -73738,13 +74877,23 @@ export const contracts: {
                       "The Turn whose work sent this message, so clients can show it as that\nTurn's reply.",
                     type: ['string', 'null'],
                   },
+                  workerSessionId: {
+                    description:
+                      'Worker Session whose completion or result this message reports, when known\nfrom structured attribution (never guessed from text, title, or ordering).',
+                    type: ['string', 'null'],
+                  },
+                  replyToMessageId: {
+                    description:
+                      'Optional user message ID in this Baka session that this message explicitly replies to.\nHost-validated at publish time; omitted for ordinary adjacent Q&A.',
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sequence', 'messageId', 'index', 'text', 'at'],
               },
-              AgentBotAttachment: {
+              AgentBakaAttachment: {
                 description:
-                  'One attachment delivered by the Bot inside a `SendUser` message.\nAlways owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).',
+                  'One attachment delivered by the Baka inside a `SendUser` message.\nAlways owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).',
                 type: 'object',
                 properties: {
                   id: {
@@ -75224,7 +76373,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -75798,7 +76947,7 @@ export const contracts: {
                     $ref: '#/$defs/Status',
                   },
                   backgroundFollowup: {
-                    description: 'A Bot-created one-time discovery that no longer needs approval.',
+                    description: 'A Baka-created one-time discovery that no longer needs approval.',
                     type: 'boolean',
                   },
                   nextFireAt: {
@@ -76336,7 +77485,7 @@ export const contracts: {
                     required: ['kind', 'target', 'model'],
                   },
                   {
-                    description: 'Investigation in a fresh worker. The target is the current Bot.',
+                    description: 'Investigation in a fresh worker. The target is the current Baka.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -88046,8 +89195,8 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
-              botChoiceAutoExpire: {
-                $ref: '#/$defs/BotChoiceAutoExpire',
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
                 default: 'off',
               },
             },
@@ -88075,7 +89224,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
-              'botChoiceAutoExpire',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -88215,9 +89364,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -88428,7 +89580,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -96863,10 +98015,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'bot_choice_auto_expire',
+                        const: 'baka_choice_auto_expire',
                       },
                       value: {
-                        $ref: '#/$defs/BotChoiceAutoExpire',
+                        $ref: '#/$defs/BakaChoiceAutoExpire',
                       },
                     },
                     additionalProperties: false,
@@ -97003,9 +98155,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -97191,7 +98346,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -100295,8 +101450,8 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
-              botChoiceAutoExpire: {
-                $ref: '#/$defs/BotChoiceAutoExpire',
+              bakaChoiceAutoExpire: {
+                $ref: '#/$defs/BakaChoiceAutoExpire',
                 default: 'off',
               },
             },
@@ -100324,7 +101479,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
-              'botChoiceAutoExpire',
+              'bakaChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -100464,9 +101619,12 @@ export const contracts: {
                   computerRisk: {
                     type: 'boolean',
                   },
+                  dynamicEffort: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk', 'dynamicEffort'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -100677,7 +101835,7 @@ export const contracts: {
                   'volcengine_asr_flash',
                 ],
               },
-              BotChoiceAutoExpire: {
+              BakaChoiceAutoExpire: {
                 type: 'string',
                 enum: ['off', '24h', '3d', '7d'],
               },
@@ -115201,7 +116359,7 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
-                  botOutboxSequence: {
+                  bakaOutboxSequence: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
@@ -115246,7 +116404,7 @@ export const contracts: {
                   'id',
                   'accountId',
                   'generation',
-                  'botOutboxSequence',
+                  'bakaOutboxSequence',
                   'chunkIndex',
                   'conversationId',
                   'senderId',

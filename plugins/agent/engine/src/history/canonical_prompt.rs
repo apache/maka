@@ -41,6 +41,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
+pub mod inspect;
 mod project;
 pub(super) use project::IdentifierBuilder;
 use project::*;

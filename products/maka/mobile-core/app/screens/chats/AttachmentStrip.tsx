@@ -31,7 +31,7 @@ import {
   type ReadyAttachment,
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
-import { spacing, type } from '../../theme/tokens';
+import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
@@ -388,6 +388,7 @@ function AttachmentRow(props: {
       </If>
       <If when={recording()}>
         <Button
+          ios={{ largeContentSymbol: 'square.and.arrow.up' }}
           accessibilityLabel={tr('Share or save')}
           disabled={sharing()}
           onPress={() => void shareRecording()}
@@ -406,16 +407,35 @@ function AttachmentRow(props: {
             )}
             disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
-            style={{ ...buttonStyle, maxWidth: 104 }}
+            ios={{
+              largeContentSymbol: largePhoneText()
+                ? action() === 'retry'
+                  ? 'arrow.clockwise'
+                  : 'folder'
+                : undefined,
+            }}
+            style={{ ...buttonStyle, maxWidth: largePhoneText() ? 44 : 104 }}
             activeStyle={glassContentPressStyle()}
           >
-            <Text style={{ ...type.caption, color: token('glass-foreground') }}>
-              {action() === 'retry' ? tr('Retry') : tr('Choose again')}
-            </Text>
+            <If
+              when={largePhoneText()}
+              else={
+                <Text style={{ ...type.caption, color: token('glass-foreground') }}>
+                  {action() === 'retry' ? tr('Retry') : tr('Choose again')}
+                </Text>
+              }
+            >
+              <Icon
+                name={action() === 'retry' ? 'refresh' : 'folder'}
+                color={token('glass-foreground')}
+                size={18}
+              />
+            </If>
           </Button>
         )}
       </If>
       <Button
+        ios={{ largeContentSymbol: 'xmark' }}
         accessibilityLabel={tr('Remove {name}', { name: label() })}
         onPress={() => props.composer.remove(item().key)}
         style={{
@@ -476,7 +496,12 @@ export function AttachmentStrip(props: {
 
 export type OnAttachmentPreview = {
   cachedUrl: AttachmentPreview['cachedUrl'];
-  open(info: AttachmentInfo, source: AgentAttachmentImageSource, zoomSource?: string): void;
+  open(
+    info: AttachmentInfo,
+    source: AgentAttachmentImageSource,
+    zoomSource: string | undefined,
+    items: readonly AttachmentInfo[],
+  ): void;
   duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
@@ -508,7 +533,9 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                   <AttachmentChip
                     item={item()}
                     sheet={props.sheet}
-                    onPress={(source) => props.onPreview!.open(item(), location(), source)}
+                    onPress={(source) =>
+                      props.onPreview!.open(item(), location(), source, props.items)
+                    }
                     duration={() => props.onPreview!.duration(location())}
                     cachedUrl={() => props.onPreview!.cachedUrl(item(), location())}
                   />

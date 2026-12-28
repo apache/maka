@@ -52,7 +52,9 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
   } as const;
 
   const cancel = () => {
-    if (ticket() && !isPairingBusy()) void cancelActivePairing();
+    if (isPairingBusy() || !ticket()) return;
+    props.onCancelled();
+    void cancelActivePairing();
   };
 
   const handleConfirm = async () => {
@@ -72,15 +74,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
       headerBackVisible={!isPairingBusy()}
       onDismiss={cancel}
       header={
-        <ScreenHeader
-          title={tr('Confirm Computer')}
-          backLabel={tr('Cancel')}
-          onBack={() => {
-            if (isPairingBusy()) return;
-            cancel();
-            props.onCancelled();
-          }}
-        />
+        <ScreenHeader title={tr('Confirm Computer')} backLabel={tr('Cancel')} onBack={cancel} />
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
