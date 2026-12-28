@@ -1917,6 +1917,21 @@ pub enum SendDelivery {
     Unknown,
 }
 
+fn merge_draft_send_mentions(
+    mut mentions: Vec<String>,
+    reply_to: Option<&str>,
+    reply_auto_mention: Option<String>,
+) -> Vec<String> {
+    if reply_to.is_some_and(|id| !id.is_empty())
+        && let Some(reply_mention) = reply_auto_mention
+        && !reply_mention.is_empty()
+        && !mentions.contains(&reply_mention)
+    {
+        mentions.push(reply_mention);
+    }
+    mentions
+}
+
 /// A locally frozen send. Its lease prevents recovery from abandoning a live preparation.
 pub struct DraftSend {
     client: Client,
@@ -1945,9 +1960,14 @@ impl DraftSend {
             "quotes".into(),
             serde_json::to_value(snapshot.draft.quotes).map_err(error)?,
         );
+        let mentions = merge_draft_send_mentions(
+            snapshot.draft.mentions,
+            snapshot.draft.reply_to.as_deref(),
+            snapshot.draft.reply_auto_mention,
+        );
         input.insert(
             "mentions".into(),
-            serde_json::to_value(snapshot.draft.mentions).map_err(error)?,
+            serde_json::to_value(mentions).map_err(error)?,
         );
         input.insert(
             "replyTo".into(),

@@ -128,6 +128,8 @@ pub struct Draft {
     #[serde(default)]
     pub mentions: Vec<String>,
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_auto_mention: Option<String>,
 }
 
 // Older clients reject unknown fields in drafts.quotes and can update the row without
@@ -211,6 +213,8 @@ pub struct DraftEdit {
     #[serde(default)]
     pub mentions: Vec<String>,
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_auto_mention: Option<String>,
 }
 impl From<String> for DraftEdit {
     fn from(text: String) -> Self {
@@ -509,11 +513,12 @@ impl Journal {
                 sqlx::query(index).execute(&mut *transaction).await
                     .map_err(|error| format!("client journal creating recovery index: {error}"))?;
             }
-            sqlx::query("CREATE TABLE IF NOT EXISTS drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, quotes TEXT NOT NULL DEFAULT '[]')")
+            sqlx::query("CREATE TABLE IF NOT EXISTS drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, reply_auto_mention TEXT, quotes TEXT NOT NULL DEFAULT '[]')")
                 .execute(&mut *transaction).await.map_err(|error| format!("client journal creating drafts table: {error}"))?;
             for (column, add) in [
                 ("mentions", "ALTER TABLE drafts ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'"),
                 ("reply_to", "ALTER TABLE drafts ADD COLUMN reply_to TEXT"),
+                ("reply_auto_mention", "ALTER TABLE drafts ADD COLUMN reply_auto_mention TEXT"),
                 ("quotes", "ALTER TABLE drafts ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'"),
                 ("forwarded", "ALTER TABLE drafts ADD COLUMN forwarded TEXT"),
             ] {
@@ -565,7 +570,7 @@ impl Journal {
         })
     }
     pub(crate) async fn load_draft(&self, key: &DraftKey) -> Result<Option<Draft>> {
-        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes,CASE WHEN d.consumed=0 THEN d.forwarded END AS forwarded FROM drafts d WHERE d.owner=?")
+        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 OR d.reply_to IS NULL OR d.reply_to='' THEN NULL ELSE d.reply_auto_mention END AS reply_auto_mention,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes,CASE WHEN d.consumed=0 THEN d.forwarded END AS forwarded FROM drafts d WHERE d.owner=?")
             .bind(serde_json::to_string(key).map_err(error)?)
             .fetch_optional(&self.pool)
             .await
@@ -580,6 +585,7 @@ impl Journal {
                 mentions: serde_json::from_str(row.try_get("mentions").map_err(error)?)
                     .map_err(error)?,
                 reply_to: row.try_get("reply_to").map_err(error)?,
+                reply_auto_mention: row.try_get("reply_auto_mention").map_err(error)?,
             })
         })
         .transpose()
@@ -1285,5 +1291,245 @@ mod v115_journal_tests {
                 .await
                 .unwrap();
         assert_eq!(kept_quotes, post_quotes, "v1 migration must run once only");
+    }
+
+    #[tokio::test]
+    async fn draft_preserves_reply_auto_mention_separately_across_save_load_and_restore_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft-reply-mentions.sqlite");
+        let journal = Journal::open(&path).await.unwrap();
+        let dep_id = Uuid::new_v4();
+        let host = DeploymentRef {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            revision: 1,
+        };
+        let key = DraftKey {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+            export: "agent".into(),
+            session_id: "room-1".into(),
+            editor_id: "composer".into(),
+        };
+
+        // 1. Save a draft with manual mention C and reply auto-mention A.
+        let saved = journal
+            .save_draft(
+                &key,
+                None,
+                DraftEdit {
+                    text: "hello".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: Some("msg-a".into()),
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.mentions, vec!["agent-c"]);
+        assert_eq!(saved.reply_to.as_deref(), Some("msg-a"));
+        assert_eq!(saved.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        let loaded = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.mentions, vec!["agent-c"]);
+        assert_eq!(loaded.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        // 2. Reserve a send, mark it failed/retryable, then restore_send into an empty composer.
+        let op_id = Uuid::new_v4();
+        let snapshot = SendSnapshot {
+            draft: loaded.clone(),
+            selection: json!({ "delivery": "steer" }),
+        };
+        let operation = Operation {
+            id: op_id,
+            host: host.clone(),
+            endpoint: "agent".into(),
+            method: "send".into(),
+            session_id: Some("room-1".into()),
+            correlation: serde_json::to_value(&snapshot).unwrap(),
+            draft: Some(DraftReference {
+                key: key.clone(),
+                revision: loaded.revision,
+            }),
+            upload: None,
+            reference: None,
+            receipt: None,
+            abandoned: false,
+        };
+        journal.reserve_send(&operation).await.unwrap();
+        // Consumed draft clears both reply_to and reply_auto_mention.
+        let consumed = journal.load_draft(&key).await.unwrap().unwrap();
+        assert!(consumed.mentions.is_empty());
+        assert_eq!(consumed.reply_to, None);
+        assert_eq!(consumed.reply_auto_mention, None);
+
+        // Abandoning makes the operation retryable/restorable.
+        sqlx::query("UPDATE operations SET abandoned = 1 WHERE id = ?")
+            .bind(op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let restored = journal
+            .restore_send(&host, &key, op_id, Some(consumed.revision))
+            .await
+            .unwrap();
+        assert_eq!(restored.mentions, vec!["agent-c"]);
+        assert_eq!(restored.reply_to.as_deref(), Some("msg-a"));
+        assert_eq!(restored.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        // 3. Clearing reply_to clears reply_auto_mention while preserving manual mention C,
+        // and serialized Draft omits "replyAutoMention" when None (compat with historical capsules).
+        let cleared = journal
+            .save_draft(
+                &key,
+                Some(restored.revision),
+                DraftEdit {
+                    text: "hello".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: None,
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.mentions, vec!["agent-c"]);
+        assert_eq!(cleared.reply_to, None);
+        assert_eq!(cleared.reply_auto_mention, None);
+        let serialized_cleared = serde_json::to_value(&cleared).unwrap();
+        assert!(
+            serialized_cleared.get("replyAutoMention").is_none(),
+            "Draft::reply_auto_mention = None must be omitted from JSON for upgrade_compat"
+        );
+
+        // 4. Legacy SendSnapshot JSON without "replyAutoMention" deserializes cleanly, and
+        // restore_send preserves an active newer reply while respecting manual mention precedence.
+        let legacy_snapshot_json = json!({
+            "draft": {
+                "revision": 1,
+                "text": "failed msg",
+                "attachments": [],
+                "quotes": [],
+                "mentions": ["agent-b"],
+                "replyTo": "msg-old"
+            },
+            "selection": { "delivery": "steer" }
+        });
+        let legacy_snapshot: SendSnapshot = serde_json::from_value(legacy_snapshot_json).unwrap();
+        assert_eq!(legacy_snapshot.draft.reply_auto_mention, None);
+
+        let active_reply = journal
+            .save_draft(
+                &key,
+                Some(cleared.revision),
+                DraftEdit {
+                    text: "new reply".into(),
+                    mentions: vec![],
+                    reply_to: Some("msg-new".into()),
+                    reply_auto_mention: Some("agent-b".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let failed_op_id = Uuid::new_v4();
+        let failed_op = Operation {
+            id: failed_op_id,
+            host: host.clone(),
+            endpoint: "agent".into(),
+            method: "send".into(),
+            session_id: Some("room-1".into()),
+            correlation: serde_json::to_value(&legacy_snapshot).unwrap(),
+            draft: None,
+            upload: None,
+            reference: None,
+            receipt: None,
+            abandoned: true,
+        };
+        journal.reserve(&failed_op).await.unwrap();
+        let owner = serde_json::to_string(&key).unwrap();
+        sqlx::query("UPDATE operations SET draft_owner = ?, abandoned = 1 WHERE id = ?")
+            .bind(&owner)
+            .bind(failed_op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pending_sends(operation, owner) VALUES (?, ?)")
+            .bind(failed_op_id.to_string())
+            .bind(&owner)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        // Restoring merges manual "agent-b" from the failed send, keeps active "msg-new",
+        // and drops redundant reply_auto_mention "agent-b" since it is now manually mentioned.
+        let merged_restore = journal
+            .restore_send(&host, &key, failed_op_id, Some(active_reply.revision))
+            .await
+            .unwrap();
+        assert_eq!(merged_restore.reply_to.as_deref(), Some("msg-new"));
+        assert_eq!(merged_restore.mentions, vec!["agent-b"]);
+        assert_eq!(merged_restore.reply_auto_mention, None);
+
+        // 5. Send-boundary merge deduplicates manual mention + reply auto-mention cleanly,
+        // and ignores orphaned reply_auto_mention when reply_to is absent/empty.
+        assert_eq!(
+            crate::merge_draft_send_mentions(
+                vec!["agent-c".into()],
+                Some("msg-a"),
+                Some("agent-a".into()),
+            ),
+            vec!["agent-c", "agent-a"]
+        );
+        assert_eq!(
+            crate::merge_draft_send_mentions(
+                vec!["agent-a".into()],
+                Some("msg-a"),
+                Some("agent-a".into()),
+            ),
+            vec!["agent-a"]
+        );
+        assert_eq!(
+            crate::merge_draft_send_mentions(vec!["agent-c".into()], None, Some("agent-a".into()),),
+            vec!["agent-c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_drafts_table_without_reply_auto_mention_migrates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-drafts.sqlite");
+        let dep_id = Uuid::new_v4();
+        let key = DraftKey {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+            export: "agent".into(),
+            session_id: "room-legacy".into(),
+            editor_id: "composer".into(),
+        };
+        {
+            use sqlx::Connection as _;
+
+            let opts = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+            sqlx::query("CREATE TABLE drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, quotes TEXT NOT NULL DEFAULT '[]', forwarded TEXT)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, reply_to, quotes, forwarded) VALUES (?, 2, 'hi', 0, '[]', '[\"agent-x\"]', 'msg-1', '[]', NULL)")
+                .bind(serde_json::to_string(&key).unwrap())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let journal = Journal::open(&path).await.unwrap();
+        let loaded = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.mentions, vec!["agent-x"]);
+        assert_eq!(loaded.reply_to.as_deref(), Some("msg-1"));
+        assert_eq!(loaded.reply_auto_mention, None);
     }
 }

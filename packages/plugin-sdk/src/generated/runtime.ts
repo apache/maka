@@ -5889,6 +5889,7 @@ export interface ClientDraft {
   quotes?: QuoteRef[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Display metadata for an immutable Host upload in this exact draft owner.
@@ -5952,6 +5953,7 @@ export interface ClientDraftEdit {
   settledUploads?: string[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Stable product owner, independent of endpoint aliases, VM instances and UI nodes.

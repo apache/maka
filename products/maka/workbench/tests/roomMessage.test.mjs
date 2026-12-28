@@ -36,7 +36,7 @@ import {
   isGroupContinuation,
   isHumanRoomMember,
   mergeRoomMentions,
-  partitionRestoredExtraMentions,
+  normalizeRestoredRoomDraft,
   planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
   roomInlineSegments,
@@ -528,18 +528,20 @@ test('reply auto-mentions stay isolated from manual mentions across cancel, swit
     ['agent-a'],
   );
 
-  // Restoring a saved draft partitions the replied sender into replyAutoMention while keeping manual mentions separate.
-  const restored = partitionRestoredExtraMentions({
+  // Restoring a saved draft preserves manual mentions vs replyAutoMention directly — even before
+  // any async history lookup runs — so cancelling or switching reply drops only replyAutoMention.
+  const restored = normalizeRestoredRoomDraft({
     text: '',
-    mentions: ['agent-c', 'agent-a'],
-    replySender: 'agent-a',
+    mentions: ['agent-c'],
+    replyTo: 'msg-a',
+    replyAutoMention: 'agent-a',
     selfSessionId,
   });
   assert.deepEqual(restored, {
     extraMentions: ['agent-c'],
     replyAutoMention: 'agent-a',
   });
-  // Cancelling reply after restore drops agent-a but preserves manual agent-c.
+  // Cancelling reply right after restore drops agent-a and keeps manual agent-c.
   assert.deepEqual(
     mergeRoomMentions({
       text: '',
@@ -549,13 +551,63 @@ test('reply auto-mentions stay isolated from manual mentions across cancel, swit
     }),
     ['agent-c'],
   );
-
-  // Restoring a draft with inline @A keeps A in inline text and does not classify it as replyAutoMention.
+  // Switching reply right after restore from A to B drops A and adds B while keeping manual C.
+  const switchedReplyAuto = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions: restored.extraMentions,
+  });
   assert.deepEqual(
-    partitionRestoredExtraMentions({
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: switchedReplyAuto,
+      selfSessionId,
+    }),
+    ['agent-c', 'agent-b'],
+  );
+
+  // Manual chip A + reply to A persists as mentions:['agent-a'], replyAutoMention:null,
+  // so reopening and cancelling reply preserves manual A.
+  const manualPlusReplyRestored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-a'],
+    replyTo: 'msg-a',
+    replyAutoMention: null,
+    selfSessionId,
+  });
+  assert.deepEqual(manualPlusReplyRestored, {
+    extraMentions: ['agent-a'],
+    replyAutoMention: null,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: manualPlusReplyRestored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  // Restoring a draft with inline @A or null replyTo drops redundant/orphaned replyAutoMention.
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
       text: inlineText,
       mentions: ['agent-a'],
-      replySender: 'agent-a',
+      replyTo: 'msg-a',
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: '',
+      mentions: [],
+      replyTo: null,
+      replyAutoMention: 'agent-a',
       selfSessionId,
     }),
     { extraMentions: [], replyAutoMention: null },

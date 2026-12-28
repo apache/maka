@@ -841,24 +841,28 @@ export function planReplyAutoMention(input: {
   return input.sender;
 }
 
-export function partitionRestoredExtraMentions(input: {
+export function normalizeRestoredRoomDraft(input: {
   text: string;
   mentions?: readonly string[];
-  replySender: string | null;
+  replyTo?: string | null;
+  replyAutoMention?: string | null;
   selfSessionId: string;
 }): { extraMentions: string[]; replyAutoMention: string | null } {
   const inlineIds = new Set(extractInlineMentionIds(input.text));
   const extraMentions: string[] = [];
   const seen = new Set<string>();
-  let replyAutoMention: string | null = null;
   for (const id of input.mentions ?? []) {
     if (!id || id === input.selfSessionId || inlineIds.has(id) || seen.has(id)) continue;
     seen.add(id);
-    if (input.replySender && id === input.replySender && replyAutoMention === null) {
-      replyAutoMention = id;
-    } else {
-      extraMentions.push(id);
-    }
+    extraMentions.push(id);
   }
+  const candidate = input.replyTo ? (input.replyAutoMention ?? null) : null;
+  const replyAutoMention =
+    candidate &&
+    candidate !== input.selfSessionId &&
+    !inlineIds.has(candidate) &&
+    !seen.has(candidate)
+      ? candidate
+      : null;
   return { extraMentions, replyAutoMention };
 }

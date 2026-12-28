@@ -116,7 +116,7 @@ import {
   formatRoomPreviewText,
   formatRoomQuote,
   mergeRoomMentions,
-  partitionRestoredExtraMentions,
+  normalizeRestoredRoomDraft,
   planReplyAutoMention,
   replaceInlineRoleMention,
   roomAuthorMember,
@@ -218,8 +218,6 @@ export function RoomComposer(props: {
   let dirty = false;
   let saving: Promise<void> | null = null;
   let posting: Promise<void> | null = null;
-  let pendingRestoredReplyId: string | null = null;
-  const manualMentionIdsDuringHydration = new Set<string>();
   let searchGeneration = 0;
   let pickerScroll: ScrollRef | undefined;
   let pickerScrollY = 0;
@@ -253,7 +251,16 @@ export function RoomComposer(props: {
       dismiss: () => dismissPicker(),
     });
 
-  // Single source of truth for effective mentions: inline tokens + manual extra chips + reply auto-mention.
+  // Manual mentions only (inline tokens + explicit extra chips), kept separate from replyAutoMention in persisted drafts.
+  const manualMentions = () =>
+    mergeRoomMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: null,
+      selfSessionId: props.sessionId,
+    });
+
+  // Effective outgoing mentions merged at the send boundary: manual mentions + active replyAutoMention.
   const effectiveMentions = () =>
     mergeRoomMentions({
       text: text(),
@@ -270,10 +277,11 @@ export function RoomComposer(props: {
       selfSessionId: props.sessionId,
     });
 
-  const snapshot = () => ({
+  const draftSnapshot = () => ({
     text: text(),
-    mentions: effectiveMentions(),
+    mentions: manualMentions(),
     replyTo: replyTo(),
+    replyAutoMention: replyTo() ? replyAutoMention() : null,
   });
 
   function changed() {
@@ -290,10 +298,10 @@ export function RoomComposer(props: {
     saving = (async () => {
       while (dirty) {
         dirty = false;
-        const edit = snapshot();
+        const edit = draftSnapshot();
         try {
           if (draftKey) {
-            if (edit.text || edit.replyTo || edit.mentions.length)
+            if (edit.text || edit.replyTo || edit.mentions.length || edit.replyAutoMention)
               await Storage.setItem(draftKey, JSON.stringify(edit));
             else await Storage.removeItem(draftKey);
           } else {
@@ -313,48 +321,18 @@ export function RoomComposer(props: {
     return saving;
   }
 
-  const reconcileRestoredReplyMention = (messageId: string, replied: AgentRoomMessage | null) => {
-    if (pendingRestoredReplyId !== messageId) return;
-    pendingRestoredReplyId = null;
-    if (replied) {
-      const sender = roomAuthorMember(replied, Boolean(guest));
-      if (
-        sender &&
-        sender !== props.sessionId &&
-        !manualMentionIdsDuringHydration.has(sender) &&
-        extraMentions().includes(sender) &&
-        !extractInlineMentionIds(text()).includes(sender)
-      ) {
-        batch(() => {
-          extraMentions.set(extraMentions().filter((id) => id !== sender));
-          replyAutoMention.set(sender);
-        });
-      }
-    }
-    manualMentionIdsDuringHydration.clear();
-  };
-
   let hydrationPending = false;
   const hydrateRestoredDraft = async () => {
     hydrationPending = true;
     const messageId = replyTo();
-    const existing = messageId
-      ? (props.message(messageId) ?? (replyQuote()?.id === messageId ? replyQuote() : null))
-      : null;
-    if (messageId && existing) {
-      replyQuote.set(existing);
-      reconcileRestoredReplyMention(messageId, existing);
-    } else if (messageId) {
+    if (messageId && !props.message(messageId) && replyQuote()?.id !== messageId) {
       const history = await host.query('agent', 'history', {
         sessionId: props.sessionId,
         position: { kind: 'message', messageId },
       });
       if (history.kind !== 'room') throw new Error('Expected Room history.');
-      if (alive && replyTo() === messageId) {
-        const replied = history.page.items.find((message) => message.id === messageId) ?? null;
-        replyQuote.set(replied);
-        reconcileRestoredReplyMention(messageId, replied);
-      }
+      if (alive && replyTo() === messageId)
+        replyQuote.set(history.page.items.find((message) => message.id === messageId) ?? null);
     }
     if (!alive) return;
     hydrationPending = false;
@@ -375,34 +353,43 @@ export function RoomComposer(props: {
         pending.set(operations[0] ?? null);
         ready.set(true);
       });
-      void props.resolveNames(draft.mentions ?? []).catch(() => {});
+      const pendingDraft = operations[0]?.correlation.draft;
+      const restoredMentionIds = mergeRoomMentions({
+        text: draft.text,
+        extraMentions: [
+          ...(draft.mentions ?? []),
+          ...(pendingDraft?.mentions ?? []),
+          ...(pendingDraft?.replyAutoMention ? [pendingDraft.replyAutoMention] : []),
+        ],
+        replyAutoMention: draft.replyAutoMention ?? null,
+        selfSessionId: props.sessionId,
+      });
+      void props.resolveNames(restoredMentionIds).catch(() => {});
     }
     await hydrateRestoredDraft();
   };
-  function applyText(draft: { text: string; mentions?: string[]; replyTo?: string | null }) {
-    pendingRestoredReplyId = null;
-    manualMentionIdsDuringHydration.clear();
+  function applyText(draft: {
+    text: string;
+    mentions?: string[];
+    replyTo?: string | null;
+    replyAutoMention?: string | null;
+  }) {
     const nextReplyTo = draft.replyTo ?? null;
+    const normalized = normalizeRestoredRoomDraft({
+      text: draft.text,
+      mentions: draft.mentions,
+      replyTo: nextReplyTo,
+      replyAutoMention: draft.replyAutoMention,
+      selfSessionId: props.sessionId,
+    });
     const knownReply = nextReplyTo
       ? (props.message(nextReplyTo) ?? (replyQuote()?.id === nextReplyTo ? replyQuote() : null))
       : null;
-    const replySender = knownReply ? roomAuthorMember(knownReply, Boolean(guest)) : null;
-    const partitioned = partitionRestoredExtraMentions({
-      text: draft.text,
-      mentions: draft.mentions,
-      replySender,
-      selfSessionId: props.sessionId,
-    });
     text.set(draft.text);
-    extraMentions.set(partitioned.extraMentions);
-    replyAutoMention.set(partitioned.replyAutoMention);
+    extraMentions.set(normalized.extraMentions);
+    replyAutoMention.set(normalized.replyAutoMention);
     replyTo.set(nextReplyTo);
-    if (!nextReplyTo) replyQuote.set(null);
-    else if (knownReply) replyQuote.set(knownReply);
-    else {
-      replyQuote.set(null);
-      pendingRestoredReplyId = nextReplyTo;
-    }
+    replyQuote.set(knownReply);
   }
 
   void restore().catch((reason) => {
@@ -411,7 +398,6 @@ export function RoomComposer(props: {
 
   const addExtraMention = (id: string) => {
     if (id === props.sessionId) return;
-    if (pendingRestoredReplyId !== null) manualMentionIdsDuringHydration.add(id);
     const inline = extractInlineMentionIds(text()).includes(id);
     batch(() => {
       if (replyAutoMention() === id) replyAutoMention.set(null);
@@ -448,8 +434,6 @@ export function RoomComposer(props: {
     },
     reply(message) {
       if (!ready() || busy() || pending()) return;
-      pendingRestoredReplyId = null;
-      manualMentionIdsDuringHydration.clear();
       const sender = roomAuthorMember(message, Boolean(guest));
       const eligibleSender =
         sender && (!guest || props.members().some((member) => roomMemberId(member) === sender))
@@ -694,7 +678,12 @@ export function RoomComposer(props: {
 
   const postGuest = async () => {
     await flush();
-    const { reply } = await host.control('roomPost', { sessionId: props.sessionId, ...snapshot() });
+    const { reply } = await host.control('roomPost', {
+      sessionId: props.sessionId,
+      text: text(),
+      mentions: effectiveMentions(),
+      replyTo: replyTo(),
+    });
     await accept(reply);
   };
 
@@ -814,7 +803,12 @@ export function RoomComposer(props: {
       applyDraft(draft);
       await refreshPending();
       if (!alive) return;
-      if (pendingRestoredReplyId !== null) {
+      const restoredReplyId = replyTo();
+      if (
+        restoredReplyId &&
+        !props.message(restoredReplyId) &&
+        replyQuote()?.id !== restoredReplyId
+      ) {
         await hydrateRestoredDraft();
         if (!alive) return;
       }
@@ -1145,7 +1139,14 @@ export function RoomComposer(props: {
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;
     if (!draft) return '';
-    const mentions = (draft.mentions ?? []).map((id) => '@' + props.name(id)).join(' ');
+    const mentions = mergeRoomMentions({
+      text: draft.text,
+      extraMentions: draft.mentions ?? [],
+      replyAutoMention: draft.replyAutoMention ?? null,
+      selfSessionId: props.sessionId,
+    })
+      .map((id) => '@' + props.name(id))
+      .join(' ');
     return [draft.text.trim(), mentions].filter(Boolean).join(' ');
   };
   const retryFailure = () => {
@@ -1565,8 +1566,6 @@ export function RoomComposer(props: {
                 accessibilityLabel={tr('Cancel reply')}
                 disabled={busy() || pending() !== null}
                 onPress={() => {
-                  pendingRestoredReplyId = null;
-                  manualMentionIdsDuringHydration.clear();
                   batch(() => {
                     replyTo.set(null);
                     replyQuote.set(null);

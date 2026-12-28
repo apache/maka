@@ -32,7 +32,6 @@ import {
   SettingsSegmented,
 } from '../../../workbench/app/SettingsPage';
 import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
-import { resolveCopyFeedbackState, type CopyFeedbackState } from '../lib/adminViewState';
 import {
   ApiError,
   type IssuedInvite,
@@ -78,7 +77,7 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const inviteMaxUses = signal('1');
   const inviteLabel = signal('');
   const issuedInvite = signal<IssuedInvite | null>(null);
-  const inviteCopyState = signal<CopyFeedbackState>('idle');
+  const inviteCopyState = signal<'idle' | 'copied' | 'failed'>('idle');
 
   // Destructive revoke confirmation state
   const pendingRevoke = signal<RevokeTarget | null>(null);
@@ -181,9 +180,10 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
       clearTimeout(copyTimer);
       copyTimer = null;
     }
+    inviteCopyState.set('idle');
     const ok = await copyBrowserText(link);
     if (!alive || seq !== copySeq) return;
-    const next = resolveCopyFeedbackState(ok);
+    const next = ok ? 'copied' : 'failed';
     inviteCopyState.set(next);
     if (next === 'copied') {
       copyTimer = setTimeout(() => {

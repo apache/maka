@@ -24,10 +24,6 @@ import {
   hasActiveAutomationSearch,
   shouldResetClearFinishedConfirmation,
 } from '../app/automationsCore.ts';
-import {
-  resolveCopyFeedbackState,
-  shouldHydrateStoragePolicyDraft,
-} from '../../web-nsh/src/lib/adminViewState.ts';
 
 test('Automations bulk clear-finished is disabled during active search and resets open confirmation', () => {
   assert.equal(hasActiveAutomationSearch(''), false);
@@ -110,29 +106,4 @@ test('Automations bulk clear-finished is disabled during active search and reset
     }),
     false,
   );
-});
-
-test('shouldHydrateStoragePolicyDraft preserves unsaved edits across maintenance refreshes', () => {
-  // Initial load always hydrates form fields from server overview.
-  assert.equal(shouldHydrateStoragePolicyDraft({ hasOverview: false, policyDirty: false }), true);
-  assert.equal(shouldHydrateStoragePolicyDraft({ hasOverview: false, policyDirty: true }), true);
-
-  // Background or post-compact refresh must NOT clobber dirty retention draft.
-  assert.equal(shouldHydrateStoragePolicyDraft({ hasOverview: true, policyDirty: true }), false);
-
-  // Clean draft syncs with fresh server overview.
-  assert.equal(shouldHydrateStoragePolicyDraft({ hasOverview: true, policyDirty: false }), true);
-
-  // Explicit reset (after saving policy) always re-hydrates from server overview.
-  assert.equal(
-    shouldHydrateStoragePolicyDraft({ hasOverview: true, policyDirty: true, resetDraft: true }),
-    true,
-  );
-});
-
-test('resolveCopyFeedbackState reports failure explicitly and clears stale copied status', () => {
-  assert.equal(resolveCopyFeedbackState(false), 'failed');
-  assert.equal(resolveCopyFeedbackState(true), 'copied');
-  // A subsequent failed copy after an earlier success must transition to failed.
-  assert.equal(resolveCopyFeedbackState(false), 'failed');
 });

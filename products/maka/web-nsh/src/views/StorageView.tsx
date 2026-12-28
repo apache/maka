@@ -32,7 +32,6 @@ import {
   SettingsSwitch,
 } from '../../../workbench/app/SettingsPage';
 import { toast } from '../../../workbench/app/toastStore';
-import { shouldHydrateStoragePolicyDraft } from '../lib/adminViewState';
 import type {
   HostStorageSummary,
   StorageActionResult,
@@ -106,11 +105,7 @@ export function StorageView() {
     try {
       const data = await api.storageOverview();
       if (!alive || seq !== loadSeq) return;
-      const shouldHydrate = shouldHydrateStoragePolicyDraft({
-        hasOverview: overview() !== null,
-        policyDirty: policyDirty(),
-        resetDraft: options?.resetDraft,
-      });
+      const shouldHydrate = overview() === null || Boolean(options?.resetDraft) || !policyDirty();
       batch(() => {
         overview.set(data);
         if (shouldHydrate) {
