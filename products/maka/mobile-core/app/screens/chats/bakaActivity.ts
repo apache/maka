@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { thinkingSummary } from '../../../../workbench/app/thinkingSummary.ts';
 import type { AgentObservation } from '../../bridge';
 import type { MessageKey } from '../../locale';
 import type { HistoryRow } from '../../state/chat';
@@ -67,7 +68,38 @@ const actions = new Map<string, MessageKey>([
 
 type Run = Pick<NonNullable<AgentObservation['run']>, 'runId' | 'state' | 'recovery'>;
 
-export function bakaLiveStatus(
+export function actionLabel(name: string): MessageKey {
+  return actions.get(name) ?? 'Running tool';
+}
+
+function runningAction(preview: LivePreviewSnapshot) {
+  const tool = preview.tools.findLast((tool) => tool.running);
+  if (tool) return tool.name === 'Shell' ? 'Running a command' : actionLabel(tool.name);
+}
+
+export function currentThinkingSummary(
+  status: MessageKey,
+  preview: LivePreviewSnapshot,
+  runId: string | undefined,
+  rows: readonly HistoryRow[],
+) {
+  if (!runId) return '';
+  if (
+    status !== 'Thinking…' &&
+    status !== 'Working…' &&
+    status !== 'Preparing tool' &&
+    status !== runningAction(preview)
+  )
+    return '';
+  const live = preview.runId === runId ? thinkingSummary(preview.thinking) : '';
+  if (live) return live;
+  const group = rows.findLast(
+    ({ first }) => first.position.kind === 'live' && first.runId === runId && first.work,
+  );
+  return thinkingSummary(group?.first.work?.lastThought?.text ?? '');
+}
+
+export function currentWorkStatus(
   run: Run,
   preview: LivePreviewSnapshot,
   waiting: boolean,
@@ -76,9 +108,8 @@ export function bakaLiveStatus(
   if (run.recovery) return 'Waiting to retry';
   if (run.state === 'admitted') return 'Preparing…';
   if (run.runId !== preview.runId) return 'Working…';
-  const tool = preview.tools.findLast((tool) => tool.running);
-  if (tool)
-    return tool.name === 'Shell' ? 'Running a command' : (actions.get(tool.name) ?? 'Running tool');
+  const action = runningAction(preview);
+  if (action) return action;
   if (preview.tools.length) return 'Preparing tool';
   if (preview.body.trim()) return 'Generating answer…';
   if (preview.thinking.trim()) return 'Thinking…';
@@ -89,7 +120,7 @@ export function bakaLiveSteps(preview: LivePreviewSnapshot, tr: (key: MessageKey
   return preview.tools.map((tool) => ({
     kind: 'tool' as const,
     key: tool.toolUseId,
-    label: tr(tool.running ? (actions.get(tool.name) ?? 'Running tool') : 'Preparing tool'),
+    label: tr(tool.running ? actionLabel(tool.name) : 'Preparing tool'),
     isError: false,
   }));
 }
