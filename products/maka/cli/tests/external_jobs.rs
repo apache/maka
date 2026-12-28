@@ -6144,12 +6144,12 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         // Two ~38 KiB turns stay under the test controller's 64 KiB line limit while
         // producing > 76 KiB of canonical history (exceeding both the 32 KiB inline
         // threshold and a single 64 KiB Code Mode Read page).
-        for (label, marker) in [
-            ("ACP-history-seed-1", "HISTORY_START_MARKER"),
-            ("ACP-history-seed-2", "HISTORY_END_MARKER"),
+        for (label, start_marker, end_marker) in [
+            ("ACP-history-seed-1", "HISTORY_START_MARKER", ""),
+            ("ACP-history-seed-2", "", "HISTORY_END_MARKER"),
         ] {
             let seed_message = format!(
-                "{marker}\n{}\nMAKA_EXTERNAL_CASE {}",
+                "{start_marker}\n{}\n{end_marker}\nMAKA_EXTERNAL_CASE {}",
                 "oversized-canonical-history-line-0123456789\n".repeat(860),
                 json!({ "label": label })
             );
@@ -6189,13 +6189,83 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         assert_eq!(forked["kind"], "forked", "{forked}");
         let forked_session = forked["session"]["id"].as_str().unwrap().to_owned();
 
+        // First forked turn reads only page 1 of the oversized history resource and is
+        // stopped before reading the unread tail containing HISTORY_END_MARKER. Because
+        // delivery confirmation is deferred until the resource is read to EOF, resuming
+        // in the same native thread must still expose the unread history via a fresh URI.
+        let partial_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!(
+                    "MAKA_EXTERNAL_CASE {}",
+                    json!({ "label": "ACP-history-partial-stop" })
+                ),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(partial_sent["kind"], "queued", "{partial_sent}");
+        let partial_run = delivered_run(&sdk, &forked_session, &partial_sent["messageId"]).await?;
+        let partial_event = phase(
+            "ACP reads page 1 of external-history resource before interruption",
+            rig.controller
+                .event("ACP-history-partial-stop", "history_partial"),
+        )
+        .await?;
+        assert_eq!(partial_event["hasStart"], true, "{partial_event}");
+        assert_eq!(partial_event["hasEnd"], false, "{partial_event}");
+        assert_eq!(partial_event["hasNext"], true, "{partial_event}");
+        let partial_uri = partial_event["historyUri"]
+            .as_str()
+            .ok_or("missing partial historyUri")?
+            .to_owned();
+        let partial_thread = partial_event["thread"]
+            .as_str()
+            .ok_or("missing partial thread")?
+            .to_owned();
+        let partial_ready = phase(
+            "find initial ACP prompt event",
+            rig.controller.event("ACP-history-partial-stop", "ready"),
+        )
+        .await?;
+
+        let stopped = phase(
+            "stop forked turn mid-pagination before page 2 is read",
+            mutate(
+                &sdk,
+                "agent",
+                "stop",
+                json!({ "sessionId": forked_session, "runId": partial_run }),
+            ),
+        )
+        .await?;
+        assert_eq!(stopped["requested"], true, "{stopped}");
+        phase(
+            "interrupted turn reaches cancelled",
+            terminal_state(&sdk, &forked_session, &partial_run, "cancelled"),
+        )
+        .await?;
+        phase(
+            "interrupted turn settles",
+            readiness(&sdk, &forked_session, &partial_run),
+        )
+        .await?;
+
+        // Resume in the same native thread: must receive a fresh task-bound URI covering
+        // the unread history, reject the expired previous URI, and recover HISTORY_END_MARKER.
         let read_sent = mutate(
             &sdk,
             "agent",
             "send",
             json!({
                 "sessionId": forked_session,
-                "message": format!("MAKA_EXTERNAL_CASE {}", json!({ "label": "ACP-history-read" })),
+                "message": format!(
+                    "MAKA_EXTERNAL_CASE {}",
+                    json!({ "label": "ACP-history-read", "staleUri": partial_uri })
+                ),
                 "delivery": "queue"
             }),
         )
@@ -6204,7 +6274,7 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         let read_run = delivered_run(&sdk, &forked_session, &read_sent["messageId"]).await?;
 
         let read_event = match phase(
-            "ACP paginates external-history resource via MCP tools.Read",
+            "resumed ACP paginates fresh external-history resource via MCP tools.Read",
             rig.controller.event("ACP-history-read", "history_read"),
         )
         .await
@@ -6215,6 +6285,16 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
                 return Err(format!("{err}; controller events: {events:?}"));
             }
         };
+        assert_eq!(
+            read_event["thread"].as_str(),
+            Some(partial_thread.as_str()),
+            "resume must stay on the same native thread: {read_event}"
+        );
+        assert_ne!(
+            read_event["historyUri"].as_str(),
+            Some(partial_uri.as_str()),
+            "resumed turn must bind a fresh task-scoped URI: {read_event}"
+        );
         assert!(
             read_event["pages"].as_u64().unwrap_or(0) >= 2,
             "expected multi-page Read.next pagination across > 64 KiB history: {read_event}"
@@ -6222,21 +6302,68 @@ async fn antigravity_paginates_oversized_canonical_history_via_mcp_read_resource
         assert_eq!(read_event["hasStart"], true, "{read_event}");
         assert_eq!(read_event["hasEnd"], true, "{read_event}");
         assert_eq!(read_event["forgedKind"], "failed", "{read_event}");
+        assert_eq!(read_event["staleKind"], "failed", "{read_event}");
 
         let ready = phase(
-            "find ACP prompt event",
+            "find resumed ACP prompt event",
             rig.controller.event("ACP-history-read", "ready"),
         )
         .await?;
         phase(
-            "forked turn completes",
+            "resumed turn completes",
             terminal_state(&sdk, &forked_session, &read_run, "completed"),
+        )
+        .await?;
+        phase(
+            "resumed turn settles",
+            readiness(&sdk, &forked_session, &read_run),
+        )
+        .await?;
+
+        // Once the resource has been read through EOF and the turn completed, delivery
+        // is confirmed so the next turn in the same native thread does not re-issue the
+        // oversized history resource URI.
+        let followup_sent = mutate(
+            &sdk,
+            "agent",
+            "send",
+            json!({
+                "sessionId": forked_session,
+                "message": format!(
+                    "MAKA_EXTERNAL_CASE {}",
+                    json!({ "label": "ACP-history-after-confirmed" })
+                ),
+                "delivery": "queue"
+            }),
+        )
+        .await?;
+        assert_eq!(followup_sent["kind"], "queued", "{followup_sent}");
+        let followup_run =
+            delivered_run(&sdk, &forked_session, &followup_sent["messageId"]).await?;
+        let followup_event = phase(
+            "follow-up turn after confirmed delivery",
+            rig.controller
+                .event("ACP-history-after-confirmed", "history_after_confirmed"),
+        )
+        .await?;
+        assert_eq!(
+            followup_event["thread"].as_str(),
+            Some(partial_thread.as_str()),
+            "{followup_event}"
+        );
+        assert_eq!(
+            followup_event["hasHistoryUri"], false,
+            "confirmed delivery must advance last_delivered_run: {followup_event}"
+        );
+        phase(
+            "follow-up turn completes",
+            terminal_state(&sdk, &forked_session, &followup_run, "completed"),
         )
         .await?;
 
         let transcript = phase(
-            "read sealed ACP transcript",
-            rig.transcript(ready["pid"].as_u64().unwrap()),
+            "read initial sealed ACP transcript",
+            rig.transcript(partial_ready["pid"].as_u64().unwrap()),
         )
         .await?;
         let open = transcript

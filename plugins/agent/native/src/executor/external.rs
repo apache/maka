@@ -1716,7 +1716,7 @@ impl Call {
             )
             .await?;
             let command_basis = runtime::command_basis(config, cwd)?;
-            let journal = journal::ProtocolSession::load(
+            let mut journal = journal::ProtocolSession::load(
                 owner.sessions.clone(),
                 &request,
                 binding.clone(),
@@ -1744,7 +1744,7 @@ impl Call {
                     material_root: material_root.clone(),
                 })
             } else {
-                history_delivery
+                if let history::HistoryApplyOutcome::DeferredResource(fully_read) = history_delivery
                     .apply(
                         inputs.as_ref(),
                         request.task_id,
@@ -1752,7 +1752,10 @@ impl Call {
                         &material_root,
                         &mut materials.message,
                     )
-                    .await?;
+                    .await?
+                {
+                    journal.defer_delivery_until_read(fully_read);
+                }
                 None
             };
             if cancellation.is_cancelled() || binding.observation_retired().is_cancelled() {

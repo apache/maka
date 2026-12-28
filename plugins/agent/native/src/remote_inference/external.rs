@@ -228,8 +228,10 @@ impl RemoteExternalCall {
             )
             .await?,
         );
-        // Remote external agents run on a peer Host that cannot read a Work Host tempdir;
-        // keep small history inline and address oversized history through the session resource.
+        // Remote external agents run on a peer Host that cannot read a Work Host tempdir,
+        // and Work Host turns currently pass `last_delivered = None` on every turn; keep
+        // remote delivery on the bounded inline tail (`InlineOnly`, 64 KiB) until remote
+        // cross-turn delivery tracking exists.
         let temp_dir = tempfile::tempdir().map_err(|e| Error::Provider(e.to_string()))?;
         let (artifacts, scope) = self.inputs.artifacts();
         let mut materials = prepare_attachments(
@@ -264,8 +266,8 @@ impl RemoteExternalCall {
             });
             attachment_paths.push(PathBuf::from(&file.path));
         }
-        let history_delivery = HistoryDelivery::for_remote(&tools);
-        history_delivery
+        let history_delivery = HistoryDelivery::for_remote();
+        let _ = history_delivery
             .apply(
                 self.inputs.as_ref(),
                 self.request.task_id,

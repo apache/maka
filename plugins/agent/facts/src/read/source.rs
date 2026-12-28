@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use super::{PageBudget, ReadMetadata, ReadPage, ReadRequest, TextPageScan};
+use super::{
+    IncrementalPageResult, IncrementalPageScan, PageBudget, ReadMetadata, ReadPage, ReadRequest,
+    StreamPosition, TextPageScan,
+};
 use crate::model::prompt_source::source::{
     self as pull, JsonSource, SourceBudget, SourceBytes, TextEncoding, TextSource,
     json::{self, JsonKind, JsonValue},
@@ -510,5 +513,73 @@ impl<'a> Utf8Page<'a> {
         self.scan
             .finish_with_tail_and_prefix(tail_serialized_budget)
             .map_err(io::Error::other)
+    }
+}
+
+pub struct IncrementalUtf8Page<'a> {
+    scan: IncrementalPageScan<'a>,
+    pending: Vec<u8>,
+    reject_nul: bool,
+}
+
+impl<'a> IncrementalUtf8Page<'a> {
+    pub fn new(
+        request: &'a ReadRequest,
+        budget: usize,
+        snapshot_digest: &str,
+        initial_position: StreamPosition,
+    ) -> Result<Self, super::ReadError> {
+        Ok(Self {
+            scan: request.incremental_scan_with_budget(
+                budget,
+                snapshot_digest,
+                initial_position,
+            )?,
+            pending: Vec::new(),
+            reject_nul: true,
+        })
+    }
+
+    pub fn is_satisfied(&self) -> bool {
+        self.scan.is_satisfied()
+    }
+
+    pub fn byte_offset(&self) -> usize {
+        self.scan.byte_offset()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.scan.is_satisfied() {
+            if !bytes.is_empty() {
+                self.scan.note_unconsumed_input();
+            }
+            return Ok(());
+        }
+        self.pending.extend_from_slice(bytes);
+        let end = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => {
+                return Err(io::Error::other(
+                    "Read cannot decode this binary content as UTF-8 text",
+                ));
+            }
+        };
+        let text = std::str::from_utf8(&self.pending[..end]).map_err(io::Error::other)?;
+        if self.reject_nul && text.contains('\0') {
+            return Err(io::Error::other(
+                "Read cannot decode this binary content as text",
+            ));
+        }
+        self.scan.push(text);
+        self.pending.drain(..end);
+        Ok(())
+    }
+
+    pub fn finish(self, reached_eof: bool) -> Result<IncrementalPageResult, super::ReadError> {
+        if reached_eof && !self.pending.is_empty() {
+            return Err(super::ReadError::InvalidInput);
+        }
+        self.scan.finish(reached_eof)
     }
 }

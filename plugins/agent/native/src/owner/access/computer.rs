@@ -488,50 +488,27 @@ impl BoundCall {
         );
         let exclude_memory_tools = self.access.spec().memory_admission
             == maka_agent_facts::memory::MemoryAdmission::Excluded;
-        let mut writer = Utf8PageWriter(maka_agent_facts::read::Utf8Page::new(request, budget));
-        crate::service::history::readable_context_into(
+        let resume = snapshot.select_resume(request);
+        let output = crate::service::history::readable_context_page(
             &history,
             &snapshot.cut,
             snapshot.after_run,
             exclude_memory_tools,
-            &mut writer,
+            request,
+            budget,
+            &snapshot.digest,
+            &resume,
             cancellation,
         )
         .await
         .map_err(ToolError::Failed)?;
-        writer
-            .0
-            .finish()
-            .map_err(|error| ToolError::Failed(error.to_string()))
-    }
-}
-
-struct Utf8PageWriter<'a>(maka_agent_facts::read::Utf8Page<'a>);
-
-impl tokio::io::AsyncWrite for Utf8PageWriter<'_> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.0.push(buf) {
-            Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
-            Err(error) => std::task::Poll::Ready(Err(error)),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
+        snapshot.record_progress(
+            output.next_resume,
+            output.result.start_utf16,
+            output.result.end_utf16,
+            output.result.reached_eof,
+        );
+        Ok(output.result.page)
     }
 }
 struct RetainedPreview {

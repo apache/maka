@@ -3429,7 +3429,10 @@ mod tests {
             .prepare_inline_or_resource(task, None, 32 * 1024)
             .await
             .expect("prepare resource");
-        assert!(matches!(prepared, PreparedHistory::Resource));
+        let PreparedHistory::Resource(fully_read) = prepared else {
+            panic!("expected PreparedHistory::Resource");
+        };
+        assert!(!fully_read.load(std::sync::atomic::Ordering::Acquire));
 
         // Record an active external Read effect for this task so native_call authenticates it.
         let operation = Uuid::new_v4();
@@ -3515,10 +3518,52 @@ mod tests {
             .await
             .expect("bind external Read call");
 
-        // Paginate the entire oversized history via standard Read.next continuations.
+        // A bounded line slice or jumping straight past EOF must not mark the
+        // full history resource as read.
         let uri = ResourceAddress::ExternalHistory(task.to_string())
             .canonical_path()
             .expect("resource URI");
+        let mut limited_req = ReadInput {
+            path: uri.clone(),
+            offset: Some(0),
+            limit: std::num::NonZeroUsize::new(1),
+        }
+        .resolve()
+        .expect("resolve limited request");
+        limited_req
+            .bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+            .expect("bind resource");
+        let limited_page = bound
+            .read_external_history_page(&task.to_string(), &limited_req, MAX_PAGE_CHARS, &stop)
+            .await
+            .expect("read limited slice");
+        assert!(limited_page.next.is_none());
+        assert!(
+            !fully_read.load(std::sync::atomic::Ordering::Acquire),
+            "reading a bounded limit slice must not mark the resource fully read"
+        );
+
+        let mut past_eof_req = ReadInput {
+            path: uri.clone(),
+            offset: Some(999_999),
+            limit: None,
+        }
+        .resolve()
+        .expect("resolve past-EOF request");
+        past_eof_req
+            .bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+            .expect("bind resource");
+        let past_eof_page = bound
+            .read_external_history_page(&task.to_string(), &past_eof_req, MAX_PAGE_CHARS, &stop)
+            .await
+            .expect("read past EOF");
+        assert!(past_eof_page.content.is_empty());
+        assert!(
+            !fully_read.load(std::sync::atomic::Ordering::Acquire),
+            "jumping past EOF without reading from offset 0 must not mark the resource fully read"
+        );
+
+        // Paginate the entire oversized history via standard Read.next continuations.
         let mut next_path = Some(uri);
         let mut pages = 0usize;
         let mut combined = String::new();
@@ -3541,7 +3586,17 @@ mod tests {
             pages += 1;
             combined.push_str(&page.content);
             next_path = page.next.map(|cont| cont.path);
+            if next_path.is_some() {
+                assert!(
+                    !fully_read.load(std::sync::atomic::Ordering::Acquire),
+                    "resource must not be marked fully read while pages remain"
+                );
+            }
         }
+        assert!(
+            fully_read.load(std::sync::atomic::Ordering::Acquire),
+            "contiguous pagination from offset 0 through EOF must mark the resource fully read"
+        );
         assert!(
             pages >= 4,
             "expected multi-page Read.next pagination, got {pages}"
@@ -3613,11 +3668,199 @@ mod tests {
                 .contains("agent_external_task_not_running")
                 || closed_err
                     .to_string()
-                    .contains("agent_external_task_not_running")
-                || closed_err
-                    .to_string()
                     .contains("not bound to an active external task"),
             "{closed_err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_incremental_pagination_scales_linearly_and_matches_full_stream() {
+        use maka_agent_facts::{
+            durable::Terminal,
+            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
+        };
+
+        async fn measure_pagination(turn_count: usize) -> (usize, usize, usize, usize) {
+            let host = TestHost::open(NativeRegistry::default()).await;
+            let (session_id, _) = host.create_session("External History Scaling").await;
+            let empty = ContentBlob::json(&json!({})).expect("empty blob");
+            let payload_line = "incremental-history-scaling-line-0123456789abcdef\n".repeat(40);
+            for idx in 0..turn_count {
+                let prompt = format!("TURN_{idx:04}_START\n{payload_line}TURN_{idx:04}_END");
+                let base_ts = 1_000 + (idx as i64) * 50;
+                let (_seed_run, _seed_spec, seed_claim, seed_head, seed_task, _, _) = host
+                    .admit_external_task(&session_id, &prompt, &empty, base_ts)
+                    .await;
+                let _ = host
+                    .state
+                    .append(
+                        &seed_claim,
+                        seed_head,
+                        vec![
+                            Change::new(
+                                Fact::ExternalTaskClosed {
+                                    task: seed_task,
+                                    outcome: Terminal::Completed,
+                                    diagnostic: None,
+                                    final_message: None,
+                                },
+                                UnixMillis(base_ts + 25),
+                            ),
+                            Change::new(
+                                Fact::ExternalTaskCleanupObserved {
+                                    task: seed_task,
+                                    cleanup:
+                                        maka_plugin_core::operation::OperationCleanup::Confirmed,
+                                },
+                                UnixMillis(base_ts + 30),
+                            ),
+                            Change::new(
+                                Fact::RunTerminated {
+                                    terminal: Terminal::Completed,
+                                    diagnostic: None,
+                                },
+                                UnixMillis(base_ts + 35),
+                            ),
+                        ],
+                        vec![],
+                    )
+                    .await
+                    .expect("finish scaling seed run");
+            }
+
+            let (run, spec, claim, _head, task, _, _) = host
+                .admit_external_task(&session_id, "read scaled history", &empty, 100_000)
+                .await;
+            let session = host.owner.session(&session_id).await.expect("load session");
+            let lease = host
+                .owner
+                .current_work_scope(&session_id, &session.configuration)
+                .await
+                .expect("work scope")
+                .accept(CancellationToken::new())
+                .0;
+            let _ = run;
+            let access = host
+                .owner
+                .run_access(spec, claim.clone(), &lease)
+                .expect("run access");
+            let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
+                host.owner.clone(),
+                access.clone(),
+                claim,
+            )
+            .expect("native inputs");
+            use crate::executor::external::{Inputs as _, PreparedHistory};
+            let prepared = inputs
+                .prepare_inline_or_resource(task, None, 32 * 1024)
+                .await
+                .expect("prepare scaling resource");
+            assert!(matches!(prepared, PreparedHistory::Resource(_)));
+            let snapshot = access
+                .external_history_snapshot(task)
+                .expect("bound snapshot");
+            let history = host
+                .state
+                .session_history(host.owner.run_owner(), session_id.clone());
+            let stop = CancellationToken::new();
+
+            let mut full_bytes = Vec::new();
+            crate::service::history::readable_context_into(
+                &history,
+                &snapshot.cut,
+                snapshot.after_run,
+                true,
+                &mut full_bytes,
+                &stop,
+            )
+            .await
+            .expect("full readable_context_into");
+            let full_text = String::from_utf8(full_bytes).expect("utf8 full text");
+
+            let uri = ResourceAddress::ExternalHistory(task.to_string())
+                .canonical_path()
+                .expect("uri");
+            let mut next_path = Some(uri);
+            let mut pages = 0usize;
+            let mut total_rows_loaded = 0usize;
+            let mut total_bytes_processed = 0usize;
+            let mut reconstructed = String::new();
+            let mut prev_partial = false;
+            while let Some(path) = next_path.take() {
+                let mut req = ReadInput {
+                    path,
+                    offset: None,
+                    limit: None,
+                }
+                .resolve()
+                .expect("resolve");
+                if !req.is_continuation() {
+                    req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+                        .expect("bind");
+                }
+                let resume = snapshot.select_resume(&req);
+                let out = crate::service::history::readable_context_page(
+                    &history,
+                    &snapshot.cut,
+                    snapshot.after_run,
+                    true,
+                    &req,
+                    MAX_PAGE_CHARS,
+                    &snapshot.digest,
+                    &resume,
+                    &stop,
+                )
+                .await
+                .expect("incremental page");
+                total_rows_loaded += out.stats.rows_loaded;
+                total_bytes_processed += out.stats.bytes_processed;
+                snapshot.record_progress(
+                    out.next_resume,
+                    out.result.start_utf16,
+                    out.result.end_utf16,
+                    out.result.reached_eof,
+                );
+                if pages > 0 && !prev_partial {
+                    reconstructed.push('\n');
+                }
+                reconstructed.push_str(&out.result.page.content);
+                prev_partial = out.result.page.partial_line && out.result.page.next.is_some();
+                pages += 1;
+                next_path = out.result.page.next.map(|next| next.path);
+            }
+            assert!(
+                snapshot
+                    .fully_read
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            assert_eq!(
+                reconstructed, full_text,
+                "incremental pagination must match readable_context_into byte-for-byte"
+            );
+            (
+                pages,
+                full_text.len(),
+                total_rows_loaded,
+                total_bytes_processed,
+            )
+        }
+
+        let (small_pages, small_len, small_rows, small_bytes) = measure_pagination(30).await;
+        let (large_pages, large_len, large_rows, large_bytes) = measure_pagination(120).await;
+        assert!(small_pages >= 8, "small_pages={small_pages}");
+        assert!(large_pages >= 32, "large_pages={large_pages}");
+        assert!(
+            large_bytes <= large_len * 2,
+            "expected near-1x byte processing, got {large_bytes} for {large_len}-byte history ({large_pages} pages)"
+        );
+        // 4x history growth should scale ~4x (O(N)), not ~16x (O(N^2)).
+        assert!(
+            large_bytes * 10 <= small_bytes * 55,
+            "byte processing scaled super-linearly: small={small_bytes} ({small_len}B/{small_pages}p), large={large_bytes} ({large_len}B/{large_pages}p)"
+        );
+        assert!(
+            large_rows * 10 <= small_rows * 55,
+            "rows loaded scaled super-linearly: small={small_rows}, large={large_rows}"
         );
     }
 }

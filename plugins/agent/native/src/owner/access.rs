@@ -75,11 +75,97 @@ pub(crate) struct RunAccess {
     external_history: std::sync::Mutex<Option<ExternalHistorySnapshot>>,
 }
 
+const MAX_EXTERNAL_HISTORY_CHECKPOINTS: usize = 32;
+
 #[derive(Clone)]
 pub(crate) struct ExternalHistorySnapshot {
     pub(crate) task: ExternalTaskId,
     pub(crate) cut: maka_agent_state::session_history::HistoryCut,
     pub(crate) after_run: Option<RunId>,
+    pub(crate) digest: String,
+    pub(crate) fully_read: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<std::sync::Mutex<ExternalHistoryReadState>>,
+}
+
+#[derive(Default)]
+struct ExternalHistoryReadState {
+    checkpoints: std::collections::VecDeque<crate::service::history::ExternalHistoryResume>,
+    contiguous_read_through_utf16: usize,
+}
+
+impl ExternalHistorySnapshot {
+    pub(crate) fn select_resume(
+        &self,
+        request: &maka_agent_facts::read::ReadRequest,
+    ) -> crate::service::history::ExternalHistoryResume {
+        let state = self
+            .state
+            .lock()
+            .expect("external history state lock poisoned");
+        if let Some((target_utf16, _)) = request.continuation() {
+            if let Some(exact) = state
+                .checkpoints
+                .iter()
+                .find(|cp| cp.position.utf16 == target_utf16)
+            {
+                return exact.clone();
+            }
+            if let Some(best) = state
+                .checkpoints
+                .iter()
+                .filter(|cp| cp.position.utf16 <= target_utf16)
+                .max_by_key(|cp| cp.position.utf16)
+            {
+                return best.clone();
+            }
+        } else if let Some(target_line) = request.start_line()
+            && target_line > 0
+            && let Some(best) = state
+                .checkpoints
+                .iter()
+                .filter(|cp| {
+                    cp.position.line <= target_line && cp.position.byte == cp.position.line_start
+                })
+                .max_by_key(|cp| cp.position.line)
+        {
+            return best.clone();
+        }
+        crate::service::history::ExternalHistoryResume::default()
+    }
+
+    pub(crate) fn record_progress(
+        &self,
+        next_resume: Option<crate::service::history::ExternalHistoryResume>,
+        start_utf16: usize,
+        end_utf16: usize,
+        reached_eof: bool,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("external history state lock poisoned");
+        if let Some(resume) = next_resume {
+            if let Some(pos) = state
+                .checkpoints
+                .iter()
+                .position(|existing| existing.position.utf16 == resume.position.utf16)
+            {
+                state.checkpoints.remove(pos);
+            }
+            state.checkpoints.push_back(resume);
+            while state.checkpoints.len() > MAX_EXTERNAL_HISTORY_CHECKPOINTS {
+                state.checkpoints.pop_front();
+            }
+        }
+        if start_utf16 <= state.contiguous_read_through_utf16 {
+            state.contiguous_read_through_utf16 =
+                state.contiguous_read_through_utf16.max(end_utf16);
+            if reached_eof {
+                self.fully_read
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
 }
 
 struct BindingRequest {
@@ -436,7 +522,9 @@ impl RunAccess {
         task: ExternalTaskId,
         cut: maka_agent_state::session_history::HistoryCut,
         after_run: Option<RunId>,
-    ) {
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let fully_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let digest = hex::encode(uuid::Uuid::new_v4().as_bytes());
         *self
             .external_history
             .lock()
@@ -444,7 +532,11 @@ impl RunAccess {
             task,
             cut,
             after_run,
+            digest,
+            fully_read: Arc::clone(&fully_read),
+            state: Arc::new(std::sync::Mutex::new(ExternalHistoryReadState::default())),
         });
+        fully_read
     }
 
     pub(crate) fn external_history_snapshot(

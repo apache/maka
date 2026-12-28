@@ -494,12 +494,31 @@ async function acp(id, method, params) {
       job.label.startsWith('ACP-history-seed')
     )
       return reply(id, { stopReason: 'end_turn' });
+    if (job.label === 'ACP-history-partial-stop') {
+      const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
+      if (!match)
+        throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
+      const historyUri = match[0];
+      const firstPage = await codeResult(`
+        const page = await tools.Read(${JSON.stringify({ path: historyUri })});
+        if (page.kind !== 'completed') throw Error('history Read page 1 failed: ' + page.message);
+        text({
+          hasStart: page.value.content.includes('HISTORY_START_MARKER'),
+          hasEnd: page.value.content.includes('HISTORY_END_MARKER'),
+          hasNext: page.value.next !== null,
+        });
+      `);
+      await record('history_partial', { thread, historyUri, ...firstPage });
+      // Leave prompt in flight so the test interrupts before page 2 is read.
+      return;
+    }
     if (job.label === 'ACP-history-read') {
       const match = text.match(/maka:\/\/runtime\/external-history\/[0-9a-f-]+/);
       if (!match)
         throw Error('Missing external-history resource URI in ACP prompt: ' + text.slice(0, 300));
       const historyUri = match[0];
       const forgedUri = 'maka://runtime/external-history/00000000-0000-4000-8000-000000000001';
+      const staleUri = job.staleUri ?? null;
       const readReport = await codeResult(`
         let request = ${JSON.stringify({ path: historyUri })};
         let pages = 0, content = '';
@@ -511,15 +530,26 @@ async function acp(id, method, params) {
           request = page.value.next;
         } while (request);
         const forged = await tools.Read(${JSON.stringify({ path: forgedUri })});
+        const stale = ${JSON.stringify(staleUri)}
+          ? await tools.Read({ path: ${JSON.stringify(staleUri)} })
+          : null;
         text({
           pages,
           hasStart: content.includes('HISTORY_START_MARKER'),
           hasEnd: content.includes('HISTORY_END_MARKER'),
           forgedKind: forged.kind,
           forgedMessage: forged.message ?? null,
+          staleKind: stale?.kind ?? null,
         });
       `);
       await record('history_read', { thread, historyUri, ...readReport });
+      return reply(id, { stopReason: 'end_turn' });
+    }
+    if (job.label === 'ACP-history-after-confirmed') {
+      await record('history_after_confirmed', {
+        thread,
+        hasHistoryUri: text.includes('maka://runtime/external-history/'),
+      });
       return reply(id, { stopReason: 'end_turn' });
     }
     if (job.label === 'ACP-room') {

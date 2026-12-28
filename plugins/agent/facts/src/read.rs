@@ -23,14 +23,17 @@ mod resource;
 mod shell;
 mod source;
 mod tool_result;
-pub use page::{PageBudget, ReadPage, TextPageScan, json_char_utf16_len};
+pub use page::{
+    IncrementalPageResult, IncrementalPageScan, PageBudget, ReadPage, StreamPosition, TextPageScan,
+    json_char_utf16_len,
+};
 pub use resource::{
     EXTERNAL_HISTORY_RESOURCE_PREFIX, QualifiedResourceAddress, ResourceAddress,
     SESSION_RESOURCE_PREFIX, imported_tool_result_path, parse_imported_tool_result_path,
 };
 pub use shell::{ReadMetadata, read_shell_page};
 pub(crate) use source::projection_page_with_budget_and_prefix;
-pub use source::{Utf8Page, json_page, projection_page};
+pub use source::{IncrementalUtf8Page, Utf8Page, json_page, projection_page};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -201,6 +204,20 @@ impl ReadRequest {
 
     pub fn is_continuation(&self) -> bool {
         matches!(self.start, Start::Continuation { .. })
+    }
+
+    pub fn start_line(&self) -> Option<usize> {
+        match self.start {
+            Start::Line(line) => Some(line),
+            Start::Continuation { .. } => None,
+        }
+    }
+
+    pub fn continuation(&self) -> Option<(usize, &str)> {
+        match &self.start {
+            Start::Continuation { position, digest } => Some((*position, digest.as_str())),
+            Start::Line(_) => None,
+        }
     }
 
     /// Bind a first page to its resolved identity before issuing continuations.

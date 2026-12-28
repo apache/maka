@@ -371,9 +371,10 @@ impl Inputs for NativeInputs {
                     Ok(PreparedHistory::Inline(text))
                 }
                 crate::service::history::BoundedReadableContext::Overflowed => {
-                    self.access
-                        .bind_external_history(task, cut.clone(), last_delivered);
-                    Ok(PreparedHistory::Resource)
+                    let fully_read =
+                        self.access
+                            .bind_external_history(task, cut.clone(), last_delivered);
+                    Ok(PreparedHistory::Resource(fully_read))
                 }
             }
         })

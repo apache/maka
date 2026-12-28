@@ -305,10 +305,11 @@ impl Protocol<'_> {
             .observe(io, self.output.as_ref(), &self.bridge)
             .await
             .map_err(unconfirmed)?;
-        if matches!(outcome, Outcome::Completed { .. })
-            && let Some(update) = instruction_update
-        {
-            self.journal.confirm_instructions(update).await?;
+        if matches!(outcome, Outcome::Completed { .. }) {
+            self.journal.confirm_deferred_delivery_if_read().await?;
+            if let Some(update) = instruction_update {
+                self.journal.confirm_instructions(update).await?;
+            }
         }
         self.journal.closed(outcome.clone()).await?;
         io.turn_finished();

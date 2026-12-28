@@ -1879,6 +1879,272 @@ pub(crate) async fn readable_context_into(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternalHistoryResume {
+    pub(crate) position: maka_agent_facts::read::StreamPosition,
+    pub(crate) anchor: Option<wire::HistoryRowAddress>,
+    pub(crate) anchor_inclusive: bool,
+    pub(crate) in_row_byte_offset: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalHistoryPageStats {
+    pub(crate) rows_loaded: usize,
+    pub(crate) bytes_processed: usize,
+}
+
+pub(crate) struct ExternalHistoryPageOutput {
+    pub(crate) result: maka_agent_facts::read::IncrementalPageResult,
+    pub(crate) next_resume: Option<ExternalHistoryResume>,
+    #[cfg(test)]
+    pub(crate) stats: ExternalHistoryPageStats,
+}
+
+struct EmittedRowSpan {
+    address: wire::HistoryRowAddress,
+    start_byte: usize,
+    end_byte: usize,
+    completed: bool,
+}
+
+const PAGE_SATISFIED_SENTINEL: &str = "__maka_external_history_page_satisfied__";
+
+/// Stream one bounded page of canonical context starting from an incremental
+/// row-level checkpoint, stopping immediately once the requested page is full
+/// instead of rescanning or hashing the entire history on every `Read.next`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Incremental history pagination binds snapshot capability, cut, admission filter, read request, resume checkpoint and cancellation"
+)]
+pub(crate) async fn readable_context_page(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    exclude_memory_tools: bool,
+    request: &maka_agent_facts::read::ReadRequest,
+    budget: usize,
+    snapshot_digest: &str,
+    resume: &ExternalHistoryResume,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ExternalHistoryPageOutput, String> {
+    let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
+        request,
+        budget,
+        snapshot_digest,
+        resume.position,
+    )
+    .map_err(|error| error.to_string())?;
+    let tree = open_context_tree(history, cut, after_run).await?;
+    let mut tree_anchor = resume.anchor.clone();
+    let mut include_first_anchor = resume.anchor_inclusive;
+    let mut skip_first_row_bytes = resume.in_row_byte_offset;
+    let mut cache = source::Cache::default();
+    #[cfg(test)]
+    let mut stats = ExternalHistoryPageStats::default();
+    let mut row_spans: Vec<EmittedRowSpan> = Vec::new();
+    let mut reached_eof = true;
+    let position_batch: u32 = if budget <= 16_384 { 8 } else { 16 };
+    const LOAD_SUB_BATCH: usize = 4;
+
+    'outer: loop {
+        if stop.is_cancelled() {
+            return Err("agent_history_cancelled".into());
+        }
+        let positions = tree
+            .positions(tree_anchor.clone(), false, false, position_batch)
+            .await
+            .map_err(|error| error.to_string())?;
+        if positions.is_empty() {
+            break;
+        }
+        let mut batch = Vec::with_capacity(positions.len());
+        let mut advanced = false;
+        for qualified in positions {
+            if tree_anchor.as_ref() == Some(&qualified.address) {
+                if include_first_anchor {
+                    include_first_anchor = false;
+                } else {
+                    continue;
+                }
+            } else {
+                include_first_anchor = false;
+            }
+            tree_anchor = Some(qualified.address.clone());
+            advanced = true;
+            batch.push(qualified);
+        }
+        if !advanced {
+            break;
+        }
+        let mut batch_iter = batch.into_iter();
+        loop {
+            let chunk: Vec<_> = batch_iter.by_ref().take(LOAD_SUB_BATCH).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            #[cfg(test)]
+            {
+                stats.rows_loaded += chunk.len();
+            }
+            let loaded = source::load_context_page(&tree, chunk, &mut cache, stop).await?;
+            for selected in loaded {
+                let source::Selected {
+                    data, item, row, ..
+                } = selected;
+                if exclude_memory_tools && is_excluded_memory_context_row(&row) {
+                    continue;
+                }
+                let row_addr = row.chunk.position.clone();
+                let header = format_context_entry_header(&data, &item, &row).await?;
+                let row_skip = std::mem::take(&mut skip_first_row_bytes);
+                let row_start_byte = page.byte_offset().saturating_sub(row_skip);
+                let mut row_bytes_processed = 0usize;
+                let mut row_writer = IncrementalRowWriter {
+                    page: &mut page,
+                    skip_remaining: row_skip,
+                    bytes_processed: &mut row_bytes_processed,
+                    satisfied: false,
+                };
+                let write_res = write_context_entry(
+                    &header,
+                    &data,
+                    &item,
+                    row,
+                    exclude_memory_tools,
+                    &mut row_writer,
+                    stop,
+                )
+                .await;
+                let satisfied = row_writer.satisfied || page.is_satisfied();
+                #[cfg(test)]
+                {
+                    stats.bytes_processed += row_bytes_processed;
+                }
+                let row_end_byte = page.byte_offset();
+                if row_end_byte > row_start_byte {
+                    row_spans.push(EmittedRowSpan {
+                        address: row_addr,
+                        start_byte: row_start_byte,
+                        end_byte: row_end_byte,
+                        completed: !satisfied,
+                    });
+                }
+                if stop.is_cancelled() {
+                    return Err("agent_history_cancelled".into());
+                }
+                if satisfied {
+                    reached_eof = false;
+                    break 'outer;
+                }
+                write_res?;
+            }
+        }
+    }
+
+    let result = page
+        .finish(reached_eof)
+        .map_err(|error| error.to_string())?;
+    let next_resume = result
+        .next_cursor
+        .map(|next_pos| resolve_next_resume(next_pos, &row_spans, resume));
+    Ok(ExternalHistoryPageOutput {
+        result,
+        next_resume,
+        #[cfg(test)]
+        stats,
+    })
+}
+
+fn resolve_next_resume(
+    next_pos: maka_agent_facts::read::StreamPosition,
+    row_spans: &[EmittedRowSpan],
+    fallback: &ExternalHistoryResume,
+) -> ExternalHistoryResume {
+    if let Some(span) = row_spans.iter().find(|span| {
+        span.start_byte <= next_pos.byte
+            && (next_pos.byte < span.end_byte
+                || (!span.completed && next_pos.byte == span.end_byte))
+    }) {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(span.address.clone()),
+            anchor_inclusive: true,
+            in_row_byte_offset: next_pos.byte - span.start_byte,
+        };
+    }
+    if let Some(span) = row_spans
+        .iter()
+        .rev()
+        .find(|span| span.completed && next_pos.byte >= span.end_byte)
+    {
+        return ExternalHistoryResume {
+            position: next_pos,
+            anchor: Some(span.address.clone()),
+            anchor_inclusive: false,
+            in_row_byte_offset: 0,
+        };
+    }
+    ExternalHistoryResume {
+        position: next_pos,
+        anchor: fallback.anchor.clone(),
+        anchor_inclusive: fallback.anchor_inclusive,
+        in_row_byte_offset: fallback.in_row_byte_offset,
+    }
+}
+
+struct IncrementalRowWriter<'a, 'b> {
+    page: &'a mut maka_agent_facts::read::IncrementalUtf8Page<'b>,
+    skip_remaining: usize,
+    bytes_processed: &'a mut usize,
+    satisfied: bool,
+}
+
+impl tokio::io::AsyncWrite for IncrementalRowWriter<'_, '_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.satisfied || self.page.is_satisfied() {
+            self.satisfied = true;
+            return std::task::Poll::Ready(Err(std::io::Error::other(PAGE_SATISFIED_SENTINEL)));
+        }
+        *self.bytes_processed += buf.len();
+        let slice = if self.skip_remaining > 0 {
+            let skip = self.skip_remaining.min(buf.len());
+            self.skip_remaining -= skip;
+            &buf[skip..]
+        } else {
+            buf
+        };
+        if !slice.is_empty() {
+            if let Err(error) = self.page.push(slice) {
+                return std::task::Poll::Ready(Err(error));
+            }
+            if self.page.is_satisfied() {
+                self.satisfied = true;
+                return std::task::Poll::Ready(Err(std::io::Error::other(PAGE_SATISFIED_SENTINEL)));
+            }
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Stream canonical context into memory only while it stays within `max_bytes`.
 /// Aborts immediately upon exceeding the budget so oversized histories do not
 /// format, reverse, or allocate a tail that will be discarded.

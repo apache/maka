@@ -39,7 +39,14 @@ const INLINE_TRUNCATION_NOTICE: &str =
 pub(crate) enum PreparedHistory {
     Empty,
     Inline(String),
-    Resource,
+    /// Oversized history bound as a task-scoped read-only resource; the flag
+    /// becomes `true` only after the caller reads contiguously from offset 0 to EOF.
+    Resource(Arc<std::sync::atomic::AtomicBool>),
+}
+
+pub(crate) enum HistoryApplyOutcome {
+    Immediate,
+    DeferredResource(Arc<std::sync::atomic::AtomicBool>),
 }
 
 /// The Agent owner supplies canonical history and the actual queue consumer.
@@ -97,12 +104,12 @@ impl HistoryDelivery {
         Self::for_runtime(true, tools.has_tool(READ_TOOL_NAME))
     }
 
-    pub fn for_remote(tools: &tools::Tools) -> Self {
-        if tools.has_tool(READ_TOOL_NAME) {
-            Self::InlineOrResource
-        } else {
-            Self::InlineOnly
-        }
+    /// Remote Work Host turns currently pass `last_delivered = None` on every turn,
+    /// so keep remote inference on its existing 64 KiB bounded inline tail (`InlineOnly`)
+    /// until cross-turn remote delivery tracking exists. `InlineOrResource` is scoped to
+    /// local `agy` turns where `ProtocolSession` advances `last_delivered_run`.
+    pub fn for_remote() -> Self {
+        Self::InlineOnly
     }
 
     fn for_runtime(is_antigravity: bool, has_read: bool) -> Self {
@@ -126,7 +133,7 @@ impl HistoryDelivery {
         last_delivered: Option<RunId>,
         material_root: &Path,
         message: &mut String,
-    ) -> Result<(), Error> {
+    ) -> Result<HistoryApplyOutcome, Error> {
         match self {
             Self::File => {
                 let history_path = material_root.join(maka_agent_authority::executor::HISTORY_FILE);
@@ -185,16 +192,17 @@ impl HistoryDelivery {
                             *message = inlined;
                         }
                     }
-                    PreparedHistory::Resource => {
+                    PreparedHistory::Resource(fully_read) => {
                         let uri = ResourceAddress::ExternalHistory(task.to_string())
                             .canonical_path()
                             .map_err(|error| Error::Invalid(error.into()))?;
                         *message = format_resource_history(&uri, message);
+                        return Ok(HistoryApplyOutcome::DeferredResource(fully_read));
                     }
                 }
             }
         }
-        Ok(())
+        Ok(HistoryApplyOutcome::Immediate)
     }
 }
 
@@ -323,8 +331,12 @@ mod tests {
                 match &self.prepared {
                     Some(Ok(text)) if text.is_empty() => Ok(PreparedHistory::Empty),
                     Some(Ok(text)) => Ok(PreparedHistory::Inline(text.clone())),
-                    Some(Err(())) => Ok(PreparedHistory::Resource),
-                    None if !self.tail.complete => Ok(PreparedHistory::Resource),
+                    Some(Err(())) => Ok(PreparedHistory::Resource(Arc::new(
+                        std::sync::atomic::AtomicBool::new(false),
+                    ))),
+                    None if !self.tail.complete => Ok(PreparedHistory::Resource(Arc::new(
+                        std::sync::atomic::AtomicBool::new(false),
+                    ))),
                     None if self.tail.text.is_empty() => Ok(PreparedHistory::Empty),
                     None => Ok(PreparedHistory::Inline(self.tail.text.clone())),
                 }
@@ -431,10 +443,11 @@ mod tests {
         );
         inputs.prepared = Some(Err(()));
         let mut msg = String::from("continue");
-        HistoryDelivery::InlineOrResource
+        let outcome = HistoryDelivery::InlineOrResource
             .apply(&inputs, task, None, dir.path(), &mut msg)
             .await
             .expect("resource delivery");
+        assert!(matches!(outcome, HistoryApplyOutcome::DeferredResource(_)));
         let expected_uri = format!("maka://runtime/external-history/{task}");
         assert!(msg.contains(&expected_uri), "{msg}");
         assert!(msg.contains("await tools.Read("), "{msg}");
@@ -483,6 +496,7 @@ mod tests {
             HistoryDelivery::for_runtime(true, false),
             HistoryDelivery::InlineOnly
         );
+        assert_eq!(HistoryDelivery::for_remote(), HistoryDelivery::InlineOnly);
         assert_eq!(
             HistoryDelivery::for_runtime(false, true),
             HistoryDelivery::File
