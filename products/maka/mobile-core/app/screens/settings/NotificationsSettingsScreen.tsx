@@ -25,10 +25,13 @@ import {
   notificationEnabled,
   notificationsBusy,
   notificationsDenied,
+  notificationsReadFailed,
+  notificationsUnavailable,
   openNotificationSettings,
+  retryNotificationReads,
   setNotification,
 } from '../../state/notifications';
-import { GroupRow, InsetGroup, ScreenHeader } from '../../ui';
+import { BannerNotice, GroupRow, InsetGroup, ScreenHeader } from '../../ui';
 import { SettingSwitch } from './SettingsForm';
 
 const notificationLabels = {
@@ -58,6 +61,17 @@ export function NotificationsSettingsScreen(props: { onBack: () => void }) {
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
         contentStyle={{ paddingTop: 16, paddingBottom: Math.max(insets().bottom, 20) + 24 }}
       >
+        <If when={notificationsReadFailed()}>
+          <BannerNotice
+            tone="destructive"
+            title={tr('Could not read or update settings.')}
+            actionLabel={tr('Retry')}
+            onAction={retryNotificationReads}
+          />
+        </If>
+        <If when={notificationsUnavailable()}>
+          <BannerNotice title={tr('Unavailable')} />
+        </If>
         <InsetGroup
           footer={tr(
             'You may not receive notifications when Maka is in the background or disconnected.',
