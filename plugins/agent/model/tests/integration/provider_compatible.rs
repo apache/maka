@@ -232,6 +232,88 @@ async fn ordered_raw_reasoning_preserves_empty_fields_and_reopened_parts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_reasoning_fields_do_not_split_an_answer_or_repeat() {
+    let call = |arguments| json!([{"index":0,"id":"call","type":"function","function":{"name":"weather","arguments":arguments}}]);
+    let cases = [
+        (
+            vec![
+                json!({"role":"assistant","content":"","reasoning_content":""}),
+                json!({"content":"One ","reasoning_content":""}),
+                json!({"content":"answer","reasoning_content":""}),
+                json!({"content":"","reasoning_content":""}),
+            ],
+            vec![("reasoning_content", ""), ("text", "One answer")],
+        ),
+        (
+            vec![
+                json!({"content":"One "}),
+                json!({"content":"answer","reasoning":""}),
+                json!({"content":".","reasoning":""}),
+            ],
+            vec![("text", "One answer."), ("reasoning", "")],
+        ),
+        (
+            vec![
+                json!({"content":"One "}),
+                json!({"content":"answer","reasoning":""}),
+                json!({"reasoning":"why"}),
+            ],
+            vec![("text", "One answer"), ("reasoning", "why")],
+        ),
+        (
+            vec![
+                json!({"reasoning_content":"why"}),
+                json!({"reasoning_content":"","tool_calls":call("{")}),
+                json!({"reasoning_content":"","tool_calls":call("}")}),
+                json!({"reasoning_content":"","content":"Sunny"}),
+                json!({"reasoning_content":"","content":"."}),
+            ],
+            vec![
+                ("reasoning_content", "why"),
+                ("text", "Sunny."),
+                ("call", "weather"),
+            ],
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (deltas, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            response(&mut socket, 200, &completion(&deltas)).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        let step = step.unwrap();
+        let parts: Vec<_> = step
+            .parts
+            .iter()
+            .map(|part| match part {
+                ModelPart::Text {
+                    text,
+                    provider_options,
+                    ..
+                } => (
+                    provider_options
+                        .as_ref()
+                        .and_then(|v| v["maka"]["openAiChatReasoningField"].as_str())
+                        .unwrap_or("text"),
+                    text.chunks().collect::<String>(),
+                ),
+                ModelPart::ToolCall { call, .. } => ("call", call.name.to_string()),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(kind, text)| (kind, text.to_owned()))
+            .collect();
+        assert_eq!(parts, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_tool_call_that_ends_with_stop_still_waits_for_its_result() {
     let cases = [
         // Google's OpenAI-compatible endpoint sends no index and finishes with "stop".
