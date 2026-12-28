@@ -83,7 +83,7 @@ impl Handler for Agent {
             "submitMessage" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .submit_message(decode(input)?, operation, context.scope())
+                    .submit_message(decode(input)?, operation, context.scope(), context.caller())
                     .await?
                     .complete(&context)
             }),
@@ -99,8 +99,10 @@ impl Handler for Agent {
                             .await
                     }
                     None => {
-                        crate::owner::box_future(|| owner.send(input, operation, context.scope()))
-                            .await
+                        crate::owner::box_future(|| {
+                            owner.send(input, operation, context.scope(), context.caller())
+                        })
+                        .await
                     }
                 }
                 .map_err(HandlerError::from)?
@@ -242,7 +244,7 @@ impl Handler for Agent {
             "editQueue" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .edit_queue(decode(input)?, operation, context.scope())
+                    .edit_queue(decode(input)?, operation, context.scope(), context.caller())
                     .await?
                     .complete(&context)
             }),
@@ -1104,7 +1106,7 @@ impl Handler for Agent {
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .respond_baka_choice(input, operation, context.scope())
+                    .respond_baka_choice(input, operation, context.scope(), context.caller())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)

@@ -296,37 +296,8 @@ fn clean_opt(slot: &mut Option<String>) {
     }
 }
 
-fn effective_bind_ip(config: &BuiltinServerConfig) -> Result<IpAddr, String> {
-    match config.bind_mode {
-        BuiltinServerBindMode::LocalOnly => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        BuiltinServerBindMode::Network => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        BuiltinServerBindMode::Custom => {
-            let raw = config
-                .bind_ip
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Custom bind mode requires a valid IP address".to_owned())?;
-            raw.parse::<IpAddr>()
-                .map_err(|_| format!("Invalid bind IP address: {raw}"))
-        }
-    }
-}
-
-fn uses_https(config: &BuiltinServerConfig, bind_ip: IpAddr) -> bool {
-    if config.bind_mode == BuiltinServerBindMode::LocalOnly {
-        return false;
-    }
-    let has_custom_tls = config.tls_cert_path.is_some() || config.tls_key_path.is_some();
-    if bind_ip.is_loopback() {
-        has_custom_tls && !config.allow_insecure_http
-    } else {
-        !config.allow_insecure_http
-    }
-}
-
 pub(super) fn uses_https_for_config(config: &BuiltinServerConfig) -> bool {
-    effective_bind_ip(config).is_ok_and(|bind_ip| uses_https(config, bind_ip))
+    config.uses_https()
 }
 
 pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), String> {
@@ -340,7 +311,7 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     if config.bind_mode != BuiltinServerBindMode::Custom {
         config.bind_ip = None;
     }
-    let bind_ip = effective_bind_ip(config)?;
+    let bind_ip = config.effective_bind_ip()?;
 
     clean_opt(&mut config.advertise_host);
     if let Some(host) = config.advertise_host.as_deref() {
@@ -451,7 +422,7 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
         return Err("Custom state directory must be an absolute path".into());
     }
 
-    let https = uses_https(config, bind_ip);
+    let https = config.uses_https_for_bind_ip(bind_ip);
     if https {
         let explicit_primary = config
             .advertise_host
@@ -562,7 +533,10 @@ pub(super) fn is_own_relay_with_addresses(
 }
 
 pub(super) async fn detected_network_addresses(config: &BuiltinServerConfig) -> Vec<String> {
-    if effective_bind_ip(config).is_ok_and(|ip| ip.is_unspecified()) {
+    if config
+        .effective_bind_ip()
+        .is_ok_and(|ip| ip.is_unspecified())
+    {
         tokio::task::spawn_blocking(detect_reachable_addresses)
             .await
             .unwrap_or_default()
@@ -599,8 +573,8 @@ pub(super) async fn start(
     };
     let (state_dir, admin_token) =
         prepare_state_dir_and_admin_token(&raw_state_dir, is_custom_state_dir).await?;
-    let bind_ip = effective_bind_ip(&config).map_err(HostError::from)?;
-    let https = uses_https(&config, bind_ip);
+    let bind_ip = config.effective_bind_ip().map_err(HostError::from)?;
+    let https = config.uses_https_for_bind_ip(bind_ip);
     let detected = if bind_ip.is_unspecified() {
         tokio::task::spawn_blocking(detect_reachable_addresses)
             .await

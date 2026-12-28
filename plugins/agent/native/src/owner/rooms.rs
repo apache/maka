@@ -640,7 +640,15 @@ impl Owner {
                 mentions: Vec::new(),
                 reply_to: None,
             };
-            self.prepare_agent_send(send, message, Some(origin.clone()), key, operation, scope)
+            self.prepare_agent_send(
+                send,
+                message,
+                Some(origin.clone()),
+                key,
+                operation,
+                scope,
+                None,
+            )
         };
         if matches!(delivery, SendDelivery::Queue) {
             return prepare(delivery, message).await;

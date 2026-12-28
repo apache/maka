@@ -1218,7 +1218,15 @@ impl Owner {
         });
         let target_session_id = input.session_id.clone();
         let mut prepared = self
-            .prepare_agent_send(input, message.clone(), origin.clone(), &key, request, scope)
+            .prepare_agent_send(
+                input,
+                message.clone(),
+                origin.clone(),
+                &key,
+                request,
+                scope,
+                None,
+            )
             .await?;
         if let Some(queued) = retry_send
             && matches!(
@@ -1236,7 +1244,7 @@ impl Owner {
                 .is_none_or(|view| view.terminal.is_some())
         {
             prepared = self
-                .prepare_agent_send(queued, message, origin, &key, request, scope)
+                .prepare_agent_send(queued, message, origin, &key, request, scope, None)
                 .await?;
         }
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
@@ -1934,7 +1942,12 @@ impl Statement for RootSend {
         let queued = if self.room_wake {
             self.statement.execute_for_room(db)?
         } else {
-            self.statement.execute(db)?
+            let executed = self.statement.execute(db)?;
+            maka_event_log::writeback::Prepared {
+                value: executed.value.0,
+                changed: executed.changed,
+                notification: executed.notification,
+            }
         };
         if let Some(watch) = &self.watch {
             watch.insert(db, &self.owner)?;

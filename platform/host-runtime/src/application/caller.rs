@@ -21,6 +21,14 @@ use maka_plugin_core::{composition::InstanceId, deployment::DeploymentRef};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Host-authenticated transport principal for management-scope checks.
+/// There is deliberately no serialized representation or guest constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostCallerAuthority {
+    Local,
+    AuthenticatedPeer(super::host::PeerId),
+}
+
 /// Equality-only origin captured by the trusted Host policy. This is neither a
 /// grant nor a bearer handle. Services still need independent method admission
 /// and the original request lifetime before using an associated resource.
@@ -32,6 +40,7 @@ pub struct Caller {
     consumer: InstanceId,
     mount: Uuid,
     authenticated_root: Option<String>,
+    host_authority: Option<HostCallerAuthority>,
 }
 impl Caller {
     /// A trusted policy derives these facts from its private channel evidence.
@@ -49,6 +58,7 @@ impl Caller {
             consumer,
             mount,
             authenticated_root: None,
+            host_authority: None,
         }
     }
 }
@@ -58,9 +68,19 @@ impl Caller {
         self
     }
 
+    pub(super) fn with_host_authority(mut self, authority: Option<HostCallerAuthority>) -> Self {
+        self.host_authority = authority;
+        self
+    }
+
     /// Directory-bound source Root of the authenticated Host peer.
     pub fn authenticated_root(&self) -> Option<&str> {
         self.authenticated_root.as_deref()
+    }
+
+    /// Host-authenticated sender principal for live `can_manage_host` verification.
+    pub fn host_authority(&self) -> Option<&HostCallerAuthority> {
+        self.host_authority.as_ref()
     }
 }
 impl PartialEq for Caller {

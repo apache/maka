@@ -139,6 +139,7 @@ pub(super) struct PreparedAgentSend {
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
+    pub host_authority: Option<super::settings_tools::HostAuthorityCommit>,
 }
 
 impl PreparedAgentSend {
@@ -219,7 +220,10 @@ impl PreparedAgentSend {
 }
 
 impl Statement for PreparedAgentSend {
-    type Value = maka_agent_state::queue::QueueCommit;
+    type Value = (
+        maka_agent_state::queue::QueueCommit,
+        Option<super::settings_tools::HostAuthorityCommit>,
+    );
     type Output = maka_agent_state::queue::QueueCommit;
 
     fn allows_optimistic_batch(&self) -> bool {
@@ -246,27 +250,36 @@ impl Statement for PreparedAgentSend {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        if self.independent_append {
-            return self.execute_with_current_revision(connection);
-        }
-        self.validate_workspace(connection)?;
-        let (copy_changed, copy_notification) = match &self.copies {
-            Some(copies) => copies.execute(connection)?,
-            None => (false, maka_event_log::writeback::Notification::NONE),
+        let queued = if self.independent_append {
+            self.execute_with_current_revision(connection)?
+        } else {
+            self.validate_workspace(connection)?;
+            let (copy_changed, copy_notification) = match &self.copies {
+                Some(copies) => copies.execute(connection)?,
+                None => (false, maka_event_log::writeback::Notification::NONE),
+            };
+            let mut queued = self.queue.execute(connection)?;
+            queued.changed |= copy_changed;
+            queued.notification = queued.notification.combine(copy_notification);
+            if let Some(completion) = &self.completion {
+                let registered = completion.execute(connection)?;
+                queued.changed |= registered.changed;
+                queued.notification = queued.notification.combine(registered.notification);
+            }
+            queued
         };
-        let mut queued = self.queue.execute(connection)?;
-        queued.changed |= copy_changed;
-        queued.notification = queued.notification.combine(copy_notification);
-        if let Some(completion) = &self.completion {
-            let registered = completion.execute(connection)?;
-            queued.changed |= registered.changed;
-            queued.notification = queued.notification.combine(registered.notification);
-        }
-        Ok(queued)
+        Ok(Prepared {
+            value: (queued.value, self.host_authority.clone()),
+            changed: queued.changed,
+            notification: queued.notification,
+        })
     }
 
-    fn committed(value: Self::Value) -> Self::Output {
-        value
+    fn committed((commit, authority): Self::Value) -> Self::Output {
+        if let Some(authority) = authority {
+            authority.apply();
+        }
+        commit
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -575,6 +588,7 @@ impl Owner {
         input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<NativeMutation<SendResult>, String> {
         if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
@@ -604,7 +618,7 @@ impl Owner {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent, caller)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -627,8 +641,9 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
-        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent, caller)
             .await
     }
 
@@ -639,6 +654,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.display_text = display_text.filter(|text| !text.trim().is_empty());
@@ -675,9 +691,10 @@ impl Owner {
             }),
             None => None,
         };
-        let mut prepared =
-            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
-                .await?;
+        let mut prepared = box_future(|| {
+            self.prepare_agent_send(input, message, origin, key, operation, parent, caller)
+        })
+        .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
         }
@@ -692,6 +709,10 @@ impl Owner {
         maka_operation_id::agent_send_key(&self.operation_id(operation), target)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Agent send preparation needs input, unprepared message, origin, key, operation ref, scope, and Host caller authority"
+    )]
     pub(super) async fn prepare_agent_send(
         self: &Arc<Self>,
         input: Send,
@@ -700,6 +721,7 @@ impl Owner {
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
+        caller: Option<&maka_host_runtime::application::Caller>,
     ) -> Result<PreparedSend, String> {
         self.require_execution(&input.session_id).await?;
         let completion_request = self
@@ -1012,9 +1034,14 @@ impl Owner {
                 None => None,
             };
         }
+        let eligible_host_caller = if origin.is_none() && !from_channel {
+            caller
+        } else {
+            None
+        };
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
-            return self
+            let mut prepared = self
                 .steer_message(
                     unprepared,
                     Some((message, required_tools)),
@@ -1027,7 +1054,14 @@ impl Owner {
                     parent,
                     completion_request,
                 )
-                .await;
+                .await?;
+            if let PreparedSend::Ready { value, statement } = &mut prepared {
+                statement.host_authority = Some(
+                    self.prepare_message_host_authority(&value.message_id, eligible_host_caller)
+                        .await,
+                );
+            }
+            return Ok(prepared);
         }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
@@ -1099,6 +1133,10 @@ impl Owner {
             Some(Followup::Interrupt { .. } | Followup::Resume(_))
         )
         .then(|| Arc::new(admission.expect("admission").into_ordered()));
+        let host_authority = Some(
+            self.prepare_message_host_authority(&message_id, eligible_host_caller)
+                .await,
+        );
         let statement = PreparedAgentSend {
             independent_append,
             copies: None,
@@ -1110,6 +1148,7 @@ impl Owner {
             },
             completion: completion_statement,
             order,
+            host_authority,
         };
         Ok(PreparedSend::Ready {
             value: QueuedSend {
