@@ -392,6 +392,177 @@ fn fold_term(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase()
 }
 
+/// Find the byte offset of `folded_needle` inside `haystack` under Unicode NFC + lowercase folding,
+/// using a zero-allocation byte scan when both strings are pure ASCII.
+fn find_folded_byte(haystack: &str, folded_needle: &str) -> Option<usize> {
+    if folded_needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.is_ascii() && folded_needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = folded_needle.as_bytes();
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let first = nb[0];
+        let limit = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= limit {
+            if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    fold_term(haystack).find(folded_needle)
+}
+
+fn count_ascii_ci(haystack: &[u8], lower_needle: &[u8]) -> usize {
+    if lower_needle.is_empty() || lower_needle.len() > haystack.len() {
+        return 0;
+    }
+    let first = lower_needle[0];
+    let limit = haystack.len() - lower_needle.len();
+    let mut count = 0;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + lower_needle.len()].eq_ignore_ascii_case(lower_needle)
+        {
+            count += 1;
+            i += lower_needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn count_approx_tokens(body: &str) -> usize {
+    let mut tokens = 0usize;
+    let mut in_ascii_word = false;
+    for ch in body.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if !in_ascii_word {
+                tokens += 1;
+                in_ascii_word = true;
+            }
+        } else {
+            in_ascii_word = false;
+            if !ch.is_ascii() && !ch.is_whitespace() {
+                tokens += 1;
+            }
+        }
+    }
+    tokens.max(1)
+}
+
+/// Verify exact substring match for all `folded_terms` and compute BM25 saturation score
+/// in one pass without re-parsing JSON inside SQL.
+///
+/// Rejects non-matching candidates BEFORE doing any token counting so false-positive
+/// token-AND candidates (e.g. `cargo` + `incremental` matching separately for `cargo_incremental`)
+/// pay zero scoring overhead.
+fn verify_and_score_body(body: &str, folded_terms: &[String]) -> Option<f64> {
+    if body.is_ascii() && folded_terms.iter().all(|t| t.is_ascii()) {
+        let hb = body.as_bytes();
+        let mut counts = Vec::with_capacity(folded_terms.len());
+        for term in folded_terms {
+            let tf = count_ascii_ci(hb, term.as_bytes());
+            if tf == 0 {
+                return None;
+            }
+            counts.push(tf);
+        }
+        // Fast length proxy (~5 bytes/token for English/code) avoids a second full scan of large tool outputs.
+        let approx_len = (hb.len() / 5).max(1) as f64;
+        let norm = 1.2 * (0.25 + 0.75 * approx_len / 128.0);
+        let score = counts
+            .into_iter()
+            .map(|tf| {
+                let n = tf as f64;
+                2.2 * n / (n + norm)
+            })
+            .sum();
+        return Some(score);
+    }
+    let folded_body = fold_term(body);
+    let mut counts = Vec::with_capacity(folded_terms.len());
+    for term in folded_terms {
+        let tf = folded_body.matches(term.as_str()).count();
+        if tf == 0 {
+            return None;
+        }
+        counts.push(tf);
+    }
+    let approx_len = count_approx_tokens(&folded_body) as f64;
+    let norm = 1.2 * (0.25 + 0.75 * approx_len / 128.0);
+    let score = counts
+        .into_iter()
+        .map(|tf| {
+            let n = tf as f64;
+            2.2 * n / (n + norm)
+        })
+        .sum();
+    Some(score)
+}
+
+fn fetch_docs_by_rowids(
+    conn: &Arc<Connection>,
+    id_rows: &[Vec<Value>],
+) -> Result<Vec<Value>, StoreError> {
+    if id_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut raw_docs = Vec::with_capacity(id_rows.len());
+    let mut fetch = conn
+        .prepare(format!("SELECT doc FROM {TABLE_NAME} WHERE rowid = ?1"))
+        .map_err(map_turso)?;
+    for id_row in id_rows {
+        let Some(rowid) = id_row.first().and_then(Value::as_int) else {
+            continue;
+        };
+        bind_values(&mut fetch, vec![Value::from_i64(rowid)])?;
+        let fetched = fetch.run_collect_rows().map_err(map_turso)?;
+        fetch.reset().map_err(map_turso)?;
+        if let Some(cell) = fetched.first().and_then(|r| r.first()) {
+            raw_docs.push(cell.clone());
+        }
+    }
+    Ok(raw_docs)
+}
+
+fn parse_sorted_record_cells(cells: Vec<Value>) -> Result<Vec<AmaxRecallRecord>, StoreError> {
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        out.push(parse_record_row(cell)?);
+    }
+    out.sort_by(|a, b| {
+        a.session_id
+            .cmp(&b.session_id)
+            .then_with(|| a.sequence.cmp(&b.sequence))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+    });
+    Ok(out)
+}
+
+fn parse_sorted_record_rows(rows: Vec<Vec<Value>>) -> Result<Vec<AmaxRecallRecord>, StoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(cell) = row.first() {
+            out.push(parse_record_row(cell)?);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.session_id
+            .cmp(&b.session_id)
+            .then_with(|| a.sequence.cmp(&b.sequence))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+    });
+    Ok(out)
+}
+
 fn parse_record_row(value: &Value) -> Result<AmaxRecallRecord, StoreError> {
     let text = value
         .to_text()
@@ -655,45 +826,41 @@ impl AmaxRecallStore {
         }
         let combined_terms = folded_terms.join(" ");
 
-        // Push full-text recall directly into the 3-tier `.inv` index via `amax_match`,
-        // then fetch matching rowids and resolve full records cleanly.
+        // Two-stage fast path exploiting Turso's `Insn::AmaxGroups` + point-seek cursor:
+        // 1. `SELECT rowid ...` triggers `Insn::AmaxGroups`, which runs the 3-tier `.inv`
+        //    inverted index (and `.flt` BlockedBloom + columnar `session_id` filter when scoped)
+        //    WITHOUT entering the VDBE table scan or evaluating scalar `amax_match` per row.
+        // 2. `SELECT doc WHERE rowid = ?1` sets `point = true` in `AmaxTableCursor`, assembling
+        //    ONLY each matched row (instead of a 256-row leaf window) while skipping SQL
+        //    `amax_score`'s duplicate JSON parse & tokenization (scored in one pass in Rust).
         let conn = self.lock_conn();
-        let id_rows = query_rows(
-            &conn,
-            &format!("SELECT rowid FROM {TABLE_NAME} WHERE amax_match(doc, '$.body', ?1)"),
-            vec![Value::build_text(combined_terms.clone())],
-        )?;
-        let mut hits = Vec::new();
-        let mut fetch = conn
-            .prepare(format!(
-                "SELECT doc, amax_score(doc, '$.body', ?1) FROM {TABLE_NAME} WHERE rowid = ?2"
-            ))
-            .map_err(map_turso)?;
-        for id_row in id_rows {
-            let Some(rowid) = id_row.first().and_then(Value::as_int) else {
-                continue;
-            };
-            bind_values(
-                &mut fetch,
+        let id_rows = if let Some(target_session) = &query.session_id {
+            query_rows(
+                &conn,
+                &format!(
+                    "SELECT rowid FROM {TABLE_NAME} WHERE amax_match(doc, '$.body', ?1) AND doc->>'$.session_id' = ?2"
+                ),
                 vec![
-                    Value::build_text(combined_terms.clone()),
-                    Value::from_i64(rowid),
+                    Value::build_text(combined_terms),
+                    Value::build_text(target_session.clone()),
                 ],
-            )?;
-            let fetched = fetch.run_collect_rows().map_err(map_turso)?;
-            fetch.reset().map_err(map_turso)?;
-            let Some(row) = fetched.first() else {
-                continue;
-            };
-            let record = parse_record_row(&row[0])?;
-            let score = row
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Numeric(turso_core::Numeric::Float(f)) => Some(f64::from(*f)),
-                    Value::Numeric(turso_core::Numeric::Integer(i)) => Some(*i as f64),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
+            )?
+        } else {
+            query_rows(
+                &conn,
+                &format!("SELECT rowid FROM {TABLE_NAME} WHERE amax_match(doc, '$.body', ?1)"),
+                vec![Value::build_text(combined_terms)],
+            )?
+        };
+        if id_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw_docs = fetch_docs_by_rowids(&conn, &id_rows)?;
+        drop(conn);
+
+        let mut hits = Vec::with_capacity(raw_docs.len());
+        for cell in &raw_docs {
+            let record = parse_record_row(cell)?;
             if record.internal {
                 continue;
             }
@@ -727,10 +894,9 @@ impl AmaxRecallStore {
             {
                 continue;
             }
-            let folded_body = fold_term(&record.body);
-            if !folded_terms.iter().all(|term| folded_body.contains(term)) {
+            let Some(score) = verify_and_score_body(&record.body, &folded_terms) else {
                 continue;
-            }
+            };
             hits.push(AmaxRecallHit {
                 session_id: record.session_id.clone(),
                 message: record.to_message(),
@@ -753,18 +919,19 @@ impl AmaxRecallStore {
         Ok(hits)
     }
 
-    /// Session-scoped point lookup backed by `.flt` `BlockedBloom` leaf pruning.
+    /// Session-scoped point lookup backed by `.flt` `BlockedBloom` leaf pruning (single query).
     pub fn find_by_session(&self, session_id: &str) -> Result<Vec<AmaxRecallRecord>, StoreError> {
         let conn = self.lock_conn();
         let rows = query_rows(
             &conn,
-            &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'$.session_id' = ?1"),
+            &format!("SELECT doc FROM {TABLE_NAME} WHERE doc->>'$.session_id' = ?1"),
             vec![Value::build_text(session_id.to_owned())],
         )?;
-        load_by_rowids(&conn, &rows)
+        drop(conn);
+        parse_sorted_record_rows(rows)
     }
 
-    /// Time-window range lookup backed by `.flt` `SNARF` integer range leaf pruning.
+    /// Time-window range lookup backed by `.flt` `SNARF` integer range leaf pruning (single query).
     pub fn find_in_time_range(
         &self,
         since_ms: u64,
@@ -775,10 +942,11 @@ impl AmaxRecallStore {
         let conn = self.lock_conn();
         let rows = query_rows(
             &conn,
-            &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'$.timestamp' BETWEEN ?1 AND ?2"),
+            &format!("SELECT doc FROM {TABLE_NAME} WHERE doc->>'$.timestamp' BETWEEN ?1 AND ?2"),
             vec![Value::from_i64(lo), Value::from_i64(hi)],
         )?;
-        load_by_rowids(&conn, &rows)
+        drop(conn);
+        parse_sorted_record_rows(rows)
     }
 
     /// Hybrid vectorized `GROUP BY doc->>'$.role'` (optionally filtered by `amax_match`).
@@ -817,12 +985,14 @@ impl AmaxRecallStore {
     ) -> Result<Vec<AmaxRecallRecord>, StoreError> {
         validate_json_path(json_path)?;
         let conn = self.lock_conn();
-        let rows = query_rows(
+        let id_rows = query_rows(
             &conn,
             &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'{json_path}' = ?1"),
             vec![Value::build_text(equals.to_owned())],
         )?;
-        load_by_rowids(&conn, &rows)
+        let docs = fetch_docs_by_rowids(&conn, &id_rows)?;
+        drop(conn);
+        parse_sorted_record_cells(docs)
     }
 
     /// Seal committed Tier-0 WAL hot batches into an immutable `.amax` + `.inv` + `.flt` run.
@@ -982,16 +1152,12 @@ impl AmaxRecallStore {
             .collect())
     }
 
-    /// Fetch the ordered `before`/`after` context window around `anchor_message_id` inside one session.
-    pub fn context_window(
+    fn load_visible_session_records(
         &self,
         owner: &str,
         session_id: &str,
-        anchor_message_id: &str,
-        before: usize,
-        after: usize,
         exclude: Option<&ExcludedTail>,
-    ) -> Result<AmaxContextWindow, StoreError> {
+    ) -> Result<Vec<AmaxRecallRecord>, StoreError> {
         let conn = self.lock_conn();
         let s_key = session_key(owner, session_id);
         let rows = query_rows(
@@ -999,6 +1165,7 @@ impl AmaxRecallStore {
             &format!("SELECT doc FROM {TABLE_NAME} WHERE session_key = ?1 ORDER BY msg_key"),
             vec![Value::from_i64(s_key)],
         )?;
+        drop(conn);
         let mut visible = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(cell) = row.first() else {
@@ -1018,6 +1185,20 @@ impl AmaxRecallStore {
             visible.push(record);
         }
         visible.sort_by_key(|r| (r.sequence, r.ordinal));
+        Ok(visible)
+    }
+
+    /// Fetch the ordered `before`/`after` context window around `anchor_message_id` inside one session.
+    pub fn context_window(
+        &self,
+        owner: &str,
+        session_id: &str,
+        anchor_message_id: &str,
+        before: usize,
+        after: usize,
+        exclude: Option<&ExcludedTail>,
+    ) -> Result<AmaxContextWindow, StoreError> {
+        let visible = self.load_visible_session_records(owner, session_id, exclude)?;
         let Some(anchor_idx) = visible
             .iter()
             .position(|r| r.message_id == anchor_message_id)
@@ -1026,19 +1207,7 @@ impl AmaxRecallStore {
                 "Recall anchor not found in Turso AMAX session store",
             ));
         };
-        let start = anchor_idx.saturating_sub(before);
-        let end = (anchor_idx + after + 1).min(visible.len());
-        let anchor = visible[anchor_idx].to_message();
-        let messages = visible[start..end]
-            .iter()
-            .map(AmaxRecallRecord::to_message)
-            .collect();
-        Ok(AmaxContextWindow {
-            anchor,
-            messages,
-            has_more_before: start > 0,
-            has_more_after: end < visible.len(),
-        })
+        Ok(slice_context_window(&visible, anchor_idx, before, after))
     }
 }
 
@@ -1503,6 +1672,10 @@ impl HybridRecallStore {
 
         let mut records_cache: BTreeMap<String, Option<Record>> = BTreeMap::new();
         let mut cuts_cache: BTreeMap<String, HistoryCut> = BTreeMap::new();
+        let mut session_windows_cache: BTreeMap<
+            String,
+            (Vec<AmaxRecallRecord>, BTreeMap<String, usize>),
+        > = BTreeMap::new();
         let mut hits = Vec::new();
         let mut titles = Vec::new();
         let mut seen_titles = BTreeSet::new();
@@ -1524,19 +1697,30 @@ impl HybridRecallStore {
                 cuts_cache.insert(raw.session_id.clone(), cut);
             }
             let cut = cuts_cache[&raw.session_id].clone();
-            let win = amax.context_window(
-                &self.owner_key,
-                &raw.session_id,
-                &raw.message.message_id,
-                before,
-                after,
-                query.exclude.as_ref(),
-            )?;
-            let folded_body = fold_term(&raw.message.body);
+            if !session_windows_cache.contains_key(&raw.session_id) {
+                let visible = amax.load_visible_session_records(
+                    &self.owner_key,
+                    &raw.session_id,
+                    query.exclude.as_ref(),
+                )?;
+                let index: BTreeMap<String, usize> = visible
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| (r.message_id.clone(), idx))
+                    .collect();
+                session_windows_cache.insert(raw.session_id.clone(), (visible, index));
+            }
+            let (visible, index) = &session_windows_cache[&raw.session_id];
+            let Some(&anchor_idx) = index.get(&raw.message.message_id) else {
+                return Err(invalid(
+                    "Recall anchor not found in Turso AMAX session store",
+                ));
+            };
+            let win = slice_context_window(visible, anchor_idx, before, after);
             let mut matched_terms = Vec::new();
             let mut first_byte = usize::MAX;
             for term in &folded_terms {
-                if let Some(pos) = folded_body.find(term) {
+                if let Some(pos) = find_folded_byte(&raw.message.body, term) {
                     matched_terms.push(term.clone());
                     first_byte = first_byte.min(pos);
                 }
@@ -1568,32 +1752,25 @@ impl HybridRecallStore {
     }
 }
 
-fn load_by_rowids(
-    conn: &Arc<Connection>,
-    id_rows: &[Vec<Value>],
-) -> Result<Vec<AmaxRecallRecord>, StoreError> {
-    let mut out = Vec::with_capacity(id_rows.len());
-    let mut fetch = conn
-        .prepare(format!("SELECT doc FROM {TABLE_NAME} WHERE rowid = ?1"))
-        .map_err(map_turso)?;
-    for id_row in id_rows {
-        let Some(rowid) = id_row.first().and_then(Value::as_int) else {
-            continue;
-        };
-        bind_values(&mut fetch, vec![Value::from_i64(rowid)])?;
-        let fetched = fetch.run_collect_rows().map_err(map_turso)?;
-        fetch.reset().map_err(map_turso)?;
-        if let Some(row) = fetched.first() {
-            out.push(parse_record_row(&row[0])?);
-        }
+fn slice_context_window(
+    visible: &[AmaxRecallRecord],
+    anchor_idx: usize,
+    before: usize,
+    after: usize,
+) -> AmaxContextWindow {
+    let start = anchor_idx.saturating_sub(before);
+    let end = (anchor_idx + after + 1).min(visible.len());
+    let anchor = visible[anchor_idx].to_message();
+    let messages = visible[start..end]
+        .iter()
+        .map(AmaxRecallRecord::to_message)
+        .collect();
+    AmaxContextWindow {
+        anchor,
+        messages,
+        has_more_before: start > 0,
+        has_more_after: end < visible.len(),
     }
-    out.sort_by(|a, b| {
-        a.session_id
-            .cmp(&b.session_id)
-            .then_with(|| a.sequence.cmp(&b.sequence))
-            .then_with(|| a.ordinal.cmp(&b.ordinal))
-    });
-    Ok(out)
 }
 
 fn accumulate_sidecars(dir: &Path, fp: &mut AmaxFootprint) -> Result<(), StoreError> {

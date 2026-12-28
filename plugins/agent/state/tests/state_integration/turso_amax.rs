@@ -499,6 +499,32 @@ fn amax_recall_bloom_snarf_pruning_and_unindexed_json_path() {
     assert_eq!(sparse.len(), 1);
     assert_eq!(sparse[0].session_id, "ma_prune_s5");
     assert_eq!(sparse[0].sequence, 17);
+
+    // 5. Session-scoped `search()` pushes BOTH `.inv` recall AND `.flt` BlockedBloom
+    //    `session_id` pruning into a single `Insn::AmaxFilter` query (no N+1 point fetches).
+    AmaxRecallStore::take_stats();
+    let scoped_hits = store
+        .search(&SearchQuery {
+            terms: vec!["padding_json_field_content".into()],
+            limit: Some(50),
+            session_id: Some("ma_prune_s7".into()),
+            since: None,
+            until: None,
+            exclude: None,
+            transcript_only: false,
+            tool_before: None,
+        })
+        .unwrap();
+    let scoped_stats = AmaxRecallStore::take_stats();
+    assert_eq!(scoped_hits.len(), 30);
+    assert!(
+        scoped_hits.iter().all(|h| h.session_id == "ma_prune_s7"),
+        "all hits must belong to ma_prune_s7"
+    );
+    assert!(
+        scoped_stats.leaves_pruned_by_flt > 0,
+        "expected BlockedBloom leaf pruning during session-scoped search: {scoped_stats:?}"
+    );
 }
 
 async fn count_sqlite_recall_rows(fixture: &Fixture, session: &str) -> i64 {
