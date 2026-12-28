@@ -156,6 +156,11 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  With `sourceId`, new Markdown sources up to 8 KiB without parser plugins
+  share a synchronous parsing budget of 3 ms per 16 ms on the engine thread.
+  Background parsing keeps the previous display for appends and starts new
+  sources with empty provisional rows. Only a failure of the current request
+  displays literal text.
   Passage marks highlight continuously across `Inline::Link` (suppressing
   the outer link underline and leaving link press intact, without reporting
   link-only matches as prose hits) and mark `Inline::Code` pills atomically.
