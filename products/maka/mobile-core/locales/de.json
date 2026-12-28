@@ -762,6 +762,7 @@
   "{count} running": "{count} aktiv",
   "{count} s": "{count} s",
   "{count} tokens": "{count} Token",
+  "This chat: {count} awaiting your reply": "Dieser Chat: {count} warten auf deine Antwort",
   "{count} waiting": "{count} wartend",
   "{count}d": "{count} T.",
   "{count}h": "{count} Std.",

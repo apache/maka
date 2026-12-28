@@ -762,6 +762,7 @@
   "{count} running": "{count} 运行中",
   "{count} s": "{count} 秒",
   "{count} tokens": "{count} 个 Token",
+  "This chat: {count} awaiting your reply": "本对话有 {count} 项待回复",
   "{count} waiting": "{count} 个等待中",
   "{count}d": "{count}天前",
   "{count}h": "{count}小时前",

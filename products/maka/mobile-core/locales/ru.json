@@ -762,6 +762,7 @@
   "{count} running": "Выполняется: {count}",
   "{count} s": "{count} с",
   "{count} tokens": "Токены: {count}",
+  "This chat: {count} awaiting your reply": "Ждут вашего ответа в этом чате: {count}",
   "{count} waiting": "ожидают: {count}",
   "{count}d": "{count} дн.",
   "{count}h": "{count} ч",
