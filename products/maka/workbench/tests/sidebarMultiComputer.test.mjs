@@ -632,6 +632,22 @@ test('peer mentions search the loaded window before limiting results, keeping fr
   );
 });
 
+test('peer mentions include grouped-only sessions once without filling the limit with duplicates', () => {
+  const first = makeSession('first');
+  const visible = Array.from({ length: 6 }, (_, i) => makeSession('visible-' + i));
+  const grouped = makeSession('past-64');
+  const matches = peerSessionMentions([first], remoteRoot, 'Session', undefined, [
+    ...visible,
+    first,
+    ...visible,
+    grouped,
+  ]);
+  assert.deepEqual(
+    matches.map((s) => s.id),
+    [first, ...visible, grouped].map((s) => s.id),
+  );
+});
+
 test('cross-computer Baka @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {
   assert.equal(
     sessionInvocation({
