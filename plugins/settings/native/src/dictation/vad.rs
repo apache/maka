@@ -135,6 +135,20 @@ pub trait VadDetector: Send {
     fn reset(&mut self);
 }
 
+impl<D: VadDetector + ?Sized> VadDetector for Box<D> {
+    fn frame_samples(&self) -> usize {
+        (**self).frame_samples()
+    }
+
+    fn detect(&mut self, samples: &[i16]) -> VadDecision {
+        (**self).detect(samples)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset()
+    }
+}
+
 /// Endpointing state machine states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +185,36 @@ pub enum EndpointEvent {
         range_ms: UtteranceRangeMs,
         reason: EndpointReason,
     },
+}
+
+/// Sample-accurate transitions emitted by `EndpointTracker::push_samples_exact` and
+/// `EndpointTracker::flush_exact`.
+///
+/// Retains exact 16 kHz sample indices for chunk-size-invariant PCM slicing while
+/// carrying derived millisecond display timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleEndpointEvent {
+    SpeechStarted {
+        start_sample: u64,
+        start_ms: u64,
+    },
+    EndpointReached {
+        start_sample: u64,
+        end_sample: u64,
+        range_ms: UtteranceRangeMs,
+        reason: EndpointReason,
+    },
+}
+
+impl SampleEndpointEvent {
+    pub fn into_endpoint_event(self) -> EndpointEvent {
+        match self {
+            Self::SpeechStarted { start_ms, .. } => EndpointEvent::SpeechStarted { start_ms },
+            Self::EndpointReached {
+                range_ms, reason, ..
+            } => EndpointEvent::EndpointReached { range_ms, reason },
+        }
+    }
 }
 
 /// Compute normalized root-mean-square (RMS) amplitude of PCM16 samples in `[0.0, 1.0]`.
@@ -368,15 +412,33 @@ impl<D: VadDetector> EndpointTracker<D> {
         &self.config
     }
 
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
+    }
+
+    pub fn pending_residual_len(&self) -> usize {
+        self.residual.len()
+    }
+
+    pub fn total_samples(&self) -> u64 {
+        self.processed_samples
+            .saturating_add(self.residual.len() as u64)
+    }
+
     pub fn processed_duration_ms(&self) -> u64 {
-        samples_to_ms(
-            self.processed_samples
-                .saturating_add(self.residual.len() as u64),
-        )
+        samples_to_ms(self.total_samples())
     }
 
     /// Feed 16 kHz mono PCM16 samples and collect all state transitions triggered.
     pub fn push_samples(&mut self, samples: &[i16]) -> Vec<EndpointEvent> {
+        self.push_samples_exact(samples)
+            .into_iter()
+            .map(SampleEndpointEvent::into_endpoint_event)
+            .collect()
+    }
+
+    /// Feed 16 kHz mono PCM16 samples and collect sample-accurate state transitions.
+    pub fn push_samples_exact(&mut self, samples: &[i16]) -> Vec<SampleEndpointEvent> {
         if samples.is_empty() {
             return Vec::new();
         }
@@ -415,14 +477,23 @@ impl<D: VadDetector> EndpointTracker<D> {
 
     /// Explicitly flush an active utterance (for example, on session finish or manual cut).
     pub fn flush(&mut self) -> Option<EndpointEvent> {
+        self.flush_exact()
+            .map(SampleEndpointEvent::into_endpoint_event)
+    }
+
+    /// Explicitly flush an active utterance returning exact sample boundaries.
+    pub fn flush_exact(&mut self) -> Option<SampleEndpointEvent> {
         let end_sample = self
             .processed_samples
             .saturating_add(self.residual.len() as u64);
         let event = match self.state {
             EndpointState::Speaking | EndpointState::TrailingSilence => {
-                let start_ms = samples_to_ms(self.utterance_start_sample);
+                let start_sample = self.utterance_start_sample;
+                let start_ms = samples_to_ms(start_sample);
                 let end_ms = samples_to_ms(end_sample).max(start_ms);
-                Some(EndpointEvent::EndpointReached {
+                Some(SampleEndpointEvent::EndpointReached {
+                    start_sample,
+                    end_sample: end_sample.max(start_sample),
                     range_ms: UtteranceRangeMs { start_ms, end_ms },
                     reason: EndpointReason::ExplicitFlush,
                 })
@@ -455,7 +526,7 @@ impl<D: VadDetector> EndpointTracker<D> {
         self.detector.reset();
     }
 
-    fn process_frame(&mut self, frame: &[i16], events: &mut Vec<EndpointEvent>) {
+    fn process_frame(&mut self, frame: &[i16], events: &mut Vec<SampleEndpointEvent>) {
         let frame_len = frame.len() as u64;
         let frame_start_sample = self.processed_samples;
         let frame_end_sample = frame_start_sample.saturating_add(frame_len);
@@ -512,7 +583,11 @@ impl<D: VadDetector> EndpointTracker<D> {
         }
     }
 
-    fn maybe_confirm_speech(&mut self, frame_end_sample: u64, events: &mut Vec<EndpointEvent>) {
+    fn maybe_confirm_speech(
+        &mut self,
+        frame_end_sample: u64,
+        events: &mut Vec<SampleEndpointEvent>,
+    ) {
         if self.consecutive_speech_samples >= self.min_speech_samples {
             self.start_speaking(self.pending_start_sample, frame_end_sample, events);
         } else {
@@ -524,14 +599,15 @@ impl<D: VadDetector> EndpointTracker<D> {
         &mut self,
         start_sample: u64,
         frame_end_sample: u64,
-        events: &mut Vec<EndpointEvent>,
+        events: &mut Vec<SampleEndpointEvent>,
     ) {
         self.state = EndpointState::Speaking;
         self.continuation_start_sample = None;
         self.utterance_start_sample = start_sample;
         self.consecutive_speech_samples = 0;
         self.trailing_silence_samples = 0;
-        events.push(EndpointEvent::SpeechStarted {
+        events.push(SampleEndpointEvent::SpeechStarted {
+            start_sample,
             start_ms: samples_to_ms(start_sample),
         });
         self.split_if_max_utterance_exceeded(frame_end_sample, true, events);
@@ -545,7 +621,7 @@ impl<D: VadDetector> EndpointTracker<D> {
     /// the pending residual frame spanning the cut has not been classified yet; once
     /// that frame fills (or on `flush()`), its classification decides whether speech
     /// continues from `deadline_sample`.
-    fn enforce_max_utterance_on_residual(&mut self, events: &mut Vec<EndpointEvent>) {
+    fn enforce_max_utterance_on_residual(&mut self, events: &mut Vec<SampleEndpointEvent>) {
         if self.residual.is_empty()
             || !matches!(
                 self.state,
@@ -570,7 +646,7 @@ impl<D: VadDetector> EndpointTracker<D> {
         }
     }
 
-    fn flush_armed_residual_tail(&mut self, end_sample: u64) -> Option<EndpointEvent> {
+    fn flush_armed_residual_tail(&mut self, end_sample: u64) -> Option<SampleEndpointEvent> {
         let start_sample = self.continuation_start_sample?;
         let start_ms = samples_to_ms(start_sample);
         let end_ms = samples_to_ms(end_sample);
@@ -594,7 +670,9 @@ impl<D: VadDetector> EndpointTracker<D> {
         if !self.detector.detect(&probe).is_speech {
             return None;
         }
-        Some(EndpointEvent::EndpointReached {
+        Some(SampleEndpointEvent::EndpointReached {
+            start_sample,
+            end_sample,
             range_ms: UtteranceRangeMs { start_ms, end_ms },
             reason: EndpointReason::ExplicitFlush,
         })
@@ -603,7 +681,7 @@ impl<D: VadDetector> EndpointTracker<D> {
     fn handle_silence_inside_utterance(
         &mut self,
         frame_end_sample: u64,
-        events: &mut Vec<EndpointEvent>,
+        events: &mut Vec<SampleEndpointEvent>,
     ) {
         let deadline_sample = self
             .utterance_start_sample
@@ -652,7 +730,7 @@ impl<D: VadDetector> EndpointTracker<D> {
         &mut self,
         frame_end_sample: u64,
         is_speech: bool,
-        events: &mut Vec<EndpointEvent>,
+        events: &mut Vec<SampleEndpointEvent>,
     ) {
         while matches!(
             self.state,
@@ -665,9 +743,12 @@ impl<D: VadDetector> EndpointTracker<D> {
                 break;
             }
             if is_speech && frame_end_sample > deadline_sample {
-                let start_ms = samples_to_ms(self.utterance_start_sample);
+                let start_sample = self.utterance_start_sample;
+                let start_ms = samples_to_ms(start_sample);
                 let split_ms = samples_to_ms(deadline_sample);
-                events.push(EndpointEvent::EndpointReached {
+                events.push(SampleEndpointEvent::EndpointReached {
+                    start_sample,
+                    end_sample: deadline_sample.max(start_sample),
                     range_ms: UtteranceRangeMs {
                         start_ms,
                         end_ms: split_ms.max(start_ms),
@@ -680,7 +761,10 @@ impl<D: VadDetector> EndpointTracker<D> {
                 self.continuation_start_sample = None;
                 self.consecutive_speech_samples = 0;
                 self.trailing_silence_samples = 0;
-                events.push(EndpointEvent::SpeechStarted { start_ms: split_ms });
+                events.push(SampleEndpointEvent::SpeechStarted {
+                    start_sample: deadline_sample,
+                    start_ms: split_ms,
+                });
             } else {
                 self.emit_endpoint_to_silence(
                     deadline_sample,
@@ -698,11 +782,14 @@ impl<D: VadDetector> EndpointTracker<D> {
         end_sample: u64,
         reason: EndpointReason,
         arm_speech_continuation: bool,
-        events: &mut Vec<EndpointEvent>,
+        events: &mut Vec<SampleEndpointEvent>,
     ) {
-        let start_ms = samples_to_ms(self.utterance_start_sample);
+        let start_sample = self.utterance_start_sample;
+        let start_ms = samples_to_ms(start_sample);
         let end_ms = samples_to_ms(end_sample).max(start_ms);
-        events.push(EndpointEvent::EndpointReached {
+        events.push(SampleEndpointEvent::EndpointReached {
+            start_sample,
+            end_sample: end_sample.max(start_sample),
             range_ms: UtteranceRangeMs { start_ms, end_ms },
             reason,
         });
