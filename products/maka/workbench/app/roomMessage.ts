@@ -865,4 +865,32 @@ export function normalizeRestoredRoomDraft(input: {
       ? candidate
       : null;
   return { extraMentions, replyAutoMention };
+
+export type RoomSearchState<T> =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly query: string }
+  | { readonly kind: 'error'; readonly query: string; readonly message: string }
+  | { readonly kind: 'empty'; readonly query: string }
+  | { readonly kind: 'results'; readonly query: string; readonly items: readonly T[] };
+
+export function beginRoomSearch<T>(rawQuery: string): RoomSearchState<T> {
+  const query = rawQuery.trim();
+  if (!query) return { kind: 'idle' };
+  return { kind: 'loading', query };
+}
+
+export function resolveRoomSearchSuccess<T>(
+  query: string,
+  items: readonly T[],
+): RoomSearchState<T> {
+  if (items.length === 0) return { kind: 'empty', query };
+  return { kind: 'results', query, items };
+}
+
+export function resolveRoomSearchError<T>(query: string, message: string): RoomSearchState<T> {
+  return { kind: 'error', query, message };
+}
+
+export function canJumpRoomSearch<T>(state: RoomSearchState<T>, rawQuery: string): boolean {
+  return state.kind === 'results' && state.query === rawQuery.trim();
 }

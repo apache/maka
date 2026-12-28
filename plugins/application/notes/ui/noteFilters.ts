@@ -90,6 +90,36 @@ export function clearNoteFilters(
   };
 }
 
+/** Stable key representing the active filter criteria (excluding sort order). */
+export function noteFilterSignature(state: NoteFilterState): string {
+  return JSON.stringify([
+    state.query.trim().toLowerCase(),
+    state.status ?? null,
+    state.priority ?? null,
+    state.tag?.toLowerCase() ?? null,
+  ]);
+}
+
+export function toggleFolderPath(current: ReadonlySet<string>, path: string): ReadonlySet<string> {
+  const next = new Set(current);
+  if (next.has(path)) next.delete(path);
+  else next.add(path);
+  return next;
+}
+
+export function isNotesFolderCollapsed(
+  path: string,
+  state: {
+    readonly filtered: boolean;
+    readonly defaultCollapsed: boolean;
+    readonly regular: ReadonlySet<string>;
+    readonly filteredCollapsed: ReadonlySet<string>;
+  },
+): boolean {
+  if (state.filtered) return state.filteredCollapsed.has(path);
+  return state.defaultCollapsed ? !state.regular.has(path) : state.regular.has(path);
+}
+
 export function matchesNoteMetadataFilters(
   note: Pick<FilterableNote, 'status' | 'priority' | 'tags'>,
   state: Pick<NoteFilterState, 'status' | 'priority' | 'tag'>,

@@ -92,7 +92,11 @@ import {
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
-import { workingFileEntries } from './workingChanges';
+import {
+  canShowSingleFilePager,
+  mergeCollapsedDiffPaths,
+  workingFileEntries,
+} from './workingChanges';
 import {
   Button,
   bodyTextStyle,
@@ -1106,9 +1110,14 @@ export function ChangesStudio(props: {
   };
 
   const toggleAllCollapsed = (collapse: boolean) => {
-    const next: Record<string, boolean> = {};
-    for (const row of filteredFileRows()) {
-      next[row.diffPath] = collapse;
+    const rows = filteredFileRows();
+    const next = mergeCollapsedDiffPaths(
+      studio().collapsedPaths,
+      rows.map((row) => row.diffPath),
+      collapse,
+    );
+    if (!next) return;
+    for (const row of rows) {
       if (collapse) diffRef?.collapseFile(row.diffPath);
       else diffRef?.expandFile(row.diffPath);
     }
@@ -1913,33 +1922,37 @@ export function ChangesStudio(props: {
             }
           >
             <View style={{ gap: 2 }}>
-              <Button
-                accessibilityLabel={tr('Collapse all files')}
-                onPress={() => {
-                  moreMenuOpen.set(false);
-                  toggleAllCollapsed(true);
-                }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="compaction" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Collapse all files')}
-                </Text>
-              </Button>
-              <Button
-                accessibilityLabel={tr('Expand all files')}
-                onPress={() => {
-                  moreMenuOpen.set(false);
-                  toggleAllCollapsed(false);
-                }}
-                style={menuRowStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="expand" size={14} color={C.secondary} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Expand all files')}</Text>
-              </Button>
-              <View style={menuSeparatorStyle()} />
+              <If when={filteredFileRows().length > 0}>
+                <Button
+                  accessibilityLabel={tr('Collapse all files')}
+                  onPress={() => {
+                    moreMenuOpen.set(false);
+                    toggleAllCollapsed(true);
+                  }}
+                  style={menuRowStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="compaction" size={14} color={C.secondary} />
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Collapse all files')}
+                  </Text>
+                </Button>
+                <Button
+                  accessibilityLabel={tr('Expand all files')}
+                  onPress={() => {
+                    moreMenuOpen.set(false);
+                    toggleAllCollapsed(false);
+                  }}
+                  style={menuRowStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="expand" size={14} color={C.secondary} />
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Expand all files')}
+                  </Text>
+                </Button>
+                <View style={menuSeparatorStyle()} />
+              </If>
               <Button
                 accessibilityLabel={tr('Wrap lines')}
                 onPress={() => {
@@ -1962,7 +1975,7 @@ export function ChangesStudio(props: {
                 </If>
               </Button>
               <Button
-                accessibilityLabel={tr('Large diff — showing one file at a time')}
+                accessibilityLabel={tr('Single-file mode')}
                 onPress={() => {
                   patchStudio({ singleFileOverride: !singleFileMode() });
                   moreMenuOpen.set(false);
@@ -1972,7 +1985,7 @@ export function ChangesStudio(props: {
               >
                 <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                  {tr('Previous file').replace(/\s.*$/, '') ? '1 / N' : '1 / N'}
+                  {tr('Single-file mode')}
                 </Text>
                 <If when={singleFileMode()}>
                   <Icon name="check" size={14} color={C.accentText} />
@@ -2030,23 +2043,27 @@ export function ChangesStudio(props: {
             />
           </Button>
 
-          <Button
-            accessibilityLabel={allCollapsed() ? tr('Expand all files') : tr('Collapse all files')}
-            tooltip={textTooltip(() =>
-              allCollapsed() ? tr('Expand all files') : tr('Collapse all files'),
-            )}
-            onPress={() => toggleAllCollapsed(!allCollapsed())}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(4),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="compaction" size={13} color={C.secondary} />
-          </Button>
+          <If when={filteredFileRows().length > 0}>
+            <Button
+              accessibilityLabel={
+                allCollapsed() ? tr('Expand all files') : tr('Collapse all files')
+              }
+              tooltip={textTooltip(() =>
+                allCollapsed() ? tr('Expand all files') : tr('Collapse all files'),
+              )}
+              onPress={() => toggleAllCollapsed(!allCollapsed())}
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: radius(4),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="compaction" size={13} color={C.secondary} />
+            </Button>
+          </If>
 
           <Button
             accessibilityLabel={tr('Changed files')}
@@ -2178,7 +2195,7 @@ export function ChangesStudio(props: {
                   </View>
                 }
               >
-                <If when={singleFileMode()}>
+                <If when={canShowSingleFilePager(singleFileMode(), filteredFileRows().length)}>
                   <View
                     style={{
                       height: 32,
@@ -2256,6 +2273,7 @@ export function ChangesStudio(props: {
                         justifyContent: 'center',
                         alignItems: 'center',
                         padding: 24,
+                        gap: 10,
                       }}
                     >
                       <Text style={{ ...captionTextStyle, color: C.muted }}>
@@ -2263,6 +2281,29 @@ export function ChangesStudio(props: {
                           ? tr('No matching changes.')
                           : tr('Diff is too large to display inline.')}
                       </Text>
+                      <If
+                        when={
+                          filteredFileRows().length === 0 && Boolean(studio().filterQuery.trim())
+                        }
+                      >
+                        <Button
+                          accessibilityLabel={tr('Clear filter')}
+                          onPress={() => patchStudio({ filterQuery: '', activeFileIndex: 0 })}
+                          style={{
+                            ...controlStyle(),
+                            height: 28,
+                            paddingHorizontal: 10,
+                            borderRadius: radius(8),
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.text }}>
+                            {tr('Clear filter')}
+                          </Text>
+                        </Button>
+                      </If>
                     </View>
                   }
                 >

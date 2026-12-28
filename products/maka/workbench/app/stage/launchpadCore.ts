@@ -175,3 +175,81 @@ export function parseStageUriTarget(raw: string): { uri: string; scheme: string 
   const scheme = match[1].toLowerCase();
   return { uri: `${scheme}:${match[2]}`, scheme };
 }
+
+export type LaunchpadSearchEntry<StageItem, PullItem, WorktreeItem, FileItem> =
+  | { readonly kind: 'stage'; readonly item: StageItem }
+  | { readonly kind: 'direct-pr'; readonly number: number }
+  | { readonly kind: 'pull'; readonly item: PullItem }
+  | { readonly kind: 'worktree'; readonly item: WorktreeItem }
+  | { readonly kind: 'file'; readonly item: FileItem };
+
+export function parseLaunchpadPrNumber(query: string, workspaceAllowed: boolean): number | null {
+  if (!workspaceAllowed) return null;
+  const match = /^#?(\d+)$/.exec(query.trim());
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+/**
+ * Builds the single ordered list of Launchpad instant-search entries used by both
+ * visual rendering and Enter submission. Async stage/file batches are included only
+ * when their query matches the current trimmed query, preventing stale opens while
+ * a newer search is in flight.
+ */
+export function buildLaunchpadSearchEntries<
+  StageItem,
+  PullItem extends { readonly number: number },
+  WorktreeItem,
+  FileItem,
+>(input: {
+  query: string;
+  workspaceAllowed: boolean;
+  stageResults: { readonly query: string; readonly items: readonly StageItem[] };
+  pulls: readonly PullItem[];
+  worktrees: readonly WorktreeItem[];
+  fileResults: { readonly query: string; readonly items: readonly FileItem[] };
+}): LaunchpadSearchEntry<StageItem, PullItem, WorktreeItem, FileItem>[] {
+  const q = input.query.trim();
+  if (!q) return [];
+  const entries: LaunchpadSearchEntry<StageItem, PullItem, WorktreeItem, FileItem>[] = [];
+
+  if (input.stageResults.query === q) {
+    for (const item of input.stageResults.items) {
+      entries.push({ kind: 'stage', item });
+    }
+  }
+
+  if (!input.workspaceAllowed) {
+    return entries;
+  }
+
+  const parsedPr = parseLaunchpadPrNumber(q, input.workspaceAllowed);
+  if (parsedPr !== null) {
+    const exactPull = input.pulls.find((p) => p.number === parsedPr);
+    if (exactPull) {
+      entries.push({ kind: 'pull', item: exactPull });
+    } else {
+      entries.push({ kind: 'direct-pr', number: parsedPr });
+    }
+    for (const item of input.pulls) {
+      if (item.number !== parsedPr) entries.push({ kind: 'pull', item });
+    }
+  } else {
+    for (const item of input.pulls) {
+      entries.push({ kind: 'pull', item });
+    }
+  }
+
+  for (const item of input.worktrees) {
+    entries.push({ kind: 'worktree', item });
+  }
+
+  if (input.fileResults.query === q) {
+    for (const item of input.fileResults.items) {
+      entries.push({ kind: 'file', item });
+    }
+  }
+
+  return entries;
+}

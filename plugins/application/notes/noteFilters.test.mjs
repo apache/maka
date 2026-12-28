@@ -40,9 +40,12 @@ import {
   filterAndSortNotes,
   formatPriorityBadge,
   hasActiveMetadataFilter,
+  isNotesFolderCollapsed,
+  noteFilterSignature,
   normalizeNotePriority,
   normalizeNoteStatus,
   normalizeNoteTag,
+  toggleFolderPath,
   prioritySortRank,
   truncateCodePoints,
   upsertWorkspaceMarkdownEntry,
@@ -782,4 +785,68 @@ test('resolveNotesStageRoute never falls back to opening or creating personal no
     resolveNotesStageRoute(undefined, { workspaceAllowed: false, hasCurrentDoc: true }),
     { kind: 'noop' },
   );
+});
+
+test('filtered folder collapse state stays isolated from regular folder state and resets on filter changes', () => {
+  const regular = new Set(['archive']);
+  let filteredCollapsed = new Set();
+
+  // While filtering, folders start expanded even if collapsed in regular mode.
+  assert.equal(
+    isNotesFolderCollapsed('archive', {
+      filtered: true,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: true,
+      defaultCollapsed: true,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+
+  // Collapsing "work" during filtering provides immediate feedback without mutating regular state.
+  filteredCollapsed = toggleFolderPath(filteredCollapsed, 'work');
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: true,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    true,
+  );
+  // Exiting filter restores original regular state: "work" stays expanded, "archive" stays collapsed.
+  assert.equal(
+    isNotesFolderCollapsed('work', {
+      filtered: false,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    false,
+  );
+  assert.equal(
+    isNotesFolderCollapsed('archive', {
+      filtered: false,
+      defaultCollapsed: false,
+      regular,
+      filteredCollapsed,
+    }),
+    true,
+  );
+
+  // Filter signature tracks query/status/priority/tag changes while ignoring sort order changes.
+  const base = { ...DEFAULT_NOTE_FILTER_STATE, query: 'alpha', tag: 'UI' };
+  assert.equal(
+    noteFilterSignature(base),
+    noteFilterSignature({ ...base, query: '  ALPHA  ', tag: 'ui', sortBy: 'title' }),
+  );
+  assert.notEqual(noteFilterSignature(base), noteFilterSignature({ ...base, query: 'beta' }));
 });
