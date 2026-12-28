@@ -22,7 +22,7 @@ use maka_agent_facts::configuration::policy::NetworkProxy;
 use maka_agent_facts::configuration::policy::ProxyProtocol;
 use reqwest::{ClientBuilder, Proxy, Url};
 use std::{
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Duration,
 };
@@ -154,24 +154,7 @@ impl Policy {
             // Both HTTP and WS let the proxy resolve the destination hostname.
             ProxyProtocol::Socks5 => "socks5h",
         };
-        let host = settings.host.trim();
-        let host = if host.parse::<Ipv6Addr>().is_ok() {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
-        let mut url = Url::parse(&format!("{scheme}://{host}:{}/", settings.port))
-            .map_err(|_| Error::InvalidProxy)?;
-        if settings.port == 0
-            || url.host_str().is_none()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(Error::InvalidProxy);
-        }
+        let mut url = parse_proxy_url(scheme, &settings.host, settings.port)?;
         if settings.auth_enabled {
             let password = password.ok_or(Error::MissingCredentials)?;
             if settings.username.is_empty() {
@@ -249,6 +232,80 @@ fn redirect_allowed(original: &Url, next: &Url, previous_count: usize) -> Result
     }
 }
 
+pub fn is_bare_host(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let ip = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    if ip.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if value.len() > 253 {
+        return false;
+    }
+    let trimmed = value.trim_end_matches('.');
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_proxy_url(scheme: &str, raw_host: &str, port: u16) -> Result<Url, Error> {
+    if port == 0 {
+        return Err(Error::InvalidProxy);
+    }
+    let host = raw_host.trim();
+    let host = if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let url = Url::parse(&format!("{scheme}://{host}:{port}/")).map_err(|_| Error::InvalidProxy)?;
+    if url.host_str().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Error::InvalidProxy);
+    }
+    Ok(url)
+}
+
+pub fn validated_proxy_host(raw: &str) -> Option<&str> {
+    let host = raw.trim();
+    (is_bare_host(host) && parse_proxy_url("http", host, 80).is_ok()).then_some(host)
+}
+
+fn parse_ipv4_cidr(pattern: &str) -> Option<(Ipv4Addr, u32)> {
+    let (base, prefix) = pattern.split_once('/')?;
+    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let base = base.parse::<Ipv4Addr>().ok()?;
+    let prefix = prefix.parse::<u32>().ok()?;
+    (prefix <= 32).then_some((base, prefix))
+}
+
+pub fn is_valid_bypass_pattern(raw: &str) -> bool {
+    let s = raw.trim();
+    s == "*"
+        || is_bare_host(s)
+        || s.strip_prefix("*.").is_some_and(is_bare_host)
+        || s.strip_suffix(".*").is_some_and(is_bare_host)
+        || parse_ipv4_cidr(s).is_some()
+}
+
 fn bypasses(host: &str, patterns: &[String]) -> bool {
     let host = host.trim_matches(['[', ']']).to_lowercase();
     patterns.iter().any(|raw| {
@@ -265,22 +322,12 @@ fn bypasses(host: &str, patterns: &[String]) -> bool {
         if let Some(prefix) = pattern.strip_suffix(".*") {
             return host.starts_with(&format!("{prefix}."));
         }
-        let Some((base, prefix)) = pattern.split_once('/') else {
+        let Some((base, prefix)) = parse_ipv4_cidr(&pattern) else {
             return false;
         };
-        if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
-        let (Ok(host), Ok(base), Ok(prefix)) = (
-            host.parse::<Ipv4Addr>(),
-            base.parse::<Ipv4Addr>(),
-            prefix.parse::<u32>(),
-        ) else {
+        let Ok(host) = host.parse::<Ipv4Addr>() else {
             return false;
         };
-        if prefix > 32 {
-            return false;
-        }
         let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
         u32::from(host) & mask == u32::from(base) & mask
     })
@@ -356,6 +403,54 @@ mod tests {
                 expected,
                 "{host} {pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn host_and_bypass_validators_match_runtime_policy() {
+        for valid in ["proxy.local", "localhost", "192.168.1.9", "::1", "[::1]"] {
+            assert!(is_bare_host(valid), "{valid}");
+            assert_eq!(validated_proxy_host(&format!(" {valid} ")), Some(valid));
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "-bad",
+            "bad-",
+            "api_key_secret",
+            "proxy.local:8080",
+            "user:pw@proxy.local",
+            "http://alice:superpass@proxy.local:8080",
+            "socks5://alice:p%40ss@[::1]:1080",
+            "999.999.999.999",
+        ] {
+            assert_eq!(validated_proxy_host(invalid), None, "{invalid}");
+        }
+        assert!(!is_bare_host("api_key_secret"));
+
+        for valid in [
+            "*",
+            "localhost",
+            "*.example.org",
+            "10.*",
+            "10.0.0.0/8",
+            "0.0.0.0/0",
+            "::1",
+        ] {
+            assert!(is_valid_bypass_pattern(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "api_key_secret",
+            "fe80::/10",
+            "::1/128",
+            "192.168.1.0/33",
+            "192.168.1.0/+24",
+            "proxy-user:password@private",
+            "https://bad/?access_token=leaky",
+        ] {
+            assert!(!is_valid_bypass_pattern(invalid), "{invalid}");
         }
     }
 }

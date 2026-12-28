@@ -343,10 +343,14 @@ impl ToolExecutor for AutomationTools {
         }
         if name == settings_tools::GET {
             return Box::pin(async move {
-                settings_tools::execute_get(owner, cancellation)
-                    .await?
-                    .into_code_value()
-                    .map_err(failed)
+                settings_tools::execute_get(
+                    owner,
+                    settings_tools::ReadOnlyScope::Restricted,
+                    cancellation,
+                )
+                .await?
+                .into_code_value()
+                .map_err(failed)
             });
         }
         if name == quick_tools_tools::GET {

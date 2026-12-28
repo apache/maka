@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Owner, ToolError};
+use super::{Owner, ReadOnlyScope, ToolError};
 use maka_agent_facts::{
     configuration::{
         CredentialState, CredentialVaultQueryResult,
@@ -25,23 +25,18 @@ use maka_agent_facts::{
             BakaChoiceAutoExpire, DictationProtocol, DictationTarget, ImageGenerationPolicy,
             NetworkProxy, ProxyProtocol, RuntimePolicy, ShellPreference, network_update,
         },
-        quick_tools::{QuickToolsPlatform, ScreenshotInkColor, ScreenshotInkSize},
     },
     execution::SandboxMode,
 };
 use maka_host_runtime::application::host::remote_access::BuiltinServerSummary;
 use serde::Serialize;
-use std::net::IpAddr;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReadOnlySettings<'a> {
-    network_proxy: ProxySummary<'a>,
-    remote_access: RemoteAccessSummary,
-    builtin_server: Option<BuiltinServerSummary>,
-    shell: ShellSummary<'a>,
+    #[serde(flatten)]
+    host_environment: Option<HostEnvironmentSummary<'a>>,
     dictation: DictationSummary<'a>,
-    quick_tools: QuickToolsSummary,
     model_connections: Vec<ConnectionSummary>,
     remote_model_sharing: SharingSummary,
     image_generation: ImageSummary,
@@ -49,9 +44,16 @@ pub(super) struct ReadOnlySettings<'a> {
     prompt_templates: TemplateSummary,
     external_agents: ExternalSummary,
     baka_choice_auto_expire: BakaChoiceAutoExpire,
-    mcp: McpSummary,
-    plugins: &'a PluginSummary,
     agent: AgentSummary,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostEnvironmentSummary<'a> {
+    network_proxy: ProxySummary<'a>,
+    remote_access: RemoteAccessSummary,
+    builtin_server: Option<BuiltinServerSummary>,
+    shell: ShellSummary<'a>,
 }
 
 #[derive(Serialize)]
@@ -59,7 +61,7 @@ pub(super) struct ReadOnlySettings<'a> {
 struct ProxySummary<'a> {
     enabled: bool,
     protocol: ProxyProtocol,
-    host: Option<String>,
+    host: Option<&'a str>,
     port: u16,
     auth_enabled: bool,
     auth_configured: bool,
@@ -67,72 +69,22 @@ struct ProxySummary<'a> {
     auto_bypass_domains: Vec<&'a str>,
 }
 
-fn bare_host(value: &str) -> bool {
-    let ip = value
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .unwrap_or(value);
-    ip.parse::<IpAddr>().is_ok()
-        || (value.len() <= 253
-            && value.trim_end_matches('.').split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            }))
-}
-
 fn bypass_patterns(patterns: &[String]) -> Vec<&str> {
     patterns
         .iter()
         .map(|s| s.trim())
-        .filter(|s| {
-            *s == "*"
-                || bare_host(s)
-                || s.strip_prefix("*.").is_some_and(bare_host)
-                || s.strip_suffix(".*").is_some_and(bare_host)
-                || s.split_once('/').is_some_and(|(ip, bits)| {
-                    ip.parse::<IpAddr>().is_ok_and(|addr| {
-                        bits.parse::<u8>()
-                            .is_ok_and(|bits| bits <= if addr.is_ipv4() { 32 } else { 128 })
-                    })
-                })
-        })
+        .filter(|s| maka_network::is_valid_bypass_pattern(s))
         .collect()
-}
-
-fn proxy_endpoint(raw: &str) -> Option<(String, bool)> {
-    if bare_host(raw) {
-        return Some((raw.to_owned(), false));
-    }
-    let (scheme, authority) = raw.split_once("://").unwrap_or(("http", raw));
-    if !matches!(scheme, "http" | "https" | "socks5")
-        || authority
-            .trim_end_matches('/')
-            .contains(['/', '\\', '?', '#'])
-    {
-        return None;
-    }
-    let parsed = reqwest::Url::parse(&format!("{scheme}://{authority}")).ok()?;
-    let host = parsed.host_str()?;
-    bare_host(host).then(|| {
-        (
-            host.to_owned(),
-            !parsed.username().is_empty() || parsed.password().is_some(),
-        )
-    })
 }
 
 impl<'a> ProxySummary<'a> {
     fn new(proxy: &'a NetworkProxy, password_configured: bool) -> Self {
-        let endpoint = proxy_endpoint(&proxy.host);
         Self {
             enabled: proxy.enabled,
             protocol: proxy.protocol,
             auth_enabled: proxy.auth_enabled,
-            auth_configured: password_configured
-                || endpoint.as_ref().is_some_and(|(_, auth)| *auth),
-            host: endpoint.map(|(host, _)| host),
+            auth_configured: password_configured,
+            host: maka_network::validated_proxy_host(&proxy.host),
             port: proxy.port,
             bypass: bypass_patterns(&proxy.bypass_list),
             auto_bypass_domains: bypass_patterns(&proxy.auto_bypass_domains),
@@ -162,34 +114,67 @@ struct ShellSummary<'a> {
     isolated_workspaces: bool,
 }
 
+fn eq_windows_dir(dir: &str, expected: &str) -> bool {
+    dir.len() == expected.len()
+        && dir.bytes().zip(expected.bytes()).all(|(actual, want)| {
+            if want == b'\\' {
+                actual == b'\\' || actual == b'/'
+            } else {
+                actual.eq_ignore_ascii_case(&want)
+            }
+        })
+}
+
 fn shell_executable(path: &str) -> Option<&str> {
+    const KNOWN_SHELLS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "nu",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "git-bash",
+    ];
+    const WINDOWS_DIRS: &[&str] = &[
+        r"C:\Program Files\Git\bin\",
+        r"C:\Program Files\Git\",
+        r"C:\Windows\System32\",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\",
+    ];
+
     let name = path.rsplit(['/', '\\']).next()?;
-    let stem = name.strip_suffix(".exe").unwrap_or(name);
-    if !matches!(
-        stem,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ksh"
-            | "nu"
-            | "pwsh"
-            | "powershell"
-            | "cmd"
-            | "git-bash"
-    ) {
+    let stem = match name.as_bytes() {
+        [prefix @ .., b'.', e1, x, e2]
+            if e1.eq_ignore_ascii_case(&b'e')
+                && x.eq_ignore_ascii_case(&b'x')
+                && e2.eq_ignore_ascii_case(&b'e') =>
+        {
+            std::str::from_utf8(prefix).ok()?
+        }
+        _ => name,
+    };
+    if !KNOWN_SHELLS
+        .iter()
+        .any(|known| stem.eq_ignore_ascii_case(known))
+    {
         return None;
     }
     let directory = path.strip_suffix(name)?;
-    Some(match directory {
-        "/bin/"
-        | "/usr/bin/"
-        | "/usr/local/bin/"
-        | "/opt/homebrew/bin/"
-        | r"C:\Program Files\Git\bin\"
-        | r"C:\Program Files\Git\"
-        | r"C:\Windows\System32\" => path,
-        _ => name,
+    let is_standard_unix = matches!(
+        directory,
+        "/bin/" | "/usr/bin/" | "/usr/local/bin/" | "/opt/homebrew/bin/"
+    );
+    let is_standard_windows = WINDOWS_DIRS
+        .iter()
+        .any(|standard| eq_windows_dir(directory, standard));
+    Some(if is_standard_unix || is_standard_windows {
+        path
+    } else {
+        name
     })
 }
 
@@ -201,52 +186,6 @@ struct DictationSummary<'a> {
     allow_loopback: bool,
     language: Option<&'a str>,
     prompt_configured: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct QuickToolsSummary {
-    connected_clients: usize,
-    latest: Option<DesktopSummary>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DesktopSummary {
-    platform: QuickToolsPlatform,
-    tools_enabled: bool,
-    launcher_shortcut: String,
-    command_count: usize,
-    customized_command_count: usize,
-    clipboard_history_limit: u16,
-    quick_qa_sync_questions: bool,
-    screenshot_color: ScreenshotInkColor,
-    screenshot_size: ScreenshotInkSize,
-    screenshot_picture_boxes: bool,
-}
-
-impl QuickToolsSummary {
-    fn read(owner: &Owner) -> Self {
-        let (latest, clients) = owner.quick_tools.read_snapshot(None);
-        Self {
-            connected_clients: clients.len(),
-            latest: latest.map(|client| {
-                let settings = client.settings;
-                DesktopSummary {
-                    platform: client.platform,
-                    tools_enabled: settings.tools_enabled,
-                    launcher_shortcut: settings.launcher_shortcut,
-                    command_count: client.commands.len(),
-                    customized_command_count: settings.commands.len(),
-                    clipboard_history_limit: settings.clipboard_history_limit.as_u16(),
-                    quick_qa_sync_questions: settings.quick_qa_sync_questions,
-                    screenshot_color: settings.screenshot.color,
-                    screenshot_size: settings.screenshot.size,
-                    screenshot_picture_boxes: settings.screenshot.picture_boxes,
-                }
-            }),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -333,34 +272,6 @@ struct ExternalSummary {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct McpSummary {
-    server_count: usize,
-    preapproved_count: usize,
-    read_only_tool_count: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(in crate::owner) struct PluginSummary {
-    instance_count: usize,
-    disabled_count: usize,
-}
-
-impl PluginSummary {
-    pub(in crate::owner) fn from_plan(plan: &maka_plugin_core::plan::Plan) -> Self {
-        Self {
-            instance_count: plan.instances().len(),
-            disabled_count: plan
-                .instances()
-                .values()
-                .filter(|instance| instance.disabled)
-                .count(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AgentSummary {
     import_root_count: usize,
     skill_library_configured: bool,
@@ -398,29 +309,64 @@ impl<'a> ReadOnlySettings<'a> {
     pub(super) async fn read(
         owner: &'a Owner,
         policy: &'a RuntimePolicy,
+        scope: ReadOnlyScope,
     ) -> Result<Self, ToolError> {
         let store = &owner.configuration;
-        let remote = store
-            .remote_access_config()
-            .await
-            .map_err(|_| ToolError::Failed("Remote access settings unavailable".into()))?;
         let catalog = store
             .connection_summaries()
             .await
             .map_err(|_| ToolError::Failed("Model connection summaries unavailable".into()))?;
-        let auth = store
-            .credential_status(network_update::locator())
-            .await
-            .map_err(|_| ToolError::Failed("Proxy credential status unavailable".into()))?;
-        let password_configured = match auth {
-            CredentialVaultQueryResult::Status { status } => {
-                matches!(status.state, CredentialState::Configured { .. })
+        let settings = &owner.settings;
+        let host_environment = match scope {
+            ReadOnlyScope::Full => {
+                let remote = store
+                    .remote_access_config()
+                    .await
+                    .map_err(|_| ToolError::Failed("Remote access settings unavailable".into()))?;
+                let auth = store
+                    .credential_status(network_update::locator())
+                    .await
+                    .map_err(|_| ToolError::Failed("Proxy credential status unavailable".into()))?;
+                let password_configured = match auth {
+                    CredentialVaultQueryResult::Status { status } => {
+                        matches!(status.state, CredentialState::Configured { .. })
+                    }
+                    CredentialVaultQueryResult::ConnectionNotFound => {
+                        return Err(ToolError::Failed(
+                            "Proxy credential status unavailable".into(),
+                        ));
+                    }
+                };
+                Some(HostEnvironmentSummary {
+                    network_proxy: ProxySummary::new(&policy.network_proxy, password_configured),
+                    remote_access: RemoteAccessSummary {
+                        enabled: remote.enabled,
+                        relay_only: remote.relay_only,
+                        relay_count: remote.relays.len(),
+                        authenticated_relay_count: remote
+                            .relays
+                            .iter()
+                            .filter(|r| r.has_auth_token)
+                            .count(),
+                        custom_ca_count: remote
+                            .relays
+                            .iter()
+                            .filter(|r| r.ca_der_path.is_some())
+                            .count(),
+                    },
+                    builtin_server: owner.builtin_server.summary(),
+                    shell: ShellSummary {
+                        preference: policy.shell.preference,
+                        executable: shell_executable(&policy.shell.executable),
+                        executable_configured: !policy.shell.executable.is_empty(),
+                        titles: policy.shell.titles,
+                        default_sandbox_mode: policy.chat_defaults.sandbox_mode,
+                        request_permissions: settings.permissions.request_permissions,
+                        isolated_workspaces: settings.isolated_workspaces,
+                    },
+                })
             }
-            CredentialVaultQueryResult::ConnectionNotFound => {
-                return Err(ToolError::Failed(
-                    "Proxy credential status unavailable".into(),
-                ));
-            }
+            ReadOnlyScope::Restricted => None,
         };
         let dictation = &policy.dictation;
         let (dictation_id, protocol, model_configured) = match &dictation.target {
@@ -449,36 +395,10 @@ impl<'a> ReadOnlySettings<'a> {
             ),
         };
         let model_connections = ConnectionSummary::project(catalog, dictation_id, image_id)?;
-        let settings = &owner.settings;
         let storage = policy.storage_lifecycle;
         let sharing = policy.remote_model_sharing;
         Ok(Self {
-            network_proxy: ProxySummary::new(&policy.network_proxy, password_configured),
-            remote_access: RemoteAccessSummary {
-                enabled: remote.enabled,
-                relay_only: remote.relay_only,
-                relay_count: remote.relays.len(),
-                authenticated_relay_count: remote
-                    .relays
-                    .iter()
-                    .filter(|r| r.has_auth_token)
-                    .count(),
-                custom_ca_count: remote
-                    .relays
-                    .iter()
-                    .filter(|r| r.ca_der_path.is_some())
-                    .count(),
-            },
-            builtin_server: owner.builtin_server.summary(),
-            shell: ShellSummary {
-                preference: policy.shell.preference,
-                executable: shell_executable(&policy.shell.executable),
-                executable_configured: !policy.shell.executable.is_empty(),
-                titles: policy.shell.titles,
-                default_sandbox_mode: policy.chat_defaults.sandbox_mode,
-                request_permissions: settings.permissions.request_permissions,
-                isolated_workspaces: settings.isolated_workspaces,
-            },
+            host_environment,
             dictation: DictationSummary {
                 protocol,
                 model_configured,
@@ -493,7 +413,6 @@ impl<'a> ReadOnlySettings<'a> {
                 }),
                 prompt_configured: dictation.prompt.is_some(),
             },
-            quick_tools: QuickToolsSummary::read(owner),
             model_connections,
             remote_model_sharing: SharingSummary {
                 enabled: sharing.enabled,
@@ -526,20 +445,6 @@ impl<'a> ReadOnlySettings<'a> {
                 external_runtime_configured: settings.external.is_some(),
             },
             baka_choice_auto_expire: policy.baka_choice_auto_expire,
-            mcp: McpSummary {
-                server_count: settings.mcp_servers.len(),
-                preapproved_count: settings
-                    .mcp_servers
-                    .iter()
-                    .filter(|s| s.preapproved)
-                    .count(),
-                read_only_tool_count: settings
-                    .mcp_servers
-                    .iter()
-                    .map(|s| s.read_only_tools.len())
-                    .sum(),
-            },
-            plugins: &owner.deployment_plugins,
             agent: AgentSummary::from_owner(owner),
         })
     }
@@ -550,26 +455,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_endpoints_and_private_executable_paths_do_not_fall_back_to_raw_text() {
+    fn proxy_summary_aligns_with_network_policy_and_never_echoes_malformed_hosts() {
         for raw in [
+            "http://alice:superpass@proxy.local:8080",
+            "socks5://alice:p%40ss@[::1]:1080",
             "http://user:password@",
             "http://user:pass/word@host",
             "https://user:password@proxy:99999",
             "http://proxy?token=secret",
             "http://proxy#secret",
             "file:///private/key",
+            "proxy.local:8080",
+            "api_key_secret",
+            "999.999.999.999",
         ] {
-            assert_eq!(proxy_endpoint(raw), None);
+            let proxy = NetworkProxy {
+                enabled: true,
+                protocol: ProxyProtocol::Http,
+                host: raw.into(),
+                port: 8080,
+                auth_enabled: false,
+                username: String::new(),
+                bypass_list: Vec::new(),
+                auto_bypass_domains: Vec::new(),
+            };
+            let summary = ProxySummary::new(&proxy, false);
+            assert_eq!(summary.host, None, "{raw}");
+            assert!(!summary.auth_configured, "{raw}");
         }
+
+        let valid = NetworkProxy {
+            enabled: true,
+            protocol: ProxyProtocol::Socks5,
+            host: " ::1 ".into(),
+            port: 1080,
+            auth_enabled: true,
+            username: "user".into(),
+            bypass_list: [
+                "*.example.org",
+                "10.0.0.0/8",
+                "fe80::/10",
+                "::1/128",
+                "api_key_secret",
+                "proxy-user:password@private",
+            ]
+            .map(String::from)
+            .to_vec(),
+            auto_bypass_domains: Vec::new(),
+        };
+        let without_vault = ProxySummary::new(&valid, false);
+        assert_eq!(without_vault.host, Some("::1"));
+        assert!(!without_vault.auth_configured);
+        assert_eq!(without_vault.bypass, vec!["*.example.org", "10.0.0.0/8"]);
+
+        let with_vault = ProxySummary::new(&valid, true);
+        assert_eq!(with_vault.host, Some("::1"));
+        assert!(with_vault.auth_configured);
+    }
+
+    #[test]
+    fn shell_executable_handles_windows_case_insensitivity_and_private_paths() {
         assert_eq!(
-            proxy_endpoint("socks5://alice:p%40ss@[::1]:1080"),
-            Some(("[::1]".into(), true))
+            shell_executable(r"C:\WINDOWS\system32\cmd.exe"),
+            Some(r"C:\WINDOWS\system32\cmd.exe")
         );
-        assert_eq!(proxy_endpoint("::1"), Some(("::1".into(), false)));
+        assert_eq!(
+            shell_executable(r"C:\Windows\System32\PowerShell.EXE"),
+            Some(r"C:\Windows\System32\PowerShell.EXE")
+        );
+        assert_eq!(
+            shell_executable(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE"),
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE")
+        );
+        assert_eq!(
+            shell_executable(r"C:\Program Files\Git\bin\BASH.EXE"),
+            Some(r"C:\Program Files\Git\bin\BASH.EXE")
+        );
+        assert_eq!(
+            shell_executable("c:/windows/system32/cmd.exe"),
+            Some("c:/windows/system32/cmd.exe")
+        );
+        assert_eq!(shell_executable("PowerShell.EXE"), Some("PowerShell.EXE"));
+        assert_eq!(
+            shell_executable(r"C:\Users\alice\private\PowerShell.EXE"),
+            Some("PowerShell.EXE")
+        );
         assert_eq!(
             shell_executable("/Users/alice/private/bin/bash"),
             Some("bash")
         );
         assert_eq!(shell_executable("sh -c private-command"), None);
+        assert_eq!(shell_executable("/Users/测试/a.exe"), None);
     }
 }
