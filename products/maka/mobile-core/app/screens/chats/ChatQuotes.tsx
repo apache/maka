@@ -981,6 +981,7 @@ export function DraftQuoteStrip(props: {
                 ? tr('Show original: {text}', { text: text.slice(0, 80) })
                 : title + ' · ' + text.slice(0, 80)
             }
+            accessibilityValue={!props.sheet && note() ? { text: note()?.slice(0, 80) } : undefined}
             disabled={props.disabled}
             onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
             activeStyle={glassContentPressStyle()}
