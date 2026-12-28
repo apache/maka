@@ -214,6 +214,7 @@
   "Delete": "삭제",
   "Delete API key": "API 키 삭제",
   "Delete conversation?": "대화를 삭제할까요?",
+  "Delete the usage credential for “{name}”?": "“{name}”의 사용량 인증 정보를 삭제할까요?",
   "Delete usage credential": "사용량 인증 정보 삭제",
   "Delete {name}?": "{name}을(를) 삭제할까요?",
   "Denied": "거부됨",

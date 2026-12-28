@@ -214,6 +214,7 @@
   "Delete": "削除",
   "Delete API key": "API キーを削除",
   "Delete conversation?": "会話を削除しますか？",
+  "Delete the usage credential for “{name}”?": "「{name}」の使用量の認証情報を削除しますか？",
   "Delete usage credential": "使用量の認証情報を削除",
   "Delete {name}?": "{name} を削除しますか？",
   "Denied": "拒否済み",
