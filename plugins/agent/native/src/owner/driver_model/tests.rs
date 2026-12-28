@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use crate::owner::settings_test_support::{Boundary, Script};
 use maka_agent_facts::{
     cells::{CellEvent, CellId, CellOwner},
     configuration::CatalogMutationResult,
@@ -1773,6 +1774,16 @@ async fn setup_protocol_connections(
         .expect("create root"),
     );
     let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
+    let ids = register_protocol_connections(&config, base_url, specs).await;
+    config.shutdown().await.unwrap();
+    ids
+}
+
+async fn register_protocol_connections(
+    config: &Arc<ConfigurationStore>,
+    base_url: &str,
+    specs: &[ProtocolConnectionSpec<'_>],
+) -> Vec<String> {
     let mut ids = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         let ProtocolConnectionSpec {
@@ -1880,7 +1891,6 @@ async fn setup_protocol_connections(
         }
         ids.push(connection.connection_id);
     }
-    config.shutdown().await.unwrap();
     ids
 }
 
@@ -3087,6 +3097,178 @@ async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids
         trailing_user_texts.contains(&"{\"id\":10002,\"exit\":0,\"out\":\"done\"}"),
         "expected second follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
     );
+}
+
+async fn stalled_model(first: TurnPlan, baka: bool) -> (Boundary, Arc<Script>) {
+    use crate::owner::settings_test_support::{MODEL, mock_ai, reply};
+    let script = Arc::new(Script::default());
+    let mock = mock_ai(script.clone(), move |_, _, n| {
+        std::future::ready(if n == 0 {
+            Some(first.clone().push(maka_mock_ai::TurnEvent::Stall))
+        } else {
+            reply("continued after restart")
+        })
+    })
+    .await;
+    let url = mock.base_url();
+    let mut fx = Boundary::open(mock, baka).await;
+    let (provider, protocol) = if baka {
+        ("openai-responses-compatible", "openai-responses")
+    } else {
+        ("anthropic-compatible", "anthropic-messages")
+    };
+    fx.connection_id = register_protocol_connections(
+        &fx.config,
+        &url,
+        &[ProtocolConnectionSpec {
+            slug: "interrupted",
+            provider,
+            default_model: MODEL,
+            models: vec![(
+                MODEL,
+                json!({"contextWindow":128000, "codeMode":false, "apiProtocol":protocol}),
+            )],
+        }],
+    )
+    .await
+    .remove(0);
+    (fx, script)
+}
+
+enum AfterInterruption {
+    Replay,
+    Blocked,
+    Stopped,
+}
+
+#[tokio::test]
+async fn shutdown_after_empty_thinking_replays_the_frozen_request() {
+    check_interrupted_block(
+        json!({"type":"thinking","thinking":""}),
+        AfterInterruption::Replay,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stop_after_empty_thinking_does_not_replay() {
+    check_interrupted_block(
+        json!({"type":"thinking","thinking":""}),
+        AfterInterruption::Stopped,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn shutdown_after_partial_output_blocks_replay() {
+    for block in [
+        json!({"type":"text","text":"x"}),
+        json!({"type":"redacted_thinking","data":"opaque"}),
+        json!({"type":"tool_use","id":"call","name":"Read","input":{}}),
+    ] {
+        check_interrupted_block(block, AfterInterruption::Blocked).await;
+    }
+}
+
+async fn check_interrupted_block(block: Value, expected: AfterInterruption) {
+    use maka_agent_facts::model::assembly::PreviewPart;
+    let first = TurnPlan::new()
+        .push_stream_start()
+        .push(maka_mock_ai::TurnEvent::RawJson {
+            value: json!({"type":"content_block_start","index":0,"content_block":block}),
+        });
+    let (mut fx, script) = stalled_model(first, false).await;
+    let session = fx
+        .create_session_with_tools("Interrupted stream", &[])
+        .await;
+    let sent = fx.send(&session, json!("continue this")).await;
+    let (run, attempt) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(reader) = fx.owner.preview_reader(&session).await
+                && let Some(cut) = reader.borrow().as_ref()
+                && let Some(part) = cut.parts.first()
+                && (block["type"] != "text"
+                    || matches!(part, PreviewPart::Text {text, ..} if text.len_bytes() == 1))
+            {
+                return (cut.binding.execution.run_id, cut.binding.attempt_id);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("open model part");
+    if matches!(expected, AfterInterruption::Stopped) {
+        fx.mutate("stop", json!({"sessionId":session,"runId":run}))
+            .await;
+    }
+    let view = fx
+        .reactivate_external_with_seed(None, async |state, _, _| {
+            state.find_run(run).await.unwrap().unwrap()
+        })
+        .await;
+    let original = &view.attempts[&attempt];
+    assert_eq!(original.observed, 0);
+    match expected {
+        AfterInterruption::Replay => {
+            assert!(original.private_partial.is_some());
+            assert_eq!(
+                original.recovery,
+                Some(AttemptRecovery::FrozenRetrySafe { not_before: None })
+            );
+            tokio::time::timeout(Duration::from_secs(30), fx.wait_done(&session, &sent))
+                .await
+                .unwrap();
+            let completed = fx.owner.durable.find_run(run).await.unwrap().unwrap();
+            assert_eq!(completed.attempts.len(), 2);
+            assert!(completed.attempts.values().all(|a| a.step == original.step));
+            assert_eq!(script.calls.load(Ordering::SeqCst), 2);
+        }
+        AfterInterruption::Stopped => {
+            assert!(view.stopped);
+            assert_eq!(original.recovery, None);
+        }
+        AfterInterruption::Blocked => assert!(
+            matches!(original.recovery, Some(AttemptRecovery::Blocked { .. })),
+            "{block}: {original:?}"
+        ),
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn finish_turn_cancels_the_stream_without_retry() {
+    let first = TurnPlan::new()
+        .push_tool_call("call", "sleep", json!({}))
+        .push_reasoning("");
+    let (fx, script) = stalled_model(first, true).await;
+    let opened = fx
+        .mutate(
+            "openBaka",
+            json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+        )
+        .await;
+    let session = opened["sessionId"].as_str().unwrap();
+    let sent = fx
+        .send(session, json!({"message":"done", "backend":fx.backend()}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), fx.wait_done(session, &sent))
+        .await
+        .unwrap();
+    let run = fx
+        .owner
+        .durable
+        .latest_run(session.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let view = fx.owner.durable.find_run(run).await.unwrap().unwrap();
+    assert!(view.finish_requested());
+    assert_eq!(script.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(view.attempts.len(), 1);
+    let attempt = view.attempts.values().next().unwrap();
+    assert!(attempt.private_partial.is_some());
+    assert_eq!(attempt.recovery, None);
+    fx.shutdown().await;
 }
 
 #[tokio::test]

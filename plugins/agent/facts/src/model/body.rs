@@ -150,6 +150,10 @@ impl TextBuilder {
         Self::default()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.len_bytes() == 0
+    }
+
     pub(crate) fn push(&mut self, text: &str) {
         self.0.insert(self.0.len_chars(), text);
     }
