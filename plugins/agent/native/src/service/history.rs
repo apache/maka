@@ -1576,169 +1576,11 @@ async fn format_context_entry_header(
     Ok(header)
 }
 
-fn sanitize_excluded_tool_result_entry(entry: &str) -> Option<String> {
-    if entry.contains("Current pinned: [") {
-        return None;
-    }
-    for line in entry.lines() {
-        if let Some(rest) = line.strip_prefix("Result: ") {
-            let trimmed = rest.trim();
-            if trimmed.starts_with('{')
-                && trimmed.contains("\"maxPinned\"")
-                && serde_json::from_str::<serde_json::Value>(trimmed)
-                    .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
-            {
-                return None;
-            }
-        }
-    }
-    match maka_agent_state::recall::strip_recall_memory_facts(entry) {
-        Some(stripped) => Some(if stripped.is_empty() || stripped.ends_with('\n') {
-            stripped
-        } else {
-            format!("{stripped}\n")
-        }),
-        None => Some(entry.to_owned()),
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
-enum ExcludedToolResultAction {
+pub(super) enum ExcludedToolResultAction {
     SkipRow,
     ReplaceResult(String),
     Default,
-}
-
-fn classify_stored_external_return(
-    returned: &maka_agent_facts::external_effects::StoredExternalReturn,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::external_effects::StoredExternalReturn;
-    use maka_agent_facts::tool_output::{DurableToolProjection, StoredProjection, ToolOutput};
-    match returned {
-        StoredExternalReturn::Output {
-            projection, output, ..
-        } => {
-            if let ToolOutput::Operation(reply) = output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let ToolOutput::Json(value) = output
-                && maka_agent_state::recall::is_manage_memory_json(value)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-            if let (
-                StoredProjection::Inline(DurableToolProjection::Text { text }),
-                ToolOutput::Json(output_json),
-            ) = (projection, output)
-                && let Some(sanitized) =
-                    maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                        text,
-                        output_json,
-                    )
-            {
-                return ExcludedToolResultAction::ReplaceResult(sanitized);
-            }
-            ExcludedToolResultAction::Default
-        }
-        StoredExternalReturn::Failure { diagnostic, .. } => {
-            if diagnostic.contains("Current pinned: [") {
-                ExcludedToolResultAction::SkipRow
-            } else {
-                ExcludedToolResultAction::Default
-            }
-        }
-    }
-}
-
-async fn classify_excluded_tool_result(
-    data: &data::DataSource,
-    item: &maka_agent_state::session_history::source_tree::SourceItem,
-    row: &projection::Row,
-) -> ExcludedToolResultAction {
-    use maka_agent_facts::artifact::ToolReturn;
-    use maka_agent_facts::external_effects::{ExternalEffectEvent, StoredExternalReturn};
-    use maka_agent_facts::tool_output::{
-        AcceptedToolResult, DurableToolProjection, ReturnedToolResult, ToolOutput,
-    };
-    let maka_agent_state::session_history::source_tree::SourceItem::Canonical(canonical) = item
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    let Some((_, projection::Field::Content(reference))) = row
-        .fields
-        .iter()
-        .find(|(field, _)| *field == wire::SourceField::Result)
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    if matches!(
-        &canonical.recorded.fact,
-        Fact::ExternalEffect {
-            event: ExternalEffectEvent::Returned { .. },
-            ..
-        }
-    ) {
-        return match data::content::<StoredExternalReturn>(data, canonical.recorded.run, reference)
-            .await
-        {
-            Ok(returned) => classify_stored_external_return(&returned),
-            Err(_) => ExcludedToolResultAction::Default,
-        };
-    }
-    let Ok(accepted) =
-        data::content::<AcceptedToolResult>(data, canonical.recorded.run, reference).await
-    else {
-        return ExcludedToolResultAction::Default;
-    };
-    match accepted {
-        AcceptedToolResult::Host { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-                && let ToolOutput::Operation(reply) = &returned.body.output
-                && maka_agent_state::recall::is_manage_memory_operation_reply(reply)
-            {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Operation { reply, .. } => {
-            if maka_agent_state::recall::is_manage_memory_operation_reply(&reply) {
-                return ExcludedToolResultAction::SkipRow;
-            }
-        }
-        AcceptedToolResult::Local { result: ret_ref } => {
-            if let Ok(returned) = data::content::<ToolReturn<ReturnedToolResult>>(
-                data,
-                canonical.recorded.run,
-                &ret_ref,
-            )
-            .await
-            {
-                if let ToolOutput::Json(value) = &returned.body.output
-                    && maka_agent_state::recall::is_manage_memory_json(value)
-                {
-                    return ExcludedToolResultAction::SkipRow;
-                }
-                if let (DurableToolProjection::Text { text }, ToolOutput::Json(output_json)) =
-                    (&returned.body.projection, &returned.body.output)
-                    && let Some(sanitized) =
-                        maka_agent_state::recall::sanitize_recall_text_with_facts_json(
-                            text,
-                            output_json,
-                        )
-                {
-                    return ExcludedToolResultAction::ReplaceResult(sanitized);
-                }
-            }
-        }
-        _ => {}
-    }
-    ExcludedToolResultAction::Default
 }
 
 async fn write_context_entry(
@@ -1749,35 +1591,34 @@ async fn write_context_entry(
     exclude_memory_tools: bool,
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if exclude_memory_tools && row.chunk.role == wire::Role::ToolResult {
-        match classify_excluded_tool_result(data, item, &row).await {
-            ExcludedToolResultAction::SkipRow => return Ok(()),
+        let classification = stream::classify_excluded_tool_result(data, item, &row, stop).await?;
+        #[cfg(test)]
+        let peak_budget_bytes = classification.peak_budget_bytes;
+        #[cfg(not(test))]
+        let peak_budget_bytes = 0;
+        match classification.action {
+            ExcludedToolResultAction::SkipRow => return Ok(peak_budget_bytes),
             ExcludedToolResultAction::ReplaceResult(sanitized) => {
                 if sanitized.is_empty() {
-                    return Ok(());
+                    return Ok(peak_budget_bytes);
                 }
                 stream::write_sanitized_bytes(writer, header.as_bytes(), stop).await?;
                 stream::write_sanitized_bytes(writer, b"Result: ", stop).await?;
                 stream::write_sanitized_bytes(writer, sanitized.as_bytes(), stop).await?;
                 stream::write_sanitized_bytes(writer, b"\n", stop).await?;
-                return Ok(());
+                return Ok(peak_budget_bytes);
             }
             ExcludedToolResultAction::Default => {}
         }
         let mut sanitizer = StreamingExcludedToolResultWriter::new(writer);
-        let write_result =
-            write_context_entry_raw(header, data, item, row, &mut sanitizer, stop).await;
-        if let Err(error) = write_result {
-            if sanitizer.is_suppressed() {
-                return Ok(());
-            }
-            return Err(error);
-        }
+        write_context_entry_raw(header, data, item, row, &mut sanitizer, stop).await?;
         sanitizer.finish(stop).await?;
-        return Ok(());
+        return Ok(peak_budget_bytes);
     }
-    write_context_entry_raw(header, data, item, row, writer, stop).await
+    write_context_entry_raw(header, data, item, row, writer, stop).await?;
+    Ok(0)
 }
 
 async fn write_context_entry_raw(
@@ -1890,9 +1731,7 @@ pub(crate) struct ExternalHistoryResume {
     pub(crate) in_row_byte_offset: usize,
 }
 
-const EXCLUDED_TOOL_RESULT_PROBE_BYTES: usize = 64 * 1024;
 const EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES: usize = 64 * 1024;
-const EXCLUDED_SUPPRESSED_SENTINEL: &str = "__maka_excluded_tool_result_suppressed__";
 const STREAM_CHANNEL_CAPACITY: usize = 2;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const RECALL_MEMORY_LINE_MARKERS: [&[u8]; 2] =
@@ -1916,23 +1755,14 @@ enum StreamingLineMode {
     DropUntilNewline,
 }
 
-enum ExcludedSanitizerState {
-    Probing(Vec<u8>),
-    Streaming {
-        line_buf: Vec<u8>,
-        mode: StreamingLineMode,
-    },
-    Suppressed,
-}
-
-/// Bounded streaming sanitizer for `MemoryAdmission::Excluded` tool results.
-///
-/// Entries <= 64 KiB run through `sanitize_excluded_tool_result_entry` verbatim.
-/// Larger entries switch to bounded line-by-line recall-fact filtering without
-/// buffering the entire tool result in memory.
+/// Bounded O(1)-memory streaming line sanitizer for `MemoryAdmission::Excluded`
+/// tool results. Whole-entry `ManageMemory` suppression is decided upfront via
+/// `stream::classify_excluded_tool_result`, so every entry size shares the exact
+/// same streaming line-level recall-fact filter from byte 0.
 struct StreamingExcludedToolResultWriter<'a> {
     inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
-    state: ExcludedSanitizerState,
+    line_buf: Vec<u8>,
+    mode: StreamingLineMode,
     outgoing: Vec<u8>,
     outgoing_pos: usize,
     #[cfg(test)]
@@ -1943,7 +1773,8 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
     fn new(inner: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send)) -> Self {
         Self {
             inner,
-            state: ExcludedSanitizerState::Probing(Vec::new()),
+            line_buf: Vec::new(),
+            mode: StreamingLineMode::LeadingWhitespace { ws_len: 0 },
             outgoing: Vec::new(),
             outgoing_pos: 0,
             #[cfg(test)]
@@ -1951,34 +1782,11 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
         }
     }
 
-    fn is_suppressed(&self) -> bool {
-        matches!(self.state, ExcludedSanitizerState::Suppressed)
-    }
-
     fn is_recall_memory_line(line: &[u8]) -> bool {
         let text = String::from_utf8_lossy(line);
         let trimmed = text.trim_start();
         trimmed.starts_with("Memory fact: ")
             || trimmed.starts_with("Continue facts with facts_after=")
-    }
-
-    fn probe_indicates_manage_memory(text: &str) -> bool {
-        if text.contains("Current pinned: [") {
-            return true;
-        }
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Result: ") {
-                let trimmed = rest.trim();
-                if trimmed.starts_with('{')
-                    && trimmed.contains("\"maxPinned\"")
-                    && serde_json::from_str::<serde_json::Value>(trimmed)
-                        .is_ok_and(|v| maka_agent_state::recall::is_manage_memory_json(&v))
-                {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     fn push_streaming_bytes(
@@ -2210,29 +2018,17 @@ impl<'a> StreamingExcludedToolResultWriter<'a> {
 
     async fn finish(mut self, stop: &tokio_util::sync::CancellationToken) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
-        match std::mem::replace(&mut self.state, ExcludedSanitizerState::Suppressed) {
-            ExcludedSanitizerState::Suppressed => return Ok(()),
-            ExcludedSanitizerState::Probing(buf) => {
-                let text = String::from_utf8(buf)
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-                if let Some(sanitized) = sanitize_excluded_tool_result_entry(&text) {
-                    stream::write_sanitized_bytes(self.inner, sanitized.as_bytes(), stop).await?;
-                }
-                return Ok(());
-            }
-            ExcludedSanitizerState::Streaming { line_buf, mode } => {
-                if !line_buf.is_empty()
-                    && matches!(
-                        mode,
-                        StreamingLineMode::LeadingWhitespace { .. }
-                            | StreamingLineMode::MatchingMarker { .. }
-                    )
-                    && !Self::is_recall_memory_line(&line_buf)
-                {
-                    self.outgoing.extend_from_slice(&line_buf);
-                }
-            }
+        if !self.line_buf.is_empty()
+            && matches!(
+                self.mode,
+                StreamingLineMode::LeadingWhitespace { .. }
+                    | StreamingLineMode::MatchingMarker { .. }
+            )
+            && !Self::is_recall_memory_line(&self.line_buf)
+        {
+            self.outgoing.extend_from_slice(&self.line_buf);
         }
+        self.line_buf.clear();
         if self.outgoing_pos < self.outgoing.len() {
             stream::write_sanitized_bytes(self.inner, &self.outgoing[self.outgoing_pos..], stop)
                 .await?;
@@ -2252,57 +2048,15 @@ impl tokio::io::AsyncWrite for StreamingExcludedToolResultWriter<'_> {
         if let Err(err) = std::task::ready!(self.poll_drain_outgoing(cx)) {
             return std::task::Poll::Ready(Err(err));
         }
-        if matches!(self.state, ExcludedSanitizerState::Suppressed) {
-            return std::task::Poll::Ready(Err(std::io::Error::other(
-                EXCLUDED_SUPPRESSED_SENTINEL,
-            )));
-        }
         let this = self.get_mut();
-        match &mut this.state {
-            ExcludedSanitizerState::Suppressed => {
-                return std::task::Poll::Ready(Err(std::io::Error::other(
-                    EXCLUDED_SUPPRESSED_SENTINEL,
-                )));
-            }
-            ExcludedSanitizerState::Probing(probe) => {
-                if probe.len() + buf.len() <= EXCLUDED_TOOL_RESULT_PROBE_BYTES {
-                    probe.extend_from_slice(buf);
-                    return std::task::Poll::Ready(Ok(buf.len()));
-                }
-                let mut combined = std::mem::take(probe);
-                combined.extend_from_slice(buf);
-                let probe_prefix = String::from_utf8_lossy(
-                    &combined[..combined.len().min(EXCLUDED_TOOL_RESULT_PROBE_BYTES)],
-                );
-                if Self::probe_indicates_manage_memory(&probe_prefix) {
-                    this.state = ExcludedSanitizerState::Suppressed;
-                    return std::task::Poll::Ready(Err(std::io::Error::other(
-                        EXCLUDED_SUPPRESSED_SENTINEL,
-                    )));
-                }
-                let mut line_buf = Vec::new();
-                let mut mode = StreamingLineMode::LeadingWhitespace { ws_len: 0 };
-                Self::push_streaming_bytes(
-                    &mut line_buf,
-                    &mut mode,
-                    &mut this.outgoing,
-                    &combined,
-                    #[cfg(test)]
-                    &mut this.max_line_buf_len,
-                );
-                this.state = ExcludedSanitizerState::Streaming { line_buf, mode };
-            }
-            ExcludedSanitizerState::Streaming { line_buf, mode } => {
-                Self::push_streaming_bytes(
-                    line_buf,
-                    mode,
-                    &mut this.outgoing,
-                    buf,
-                    #[cfg(test)]
-                    &mut this.max_line_buf_len,
-                );
-            }
-        }
+        Self::push_streaming_bytes(
+            &mut this.line_buf,
+            &mut this.mode,
+            &mut this.outgoing,
+            buf,
+            #[cfg(test)]
+            &mut this.max_line_buf_len,
+        );
         if let std::task::Poll::Ready(Err(err)) = this.poll_drain_outgoing(cx) {
             return std::task::Poll::Ready(Err(err));
         }
@@ -2336,6 +2090,7 @@ pub(crate) struct ExternalHistoryPageStats {
     pub(crate) rows_loaded: usize,
     pub(crate) bytes_processed: usize,
     pub(crate) max_retained_chunks: usize,
+    pub(crate) max_classify_budget_bytes: usize,
 }
 
 pub(crate) struct ExternalHistoryPageOutput {
@@ -2360,6 +2115,8 @@ enum StreamMessage {
     RowsLoaded(usize),
     #[cfg(test)]
     BytesSkipped(usize),
+    #[cfg(test)]
+    ClassifyPeakBytes(usize),
     Error(String),
 }
 
@@ -2529,7 +2286,16 @@ async fn produce_external_history_chunks(
                 if writer.channel_closed || stop.is_cancelled() || tx.is_closed() {
                     return Ok(());
                 }
-                write_res?;
+                let _classify_peak = write_res?;
+                #[cfg(test)]
+                if _classify_peak > 0
+                    && tx
+                        .send(StreamMessage::ClassifyPeakBytes(_classify_peak))
+                        .await
+                        .is_err()
+                {
+                    return Ok(());
+                }
                 logical_byte = writer.finish_row().await?;
             }
         }
@@ -2710,6 +2476,9 @@ pub(crate) async fn readable_context_page(
     active_stream: &mut Option<ActiveExternalHistoryStream>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ExternalHistoryPageOutput, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
     let mut page = maka_agent_facts::read::IncrementalUtf8Page::new(
         request,
         budget,
@@ -2736,8 +2505,15 @@ pub(crate) async fn readable_context_page(
     let mut stats = ExternalHistoryPageStats::default();
     let mut retained_chunks: Vec<StreamChunk> = Vec::new();
     let mut reached_eof = false;
+    let mut consumed_from_stream = false;
 
     loop {
+        if stop.is_cancelled() {
+            if consumed_from_stream {
+                *active_stream = None;
+            }
+            return Err("agent_history_cancelled".into());
+        }
         if page.is_satisfied() {
             break;
         }
@@ -2778,6 +2554,11 @@ pub(crate) async fn readable_context_page(
                     stats.bytes_processed += count;
                     continue;
                 }
+                #[cfg(test)]
+                Some(StreamMessage::ClassifyPeakBytes(peak)) => {
+                    stats.max_classify_budget_bytes = stats.max_classify_budget_bytes.max(peak);
+                    continue;
+                }
                 Some(StreamMessage::Chunk(chunk)) => {
                     #[cfg(test)]
                     {
@@ -2788,6 +2569,7 @@ pub(crate) async fn readable_context_page(
             }
         };
 
+        consumed_from_stream = true;
         let started_before = page.has_started();
         if !chunk.bytes.is_empty()
             && let Err(error) = page.push(&chunk.bytes)
@@ -2809,6 +2591,12 @@ pub(crate) async fn readable_context_page(
         }
     }
 
+    if stop.is_cancelled() {
+        if consumed_from_stream {
+            *active_stream = None;
+        }
+        return Err("agent_history_cancelled".into());
+    }
     let result = match page.finish(reached_eof) {
         Ok(result) => result,
         Err(error) => {
@@ -3151,8 +2939,8 @@ fn public_context_field(field: wire::SourceField) -> bool {
 mod fragment_metadata_tests {
     use super::*;
 
-    #[test]
-    fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
+    #[tokio::test]
+    async fn stored_external_return_classifies_paginated_recall_and_manage_memory() {
         use maka_agent_facts::external_effects::StoredExternalReturn;
         use maka_agent_facts::tool_call::ToolSettlement;
         use maka_agent_facts::tool_output::{DurableToolProjection, ToolOutput};
@@ -3180,7 +2968,7 @@ mod fragment_metadata_tests {
             Vec::new(),
             None,
         );
-        match classify_stored_external_return(&external_recall) {
+        match stream::classify_stored_external_return_for_test(&external_recall).await {
             ExcludedToolResultAction::ReplaceResult(cleaned) => {
                 assert!(
                     !cleaned.contains("secret_cut_mid_fact"),
@@ -3208,7 +2996,7 @@ mod fragment_metadata_tests {
             None,
         );
         assert_eq!(
-            classify_stored_external_return(&external_manage),
+            stream::classify_stored_external_return_for_test(&external_manage).await,
             ExcludedToolResultAction::SkipRow
         );
 
@@ -3217,7 +3005,7 @@ mod fragment_metadata_tests {
             diagnostic: "pinned memory limit reached. Current pinned: [m_12345678] secret".into(),
         };
         assert_eq!(
-            classify_stored_external_return(&pinned_cap_failure),
+            stream::classify_stored_external_return_for_test(&pinned_cap_failure).await,
             ExcludedToolResultAction::SkipRow
         );
     }
@@ -7461,13 +7249,13 @@ mod readable_context_tail_tests {
         // Place '中' (0xE4, 0xB8, 0xAD) directly across the 64 KiB boundary so the
         // first two bytes fall in chunk 1 and the continuation byte arrives in chunk 2.
         let mut expected = String::from("Result: ");
-        expected.push_str(&"a".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES - expected.len() - 2));
+        expected.push_str(&"a".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - expected.len() - 2));
         expected.push('中');
         expected.push_str("tail-after-split\nsecond-line-你好\n");
         let raw = expected.as_bytes();
-        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES - 2], 0xE4);
-        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES - 1], 0xB8);
-        assert_eq!(raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES], 0xAD);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - 2], 0xE4);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES - 1], 0xB8);
+        assert_eq!(raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES], 0xAD);
 
         let stop = tokio_util::sync::CancellationToken::new();
         let mut out = Vec::new();
@@ -7475,11 +7263,11 @@ mod readable_context_tail_tests {
             let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
             // Write exact chunks splitting '中' across the 64 KiB boundary.
             writer
-                .write_all(&raw[..EXCLUDED_TOOL_RESULT_PROBE_BYTES])
+                .write_all(&raw[..EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES])
                 .await
                 .expect("write chunk 1");
             writer
-                .write_all(&raw[EXCLUDED_TOOL_RESULT_PROBE_BYTES..])
+                .write_all(&raw[EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES..])
                 .await
                 .expect("write chunk 2");
             writer.finish(&stop).await.expect("finish");
@@ -7543,7 +7331,7 @@ mod readable_context_tail_tests {
         // LeadingWhitespace incomplete-UTF-8 flush -> MatchingMarker -> PassThrough path).
         let ws_split = format!(
             "Result: {}\n{}中after-ws\n",
-            "w".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 8),
+            "w".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 8),
             " ".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES)
         );
         let ws_raw = ws_split.as_bytes();
@@ -7567,12 +7355,11 @@ mod readable_context_tail_tests {
         let max_line_buf_len;
         {
             let mut writer = StreamingExcludedToolResultWriter::new(&mut out);
-            // Force transition out of the 64 KiB Probing window first, then feed > 96 KiB
-            // of pure leading spaces followed by a marker split across chunks ("Memory" +
-            // " fact: SECRET_TOKEN\r\n"), followed by a preserved line without trailing '\n'.
+            // Feed > 96 KiB of pure leading spaces followed by a marker split across chunks
+            // ("Memory" + " fact: SECRET_TOKEN\r\n"), followed by a preserved line without trailing '\n'.
             let prefix = format!(
                 "Result: {}\n",
-                "x".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 16)
+                "x".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 16)
             );
             writer.write_all(prefix.as_bytes()).await.unwrap();
             writer.write_all(&vec![b' '; 70_000]).await.unwrap();
@@ -7615,7 +7402,7 @@ mod readable_context_tail_tests {
         let leading_spaces = " ".repeat(90_000);
         let expected = format!(
             "Result: {}\n{leading_spaces}ordinary-payload-after-90k-spaces\n",
-            "p".repeat(EXCLUDED_TOOL_RESULT_PROBE_BYTES + 16)
+            "p".repeat(EXCLUDED_TOOL_RESULT_LINE_FLUSH_BYTES + 16)
         );
         let mut out = Vec::new();
         let max_line_buf_len;

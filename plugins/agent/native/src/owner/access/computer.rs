@@ -488,8 +488,20 @@ impl BoundCall {
         );
         let exclude_memory_tools = self.access.spec().memory_admission
             == maka_agent_facts::memory::MemoryAdmission::Excluded;
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Failed("agent_history_cancelled".into()));
+        }
         let resume = snapshot.select_resume(request);
-        let mut active_stream = snapshot.active_stream().lock().await;
+        let mut active_stream = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Err(ToolError::Failed("agent_history_cancelled".into()));
+            }
+            guard = snapshot.active_stream().lock() => guard,
+        };
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Failed("agent_history_cancelled".into()));
+        }
         let output = crate::service::history::readable_context_page(
             &history,
             &snapshot.cut,
@@ -505,6 +517,9 @@ impl BoundCall {
         .await
         .map_err(ToolError::Failed)?;
         drop(active_stream);
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Failed("agent_history_cancelled".into()));
+        }
         snapshot.record_progress(
             output.next_resume,
             output.result.start_utf16,

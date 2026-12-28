@@ -3891,7 +3891,7 @@ mod tests {
             tool_output::ToolOutput,
         };
 
-        async fn measure_single_large_row(scale: usize) -> (usize, usize, usize, bool) {
+        async fn measure_single_large_row(scale: usize) -> (usize, usize, usize, usize, bool) {
             let host = TestHost::open(NativeRegistry::default()).await;
             let (session_id, _) = host.create_session("Single Large Tool Result").await;
             let empty = ContentBlob::json(&json!({})).expect("empty blob");
@@ -4102,6 +4102,7 @@ mod tests {
             let mut next_path = Some(uri);
             let mut pages = 0usize;
             let mut total_bytes_processed = 0usize;
+            let mut max_classify_budget_bytes = 0usize;
             let mut reconstructed = String::new();
             let mut prev_end_line: Option<usize> = None;
             let mut prev_partial_line = false;
@@ -4136,6 +4137,8 @@ mod tests {
                 .expect("incremental page");
                 drop(active_stream);
                 total_bytes_processed += out.stats.bytes_processed;
+                max_classify_budget_bytes =
+                    max_classify_budget_bytes.max(out.stats.max_classify_budget_bytes);
                 snapshot.record_progress(
                     out.next_resume,
                     out.result.start_utf16,
@@ -4165,17 +4168,28 @@ mod tests {
                 pages,
                 full_text.len(),
                 total_bytes_processed,
+                max_classify_budget_bytes,
                 saw_midline_to_newline,
             )
         }
 
-        let (small_pages, small_len, small_bytes, small_midline_nl) =
+        let (small_pages, small_len, small_bytes, small_classify_peak, small_midline_nl) =
             measure_single_large_row(1).await;
-        let (large_pages, large_len, large_bytes, large_midline_nl) =
+        let (large_pages, large_len, large_bytes, large_classify_peak, large_midline_nl) =
             measure_single_large_row(4).await;
         assert!(small_midline_nl && large_midline_nl);
         assert!(small_pages >= 12, "small_pages={small_pages}");
         assert!(large_pages >= 45, "large_pages={large_pages}");
+        // Upstream classification must stay O(1) bounded via pull-JSON SourceBudget regardless
+        // of single-result growth (1x ~85 KiB vs 4x ~340 KiB).
+        assert!(
+            small_classify_peak > 0 && large_classify_peak <= 128 * 1024,
+            "classification budget peak must stay O(1) bounded: small={small_classify_peak}, large={large_classify_peak}"
+        );
+        assert_eq!(
+            large_classify_peak, small_classify_peak,
+            "classification peak allocation must not grow with single tool-result size"
+        );
         // Single-row pagination across P pages must stay ~1x O(P), never O(P^2).
         assert!(
             large_bytes <= large_len + 64 * 1024,
@@ -4327,6 +4341,599 @@ mod tests {
             out.stats.max_retained_chunks <= 4,
             "cold seek must prune preceding spans instead of retaining all traversed rows: retained={}",
             out.stats.max_retained_chunks
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_text_fallback_exclusion_is_consistent_across_64kib_boundary() {
+        use crate::executor::external::{Inputs as _, PreparedHistory};
+        use maka_agent_facts::{
+            durable::Terminal,
+            external_effects::StoredExternalReturn,
+            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
+            tool_output::ToolOutput,
+        };
+
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host.create_session("Consistent 64 KiB Exclusion").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+
+        // Build the exact same ManageMemory JSON text shape (including escaped quotes and
+        // multibyte UTF-8) on BOTH sides of the 64 KiB threshold, plus a malformed truncated
+        // > 64 KiB JSON text payload that must NOT be falsely suppressed.
+        let small_entries: Vec<serde_json::Value> = (0..5)
+            .map(|i| {
+                json!({
+                    "id": format!("mem-small-{i}"),
+                    "text": format!("条目 \"quoted\" 🚀 SMALL_SECRET_{i}")
+                })
+            })
+            .collect();
+        let small_manage_memory_text = serde_json::to_string(&json!({
+            "ok": true,
+            "counts": { "maxPinned": 12, "pinned": 5 },
+            "entries": small_entries,
+        }))
+        .expect("serialize small manage memory text");
+        assert!(small_manage_memory_text.len() < 4 * 1024);
+
+        let large_entries: Vec<serde_json::Value> = (0..1_400)
+            .map(|i| {
+                json!({
+                    "id": format!("mem-large-{i:04}"),
+                    "text": format!("条目 \"quoted\" 🚀 LARGE_SECRET_{i:04} 0123456789abcdef")
+                })
+            })
+            .collect();
+        let large_manage_memory_text = serde_json::to_string(&json!({
+            "ok": true,
+            "counts": { "maxPinned": 12, "pinned": 1400 },
+            "entries": large_entries,
+        }))
+        .expect("serialize large manage memory text");
+        assert!(
+            large_manage_memory_text.len() > 80 * 1024,
+            "expected > 80 KiB payload, got {}",
+            large_manage_memory_text.len()
+        );
+
+        let malformed_large_text = format!(
+            "{{\"ok\":true,\"counts\":{{\"maxPinned\":12}},\"entries\":[\"MALFORMED_KEEP_MARKER_{}\"]",
+            "x".repeat(70 * 1024)
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&malformed_large_text).is_err());
+
+        let payloads = [
+            ("small_mm", small_manage_memory_text),
+            ("large_mm", large_manage_memory_text),
+            ("malformed_large", malformed_large_text),
+        ];
+
+        for (idx, (tag, text_payload)) in payloads.into_iter().enumerate() {
+            let base_ts = 1_000 + (idx as i64) * 100;
+            let (seed_run, seed_spec, seed_claim, seed_head, seed_task, seed_act, _) = host
+                .admit_external_task(&session_id, &format!("TURN_{tag}"), &empty, base_ts)
+                .await;
+            let op = Uuid::new_v4();
+            let key = ExternalEffectKey {
+                task: seed_task,
+                operation: op,
+            };
+            let tool_def = ToolDefinition {
+                name: "tool_wrapper".into(),
+                description: "text fallback wrapper".into(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: None,
+                provider: None,
+                freeform: None,
+            };
+            let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+            let descriptor = ExternalEffectDescriptor {
+                schema_version: SCHEMA_VERSION,
+                protocol: PROTOCOL.into(),
+                execution: ExecutionIdentity {
+                    session_id: session_id.clone(),
+                    turn_id: seed_spec.turn_id.clone(),
+                    run_id: seed_run,
+                },
+                key,
+                origin: ToolOrigin::External {
+                    task: seed_task,
+                    operation: op,
+                    package_id: "maka.agent.agent".into(),
+                    entry_id: "external".into(),
+                    activation: seed_act,
+                },
+                operation_id: format!("external:{seed_task}:{op}"),
+                name: "tool_wrapper".into(),
+                input: json!({ "tag": tag }),
+                definition: tool_def,
+                catalog_digest: empty.reference().digest.clone(),
+                resources: vec![],
+            };
+            let stored_desc = StoredExternalEffectDescriptor::with_definition_ref(
+                &descriptor,
+                def_blob.reference().clone(),
+            );
+            let desc_blob = ContentBlob::json(&stored_desc).expect("desc blob");
+            let output = ToolOutput::Text(text_payload.clone());
+            let projection = DurableToolProjection::Text { text: text_payload };
+            let ret_blob = ContentBlob::json(&StoredExternalReturn::from_output(
+                &output,
+                false,
+                &projection,
+                vec![],
+                None,
+            ))
+            .expect("return blob");
+            let _ = host
+                .state
+                .append(
+                    &seed_claim,
+                    seed_head,
+                    vec![
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Prepared {
+                                    key,
+                                    descriptor: desc_blob.reference().clone(),
+                                },
+                            },
+                            UnixMillis(base_ts + 10),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Admitted {
+                                    key,
+                                    approval: None,
+                                },
+                            },
+                            UnixMillis(base_ts + 20),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::CleanupObserved {
+                                    key,
+                                    cleanup:
+                                        maka_plugin_core::operation::OperationCleanup::Confirmed,
+                                },
+                            },
+                            UnixMillis(base_ts + 25),
+                        ),
+                        Change::new(
+                            Fact::ExternalEffect {
+                                event: ExternalEffectEvent::Returned {
+                                    key,
+                                    output: ret_blob.reference().clone(),
+                                    finish_turn: false,
+                                },
+                            },
+                            UnixMillis(base_ts + 30),
+                        ),
+                        Change::new(
+                            Fact::ExternalTaskClosed {
+                                task: seed_task,
+                                outcome: Terminal::Completed,
+                                diagnostic: None,
+                                final_message: None,
+                            },
+                            UnixMillis(base_ts + 40),
+                        ),
+                        Change::new(
+                            Fact::ExternalTaskCleanupObserved {
+                                task: seed_task,
+                                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                            },
+                            UnixMillis(base_ts + 45),
+                        ),
+                        Change::new(
+                            Fact::RunTerminated {
+                                terminal: Terminal::Completed,
+                                diagnostic: None,
+                            },
+                            UnixMillis(base_ts + 50),
+                        ),
+                    ],
+                    vec![def_blob, desc_blob, ret_blob],
+                )
+                .await
+                .expect("append text fallback run");
+        }
+
+        let (_run, spec, claim, _head, task, _, _) = host
+            .admit_external_task(&session_id, "inspect 64k consistency", &empty, 10_000)
+            .await;
+        let session = host.owner.session(&session_id).await.expect("load session");
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec, claim.clone(), &lease)
+            .expect("run access");
+        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
+            host.owner.clone(),
+            access.clone(),
+            claim,
+        )
+        .expect("native inputs");
+        let prepared = inputs
+            .prepare_inline_or_resource(task, None, 32 * 1024)
+            .await
+            .expect("prepare resource");
+        assert!(matches!(prepared, PreparedHistory::Resource(_)));
+        let snapshot = access
+            .external_history_snapshot(task)
+            .expect("bound snapshot");
+        let history = host
+            .state
+            .session_history(host.owner.run_owner(), session_id.clone());
+        let stop = CancellationToken::new();
+
+        // Check both readable_context_into AND paginated readable_context_page.
+        let mut full_bytes = Vec::new();
+        crate::service::history::readable_context_into(
+            &history,
+            &snapshot.cut,
+            snapshot.after_run,
+            true,
+            &mut full_bytes,
+            &stop,
+        )
+        .await
+        .expect("full readable_context_into");
+        let full_text = String::from_utf8(full_bytes).expect("utf8");
+        assert!(
+            !full_text.contains("SMALL_SECRET_"),
+            "small ManageMemory JSON text fallback must be excluded"
+        );
+        assert!(
+            !full_text.contains("LARGE_SECRET_"),
+            "large (> 64 KiB) ManageMemory JSON text fallback must be excluded identically"
+        );
+        assert!(
+            full_text.contains("MALFORMED_KEEP_MARKER_"),
+            "malformed non-JSON text must not be falsely excluded"
+        );
+
+        let uri = ResourceAddress::ExternalHistory(task.to_string())
+            .canonical_path()
+            .expect("uri");
+        let mut next_path = Some(uri);
+        let mut reconstructed = String::new();
+        let mut prev_end_line: Option<usize> = None;
+        while let Some(path) = next_path.take() {
+            let mut req = ReadInput {
+                path,
+                offset: None,
+                limit: None,
+            }
+            .resolve()
+            .expect("resolve");
+            if !req.is_continuation() {
+                req.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+                    .expect("bind");
+            }
+            let resume = snapshot.select_resume(&req);
+            let mut active_stream = snapshot.active_stream().lock().await;
+            let out = crate::service::history::readable_context_page(
+                &history,
+                &snapshot.cut,
+                snapshot.after_run,
+                true,
+                &req,
+                MAX_PAGE_CHARS,
+                &snapshot.digest,
+                &resume,
+                &mut active_stream,
+                &stop,
+            )
+            .await
+            .expect("page");
+            drop(active_stream);
+            snapshot.record_progress(
+                out.next_resume,
+                out.result.start_utf16,
+                out.result.end_utf16,
+                out.result.reached_eof,
+            );
+            if let Some(end_line) = prev_end_line
+                && out.result.page.offset > end_line
+            {
+                reconstructed.push('\n');
+            }
+            reconstructed.push_str(&out.result.page.content);
+            prev_end_line =
+                Some(out.result.page.offset + out.result.page.content.matches('\n').count());
+            next_path = out.result.page.next.map(|next| next.path);
+        }
+        assert_eq!(reconstructed, full_text);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_history_cancelled_read_on_buffered_final_page_does_not_confirm_delivery() {
+        use crate::executor::external::{Inputs as _, PreparedHistory};
+        use maka_agent_facts::{
+            durable::Terminal,
+            read::{MAX_PAGE_CHARS, ReadInput, ResourceAddress},
+        };
+
+        let host = TestHost::open(NativeRegistry::default()).await;
+        let (session_id, _) = host.create_session("Cancelled Buffered Final Page").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+
+        // Create a single turn whose canonical context is just slightly larger than
+        // MAX_PAGE_CHARS (7,500 chars) so page 1 reads up to EOF in the producer and
+        // pushes the small final suffix back into stream.pending with cached EOF.
+        let body = "buffered-final-page-line-0123456789abcdef\n".repeat(220);
+        let (_, _, seed_claim, seed_head, seed_task, _, _) = host
+            .admit_external_task(
+                &session_id,
+                &format!("START\n{body}FINAL_EOF_MARKER"),
+                &empty,
+                1_000,
+            )
+            .await;
+        let _ = host
+            .state
+            .append(
+                &seed_claim,
+                seed_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: seed_task,
+                            outcome: Terminal::Completed,
+                            diagnostic: None,
+                            final_message: None,
+                        },
+                        UnixMillis(1_020),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: seed_task,
+                            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(1_025),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(1_030),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .expect("close seed run");
+
+        let (run, spec, claim, head, task, act, _) = host
+            .admit_external_task(&session_id, "follow-up", &empty, 2_000)
+            .await;
+        let session = host.owner.session(&session_id).await.expect("load session");
+        let lease = host
+            .owner
+            .current_work_scope(&session_id, &session.configuration)
+            .await
+            .expect("work scope")
+            .accept(CancellationToken::new())
+            .0;
+        let access = host
+            .owner
+            .run_access(spec.clone(), claim.clone(), &lease)
+            .expect("run access");
+        let inputs = crate::owner::driver_executor_inputs::NativeInputs::new(
+            host.owner.clone(),
+            access.clone(),
+            claim.clone(),
+        )
+        .expect("native inputs");
+        // Use a small inline budget (2 KiB) so the ~9.2 KiB history binds as a Resource.
+        let prepared = inputs
+            .prepare_inline_or_resource(task, None, 2 * 1024)
+            .await
+            .expect("prepare resource");
+        assert!(matches!(prepared, PreparedHistory::Resource(_)));
+        let snapshot = access
+            .external_history_snapshot(task)
+            .expect("bound snapshot");
+
+        let read_op = Uuid::new_v4();
+        let key = ExternalEffectKey {
+            task,
+            operation: read_op,
+        };
+        let origin = ToolOrigin::External {
+            task,
+            operation: read_op,
+            package_id: "maka.agent.agent".into(),
+            entry_id: "external".into(),
+            activation: act,
+        };
+        let operation_id = format!("external:{task}:{read_op}");
+        let read_def = ToolDefinition {
+            name: "Read".into(),
+            description: "Read tool".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let read_def_blob = ContentBlob::json(&read_def).expect("read def blob");
+        let effect_descriptor = ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: PROTOCOL.into(),
+            execution: ExecutionIdentity {
+                session_id: session_id.clone(),
+                turn_id: spec.turn_id.clone(),
+                run_id: run,
+            },
+            key,
+            origin: origin.clone(),
+            operation_id: operation_id.clone(),
+            name: "Read".into(),
+            input: json!({}),
+            definition: read_def,
+            catalog_digest: empty.reference().digest.clone(),
+            resources: vec![],
+        };
+        let stored_effect = StoredExternalEffectDescriptor::with_definition_ref(
+            &effect_descriptor,
+            read_def_blob.reference().clone(),
+        );
+        let effect_desc_blob = ContentBlob::json(&stored_effect).expect("effect desc blob");
+        let _head = host
+            .state
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Prepared {
+                                key,
+                                descriptor: effect_desc_blob.reference().clone(),
+                            },
+                        },
+                        UnixMillis(2_030),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event: ExternalEffectEvent::Admitted {
+                                key,
+                                approval: None,
+                            },
+                        },
+                        UnixMillis(2_035),
+                    ),
+                ],
+                vec![read_def_blob, effect_desc_blob],
+            )
+            .await
+            .expect("record external Read effect")
+            .head;
+
+        let call_context = ToolCallContext {
+            execution: access.execution().clone(),
+            operation_id: operation_id.clone(),
+            call: ToolCallIdentity {
+                tool_call_id: operation_id,
+                origin,
+            },
+            custody: Some(access.custody().clone()),
+        };
+        let live_stop = CancellationToken::new();
+        let (_, bound) = access
+            .native_call(call_context, "Read".into(), None, live_stop.clone(), false)
+            .await
+            .expect("bind external Read call");
+        let uri = ResourceAddress::ExternalHistory(task.to_string())
+            .canonical_path()
+            .expect("uri");
+
+        // 1. Read page 1 through the real RunComputer::read_external_history_page path.
+        //    This leaves the remaining ~1.7 KiB suffix in stream.pending (and cached EOF).
+        let mut req1 = ReadInput {
+            path: uri,
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .expect("resolve page 1");
+        req1.bind_resource(&ResourceAddress::ExternalHistory(task.to_string()))
+            .expect("bind page 1");
+        let page1 = bound
+            .read_external_history_page(&task.to_string(), &req1, MAX_PAGE_CHARS, &live_stop)
+            .await
+            .expect("page 1 succeeds");
+        let next_path = page1
+            .next
+            .as_ref()
+            .expect("page 1 must return continuation for buffered final suffix")
+            .path
+            .clone();
+        assert!(
+            !snapshot
+                .fully_read
+                .load(std::sync::atomic::Ordering::Acquire),
+            "delivery must not be confirmed before final page is read"
+        );
+
+        // 2. Attempt to read the buffered final page with an already-cancelled token.
+        let req2 = ReadInput {
+            path: next_path.clone(),
+            offset: None,
+            limit: None,
+        }
+        .resolve()
+        .expect("resolve page 2");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = bound
+            .read_external_history_page(&task.to_string(), &req2, MAX_PAGE_CHARS, &cancelled)
+            .await
+            .expect_err("cancelled read of buffered final page must fail");
+        assert!(
+            err.to_string().contains("agent_history_cancelled"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !snapshot
+                .fully_read
+                .load(std::sync::atomic::Ordering::Acquire),
+            "cancelled read of buffered final page must leave delivery unconfirmed"
+        );
+
+        // 3. Also test cancellation while blocked waiting for the active_stream lock.
+        let held_guard = snapshot.active_stream().lock().await;
+        let wait_cancel = CancellationToken::new();
+        let wait_cancel_trigger = wait_cancel.clone();
+        let bound_clone = bound.clone();
+        let req2_clone = req2.clone();
+        let task_str = task.to_string();
+        let waiter = tokio::spawn(async move {
+            bound_clone
+                .read_external_history_page(&task_str, &req2_clone, MAX_PAGE_CHARS, &wait_cancel)
+                .await
+        });
+        tokio::task::yield_now().await;
+        wait_cancel_trigger.cancel();
+        let wait_err = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("lock wait must abort promptly on cancellation")
+            .expect("task join")
+            .expect_err("cancelled lock wait must return error");
+        assert!(
+            wait_err.to_string().contains("agent_history_cancelled"),
+            "unexpected lock-wait error: {wait_err}"
+        );
+        drop(held_guard);
+        assert!(
+            !snapshot
+                .fully_read
+                .load(std::sync::atomic::Ordering::Acquire),
+            "lock-wait cancellation must leave delivery unconfirmed"
+        );
+
+        // 4. A subsequent live read of page 2 must still succeed and confirm delivery.
+        let page2 = bound
+            .read_external_history_page(&task.to_string(), &req2, MAX_PAGE_CHARS, &live_stop)
+            .await
+            .expect("live follow-up read of final page must succeed");
+        assert!(page2.content.contains("FINAL_EOF_MARKER"));
+        assert!(page2.next.is_none());
+        assert!(page2.total_lines.is_some());
+        assert!(
+            snapshot
+                .fully_read
+                .load(std::sync::atomic::Ordering::Acquire),
+            "live read to EOF must confirm delivery"
         );
     }
 }
