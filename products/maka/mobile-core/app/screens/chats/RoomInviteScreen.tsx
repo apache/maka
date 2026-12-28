@@ -168,7 +168,7 @@ function InvitationPreview(
     busy(value: boolean): void;
   },
 ) {
-  const { uri, rootId } = props;
+  const { uri, rootId, computer } = props;
   const name = signal('');
   const work = settingsWork(rootId, props.active);
   const rpc = settingsRpc(rootId, work.writeGeneration, () =>
@@ -189,7 +189,7 @@ function InvitationPreview(
         sessionId: room.sessionId,
         membershipId: room.membershipId,
       },
-      props.computer,
+      computer,
     );
   });
   const join = async () => {
@@ -202,8 +202,9 @@ function InvitationPreview(
           uri,
           name: name().trim() || room.hostName || 'iOS',
         });
-        if (work.canWrite()) {
+        if (computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation))
           void refreshJoinedRooms(rootId);
+        if (work.canWrite()) {
           props.open(
             {
               rootId,
@@ -212,7 +213,7 @@ function InvitationPreview(
               mode: room.mode,
               ...joined,
             },
-            props.computer,
+            computer,
           );
         }
       });

@@ -105,8 +105,8 @@ export function OfflineComputer(props: { rootId: string; source?: string }) {
   return (
     <BannerNotice
       source={props.source}
-      title={progress() ?? tr('Connection is unavailable')}
-      detail={progress() ? undefined : detail()}
+      title={tr('Connection is unavailable')}
+      detail={progress() ?? detail()}
       actionLabel={retryable() ? tr('Reconnect') : undefined}
       onAction={() => void reconnect()}
     />
