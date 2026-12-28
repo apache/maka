@@ -5207,5 +5207,6 @@
   "English (ASCII)": "영어 (ASCII)",
   "Chinese": "중국어",
   "Switch input method automatically when Maka gains focus.": "Maka 창이 포커스를 받을 때 입력기를 자동으로 전환합니다.",
-  "Switch input method when opening the quick launcher, and restore the previous one on close.": "빠른 실행기를 열 때 입력기를 전환하고 닫을 때 이전 입력기로 복원합니다."
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "빠른 실행기를 열 때 입력기를 전환하고 닫을 때 이전 입력기로 복원합니다.",
+  "Single-file mode": "단일 파일 모드"
 }

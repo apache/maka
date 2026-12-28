@@ -5207,5 +5207,6 @@
   "English (ASCII)": "英文（ASCII）",
   "Chinese": "中文",
   "Switch input method automatically when Maka gains focus.": "当 Maka 主窗口获得焦点时自动切换输入法。",
-  "Switch input method when opening the quick launcher, and restore the previous one on close.": "打开快捷面板时自动切换输入法，关闭后自动恢复原输入法。"
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "打开快捷面板时自动切换输入法，关闭后自动恢复原输入法。",
+  "Single-file mode": "单文件模式"
 }

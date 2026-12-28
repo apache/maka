@@ -44,6 +44,7 @@ import {
   workingRowActive,
 } from './sendReceipt';
 import { resolveConversationHeaderWorkspace } from './bakaWorkspaceUi';
+import { createHistoryEnd, historyEndTolerance, historyFollowThreshold } from './historyEnd';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -770,8 +771,6 @@ const readingColumn = {
   paddingLeft: 16,
   paddingRight: platform.idiom === 'terminal' ? 24 : 16,
 } as const;
-const historyEndTolerance = 1;
-const historyFollowThreshold = 24;
 const ANCHOR_INSET = 12;
 const HISTORY_PADDING = 16;
 const PLACING_INTERVAL = 50;
@@ -1097,8 +1096,8 @@ export function Conversation(props: ConversationProps) {
     !props.side &&
     (platform.idiom === 'desktop' || platform.idiom === 'mac') &&
     platform.os !== 'web';
-  const readingSize = signal({ width: 640, height: 192 });
-  const readingSizeMeasured = signal(false);
+  const historyEnd = createHistoryEnd({ signal, untracked });
+  const { readingSize, readingSizeMeasured, historyBelow, historyAwayFromEnd } = historyEnd;
   const readingRowWidth = () =>
     readingSizeMeasured()
       ? Math.max(
@@ -1108,8 +1107,6 @@ export function Conversation(props: ConversationProps) {
             readingColumn.paddingRight,
         )
       : 0;
-  let historyOffset = 0;
-  let historyMaxOffset = 0;
   let historyLayoutMeasured = false;
   let historyScrollInput: 'idle' | 'pending' | 'dragging' = 'idle';
   const highlightedAnchor = signal<string | null>(null);
@@ -3468,7 +3465,7 @@ export function Conversation(props: ConversationProps) {
   };
   const resumeHistoryAtEnd = (offset: number) => {
     if (
-      historyMaxOffset - offset > historyFollowThreshold ||
+      historyEnd.maxOffset - offset > historyFollowThreshold ||
       (!historyFollowPaused() && innerReader() === null) ||
       (reading() === 'trajectory' && trajectoryResolvedRange() !== null) ||
       !atHistoryTail()
@@ -4596,7 +4593,7 @@ export function Conversation(props: ConversationProps) {
   };
   const awayFromHistoryEnd = () =>
     !atHistoryTail() ||
-    (historyFollowPaused() && historyMaxOffset - historyOffset > historyEndTolerance);
+    (historyFollowPaused() && historyEnd.maxOffset - historyEnd.offset > historyEndTolerance);
   const captureScrollPosition = async (): Promise<void> => {
     if (
       props.compact ||
@@ -5172,7 +5169,7 @@ export function Conversation(props: ConversationProps) {
       : null;
   };
   const nearHistoryStart = () =>
-    historyOffset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
+    historyEnd.offset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
   const olderHistory = createHistoryPrefetch({
     owner: () => pagingOwner('before'),
     nearEdge: nearHistoryStart,
@@ -5180,7 +5177,7 @@ export function Conversation(props: ConversationProps) {
   });
   const prefetchOlder = () => void olderHistory().catch(report);
   const nearHistoryEnd = () =>
-    historyMaxOffset - historyOffset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
+    historyEnd.maxOffset - historyEnd.offset <= readingSize().height * HISTORY_LOOKAHEAD_VIEWPORTS;
   const newerHistory = createHistoryPrefetch({
     owner: () => pagingOwner('after'),
     nearEdge: nearHistoryEnd,
@@ -5747,8 +5744,8 @@ export function Conversation(props: ConversationProps) {
       Number.isFinite(messageBounds.pagePosition.y);
     const offset = validBounds
       ? computeChoiceScrollOffset({
-          currentOffset: historyOffset,
-          maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
+          currentOffset: historyEnd.offset,
+          maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
           viewportTop: viewportBounds.pagePosition.y,
           viewportHeight: viewportBounds.bounds.size.height,
           cardTop: messageBounds.pagePosition.y,
@@ -5760,7 +5757,7 @@ export function Conversation(props: ConversationProps) {
         historyFollowPaused.set(true);
         innerReader.set(null);
       });
-      if (Math.abs(offset - historyOffset) > 4) {
+      if (Math.abs(offset - historyEnd.offset) > 4) {
         list.scrollToOffset({ offset, animated: !reduceMotion() });
       }
       return true;
@@ -8319,8 +8316,8 @@ export function Conversation(props: ConversationProps) {
     const offset =
       viewportBounds && cardBounds
         ? computeChoiceScrollOffset({
-            currentOffset: historyOffset,
-            maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
+            currentOffset: historyEnd.offset,
+            maxOffset: historyLayoutMeasured ? historyEnd.maxOffset : null,
             viewportTop: viewportBounds.pagePosition.y,
             viewportHeight: viewportBounds.bounds.size.height,
             cardTop: cardBounds.pagePosition.y,
@@ -8335,7 +8332,7 @@ export function Conversation(props: ConversationProps) {
           { top: cardBounds.pagePosition.y, height: cardBounds.bounds.size.height },
           { top: viewportBounds.pagePosition.y, height: viewportBounds.bounds.size.height },
         );
-      if (!alreadyVisible || Math.abs(offset - historyOffset) > 8) {
+      if (!alreadyVisible || Math.abs(offset - historyEnd.offset) > 8) {
         historyScrollInput = 'idle';
         list.scrollToOffset({ offset, animated: !reduceMotion() });
       }
@@ -9790,10 +9787,7 @@ export function Conversation(props: ConversationProps) {
   });
 
   const historyWidth = signal(0);
-  // Whether the history list has content scrolled out above or below it.
   const historyAbove = signal(false);
-  const historyBelow = signal(false);
-  const historyAwayFromEnd = signal(false);
   // Show "Latest" only when the reader paused following or content sits genuinely
   // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
   const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
@@ -10211,7 +10205,7 @@ export function Conversation(props: ConversationProps) {
                 toggle={(open) => {
                   if (open) {
                     historyFollowPaused.set(true);
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
+                    list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                   } else {
                     for (const key of currentGroup().turnKeys) {
                       if (turnStates.get(key)?.expanded() === true) {
@@ -10270,7 +10264,7 @@ export function Conversation(props: ConversationProps) {
                     for (const group of groups()) groupStates.get(group.key)?.open.set(false);
                     historyFollowPaused.set(true);
                     if (turn().foldedWork) loadTurnWork(initial.turnKey);
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
+                    list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                   }
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
@@ -10358,7 +10352,7 @@ export function Conversation(props: ConversationProps) {
                     historyFollowPaused.set(true);
                     if (turn().foldedWork) loadTurnWork(initial.turnKey);
                     // Replace the source reading anchor before the folded rows return.
-                    list?.scrollToOffset({ offset: historyOffset, animated: false });
+                    list?.scrollToOffset({ offset: historyEnd.offset, animated: false });
                   }
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
@@ -10452,7 +10446,7 @@ export function Conversation(props: ConversationProps) {
                 }}
                 resumed={() => {
                   if (historyFollowPaused() && latestActivity()?.key === initial.group.key)
-                    resumeHistoryAtEnd(historyOffset);
+                    resumeHistoryAtEnd(historyEnd.offset);
                 }}
                 settled={(atEnd) => {
                   if (atEnd) readerAtEnd.set(initial.group.key);
@@ -10818,10 +10812,19 @@ export function Conversation(props: ConversationProps) {
                     )
                   : undefined
               }
-              finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
+              finalActions={(
+                row,
+                ownerKey,
+                menu,
+                selection,
+                exporter,
+                trailingIcons,
+                onActionMenuOpenChange,
+              ) => (
                 <FinalActions
                   compact={props.compact}
                   exporter={exporter}
+                  onMenuOpenChange={onActionMenuOpenChange}
                   conversationTitle={() => displayTitle() ?? undefined}
                   row={row}
                   ownerKey={ownerKey}
@@ -10984,7 +10987,7 @@ export function Conversation(props: ConversationProps) {
             const next = compactScrollEndState(
               historyScrollInput,
               offset.y,
-              historyOffset,
+              historyEnd.offset,
               placingInterrupted,
             );
             historyScrollInput = next.scrollInput;
@@ -10997,7 +11000,7 @@ export function Conversation(props: ConversationProps) {
             if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
             else if (intent === 'scroll') {
               if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-              if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyOffset);
+              if ((delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
             }
             if (intent === 'start' || (intent === 'scroll' && (delta ?? 0) <= 0)) {
               deferOlderUntilScroll = false;
@@ -11007,8 +11010,8 @@ export function Conversation(props: ConversationProps) {
           onScroll={(event) => {
             const movement = event.delta.y;
             const scrolled = historyScrollInput !== 'idle';
-            historyOffset = event.offset.y;
-            historyMaxOffset = Math.max(0, event.contentSize.height - event.size.height);
+            historyEnd.offset = event.offset.y;
+            historyEnd.maxOffset = Math.max(0, event.contentSize.height - event.size.height);
             if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
             // Until the visit has settled, scrolling up means the user has picked a place.
             if (scrolled && movement < 0) {
@@ -11016,10 +11019,10 @@ export function Conversation(props: ConversationProps) {
               if (
                 !props.side &&
                 (placingInterrupted || chatVisit().phase !== 'reading') &&
-                historyMaxOffset - historyOffset > historyEndTolerance
+                historyEnd.maxOffset - historyEnd.offset > historyEndTolerance
               )
                 historyFollowPaused.set(true);
-            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyOffset);
+            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyEnd.offset);
             if (scrolled && movement !== 0) placingInterrupted = false;
             selectionScrollTick.set(selectionScrollTick() + 1);
             changedReadExposure();
@@ -11359,8 +11362,7 @@ export function Conversation(props: ConversationProps) {
             <List
               ref={list}
               onLayout={({ bounds: frame }) => {
-                readingSize.set(frame.size);
-                readingSizeMeasured.set(true);
+                historyEnd.onLayout(frame.size);
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
@@ -11370,6 +11372,7 @@ export function Conversation(props: ConversationProps) {
                 changedReadExposure();
                 turnToc.onViewportChange();
               }}
+              onContentSizeChange={({ size }) => historyEnd.onContentSizeChange(size.height)}
               each={historyList()}
               initialScrollAtEnd={!opensAwayFromTail}
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
@@ -11387,7 +11390,7 @@ export function Conversation(props: ConversationProps) {
               onScrollEnd={({ offset }) => {
                 // Native scroll-end can arrive ahead of the last offset report.
                 if (historyScrollInput !== 'idle')
-                  historyScrollInput = offset.y === historyOffset ? 'idle' : 'pending';
+                  historyScrollInput = offset.y === historyEnd.offset ? 'idle' : 'pending';
                 void captureScrollPosition();
               }}
               onScrollIntent={(event) => {
@@ -11405,7 +11408,7 @@ export function Conversation(props: ConversationProps) {
                     if (nearHistoryStart()) prefetchOlder();
                     if (nearHistoryEnd()) prefetchNewer();
                     // At the edge, further downward input may leave the offset unchanged.
-                    if ((event.delta ?? 0) > 0) resumeHistoryAtEnd(historyOffset);
+                    if ((event.delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
                   } else if (atHistoryTail()) {
                     followLatestActivity();
                     resumeHistoryFollowing();
@@ -11455,18 +11458,13 @@ export function Conversation(props: ConversationProps) {
               style={{ flex: 1, minHeight: 0 }}
               onScroll={(event) => {
                 const offset = event.offset.y;
-                const end = Math.max(0, event.contentSize.height - event.size.height);
-                const distance = end - offset;
                 const movement = event.delta.y;
                 // Programmatic jumps and native prepend corrections must not
                 // change whether the reader is following the live tail.
                 const scrolled = historyScrollInput !== 'idle';
-                historyOffset = offset;
-                historyMaxOffset = end;
                 if (event.size.height > 0) historyLayoutMeasured = true;
+                const distance = historyEnd.onScroll(event);
                 historyAbove.set(offset > 1);
-                historyBelow.set(distance > 1);
-                historyAwayFromEnd.set(distance > historyFollowThreshold);
                 if (untracked(bakaOpenChoices).length > 0) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }

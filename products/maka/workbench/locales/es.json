@@ -5207,5 +5207,6 @@
   "English (ASCII)": "Inglés (ASCII)",
   "Chinese": "Chino",
   "Switch input method automatically when Maka gains focus.": "Cambia automáticamente el método de entrada cuando Maka recibe el foco.",
-  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Cambia el método de entrada al abrir el lanzador rápido y restaura el anterior al cerrarlo."
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Cambia el método de entrada al abrir el lanzador rápido y restaura el anterior al cerrarlo.",
+  "Single-file mode": "Modo de un solo archivo"
 }

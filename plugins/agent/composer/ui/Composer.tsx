@@ -19,7 +19,6 @@
 
 import {
   Button,
-  actionFocusStyle,
   composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
@@ -586,9 +585,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </Button>
     );
   const primaryButton = () => (
-    <View
-      role="button"
-      focusable
+    <Button
+      surface="action"
+      pressScale="icon"
       accessibilityLabel={
         stopPrimary()
           ? props.session()!.stopping()
@@ -606,6 +605,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
+      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -638,9 +638,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         borderRadius: radius(PILL),
         ...controlShadow(),
       }}
-      hoverStyle={{ backgroundColor: C.actionHover }}
-      focusVisibleStyle={actionFocusStyle()}
-      activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
@@ -656,7 +653,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       >
         <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
       </If>
-    </View>
+    </Button>
   );
   const noticeToastId = `composer.${nextComposerToastOwner++}.notice`;
   let lastNoticeKey = '';
