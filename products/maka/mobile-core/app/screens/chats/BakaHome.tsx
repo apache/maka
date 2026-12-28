@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Text, View, signal, token, untracked } from 'nsh';
+import { cleanup, computed, effect, platform, Text, View, signal, token, untracked } from 'nsh';
 import { NavPage, MenuButton } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
-import { tr } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import {
   activeHostInfo,
   connectSavedHost,
@@ -31,12 +31,19 @@ import {
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
+  showToast,
 } from '../../state/hostPool';
-import { openHostBaka, type ScopedSession } from '../../state/sessions';
+import {
+  connectedBakas,
+  markHostBakaRead,
+  openHostBaka,
+  type ScopedSession,
+} from '../../state/sessions';
 import { pendingCountForHost, totalPendingCount } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
 import { ConnectionProgress } from '../../ui/ConnectionProgress';
-import { ActionButton, EmptyState, Icon } from '../../ui';
+import { ActionButton, EmptyState, Icon, StatusDot } from '../../ui';
+import { bakaReadTarget } from './chatListSelection';
 
 export function chatsButton(onPress: () => void) {
   return { key: 'chats', symbol: 'bubble.left.and.bubble.right', label: tr('Chats'), onPress };
@@ -44,10 +51,15 @@ export function chatsButton(onPress: () => void) {
 
 export function pendingButton(onPress: () => void) {
   const count = totalPendingCount();
+  const badge = count ? formatCount(count) : undefined;
   return {
     key: 'pending',
     symbol: count ? 'tray.full.fill' : 'tray',
-    label: count ? tr('Pending') + ' (' + count + ')' : tr('Pending'),
+    badge,
+    label:
+      badge && Number.parseInt(platform.version, 10) < 26
+        ? tr('Pending') + ' (' + badge + ')'
+        : tr('Pending'),
     onPress,
   };
 }
@@ -59,10 +71,44 @@ export function BakaTitle(props: {
   choose: (id: string) => void;
 }) {
   const name = () => hostById(props.rootId)?.hostName ?? 'Baka';
+  const unreadElsewhere = computed(() => {
+    const roots = new Set<string>();
+    for (const { host, generation, outbox, unread } of connectedBakas()) {
+      if (unread && host.rootId !== props.rootId && outbox?.generation === generation)
+        roots.add(host.rootId);
+    }
+    return roots;
+  });
+  const busy = signal(false);
+  const readTargets = computed(() =>
+    connectedBakas().flatMap((baka) => {
+      if (baka.host.rootId === props.rootId || baka.outbox?.generation !== baka.generation)
+        return [];
+      const target = bakaReadTarget(baka);
+      return target
+        ? [{ id: 'read:' + JSON.stringify(target), label: baka.host.hostName, target }]
+        : [];
+    }),
+  );
+  const markRead = async (id: string) => {
+    if (busy()) return;
+    const target = readTargets().find((item) => item.id === id)?.target;
+    if (!target) return showToast(tr('Refresh and try again.'));
+    busy.set(true);
+    try {
+      await markHostBakaRead(target);
+    } catch (cause) {
+      console.warn('Could not mark Baka as read', cause);
+      showToast(tr('Could not mark conversations as read.'));
+    } finally {
+      busy.set(false);
+    }
+  };
   return (
     <MenuButton
       title={tr('Computer')}
       accessibilityLabel={tr('Computer: {name}', { name: name() })}
+      accessibilityHint={unreadElsewhere().size ? tr('Has unread chats') : undefined}
       items={[
         {
           id: 'computers',
@@ -70,23 +116,35 @@ export function BakaTitle(props: {
           inline: true,
           items: savedHosts().map((host) => {
             const waiting = pendingCountForHost(host.rootId);
-            const status = hostStatusText(host.rootId);
+            const status = [hostStatusText(host.rootId)];
+            if (unreadElsewhere().has(host.rootId)) status.push(tr('Unread'));
+            if (waiting) status.push(tr('{count} waiting', { count: waiting }));
             return {
               id: host.rootId,
               label: host.hostName,
-              subtitle: waiting
-                ? status + ' · ' + tr('{count} waiting', { count: waiting })
-                : status,
+              subtitle: status.join(' · '),
               checked: props.rootId === host.rootId,
               singleSelection: true,
             };
           }),
         },
+        ...(readTargets().length
+          ? [
+              {
+                id: 'mark-read',
+                label: tr('Mark as read'),
+                icon: 'envelope.open',
+                disabled: busy(),
+                items: readTargets().map(({ id, label }) => ({ id, label })),
+              },
+            ]
+          : []),
         { id: 'add', label: tr('Add Computer'), icon: 'plus' },
         { id: 'settings', label: tr('Me'), icon: 'person.crop.circle' },
       ]}
       onSelect={({ id }) => {
-        if (id === 'add') openAddComputerFlow();
+        if (id.startsWith('read:')) void markRead(id);
+        else if (id === 'add') openAddComputerFlow();
         else if (id === 'settings') props.settings();
         else if (id !== props.rootId && hostById(id)) props.choose(id);
       }}
@@ -105,6 +163,9 @@ export function BakaTitle(props: {
           >
             {savedHosts().length === 1 ? 'Baka' : name()}
           </Text>
+          <If when={unreadElsewhere().size}>
+            <StatusDot kind="unread" size={7} />
+          </If>
           <Icon name="chevronDown" size={14} color={token('glass-muted')} />
         </View>
         <If when={props.status}>

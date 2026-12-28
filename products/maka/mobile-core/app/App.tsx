@@ -459,13 +459,12 @@ function MainTabShell() {
     nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
 
   const tabItems = (): TabBarItem[] => {
-    const pending = totalPendingCount();
+    const pending = nativeTabs ? 0 : totalPendingCount();
     const chats = {
       title: tr('Chats'),
       icon: 'bubble.left.and.bubble.right',
       selectedIcon: 'bubble.left.and.bubble.right.fill',
     };
-    const badge = pending > 0 ? formatCount(pending) : undefined;
     return [
       ...(nativeTabs
         ? [
@@ -473,7 +472,6 @@ function MainTabShell() {
               title: 'Baka',
               icon: <TabIcon svg={bakaTabSvg} />,
               selectedIcon: <TabIcon svg={bakaSelectedSvg} />,
-              badge,
             },
             chats,
           ]
@@ -483,7 +481,7 @@ function MainTabShell() {
               title: tr('Pending'),
               icon: pending > 0 ? 'tray.full' : 'tray',
               selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
-              badge,
+              badge: pending > 0 ? formatCount(pending) : undefined,
             },
           ]),
       {
@@ -1078,23 +1076,7 @@ function MainTabShell() {
         active={() => activeTab() === tab && nav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
-        onBaka={
-          nativeTabs
-            ? (rootId) => {
-                const root = homeNav.routes()[0];
-                const active = activeHostBakaSessionId(rootId);
-                if (
-                  (root?.name === 'baka' && root.rootId === rootId) ||
-                  (root?.name === 'chat' &&
-                    root.item.rootId === rootId &&
-                    (active === undefined || active === root.item.session.id))
-                ) {
-                  homeNav.popToRoot();
-                  selectTab(homeTab);
-                } else switchComputer(rootId);
-              }
-            : undefined
-        }
+        hasBakaTab={nativeTabs}
         covered={chatsCovered()}
         onNewChat={compose}
         registerRows={(rows) => {
