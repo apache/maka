@@ -31,6 +31,7 @@ use maka_agent_facts::{
         prompt_source::source::{self as recipe, *},
     },
 };
+use maka_provider_protocol::responses::request::PromptCacheBreakpoint;
 use std::sync::Arc;
 
 mod replay;
@@ -78,6 +79,126 @@ async fn string_field(
     Ok(field(options, path, budget)
         .await?
         .filter(|value| value.kind == recipe::json::JsonKind::String))
+}
+async fn system_reasoning_effort(
+    options: &Option<JsonSource>,
+    namespace: &str,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Option<JsonSource>, ModelError> {
+    let Some(space) = field(options, &[namespace], budget)
+        .await?
+        .filter(|value| value.kind == recipe::json::JsonKind::Object)
+    else {
+        return Ok(None);
+    };
+    let found = recipe::json::fields(
+        &space.source,
+        &["reasoningEffort", "reasoning_effort"],
+        budget.clone(),
+    )
+    .await
+    .map_err(failure)?
+    .into_iter()
+    .flatten()
+    .find(|value| value.kind != recipe::json::JsonKind::Null);
+    let Some(value) = found else {
+        return Ok(None);
+    };
+    if value.kind != recipe::json::JsonKind::String
+        || source::is_empty_text(&value.text().map_err(failure)?, budget.clone())
+            .await
+            .map_err(failure)?
+    {
+        return Err(ModelError::Adapter(
+            "Responses reasoningEffort must be a non-empty string".into(),
+        ));
+    }
+    Ok(Some(value.source))
+}
+async fn cache_breakpoint(
+    options: &Option<JsonSource>,
+    namespace: &str,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Option<PromptCacheBreakpoint>, ModelError> {
+    let Some(space) = field(options, &[namespace], budget)
+        .await?
+        .filter(|value| value.kind == recipe::json::JsonKind::Object)
+    else {
+        return Ok(None);
+    };
+    let found = recipe::json::fields(
+        &space.source,
+        &["promptCacheBreakpoint", "prompt_cache_breakpoint"],
+        budget.clone(),
+    )
+    .await
+    .map_err(failure)?
+    .into_iter()
+    .flatten()
+    .find(|value| value.kind != recipe::json::JsonKind::Null);
+    let Some(value) = found else {
+        return Ok(None);
+    };
+    if value.kind != recipe::json::JsonKind::Object {
+        return Err(ModelError::Adapter(
+            "Responses promptCacheBreakpoint must be {\"mode\":\"explicit\"}".into(),
+        ));
+    }
+    let mut keys = recipe::json::ObjectCursor::open(value.source.clone(), budget.clone())
+        .await
+        .map_err(failure)?;
+    let mut count = 0usize;
+    let mut has_only_mode = false;
+    while let Some((_, selected)) = keys
+        .next_named_spans(["mode"].into_iter())
+        .await
+        .map_err(failure)?
+    {
+        count += 1;
+        has_only_mode = count == 1 && selected == Some(0);
+    }
+    if !has_only_mode {
+        return Err(ModelError::Adapter(
+            "Responses promptCacheBreakpoint must be {\"mode\":\"explicit\"}".into(),
+        ));
+    }
+    let mode = recipe::json::field(&value.source, &["mode"], budget.clone())
+        .await
+        .map_err(failure)?;
+    match mode {
+        Some(mode)
+            if mode.kind == recipe::json::JsonKind::String
+                && recipe::json::text_eq(
+                    &mode.text().map_err(failure)?,
+                    "explicit",
+                    budget.clone(),
+                )
+                .await
+                .map_err(failure)? =>
+        {
+            Ok(Some(PromptCacheBreakpoint::Explicit))
+        }
+        _ => Err(ModelError::Adapter(
+            "Responses promptCacheBreakpoint must be {\"mode\":\"explicit\"}".into(),
+        )),
+    }
+}
+fn breakpoint_fragment() -> Vec<F> {
+    vec![literal(b"{\"mode\":\"explicit\"}")]
+}
+async fn configuration_update(
+    effort: JsonSource,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Vec<F>, ModelError> {
+    let reasoning = object(vec![("effort", vec![F::Raw(effort)])], budget).await?;
+    object(
+        vec![
+            ("type", text(generated("configuration_update"))),
+            ("reasoning", reasoning),
+        ],
+        budget,
+    )
+    .await
 }
 async fn replay_fields(
     template: &JsonSource,
@@ -130,6 +251,7 @@ async fn object(
 }
 async fn output(
     output: ToolOutputRecipe,
+    namespace: &'static str,
     media_transport: MediaTransportCapabilities,
     staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
     budget: &Arc<dyn SourceBudget>,
@@ -139,7 +261,9 @@ async fn output(
         ToolOutputRecipe::Json(value) | ToolOutputRecipe::ErrorJson(value) => {
             Ok(vec![literal(b"\""), F::JsonString(value), literal(b"\"")])
         }
-        ToolOutputRecipe::Content(parts) => content(parts, media_transport, staged, budget).await,
+        ToolOutputRecipe::Content(parts) => {
+            content(parts, namespace, None, media_transport, staged, budget).await
+        }
     }
 }
 fn owned_text(value: String) -> TextSource {
@@ -319,20 +443,29 @@ async fn media(
 }
 pub(in crate::adapters::wire) async fn render_content_part(
     part: ContentRecipe,
+    namespace: &'static str,
+    fallback_breakpoint: Option<PromptCacheBreakpoint>,
     media_transport: MediaTransportCapabilities,
     staged_file_id: Option<&str>,
     budget: Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
     match part {
-        ContentRecipe::Text { text: value, .. } => {
-            object(
-                vec![
-                    ("type", text(generated("input_text"))),
-                    ("text", text(value)),
-                ],
-                &budget,
-            )
-            .await
+        ContentRecipe::Text {
+            text: value,
+            provider_options,
+        } => {
+            let mut fields = vec![
+                ("type", text(generated("input_text"))),
+                ("text", text(value)),
+            ];
+            if cache_breakpoint(&provider_options, namespace, &budget)
+                .await?
+                .or(fallback_breakpoint)
+                .is_some()
+            {
+                fields.push(("prompt_cache_breakpoint", breakpoint_fragment()));
+            }
+            object(fields, &budget).await
         }
         ContentRecipe::Media { media: value, .. } => {
             media(value, media_transport, staged_file_id, &budget).await
@@ -341,11 +474,20 @@ pub(in crate::adapters::wire) async fn render_content_part(
 }
 async fn content(
     parts: Arc<dyn RecipeSource<ContentRecipe>>,
+    namespace: &'static str,
+    trailing_cache_breakpoint: Option<PromptCacheBreakpoint>,
     media_transport: MediaTransportCapabilities,
     staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
     _budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
-    source::responses_content_array(parts, media_transport, staged).map_err(failure)
+    source::responses_content_array(
+        parts,
+        namespace,
+        trailing_cache_breakpoint,
+        media_transport,
+        staged,
+    )
+    .map_err(failure)
 }
 async fn message(
     role: &'static str,
@@ -360,19 +502,18 @@ async fn message(
 }
 async fn assistant_text(
     value: TextSource,
+    cache_breakpoint: Option<PromptCacheBreakpoint>,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
+    let mut part_fields = vec![
+        ("type", text(generated("output_text"))),
+        ("text", text(value)),
+    ];
+    if cache_breakpoint.is_some() {
+        part_fields.push(("prompt_cache_breakpoint", breakpoint_fragment()));
+    }
     let mut parts = vec![literal(b"[")];
-    parts.extend(
-        object(
-            vec![
-                ("type", text(generated("output_text"))),
-                ("text", text(value)),
-            ],
-            budget,
-        )
-        .await?,
-    );
+    parts.extend(object(part_fields, budget).await?);
     parts.push(literal(b"]"));
     message("assistant", parts, budget).await
 }
@@ -382,6 +523,7 @@ async fn encode_message(
     message_recipe: MessageRecipe,
     message_index: usize,
     sub_index_offset: usize,
+    inherit_message_breakpoint: bool,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &serde_json::Value,
@@ -397,28 +539,65 @@ async fn encode_message(
     let store = options[namespace]["store"] != false;
     let mut items = Vec::new();
     match message_recipe {
-        MessageRecipe::System { content, .. } => {
+        MessageRecipe::System {
+            content,
+            provider_options,
+        } => {
             let role = if plaintext.is_some() {
                 "system"
             } else {
                 "developer"
             };
-            items.push(item(message(role, text(content), &budget).await?))
+            if let Some(effort) =
+                system_reasoning_effort(&provider_options, namespace, &budget).await?
+            {
+                if !source::is_empty_text(&content, budget.clone())
+                    .await
+                    .map_err(failure)?
+                {
+                    items.push(item(message(role, text(content), &budget).await?));
+                }
+                items.push(item(configuration_update(effort, &budget).await?));
+            } else {
+                items.push(item(message(role, text(content), &budget).await?));
+            }
         }
-        MessageRecipe::User { content: parts, .. } => {
+        MessageRecipe::User {
+            content: parts,
+            provider_options,
+            ..
+        } => {
             let part_staged = staged.and_then(|s| s.for_content_array(message_index, 0));
+            let trailing_breakpoint =
+                cache_breakpoint(&provider_options, namespace, &budget).await?;
             items.push(item(
                 message(
                     "user",
-                    content(parts, media_transport, part_staged, &budget).await?,
+                    content(
+                        parts,
+                        namespace,
+                        trailing_breakpoint,
+                        media_transport,
+                        part_staged,
+                        &budget,
+                    )
+                    .await?,
                     &budget,
                 )
                 .await?,
             ))
         }
-        MessageRecipe::Assistant { content: parts, .. } => {
+        MessageRecipe::Assistant {
+            content: parts,
+            provider_options: message_options,
+        } => {
+            let message_breakpoint = cache_breakpoint(&message_options, namespace, &budget).await?;
+            let total = parts.len();
             let mut cursor = parts.open(0);
+            let mut part_index = 0usize;
             while let Some(part) = cursor.next().await.map_err(failure)? {
+                let is_last = inherit_message_breakpoint && part_index + 1 == total;
+                part_index += 1;
                 tokio::task::coop::consume_budget().await;
                 match part {
                     AssistantRecipe::CodexCompaction { item: value } => {
@@ -434,6 +613,9 @@ async fn encode_message(
                         text: value,
                         provider_options,
                     } => {
+                        let bp = cache_breakpoint(&provider_options, namespace, &budget)
+                            .await?
+                            .or_else(|| is_last.then_some(message_breakpoint).flatten());
                         if plaintext.is_none()
                             && let Some(replay) =
                                 field(&provider_options, &["openai", "responsesReplay"], &budget)
@@ -445,13 +627,14 @@ async fn encode_message(
                                     value,
                                     "message",
                                     &provider_options,
+                                    bp,
                                     &budget,
                                 )
                                 .await?,
                             ));
                             continue;
                         }
-                        items.push(item(assistant_text(value, &budget).await?));
+                        items.push(item(assistant_text(value, bp, &budget).await?));
                     }
                     AssistantRecipe::Reasoning {
                         text: value,
@@ -517,6 +700,7 @@ async fn encode_message(
                                     value,
                                     "reasoning",
                                     &provider_options,
+                                    None,
                                     &budget,
                                 )
                                 .await?,
@@ -762,11 +946,17 @@ async fn encode_message(
             }
         }
         MessageRecipe::Tool {
-            content: results, ..
+            content: results,
+            provider_options: message_options,
         } => {
+            let message_breakpoint = cache_breakpoint(&message_options, namespace, &budget).await?;
+            let total = results.len();
             let mut cursor = results.open(0);
             let mut sub_idx = sub_index_offset;
+            let mut result_index = 0usize;
             while let Some(result) = cursor.next().await.map_err(failure)? {
+                let is_last = inherit_message_breakpoint && result_index + 1 == total;
+                result_index += 1;
                 tokio::task::coop::consume_budget().await;
                 let part_staged = staged.and_then(|s| s.for_content_array(message_index, sub_idx));
                 sub_idx += 1;
@@ -782,7 +972,15 @@ async fn encode_message(
                     let mut notification = item(
                         message(
                             "user",
-                            content(parts, media_transport, part_staged, &budget).await?,
+                            content(
+                                parts,
+                                namespace,
+                                None,
+                                media_transport,
+                                part_staged,
+                                &budget,
+                            )
+                            .await?,
                             &budget,
                         )
                         .await?,
@@ -791,28 +989,35 @@ async fn encode_message(
                     items.push(notification);
                     continue;
                 }
-                items.push(item(
-                    object(
-                        vec![
-                            (
-                                "type",
-                                text(generated(if custom {
-                                    "custom_tool_call_output"
-                                } else {
-                                    "function_call_output"
-                                })),
-                            ),
-                            ("call_id", text(result.tool_call_id)),
-                            (
-                                "output",
-                                output(result.output, media_transport, part_staged, &budget)
-                                    .await?,
-                            ),
-                        ],
-                        &budget,
-                    )
-                    .await?,
-                ));
+                let bp = cache_breakpoint(&result.provider_options, namespace, &budget)
+                    .await?
+                    .or_else(|| is_last.then_some(message_breakpoint).flatten());
+                let mut fields = vec![
+                    (
+                        "type",
+                        text(generated(if custom {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        })),
+                    ),
+                    ("call_id", text(result.tool_call_id)),
+                    (
+                        "output",
+                        output(
+                            result.output,
+                            namespace,
+                            media_transport,
+                            part_staged,
+                            &budget,
+                        )
+                        .await?,
+                    ),
+                ];
+                if bp.is_some() {
+                    fields.push(("prompt_cache_breakpoint", breakpoint_fragment()));
+                }
+                items.push(item(object(fields, &budget).await?));
             }
         }
     }
@@ -838,10 +1043,12 @@ enum MessageState {
     One(Option<MessageRecipe>),
     Assistant {
         parts: Box<dyn RecipeCursor<AssistantRecipe>>,
+        remaining: usize,
         options: Option<JsonSource>,
     },
     Tool {
         parts: Box<dyn RecipeCursor<ToolResultRecipe>>,
+        remaining: usize,
         options: Option<JsonSource>,
     },
 }
@@ -892,6 +1099,7 @@ fn open_with_staged(
             content,
             provider_options,
         } => MessageState::Assistant {
+            remaining: content.len(),
             parts: content.open(0),
             options: provider_options,
         },
@@ -899,6 +1107,7 @@ fn open_with_staged(
             content,
             provider_options,
         } => MessageState::Tool {
+            remaining: content.len(),
             parts: content.open(0),
             options: provider_options,
         },
@@ -923,34 +1132,51 @@ impl MessageCursor<'_> {
             if let Some(item) = self.pending.pop_front() {
                 return Ok(Some(item));
             }
-            let (message, sub_offset) = match &mut self.state {
-                MessageState::One(message) => (message.take(), 0),
-                MessageState::Assistant { parts, options } => (
-                    parts
-                        .next()
-                        .await
-                        .map_err(failure)?
-                        .map(|part| MessageRecipe::Assistant {
-                            content: Arc::new(Single(part)),
-                            provider_options: options.clone(),
-                        }),
-                    0,
-                ),
-                MessageState::Tool { parts, options } => {
+            let (message, sub_offset, inherit_message_breakpoint) = match &mut self.state {
+                MessageState::One(message) => (message.take(), 0, true),
+                MessageState::Assistant {
+                    parts,
+                    remaining,
+                    options,
+                } => {
+                    let next = parts.next().await.map_err(failure)?;
+                    let is_last = next.is_some() && {
+                        *remaining = remaining.saturating_sub(1);
+                        *remaining == 0
+                    };
+                    let message = next.map(|part| MessageRecipe::Assistant {
+                        content: Arc::new(Single(part)),
+                        provider_options: if is_last {
+                            options.take()
+                        } else {
+                            options.clone()
+                        },
+                    });
+                    (message, 0, is_last)
+                }
+                MessageState::Tool {
+                    parts,
+                    remaining,
+                    options,
+                } => {
                     let sub = self.tool_sub_index;
-                    let next =
-                        parts
-                            .next()
-                            .await
-                            .map_err(failure)?
-                            .map(|part| MessageRecipe::Tool {
-                                content: Arc::new(Single(part)),
-                                provider_options: options.clone(),
-                            });
-                    if next.is_some() {
+                    let next = parts.next().await.map_err(failure)?;
+                    let is_last = next.is_some() && {
+                        *remaining = remaining.saturating_sub(1);
+                        *remaining == 0
+                    };
+                    let message = next.map(|part| MessageRecipe::Tool {
+                        content: Arc::new(Single(part)),
+                        provider_options: if is_last {
+                            options.take()
+                        } else {
+                            options.clone()
+                        },
+                    });
+                    if message.is_some() {
                         self.tool_sub_index += 1;
                     }
-                    (next, sub)
+                    (message, sub, is_last)
                 }
             };
             let Some(message) = message else {
@@ -961,6 +1187,7 @@ impl MessageCursor<'_> {
                     message,
                     self.message_index,
                     sub_offset,
+                    inherit_message_breakpoint,
                     self.language,
                     self.plaintext,
                     self.options,
@@ -1123,11 +1350,53 @@ pub(in crate::adapters) fn open_staged_cursor(
         buffered: None,
     })
 }
+async fn last_breakpoint_part_index(
+    parts: &JsonSource,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<Option<usize>, ModelError> {
+    let mut cursor = recipe::json::ArrayCursor::open(parts.clone(), budget.clone())
+        .await
+        .map_err(failure)?;
+    let mut index = 0usize;
+    let mut found = None;
+    while let Some(part) = cursor.next().await.map_err(failure)? {
+        let values = recipe::json::fields(&part.source, &["key", "fields"], budget.clone())
+            .await
+            .map_err(failure)?;
+        let mut values = values.into_iter();
+        let key = values.next().flatten();
+        let fields = values.next().flatten();
+        if let Some(key) = key
+            && key.kind == recipe::json::JsonKind::String
+            && recipe::json::text_eq(&key.text().map_err(failure)?, "text", budget.clone())
+                .await
+                .map_err(failure)?
+            && let Some(fields) = fields
+            && fields.kind == recipe::json::JsonKind::Object
+            && let Some(part_type) = recipe::json::field(&fields.source, &["type"], budget.clone())
+                .await
+                .map_err(failure)?
+            && part_type.kind == recipe::json::JsonKind::String
+            && recipe::json::text_eq(
+                &part_type.text().map_err(failure)?,
+                "output_text",
+                budget.clone(),
+            )
+            .await
+            .map_err(failure)?
+        {
+            found = Some(index);
+        }
+        index += 1;
+    }
+    Ok(found)
+}
 async fn replay_text(
     template: JsonSource,
     value: TextSource,
     kind: &'static str,
     provider_options: &Option<JsonSource>,
+    cache_breakpoint: Option<PromptCacheBreakpoint>,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<Vec<F>, ModelError> {
     use recipe::json;
@@ -1220,9 +1489,62 @@ async fn replay_text(
     }
     let parts =
         parts.ok_or_else(|| ModelError::Adapter("accepted Responses parts missing".into()))?;
-    let content = vec![replay::content(value, parts.source, kind == "message").map_err(failure)?];
+    let breakpoint_part = if kind == "message" && cache_breakpoint.is_some() {
+        last_breakpoint_part_index(&parts.source, budget).await?
+    } else {
+        None
+    };
+    let content = vec![
+        replay::content(value, parts.source, kind == "message", breakpoint_part)
+            .map_err(failure)?,
+    ];
     additions.insert(0, (expected, content));
     source::object_with_fields(Some(fields.source), additions, budget.clone())
         .await
         .map_err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::model::{
+        prompt::{AssistantPart, Message},
+        prompt_source::source::{RecipeSource, generated::GeneratedMessages},
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn message_cursor_preserves_provider_options_on_non_last_parts() {
+        let invalid_assistant = Message::Assistant {
+            content: vec![
+                AssistantPart::Text {
+                    text: "first".into(),
+                    provider_options: None,
+                },
+                AssistantPart::Text {
+                    text: "second".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: Some(json!({
+                "openai": { "promptCacheBreakpoint": { "mode": "invalid" } }
+            })),
+        };
+        let recipes = GeneratedMessages::new(&[invalid_assistant]);
+        let mut cursor = recipes.open(0);
+        let recipe = cursor.next().await.unwrap().expect("assistant recipe");
+        let options = json!({ "openai": { "store": false } });
+        let mut msg_cursor = open(
+            recipe,
+            Language::EN,
+            None,
+            &options,
+            Default::default(),
+            Arc::new(files::FixedBudget),
+        );
+        assert!(
+            msg_cursor.next().await.is_err(),
+            "first part must see message-level provider_options rather than None"
+        );
+    }
 }

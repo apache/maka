@@ -47,7 +47,7 @@ test('relative reply images only follow a unique same-turn Host attribution', ()
       },
     }),
     row('old', 'attachment:shot attachment:old', {
-      origin: { kind: 'bot_worker', sessionId: 'b' },
+      origin: { kind: 'baka_worker', sessionId: 'b' },
     }),
     row('now', 'attachment:shot attachment:fake'),
   ]);

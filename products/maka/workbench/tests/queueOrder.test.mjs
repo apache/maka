@@ -53,10 +53,10 @@ test('visibleQueuedEntries exposes only user-authored followup/held entries and 
     { messageId: 'user-held', kind: 'held', preview: 'u3', origin: null },
     { messageId: 'user-steer', kind: 'steering', preview: 's1', origin: null },
     {
-      messageId: 'bot-worker',
+      messageId: 'baka-worker',
       kind: 'followup',
       preview: 'worker wake',
-      origin: { kind: 'bot_worker', sessionId: 'w1' },
+      origin: { kind: 'baka_worker', sessionId: 'w1' },
     },
     {
       messageId: 'completion',
@@ -133,15 +133,15 @@ test('visibleQueuedEntries exposes only user-authored followup/held entries and 
   );
   assert.deepEqual(visibleQueuedEntries(null), []);
 
-  // Reordering user follow-ups still names the full follow-up lane with bot_worker fixed in place.
+  // Reordering user follow-ups still names the full follow-up lane with baka_worker fixed in place.
   const order = queueOrder({
     revision: 12,
     entries: [entries[0], entries[1], entries[4]],
   });
-  assert.equal(order.canMove('bot-worker', -1), false);
+  assert.equal(order.canMove('baka-worker', -1), false);
   assert.equal(order.canMove('user-implicit', 1), false);
   assert.deepEqual(order.move({ messageId: 'user-followup', direction: 1, revision: 12 }), {
     kind: 'reorder',
-    messageIds: ['user-implicit', 'user-followup', 'bot-worker'],
+    messageIds: ['user-implicit', 'user-followup', 'baka-worker'],
   });
 });

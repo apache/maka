@@ -19,66 +19,59 @@
 
 import { cleanup, windowSize, type GestureResponderEvent, type ScrollRef, type ViewRef } from 'nsh';
 import { spacing } from '../../theme/tokens';
-import { nearbyRows, scrollingStroke, type StrokeViewport } from './selectionStroke';
+import {
+  nearbyRows,
+  scrollingSelectionStroke,
+  scrollViewport,
+  type StrokeSelection,
+  type StrokeViewport,
+} from './selectionStroke';
 
-export function fileStroke(
-  enabled: () => boolean,
-  editing: () => boolean,
-  select: (paths: string[]) => void,
-) {
+export function fileStroke(enabled: () => boolean, select: StrokeSelection) {
   const rows = new Map<number, { view: ViewRef; path?: string }>();
-  let stroke: ReturnType<typeof scrollingStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   let viewport: StrokeViewport | undefined;
   let offset = 0;
   let firstDown: number | undefined;
   let suppressPress = false;
-  let stroking = false;
   const cancel = () => {
     firstDown = undefined;
     suppressPress = false;
-    stroking = false;
     stroke?.cancel();
     stroke = undefined;
   };
   cleanup(cancel);
 
-  function move({ touches }: GestureResponderEvent) {
-    if (!stroke) return false;
-    const vertical = stroke.move(touches);
-    if (stroke.cancelled || !enabled()) {
-      cancel();
-      return false;
-    }
-    return !!vertical;
-  }
-
   return {
     attach(ref: ScrollRef, insets: StrokeViewport['insets']) {
-      viewport = { ref, offset: () => offset, insets };
+      viewport = scrollViewport(ref, () => offset, insets);
       offset = 0;
     },
     scroll(y: number) {
       offset = y;
-      stroke?.scroll();
+      stroke?.scroll(y);
     },
+    layout: () => stroke?.layout(),
     rows,
     cancel,
     suppressPress: () => suppressPress,
-    prepare(index: number, { touches, timestamp, changedTouches }: GestureResponderEvent) {
+    capture(index: number, { touches, timestamp, changedTouches }: GestureResponderEvent) {
       if (touches.length === 1) {
         cancel();
         firstDown = timestamp;
-        return;
+        return false;
       }
-      if (touches.length !== 2) return cancel();
       suppressPress = true;
-      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
-        return;
+      if (
+        touches.length !== 2 ||
+        (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+      )
+        return false;
       firstDown = undefined;
+      if (!enabled() || !rows.get(index)?.path || !viewport) return false;
       const size = windowSize();
-      if (!enabled() || !rows.get(index)?.path || !viewport) return;
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
-      stroke = scrollingStroke(
+      stroke = scrollingSelectionStroke(
         touches,
         size.width,
         viewport,
@@ -87,18 +80,12 @@ export function fileStroke(
           if (row) return { key: row.path, view: row.view };
         }),
         enabled,
-        editing,
         select,
       );
+      return !!stroke;
     },
-    move,
-    grant() {
-      stroking = true;
-      return stroke!.grant();
-    },
-    canTerminate: () => !stroking,
-    touchEnd() {
-      if (!stroking) cancel();
+    move({ touches }: GestureResponderEvent) {
+      stroke?.move(touches);
     },
     finish() {
       stroke?.finish();

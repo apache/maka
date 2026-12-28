@@ -104,6 +104,40 @@ export function hasChatSpace(layout: RoomLayout | null | undefined): boolean {
   return normalized.spaces.some((s) => s.package === CHAT_PACKAGE);
 }
 
+export type RoomMessageRevealAction = 'none' | 'open-drawer' | 'escape-to-chat';
+
+/**
+ * Determines how jumping to a room message should reveal the chat timeline
+ * when a plugin space is currently active in the foreground.
+ */
+export function planRoomMessageReveal(
+  layout: RoomLayout | null | undefined,
+  options: { pluginSpaceActive: boolean; chatDrawerOpen: boolean },
+): RoomMessageRevealAction {
+  if (!options.pluginSpaceActive) return 'none';
+  if (hasChatSpace(layout)) {
+    return options.chatDrawerOpen ? 'none' : 'open-drawer';
+  }
+  return 'escape-to-chat';
+}
+
+/**
+ * Determines whether jumping to `targetY` actually moves away from the tail of
+ * the room timeline. Short rooms (content <= viewport) and jumps near the bottom
+ * keep `atEnd` true so the Latest button does not stay stuck visible.
+ */
+export function shouldClearRoomAtEndForJump(input: {
+  readonly targetY: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+  readonly padding?: number;
+  readonly threshold: number;
+}): boolean {
+  const totalHeight = input.contentHeight + 2 * Math.max(0, input.padding ?? 0);
+  if (input.viewportHeight <= 0 || totalHeight <= input.viewportHeight) return false;
+  return input.targetY < totalHeight - input.viewportHeight - input.threshold;
+}
+
 export function allocateSpaceInstanceId(
   existing: readonly RoomSpaceBinding[],
   baseId: string,

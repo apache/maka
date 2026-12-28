@@ -61,6 +61,14 @@ pub struct MemoryPolicy {
     pub enabled: bool,
     pub agent_read_enabled: bool,
 }
+impl Default for MemoryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent_read_enabled: true,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "DecisionPolicy")]
@@ -68,6 +76,7 @@ pub struct DecisionPolicy {
     pub recommend_tools: bool,
     pub recommend_skills: bool,
     pub computer_risk: bool,
+    pub dynamic_effort: bool,
 }
 impl Default for DecisionPolicy {
     fn default() -> Self {
@@ -75,6 +84,7 @@ impl Default for DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
             computer_risk: false,
+            dynamic_effort: false,
         }
     }
 }
@@ -528,8 +538,8 @@ pub struct EnabledPatch {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename = "BotChoiceAutoExpire")]
-pub enum BotChoiceAutoExpire {
+#[schemars(rename = "BakaChoiceAutoExpire")]
+pub enum BakaChoiceAutoExpire {
     #[default]
     Off,
     #[serde(rename = "24h")]
@@ -540,7 +550,7 @@ pub enum BotChoiceAutoExpire {
     After7d,
 }
 
-impl BotChoiceAutoExpire {
+impl BakaChoiceAutoExpire {
     pub fn is_default(&self) -> bool {
         matches!(self, Self::Off)
     }

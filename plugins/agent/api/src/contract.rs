@@ -58,8 +58,8 @@ mod sample;
 pub use sample::*;
 mod scheduler;
 pub use scheduler::*;
-mod bot;
-pub use bot::*;
+mod baka;
+pub use baka::*;
 mod quick_tools;
 pub use quick_tools::*;
 mod recall;
@@ -73,6 +73,8 @@ mod execution;
 pub use execution::*;
 mod compaction;
 pub use compaction::*;
+mod request_context;
+pub use request_context::*;
 mod system_prompt;
 pub use system_prompt::*;
 mod room_invites;
@@ -116,10 +118,10 @@ pub struct Configuration {
     /// Enable the session-scoped, model-maintained checklist.
     #[serde(default)]
     pub todo: bool,
-    /// Enable the Bot mode: one persistent Session that reaches its user only
+    /// Enable the Baka mode: one persistent Session that reaches its user only
     /// through `SendUser`, with a Host-owned outbox.
     #[serde(default)]
-    pub bot: bool,
+    pub baka: bool,
     /// Generate a bounded auxiliary title for automatically named conversations.
     #[serde(default)]
     pub automatic_titles: bool,
@@ -2390,6 +2392,28 @@ impl From<maka_agent_ports::session::history::Page> for HistoryPage {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentHistoryTranscriptRead")]
+pub struct HistoryTranscriptRead {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub through: u64,
+    pub position: RowPosition,
+    pub transcript_id: uuid::Uuid,
+    pub offset: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentHistoryTranscriptPage")]
+pub struct HistoryTranscriptPage {
+    pub offset: usize,
+    pub total_bytes: usize,
+    pub text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistorySourceRead")]
 pub struct HistorySourceRead {
     #[schemars(length(min = 1))]
@@ -2629,19 +2653,10 @@ pub fn contract() -> Contract {
                 ("watchRoles".into(), method::<RolesRead, RolesView>(MethodMode::Subscription)),
                 ("role".into(), method::<RoleRead, Option<RoleDetail>>(MethodMode::Query)),
                 ("loadedMemories".into(), method::<LoadedMemoriesRead, Vec<LoadedMemory>>(MethodMode::Query)),
-                ("memorySource".into(), method::<MemorySourceSelection, MemoryEvidenceReference>(MethodMode::Query)),
-                ("memoryEvidence".into(), method::<MemoryEvidenceRead, MemoryEvidencePage>(MethodMode::Query)),
-                ("memoryHistory".into(), method::<MemoryHistoryRead, MemoryHistoryPage>(MethodMode::Query)),
-                ("memorySection".into(), method::<MemorySectionRead, MemoryPage>(MethodMode::Query)),
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
-                ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
-                ("setAutomaticMemory".into(), method::<SetAutomaticMemory, AutomaticMemoryStatus>(MethodMode::Mutation)),
-                ("automaticMemory".into(), method::<AutomaticMemoryRead, AutomaticMemoryStatus>(MethodMode::Query)),
-                ("requestMemoryExtraction".into(), method::<RequestMemoryExtraction, bool>(MethodMode::Mutation)),
-                ("rememberConversation".into(), method::<RememberConversation, MemoryBatchResult>(MethodMode::Mutation)),
-                ("extractMemories".into(), method::<ExtractMemories, MemoryBatchResult>(MethodMode::Mutation)),
+                ("manageMemory".into(), method::<ManageMemory, ManageMemoryResult>(MethodMode::Mutation)),
                 ("saveRole".into(), method::<RoleSave, RoleResult>(MethodMode::Mutation)),
                 ("deleteRole".into(), method::<RoleDelete, RoleResult>(MethodMode::Mutation)),
                 ("agentRole".into(), method::<AgentRoleToolInput, AgentRoleToolOutput>(MethodMode::Mutation)),
@@ -2713,28 +2728,28 @@ pub fn contract() -> Contract {
                     method::<ChecklistRead, Checklist>(MethodMode::Subscription),
                 ),
                 (
-                    "openBot".into(),
-                    method::<BotOpen, BotOpened>(MethodMode::Mutation),
+                    "openBaka".into(),
+                    method::<BakaOpen, BakaOpened>(MethodMode::Mutation),
                 ),
                 (
-                    "markBotRead".into(),
-                    method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
+                    "markBakaRead".into(),
+                    method::<BakaMarkRead, BakaOutbox>(MethodMode::Mutation),
                 ),
                 (
-                    "respondBotChoice".into(),
-                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                    "respondBakaChoice".into(),
+                    method::<BakaChoiceRespond, BakaChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
-                    "dismissBotChoice".into(),
-                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                    "dismissBakaChoice".into(),
+                    method::<BakaChoiceDismiss, BakaChoiceDismissResult>(MethodMode::Mutation),
                 ),
                 (
-                    "botOutbox".into(),
-                    method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
+                    "bakaOutbox".into(),
+                    method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
                 (
-                    "watchBotOutbox".into(),
-                    method::<BotOutboxRead, BotOutbox>(MethodMode::Subscription),
+                    "watchBakaOutbox".into(),
+                    method::<BakaOutboxRead, BakaOutbox>(MethodMode::Subscription),
                 ),
                 (
                     "schedules".into(),
@@ -2879,6 +2894,14 @@ pub fn contract() -> Contract {
                 (
                     "historyRequests".into(),
                     method::<HistoryRequestsRead, HistoryRequests>(MethodMode::Query),
+                ),
+                (
+                    "historyRequestContext".into(),
+                    method::<HistoryRequestContextRead, HistoryRequestContext>(MethodMode::Query),
+                ),
+                (
+                    "historyTranscript".into(),
+                    method::<HistoryTranscriptRead, HistoryTranscriptPage>(MethodMode::Query),
                 ),
                 (
                     "historyImages".into(),
@@ -3127,6 +3150,13 @@ pub fn contract() -> Contract {
                 ("model".into(), method::<ModelRead, ModelResult>(MethodMode::Query)),
                 ("externalAgents".into(),method::<crate::external::ExternalAgentsRead, crate::external::ExternalAgents>(MethodMode::Query)),
                 ("externalAcpCandidates".into(),method::<crate::external::ExternalAcpCandidatesRead, crate::external::ExternalAcpCandidates>(MethodMode::Query)),
+                (
+                    "testExternalAcpAgent".into(),
+                    method::<
+                        crate::external::ExternalAcpTestRead,
+                        crate::external::ExternalAcpTestResult,
+                    >(MethodMode::Mutation),
+                ),
                 ("externalUsageLimits".into(),method::<crate::external::ExternalUsageLimitsRead, crate::external::ExternalUsageLimits>(MethodMode::Query)),
                 (
                     "executorSetup".into(),
@@ -3247,7 +3277,7 @@ pub fn contract() -> Contract {
                 ),
                 (
                     "sessionRead".into(),
-                    method::<SessionReadInput, SessionReadOutput>(MethodMode::Query),
+                    method::<SessionReadInput, SessionReadResult>(MethodMode::Query),
                 ),
                 (
                     "sessionCreate".into(),

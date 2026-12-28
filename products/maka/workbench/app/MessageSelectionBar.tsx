@@ -41,13 +41,15 @@ import {
   Button,
   C,
   captionTextStyle,
+  COMPOSER_CORNER,
+  composerColumnStyle,
+  composerFieldStyle,
   controlDisabledStyle,
   fontWeights,
   interactiveTransition,
   lineWidth,
   quietFocusStyle,
   radius,
-  textTooltip,
 } from './ui';
 
 const EMPTY_SELECTED_IDS: ReadonlySet<string> = new Set();
@@ -239,72 +241,76 @@ export function MessageSelectCheckbox(props: {
 }) {
   const label = () => (props.selected() ? tr('Deselect message') : tr('Select message'));
   return (
-    <Button
-      surface="bare"
-      accessibilityLabel={label()}
-      tooltip={textTooltip(label)}
-      disabled={props.disabled}
-      selected={props.selected()}
-      onPress={props.onToggle}
-      focusVisibleStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
-      style={{
-        ...interactiveTransition(),
-        width: 28,
-        height: 28,
-        borderRadius: radius(8),
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-        ...props.style,
-      }}
-    >
+    <>
       <View
         style={{
-          width: 18,
-          height: 18,
-          borderRadius: radius(5),
-          borderWidth: props.selected() ? 0 : Math.max(1.5, lineWidth()),
-          borderColor: props.selected() ? C.accent : C.line,
-          backgroundColor: props.selected() ? C.accent : C.surface,
+          width: 28,
+          height: 28,
+          flexShrink: 0,
+          ...props.style,
           alignItems: 'center',
           justifyContent: 'center',
         }}
       >
-        <If when={props.selected()}>
-          <Icon name="check" size={12} color={C.onAction} />
-        </If>
+        <View
+          style={{
+            width: 18,
+            height: 18,
+            borderRadius: radius(5),
+            borderWidth: props.selected() ? 0 : Math.max(1.5, lineWidth()),
+            borderColor: props.selected() ? C.accent : C.line,
+            backgroundColor: props.selected() ? C.accent : C.surface,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <If when={props.selected()}>
+            <Icon name="check" size={12} color={C.onAction} />
+          </If>
+        </View>
       </View>
-    </Button>
+      <Button
+        surface="subtle"
+        accessibilityLabel={label()}
+        disabled={props.disabled}
+        selected={props.selected()}
+        onPress={props.onToggle}
+        focusVisibleStyle={quietFocusStyle()}
+        disabledStyle={controlDisabledStyle}
+        style={{
+          ...interactiveTransition(),
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          zIndex: 1,
+          borderRadius: radius(12),
+        }}
+      />
+    </>
   );
 }
 
 export function MessageSelectionBar(props: {
   controller: MessageBatchExportController;
+  onForward?(): void;
   style?: ViewStyle;
 }) {
-  const exportDisabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
+  const disabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
   return (
     <If when={isMessageExportSupported() && props.controller.active()}>
-      <View
-        style={{
-          flexShrink: 0,
-          borderTopWidth: lineWidth(),
-          borderTopColor: C.lineSoft,
-          backgroundColor: C.surface,
-          paddingHorizontal: 16,
-          paddingVertical: 10,
-          ...props.style,
-        }}
-      >
+      <View style={{ ...composerColumnStyle, flexShrink: 0, marginBottom: 12, ...props.style }}>
         <View
           style={{
-            width: '100%',
+            ...composerFieldStyle(false, true),
+            borderRadius: radius(COMPOSER_CORNER),
+            paddingHorizontal: 10,
+            paddingVertical: 9,
             flexDirection: 'row',
             flexWrap: 'wrap',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
+            gap: 6,
           }}
         >
           <View
@@ -312,8 +318,8 @@ export function MessageSelectionBar(props: {
               flexDirection: 'row',
               flexWrap: 'wrap',
               alignItems: 'center',
-              gap: 8,
-              minWidth: 0,
+              gap: 4,
+              maxWidth: '100%',
             }}
           >
             <If when={props.controller.busy()}>
@@ -350,6 +356,8 @@ export function MessageSelectionBar(props: {
               flexDirection: 'row',
               flexWrap: 'wrap',
               alignItems: 'center',
+              marginLeft: 'auto',
+              maxWidth: '100%',
               gap: 6,
             }}
           >
@@ -357,31 +365,43 @@ export function MessageSelectionBar(props: {
               label={tr('Markdown')}
               accessibilityLabel={tr('Export as Markdown')}
               icon="markdown"
-              disabled={exportDisabled()}
+              tone="quiet"
+              disabled={disabled()}
               onPress={() => void props.controller.run('markdown')}
             />
             <ActionButton
               label={tr('Plain text')}
               accessibilityLabel={tr('Export as plain text')}
               icon="text"
-              disabled={exportDisabled()}
+              tone="quiet"
+              disabled={disabled()}
               onPress={() => void props.controller.run('text')}
             />
             <ActionButton
               label={tr('Copy image')}
               accessibilityLabel={tr('Copy as image')}
               icon="copy"
-              disabled={exportDisabled()}
+              tone="quiet"
+              disabled={disabled()}
               onPress={() => void props.controller.run('copy_image')}
             />
             <ActionButton
               label={tr('Save image')}
               accessibilityLabel={tr('Save as image')}
               icon="download"
-              tone="primary"
-              disabled={exportDisabled()}
+              tone={props.onForward ? 'quiet' : 'primary'}
+              disabled={disabled()}
               onPress={() => void props.controller.run('save_image')}
             />
+            <If when={props.onForward}>
+              <ActionButton
+                label={tr('Forward to conversation')}
+                icon="arrow"
+                tone="primary"
+                disabled={disabled()}
+                onPress={() => props.onForward?.()}
+              />
+            </If>
           </View>
         </View>
       </View>

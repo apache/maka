@@ -18,8 +18,8 @@
  */
 "No active sessions" = "No active sessions";
 "Attention was needed at last sync" = "Attention was needed at last sync";
-"Activity expired" = "Activity expired";
 "Observed at" = "Observed at";
+"Status expired" = "Status expired";
 "Last observed" = "Last observed";
 "Activity at last sync" = "Activity at last sync";
 "Running: %lld" = "Running: %lld";

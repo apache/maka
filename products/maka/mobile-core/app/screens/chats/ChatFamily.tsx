@@ -24,6 +24,7 @@ import {
   fontScale,
   keyboardFrame,
   List,
+  platform,
   reduceMotion,
   Scroll,
   signal,
@@ -33,8 +34,8 @@ import {
   windowSize,
 } from 'nsh';
 import { Dialog } from 'nsh/base';
-import { activeWorkers, type ObservedState } from '../../../../workbench/app/botTranscriptCore';
-import { workerStatus } from '../../../../workbench/app/botWorkerStatus';
+import { activeWorkers, type ObservedState } from '../../../../workbench/app/bakaTranscriptCore';
+import { parseWorkerPillTitle, workerStatus } from '../../../../workbench/app/bakaWorkerStatus';
 import { trackWorkerProgress } from '../../../../workbench/app/workerProgress';
 import {
   hostQuery,
@@ -45,7 +46,7 @@ import {
 } from '../../bridge';
 import { formatCount, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
-import { isHostBotSession, watchRelatedSessions } from '../../state/sessions';
+import { isHostBakaSession, watchRelatedSessions } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
   BannerNotice,
@@ -59,7 +60,68 @@ import {
   StatusDot,
 } from '../../ui';
 import { sheetInsets } from '../../ui/SheetHeader';
-import { familyDetent, familyRows } from './familyRows';
+import { type activeTaskRows, familyDetent, familyRows } from './familyRows';
+
+const taskTarget = platform.os === 'android' ? 48 : spacing.rowMinHeight;
+
+export function BakaTaskButton(props: {
+  group: ReturnType<typeof activeTaskRows>;
+  onPress: () => void;
+}) {
+  const first = () => props.group.rows[0]?.title ?? '';
+  const waiting = () => props.group.waiting;
+  const running = () => props.group.running;
+  const summary = () =>
+    [
+      waiting() && tr('{count} waiting', { count: formatCount(waiting()) }),
+      running() && tr('{count} running', { count: formatCount(running()) }),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const title = () =>
+    [tr('Subagents'), parseWorkerPillTitle(first()).shortLabel].filter(Boolean).join(' · ');
+  return (
+    <Button
+      testID="baka-tasks"
+      accessibilityLabel={[tr('Subagents'), summary(), first()].join(' · ')}
+      onPress={props.onPress}
+      style={{
+        ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+        flexDirection: 'row',
+        alignItems: 'center',
+        minHeight: taskTarget,
+        paddingHorizontal: 14,
+        gap: 8,
+        marginBottom: 6,
+      }}
+    >
+      <StatusDot kind={waiting() ? 'waiting' : 'working'} />
+      <Text
+        style={{
+          ...type.subheadlineMedium,
+          color: token('glass-foreground'),
+          flex: 1,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {title()}
+      </Text>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token(waiting() ? 'warning-ink' : 'glass-muted'),
+          flexShrink: 1,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {summary()}
+      </Text>
+      <Icon name="chevronRight" color={token('glass-muted')} size={14} />
+    </Button>
+  );
+}
 
 export type FamilyTarget =
   | { kind: 'parent'; id: string }
@@ -69,11 +131,11 @@ type Catalog = ReturnType<typeof watchRelatedSessions>;
 type Frame = ServiceMethods['agent']['watchWorkerProgress']['output'];
 let workerWatchId = 0;
 
-function watchBotWorkers(rootId: string, parentSessionId: string) {
+function watchBakaWorkers(rootId: string, parentSessionId: string) {
   const progress = signal<ReadonlyMap<string, Frame['upsert'][number]>>(new Map());
   const receipts = signal<ReadonlyMap<string, ObservedState>>(new Map());
   const connection = computed(() =>
-    isHostBotSession(rootId, parentSessionId) ? activeHostInfo(rootId)?.generation : undefined,
+    isHostBakaSession(rootId, parentSessionId) ? activeHostInfo(rootId)?.generation : undefined,
   );
   effect(() => {
     const generation = connection();
@@ -86,7 +148,7 @@ function watchBotWorkers(rootId: string, parentSessionId: string) {
     const stop = watchHost<Frame>(
       rootId,
       generation,
-      'botWorkers:' + ++workerWatchId,
+      'bakaWorkers:' + ++workerWatchId,
       'watchWorkerProgress',
       { parentSessionId },
       tracker.accept,
@@ -111,11 +173,12 @@ function watchBotWorkers(rootId: string, parentSessionId: string) {
 
 function FamilyDestination(props: {
   session: AgentSession;
-  worker?: ReturnType<typeof watchBotWorkers>;
+  worker?: ReturnType<typeof watchBakaWorkers>;
   relation: string;
   ordinal?: number;
   divider: boolean;
   onSelect: (session: AgentSession) => void;
+  onReference?: (session: AgentSession) => void;
 }) {
   const title = () =>
     props.ordinal
@@ -138,55 +201,80 @@ function FamilyDestination(props: {
       .join(' · ');
   return (
     <View>
-      <Button
-        testID={'family-row:' + props.session.id}
-        accessibilityLabel={[props.relation, title(), status(), props.session.appliedRole?.name]
-          .filter(Boolean)
-          .join(' · ')}
-        onPress={() => props.onSelect(props.session)}
-        style={{
-          minHeight: spacing.rowMinHeight,
-          paddingHorizontal: spacing.pageX,
-          paddingVertical: 11,
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 10,
-        }}
-      >
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Button
+          testID={'family-row:' + props.session.id}
+          accessibilityLabel={[props.relation, title(), status(), props.session.appliedRole?.name]
+            .filter(Boolean)
+            .join(' · ')}
+          onPress={() => props.onSelect(props.session)}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: spacing.rowMinHeight,
+            paddingLeft: spacing.pageX,
+            paddingRight: props.onReference ? 4 : spacing.pageX,
+            paddingVertical: 11,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {title()}
+            </Text>
+            <If when={detail()}>
+              {(text) => (
+                <Text
+                  style={{
+                    ...type.footnote,
+                    color: token(activity() === 'waiting' ? 'warning-ink' : 'muted-foreground'),
+                    numberOfLines: 2,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {text()}
+                </Text>
+              )}
+            </If>
+          </View>
+          <If when={activity() === 'waiting'}>
+            <Icon name="warning" size={16} color={token('warning-ink')} />
+          </If>
+          <If when={activity() === 'working'}>
+            <StatusDot kind="working" />
+          </If>
+          <If when={!props.onReference}>
+            <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
+          </If>
+        </Button>
+        <If when={props.onReference}>
+          <Button
+            testID={'baka-reference:' + props.session.id}
+            accessibilityLabel={tr('Add a reference') + ' · ' + title()}
+            accessibilityHint={tr('Insert into input')}
+            pressScale="icon"
+            onPress={() => props.onReference?.(props.session)}
             style={{
-              ...type.body,
-              color: token('foreground'),
-              numberOfLines: 2,
-              textOverflow: 'ellipsis',
+              height: taskTarget,
+              width: taskTarget,
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginRight: 4,
             }}
           >
-            {title()}
-          </Text>
-          <If when={detail()}>
-            {(text) => (
-              <Text
-                style={{
-                  ...type.footnote,
-                  color: token(activity() === 'waiting' ? 'warning-ink' : 'muted-foreground'),
-                  numberOfLines: 2,
-                  textOverflow: 'ellipsis',
-                }}
-              >
-                {text()}
-              </Text>
-            )}
-          </If>
-        </View>
-        <If when={activity() === 'waiting'}>
-          <Icon name="warning" size={16} color={token('warning-ink')} />
+            <Text style={{ ...type.headline, color: token('muted-foreground') }}>@</Text>
+          </Button>
         </If>
-        <If when={activity() === 'working'}>
-          <StatusDot kind="working" />
-        </If>
-        <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
-      </Button>
+      </View>
       <If when={props.divider}>
         <GroupDivider />
       </If>
@@ -197,21 +285,26 @@ function FamilyDestination(props: {
 function FamilySection(props: {
   title: string;
   catalog: Catalog;
+  tasks?: ReturnType<typeof activeTaskRows>;
   currentId: string;
-  worker?: ReturnType<typeof watchBotWorkers>;
+  worker?: ReturnType<typeof watchBakaWorkers>;
   showEmpty?: boolean;
   onSelect: (session: AgentSession) => void;
+  onReference?: (session: AgentSession) => void;
 }) {
-  const group = computed(() => familyRows(props.catalog.sessions() ?? [], props.currentId));
+  const group = computed(
+    () => props.tasks ?? familyRows(props.catalog.sessions() ?? [], props.currentId),
+  );
   const heading = () => {
     const { rows, waiting, running } = group();
     if (!rows.length) {
       if (props.catalog.error()) return null;
-      if (!props.catalog.sessions()) return props.title + ' · ' + tr('Loading…');
+      if (!props.catalog.sessions())
+        return props.tasks ? tr('Loading…') : props.title + ' · ' + tr('Loading…');
       return props.showEmpty ? tr('No subagents') : null;
     }
     return [
-      props.title + ' (' + formatCount(rows.length) + ')',
+      !props.tasks && props.title + ' (' + formatCount(rows.length) + ')',
       waiting && tr('{count} waiting', { count: waiting }),
       running && tr('{count} running', { count: running }),
     ]
@@ -258,6 +351,7 @@ function FamilySection(props: {
                 ordinal={group().ordinal(session())}
                 divider={index() + 1 < group().rows.length}
                 onSelect={props.onSelect}
+                onReference={props.onReference}
               />
             )}
           </List>
@@ -271,6 +365,7 @@ type FamilyProps = {
   rootId: string;
   session: AgentSession;
   childrenCatalog: Catalog;
+  tasks?: { group: ReturnType<typeof activeTaskRows>; reference: (session: AgentSession) => void };
   sides?: Catalog;
   onOpenSide: (session: AgentSession) => void;
   onOpen: (target: FamilyTarget) => void;
@@ -278,12 +373,21 @@ type FamilyProps = {
 };
 
 export function ChatFamily(props: FamilyProps) {
-  const parent = props.session.parentSessionId;
+  const reference = props.tasks?.reference;
+  const parent = props.tasks ? undefined : props.session.parentSessionId;
+  const open = signal(true);
+  let action: (() => void) | undefined;
+  const finish = (next?: () => void) => {
+    if (!open()) return;
+    action = next;
+    open.set(false);
+  };
+  const title = () => (props.tasks ? tr('Subagents') : tr('Related conversations'));
   const siblings = parent
     ? watchRelatedSessions(props.rootId, parent, () => true, 'children')
     : undefined;
   const detent = () => {
-    const children = props.childrenCatalog.sessions();
+    const children = props.tasks?.group.rows ?? props.childrenCatalog.sessions();
     if (parent || !children || props.childrenCatalog.error() || props.sides?.error())
       return 'large';
     return familyDetent(
@@ -297,25 +401,38 @@ export function ChatFamily(props: FamilyProps) {
     <Dialog
       presentation="pageSheet"
       animation={reduceMotion() ? 'none' : 'slide'}
-      accessibilityLabel={tr('Related conversations')}
+      open={open()}
+      accessibilityLabel={title()}
       detents={[detent()]}
       grabber
       closeOnSwipe
       onOpenChange={({ open }) => {
-        if (!open) props.onClose();
+        if (!open) finish();
+      }}
+      onClose={() => {
+        props.onClose();
+        action?.();
       }}
       style={{ flex: 1, minHeight: 0 }}
     >
-      <FamilyContents {...props} siblings={siblings} />
+      <FamilyContents
+        {...props}
+        siblings={siblings}
+        onClose={() => finish()}
+        onOpen={(target) => finish(() => props.onOpen(target))}
+        onOpenSide={(session) => finish(() => props.onOpenSide(session))}
+        onReference={reference ? (session) => finish(() => reference(session)) : undefined}
+      />
     </Dialog>
   );
 }
 
-function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
-  const worker = watchBotWorkers(props.rootId, props.session.id);
+function FamilyContents(
+  props: FamilyProps & { siblings?: Catalog; onReference?: (session: AgentSession) => void },
+) {
+  const worker = watchBakaWorkers(props.rootId, props.session.id);
   const layout = sheetInsets();
   const select = (session: AgentSession) => {
-    props.onClose();
     props.onOpen({ kind: 'session', session });
   };
   return (
@@ -349,7 +466,7 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
             textOverflow: 'ellipsis',
           }}
         >
-          {tr('Related conversations')}
+          {props.tasks ? tr('Subagents') : tr('Related conversations')}
         </Text>
         <Button
           bare
@@ -375,19 +492,21 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
         keyboardShouldPersistTaps="handled"
       >
-        <Text
-          style={{
-            ...type.subheadline,
-            color: token('muted-foreground'),
-            paddingHorizontal: spacing.pageX,
-            paddingBottom: 16,
-            numberOfLines: 2,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {tr('Current conversation: {title}', { title: props.session.title })}
-        </Text>
-        <If when={props.session.parentSessionId}>
+        <If when={!props.tasks}>
+          <Text
+            style={{
+              ...type.subheadline,
+              color: token('muted-foreground'),
+              paddingHorizontal: spacing.pageX,
+              paddingBottom: 16,
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {tr('Current conversation: {title}', { title: props.session.title })}
+          </Text>
+        </If>
+        <If when={props.tasks ? null : props.session.parentSessionId}>
           {(id) => (
             <InsetGroup elevated>
               <GroupRow
@@ -397,7 +516,6 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
                 chevron
                 onPress={() => {
                   const parentId = id();
-                  props.onClose();
                   props.onOpen({ kind: 'parent', id: parentId });
                 }}
               />
@@ -417,6 +535,8 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
         <FamilySection
           title={tr('Subagents')}
           worker={worker}
+          tasks={props.tasks?.group}
+          onReference={props.onReference}
           catalog={props.childrenCatalog}
           currentId={props.session.id}
           showEmpty={!props.siblings && !props.sides?.sessions()?.length}
@@ -429,7 +549,6 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
               catalog={catalog()}
               currentId={props.session.id}
               onSelect={(session) => {
-                props.onClose();
                 props.onOpenSide(session);
               }}
             />

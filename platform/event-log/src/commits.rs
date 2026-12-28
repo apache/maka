@@ -32,9 +32,8 @@ pub enum CommitTopic {
     Queue,
     RunScheduling,
     RunFinished,
-    AutomaticMemoryReady,
     MessageCompletions,
-    BotWatches,
+    BakaWatches,
     SessionGroups,
     Interactions,
 }
@@ -49,9 +48,8 @@ struct Hub {
     queue: watch::Sender<()>,
     run_scheduling: watch::Sender<()>,
     run_finished: watch::Sender<()>,
-    automatic_memory_ready: watch::Sender<()>,
     message_completions: watch::Sender<()>,
-    bot_watches: watch::Sender<()>,
+    baka_watches: watch::Sender<()>,
     session_groups: watch::Sender<()>,
     interactions: watch::Sender<()>,
     sessions: Mutex<HashMap<String, Weak<Registration>>>,
@@ -92,6 +90,17 @@ impl SessionSubscription {
         }
     }
 
+    pub fn has_changed(&self) -> Result<bool, StoreError> {
+        if let Some(control) = &self.control
+            && control.has_changed()?
+        {
+            return Ok(true);
+        }
+        self.receiver
+            .has_changed()
+            .map_err(|_| StoreError::ConnectionClosed)
+    }
+
     /// Acknowledge both levels before reading the next canonical snapshot.
     pub fn borrow_and_update(&mut self) {
         self.receiver.borrow_and_update();
@@ -116,9 +125,8 @@ impl CommitHub {
             queue: watch::channel(()).0,
             run_scheduling: watch::channel(()).0,
             run_finished: watch::channel(()).0,
-            automatic_memory_ready: watch::channel(()).0,
             message_completions: watch::channel(()).0,
-            bot_watches: watch::channel(()).0,
+            baka_watches: watch::channel(()).0,
             session_groups: watch::channel(()).0,
             interactions: watch::channel(()).0,
             sessions: Mutex::new(HashMap::new()),
@@ -142,9 +150,8 @@ impl CommitHub {
             CommitTopic::Queue => &self.0.queue,
             CommitTopic::RunScheduling => &self.0.run_scheduling,
             CommitTopic::RunFinished => &self.0.run_finished,
-            CommitTopic::AutomaticMemoryReady => &self.0.automatic_memory_ready,
             CommitTopic::MessageCompletions => &self.0.message_completions,
-            CommitTopic::BotWatches => &self.0.bot_watches,
+            CommitTopic::BakaWatches => &self.0.baka_watches,
             CommitTopic::SessionGroups => &self.0.session_groups,
             CommitTopic::Interactions => &self.0.interactions,
         }

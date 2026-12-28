@@ -134,6 +134,11 @@ const nshStub = [
   '}',
   "export const platform = { os: 'ios' };",
   'export const token = (name) => name;',
+  'export const reduceMotion = () => false;',
+  'export const fontScale = () => 1;',
+  'export const keyboardFrame = () => ({ height: 0 });',
+  'export const windowSize = () => ({ width: 320, height: 640 });',
+  'export const safeArea = () => ({ top: 0, right: 0, bottom: 0, left: 0 });',
   "export const Scroll = 'Scroll';",
   "export const Text = 'Text';",
   "export const View = 'View';",
@@ -142,7 +147,7 @@ const nshStub = [
 const stubSources: Record<string, string> = {
   nsh: nshStub,
   'nsh/base':
-    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet';",
+    "export const Input = 'Input'; export const MenuButton = 'MenuButton'; export const Sheet = 'Sheet'; export const Dialog = 'Dialog';",
   'nsh-system-controls': "export const SegmentedControl = 'SegmentedControl';",
   '../../bridge':
     'export class MutationRejected extends Error {} export const hasAgentEndpoint = () => true;',
@@ -173,7 +178,7 @@ const stubSources: Record<string, string> = {
   '../../ui':
     "export const ActionButton = 'ActionButton'; export const BannerNotice = 'BannerNotice'; export const GroupRow = 'GroupRow'; export const Icon = 'Icon'; export const InsetGroup = 'InsetGroup'; export const StatusDot = 'StatusDot';",
   '../../ui/SheetHeader':
-    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader'; export const sheetInsets = () => ({ extraGutters: () => ({}), keyboardBounds: () => ({}), bottomPadding: () => 0 });",
+    "export const confirmDiscard = () => globalThis.__newChatTest.confirmDiscard(); export const SheetHeader = 'SheetHeader';",
 };
 
 async function loadSheet() {
@@ -195,7 +200,12 @@ async function loadSheet() {
     jsxFactory: '__h',
     jsxFragment: '__Frag',
     banner: {
-      js: "const __h = (type, props, ...children) => ({ type, props: props ?? {}, children }); const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';",
+      js: `
+        const __h = (type, props, ...children) => typeof type === 'function'
+          ? type({ ...props, children })
+          : { type, props: props ?? {}, children };
+        const __Frag = 'Frag'; const If = 'If'; const Each = 'Each';
+      `,
     },
     plugins: [
       {
@@ -253,6 +263,7 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     rootId,
     hostName: rootId.toUpperCase(),
   }));
+  const online = signal(hosts);
   const projectCalls: string[] = [];
   const createCalls: Array<Record<string, any>> = [];
   const haptics: string[] = [];
@@ -271,8 +282,8 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   (globalThis as any).__newChatTest = {
     activeHostInfo: (id: string) =>
-      hosts.some((h) => h.rootId === id) ? { generation: 1 } : undefined,
-    connectedHosts: () => hosts.map((host) => ({ host, connection: {} })),
+      online().some((h) => h.rootId === id) ? { generation: 1 } : undefined,
+    connectedHosts: () => online().map((host) => ({ host, connection: {} })),
     hostById: (id: string) => hosts.find((h) => h.rootId === id),
     savedHosts: () => hosts,
     selectedScopeRootId: scope,
@@ -329,6 +340,7 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
 
   return {
     scope,
+    online,
     projectCalls,
     createCalls,
     haptics,
@@ -344,6 +356,48 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     },
   };
 }
+
+test('New Chat prefers the originating computer only while it is online', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  env.scope.set('host-c');
+  const open = signal(false);
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      preferredRootId: 'host-b',
+      get open() {
+        return open();
+      },
+      onClose: () => open.set(false),
+      onCreated: () => {},
+    }),
+  );
+
+  try {
+    const start = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(start);
+    const startChat = async () => {
+      open.set(true);
+      await flushMicrotasks();
+      start.props.onPress();
+      await flushMicrotasks();
+    };
+    await startChat();
+    env.online.set(env.online().filter((host) => host.rootId !== 'host-b'));
+    await startChat();
+
+    assert.deepEqual(
+      env.createCalls.map((call) => call.rootId),
+      ['host-b', 'host-c'],
+    );
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
 
 test('external close resets NewChatSheet fields without calling onClose and re-selects scope default host on reopen', async () => {
   const { NewChatSheet, signal, __mountRoot } = await loadSheet();
@@ -424,9 +478,10 @@ test('external close resets NewChatSheet fields without calling onClose and re-s
     await flushMicrotasks();
     assert.deepEqual(env.projectCalls, ['host-a', 'host-b', 'host-c']);
 
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 0);
 
@@ -466,8 +521,11 @@ test('internal Cancel close invokes onClose exactly once', async () => {
   try {
     open.set(true);
     await flushMicrotasks();
-    const header = findNode(mounted.result, (n) => n.type === 'SheetHeader');
-    assert.ok(header, 'SheetHeader should exist');
+    const header = findNode(
+      mounted.result,
+      (n) => n.type === 'ActionButton' && n.props.title === 'Cancel',
+    );
+    assert.ok(header, 'Cancel should exist');
     header.props.onPress();
     await flushMicrotasks();
     assert.equal(closeCalls, 1);
@@ -586,11 +644,14 @@ test('stale create resolving after external close and reopen does not pollute ne
 
     // Draft B remains editable and dirty.
     titleInput.props.onChange({ value: 'Draft B Edited' });
-    const sheet = findNode(tree, (n) => n.type === 'Sheet');
-    assert.ok(sheet, 'Sheet should exist');
-    sheet.props.onCancel();
+    const sheet = findNode(tree, (n) => n.type === 'Dialog');
+    assert.ok(sheet, 'Dialog should exist');
+    assert.equal(sheet.props.presentation, 'pageSheet');
+    sheet.props.onCancel({ reason: 'swipe' });
     await flushMicrotasks();
     assert.equal(env.confirmDiscardCalls, 1);
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
 
     // Submitting draft B succeeds cleanly with a fresh operationId.
     primary.props.onPress();
@@ -655,9 +716,9 @@ test('stale create rejecting after external close and reopen does not pollute ne
       tree,
       (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
     );
-    const header = findNode(tree, (n) => n.type === 'SheetHeader');
+    const header = findNode(tree, (n) => n.type === 'ActionButton' && n.props.title === 'Cancel');
     assert.ok(primary, 'primary ActionButton should exist');
-    assert.ok(header, 'SheetHeader should exist');
+    assert.ok(header, 'Cancel should exist');
 
     // Case 1: stale A1 rejects while reopened draft B1 is idle.
     open.set(true);

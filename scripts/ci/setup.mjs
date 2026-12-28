@@ -216,7 +216,9 @@ async function installForge() {
       'FORGE_NO_LLVM_FALLBACK=1',
       // Parallel rustc queries overflow monty's strum FromRepr discriminant chain.
       'FORGE_THREADS=1',
-      ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
+      ...(process.platform === 'win32' || (process.env.RUST_TARGETS ?? '').includes('-windows-')
+        ? ['FORGE_EXPERIMENTAL_WINDOWS=1']
+        : []),
       '',
     ].join('\n'),
   );
@@ -422,7 +424,7 @@ async function main(action) {
       Buffer.concat([
         ...selectedManifests.map((manifest) => readFileSync(manifest)),
         readFileSync('.cargo/config.toml'),
-        Buffer.from(process.env.MAKA_CI_FORGE_VERSION),
+        Buffer.from(process.env.MAKA_CI_FORGE_VERSION ?? 'llvm'),
         readFileSync('.github/actions/ci-setup/action.yml'),
         readFileSync('.github/actions/ci-cache/action.yml'),
         Buffer.from(katexLock),

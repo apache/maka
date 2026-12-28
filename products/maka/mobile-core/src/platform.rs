@@ -170,6 +170,11 @@ pub trait AttachmentPlatform: Send + Sync + 'static {
         Box::pin(share_staged_via_nsh_extra(file))
     }
 
+    /// The export is complete; the platform can move it into its share cache.
+    fn share_workspace_export(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
+        self.share_staged(file)
+    }
+
     fn encode_video(
         &self,
         _file: Arc<StagedFile>,

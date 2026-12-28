@@ -748,6 +748,9 @@ impl RootView {
             if size.width > 0.0 && size.height > 0.0 {
                 env.window = Size::new(Points(size.width as f32), Points(size.height as f32));
             }
+            // Embedded surfaces can extend under system UI independently of their parent.
+            env.safe_area = self.safe_area();
+            env.reserved_regions = self.reserved_regions();
             return env;
         }
         // Chinese and Japanese words for long presses (once per process).

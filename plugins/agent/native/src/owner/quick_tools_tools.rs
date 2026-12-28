@@ -1393,7 +1393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quick_tools_bot_always_confirms_via_single_write_path_and_handles_all_outcomes() {
+    async fn quick_tools_baka_always_confirms_via_single_write_path_and_handles_all_outcomes() {
         tokio::time::timeout(Duration::from_secs(45), async {
             let script = Arc::new(Script::default());
             let mock = mock_ai(script.clone(), |_script, _req, n| async move {
@@ -1436,35 +1436,35 @@ mod tests {
                 Some(SandboxMode::DangerFullAccess),
             )
             .await;
-            let bot_opened = fx
+            let baka_opened = fx
                 .mutate(
-                    "openBot",
+                    "openBaka",
                     json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
                 )
                 .await;
-            assert_eq!(bot_opened["kind"], "opened", "{bot_opened}");
-            let bot_session = bot_opened["sessionId"]
+            assert_eq!(baka_opened["kind"], "opened", "{baka_opened}");
+            let baka_session = baka_opened["sessionId"]
                 .as_str()
-                .expect("bot session id")
+                .expect("baka session id")
                 .to_owned();
 
             let initial = QuickToolsPreferences::default();
-            let (_conn, mut stream) = fx.connect_desktop("desktop-macos-bot", 1, &initial).await;
+            let (_conn, mut stream) = fx.connect_desktop("desktop-macos-baka", 1, &initial).await;
 
             // Round-trip 1: ServiceApproval Allow -> Host dispatches Apply over quickToolsConnect -> Applied
             let sb1 = fx
                 .send(
-                    &bot_session,
+                    &baka_session,
                     json!({ "message": "enable and alias clip", "backend": fx.backend() }),
                 )
                 .await;
-            let (req1, rec1) = fx.service_approval_record(&bot_session).await;
+            let (req1, rec1) = fx.service_approval_record(&baka_session).await;
             assert_eq!(rec1["request"]["kind"], "service_approval");
             assert_eq!(rec1["request"]["service"], "quick_tools");
             assert_eq!(rec1["request"]["toolName"], UPDATE);
             assert_eq!(
                 rec1["request"]["binding"],
-                "quick_tools:update:1:desktop-macos-bot"
+                "quick_tools:update:1:desktop-macos-baka"
             );
             let method1 = rec1["request"]["method"].as_str().expect("method1");
             assert!(method1.contains("toolsEnabled: false -> true"), "{method1}");
@@ -1475,7 +1475,7 @@ mod tests {
                 "{method1}"
             );
 
-            fx.respond(&bot_session, &req1, "allow").await;
+            fx.respond(&baka_session, &req1, "allow").await;
 
             let ev1 = stream.recv().await.expect("apply after allow");
             assert_eq!(ev1["kind"], "apply", "{ev1}");
@@ -1491,7 +1491,7 @@ mod tests {
             fx.query(
                 "quickToolsApplyResult",
                 json!({
-                    "clientId": "desktop-macos-bot",
+                    "clientId": "desktop-macos-baka",
                     "requestId": ev1["requestId"],
                     "result": {
                         "status": "applied",
@@ -1502,43 +1502,43 @@ mod tests {
                 }),
             )
             .await;
-            fx.wait_done(&bot_session, &sb1).await;
+            fx.wait_done(&baka_session, &sb1).await;
 
             // Round-trip 2: ServiceApproval Deny -> NO Apply sent over quickToolsConnect
             let sb2 = fx
                 .send(
-                    &bot_session,
+                    &baka_session,
                     json!({ "message": "set limit 200", "backend": fx.backend() }),
                 )
                 .await;
-            let (req2, rec2) = fx.service_approval_record(&bot_session).await;
+            let (req2, rec2) = fx.service_approval_record(&baka_session).await;
             assert_eq!(
                 rec2["request"]["binding"],
-                "quick_tools:update:2:desktop-macos-bot"
+                "quick_tools:update:2:desktop-macos-baka"
             );
-            fx.respond(&bot_session, &req2, "deny").await;
-            fx.wait_done(&bot_session, &sb2).await;
+            fx.respond(&baka_session, &req2, "deny").await;
+            fx.wait_done(&baka_session, &sb2).await;
 
             // Round-trip 3: Allow -> Host dispatches Apply -> Desktop reports CAS conflict
             let sb3 = fx
                 .send(
-                    &bot_session,
+                    &baka_session,
                     json!({ "message": "thick screenshot line", "backend": fx.backend() }),
                 )
                 .await;
-            let (req3, rec3) = fx.service_approval_record(&bot_session).await;
+            let (req3, rec3) = fx.service_approval_record(&baka_session).await;
             assert_eq!(
                 rec3["request"]["binding"],
-                "quick_tools:update:2:desktop-macos-bot"
+                "quick_tools:update:2:desktop-macos-baka"
             );
-            fx.respond(&bot_session, &req3, "allow").await;
+            fx.respond(&baka_session, &req3, "allow").await;
             let ev3 = stream.recv().await.expect("apply for conflict");
             let mut conflicted = after1.clone();
             conflicted.screenshot.size = ScreenshotInkSize::Small;
             fx.query(
                 "quickToolsApplyResult",
                 json!({
-                    "clientId": "desktop-macos-bot",
+                    "clientId": "desktop-macos-baka",
                     "requestId": ev3["requestId"],
                     "result": {
                         "status": "conflict",
@@ -1550,26 +1550,26 @@ mod tests {
                 }),
             )
             .await;
-            fx.wait_done(&bot_session, &sb3).await;
+            fx.wait_done(&baka_session, &sb3).await;
 
             // Round-trip 4: Allow -> Host dispatches Apply -> Desktop reports ShortcutFailed
             let sb4 = fx
                 .send(
-                    &bot_session,
+                    &baka_session,
                     json!({ "message": "bind cmd+shift+k", "backend": fx.backend() }),
                 )
                 .await;
-            let (req4, rec4) = fx.service_approval_record(&bot_session).await;
+            let (req4, rec4) = fx.service_approval_record(&baka_session).await;
             assert_eq!(
                 rec4["request"]["binding"],
-                "quick_tools:update:3:desktop-macos-bot"
+                "quick_tools:update:3:desktop-macos-baka"
             );
-            fx.respond(&bot_session, &req4, "allow").await;
+            fx.respond(&baka_session, &req4, "allow").await;
             let ev4 = stream.recv().await.expect("apply for shortcut failure");
             fx.query(
                 "quickToolsApplyResult",
                 json!({
-                    "clientId": "desktop-macos-bot",
+                    "clientId": "desktop-macos-baka",
                     "requestId": ev4["requestId"],
                     "result": {
                         "status": "shortcut_failed",
@@ -1585,27 +1585,27 @@ mod tests {
                 }),
             )
             .await;
-            fx.wait_done(&bot_session, &sb4).await;
+            fx.wait_done(&baka_session, &sb4).await;
 
             // Round-trip 5: Allow -> Host dispatches Apply -> Desktop reports Failed (immediate wakeup, no 15s timeout)
             let sb5 = fx
                 .send(
-                    &bot_session,
+                    &baka_session,
                     json!({ "message": "enable sync questions", "backend": fx.backend() }),
                 )
                 .await;
-            let (req5, rec5) = fx.service_approval_record(&bot_session).await;
+            let (req5, rec5) = fx.service_approval_record(&baka_session).await;
             assert_eq!(
                 rec5["request"]["binding"],
-                "quick_tools:update:3:desktop-macos-bot"
+                "quick_tools:update:3:desktop-macos-baka"
             );
-            fx.respond(&bot_session, &req5, "allow").await;
+            fx.respond(&baka_session, &req5, "allow").await;
             let ev5 = stream.recv().await.expect("apply for local failure");
             let started_fail = std::time::Instant::now();
             fx.query(
                 "quickToolsApplyResult",
                 json!({
-                    "clientId": "desktop-macos-bot",
+                    "clientId": "desktop-macos-baka",
                     "requestId": ev5["requestId"],
                     "result": {
                         "status": "failed",
@@ -1614,14 +1614,14 @@ mod tests {
                 }),
             )
             .await;
-            fx.wait_done(&bot_session, &sb5).await;
+            fx.wait_done(&baka_session, &sb5).await;
             assert!(
                 started_fail.elapsed() < Duration::from_secs(5),
                 "Failed reply must wake Host immediately without hitting DIRECT_APPLY_TIMEOUT"
             );
 
             let results = script.all().await;
-            assert_eq!(results.len(), 5, "captured bot results: {results:?}");
+            assert_eq!(results.len(), 5, "captured baka results: {results:?}");
 
             let r1: Value = serde_json::from_str(&results[0]).expect("r1");
             assert_eq!(r1["status"], "updated");
@@ -1650,7 +1650,7 @@ mod tests {
             );
         })
         .await
-        .expect("bot quick tools boundary test timed out");
+        .expect("baka quick tools boundary test timed out");
     }
 
     #[tokio::test]

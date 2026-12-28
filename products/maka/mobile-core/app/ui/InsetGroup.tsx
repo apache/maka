@@ -70,13 +70,14 @@ export function GroupFooter(props: { text: string; variant?: 'glass' }) {
 
 export function GroupDivider(props: { inset?: number }) {
   return (
-    <View
-      style={{
-        height: spacing.hairline,
-        marginLeft: props.inset ?? 16,
-        backgroundColor: token('separator'),
-      }}
-    />
+    <View style={{ paddingLeft: props.inset ?? 16 }}>
+      <View
+        style={{
+          height: spacing.hairline,
+          backgroundColor: token('separator'),
+        }}
+      />
+    </View>
   );
 }
 
@@ -125,6 +126,7 @@ export function GroupRow(props: {
   leading?: JSX.Element;
   title: string;
   subtitle?: string;
+  multiline?: boolean;
   value?: string;
   trailing?: JSX.Element;
   chevron?: boolean;
@@ -179,7 +181,7 @@ export function GroupRow(props: {
             ...type.body,
             fontWeight: props.tone === 'primary' ? '500' : '400',
             color: titleColor(),
-            numberOfLines: 1,
+            numberOfLines: props.multiline ? undefined : 1,
             textOverflow: 'ellipsis',
           }}
         >
@@ -190,7 +192,7 @@ export function GroupRow(props: {
             style={{
               ...type.footnote,
               color: accessoryColor(),
-              numberOfLines: 2,
+              numberOfLines: props.multiline ? undefined : 2,
               textOverflow: 'ellipsis',
             }}
           >
