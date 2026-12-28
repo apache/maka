@@ -313,11 +313,18 @@ pub struct EndpointTracker<D: VadDetector> {
     config: VadConfig,
     detector: D,
     frame_samples: usize,
+    min_speech_samples: u64,
+    silence_hangover_samples: u64,
+    max_utterance_samples: u64,
     state: EndpointState,
+    /// Set after a `MaxUtteranceDuration` split during ongoing speech when the cut
+    /// lands exactly on a frame boundary, so the immediately following speech frame
+    /// continues in `Speaking` without re-entering `SpeechPending`.
+    speech_continuation_armed: bool,
     residual: Vec<i16>,
     processed_samples: u64,
-    pending_start_ms: u64,
-    utterance_start_ms: u64,
+    pending_start_sample: u64,
+    utterance_start_sample: u64,
     consecutive_speech_samples: u64,
     trailing_silence_samples: u64,
 }
@@ -331,15 +338,22 @@ impl<D: VadDetector> EndpointTracker<D> {
                 "VadDetector::frame_samples() must be greater than zero".into(),
             ));
         }
+        let min_speech_samples = ms_to_samples(config.min_speech_ms);
+        let silence_hangover_samples = ms_to_samples(config.silence_hangover_ms);
+        let max_utterance_samples = ms_to_samples(config.max_utterance_ms);
         Ok(Self {
             config,
             detector,
             frame_samples,
+            min_speech_samples,
+            silence_hangover_samples,
+            max_utterance_samples,
             state: EndpointState::Silence,
+            speech_continuation_armed: false,
             residual: Vec::with_capacity(frame_samples),
             processed_samples: 0,
-            pending_start_ms: 0,
-            utterance_start_ms: 0,
+            pending_start_sample: 0,
+            utterance_start_sample: 0,
             consecutive_speech_samples: 0,
             trailing_silence_samples: 0,
         })
@@ -399,23 +413,23 @@ impl<D: VadDetector> EndpointTracker<D> {
 
     /// Explicitly flush an active utterance (for example, on session finish or manual cut).
     pub fn flush(&mut self) -> Option<EndpointEvent> {
-        let end_ms = self.processed_duration_ms();
+        let end_sample = self
+            .processed_samples
+            .saturating_add(self.residual.len() as u64);
         let event = match self.state {
             EndpointState::Speaking | EndpointState::TrailingSilence => {
+                let start_ms = samples_to_ms(self.utterance_start_sample);
+                let end_ms = samples_to_ms(end_sample).max(start_ms);
                 Some(EndpointEvent::EndpointReached {
-                    range_ms: UtteranceRangeMs {
-                        start_ms: self.utterance_start_ms,
-                        end_ms: end_ms.max(self.utterance_start_ms),
-                    },
+                    range_ms: UtteranceRangeMs { start_ms, end_ms },
                     reason: EndpointReason::ExplicitFlush,
                 })
             }
             EndpointState::Silence | EndpointState::SpeechPending => None,
         };
-        self.processed_samples = self
-            .processed_samples
-            .saturating_add(self.residual.len() as u64);
+        self.processed_samples = end_sample;
         self.state = EndpointState::Silence;
+        self.speech_continuation_armed = false;
         self.residual.clear();
         self.consecutive_speech_samples = 0;
         self.trailing_silence_samples = 0;
@@ -426,10 +440,11 @@ impl<D: VadDetector> EndpointTracker<D> {
     /// Reset all endpointing and detector state back to `Silence`.
     pub fn reset(&mut self) {
         self.state = EndpointState::Silence;
+        self.speech_continuation_armed = false;
         self.residual.clear();
         self.processed_samples = 0;
-        self.pending_start_ms = 0;
-        self.utterance_start_ms = 0;
+        self.pending_start_sample = 0;
+        self.utterance_start_sample = 0;
         self.consecutive_speech_samples = 0;
         self.trailing_silence_samples = 0;
         self.detector.reset();
@@ -441,23 +456,30 @@ impl<D: VadDetector> EndpointTracker<D> {
         let frame_end_sample = frame_start_sample.saturating_add(frame_len);
         self.processed_samples = frame_end_sample;
 
-        let frame_start_ms = samples_to_ms(frame_start_sample);
-        let frame_end_ms = samples_to_ms(frame_end_sample);
         let decision = self.detector.detect(frame);
 
         match self.state {
             EndpointState::Silence => {
                 if decision.is_speech {
-                    self.pending_start_ms = frame_start_ms;
-                    self.consecutive_speech_samples = frame_len;
-                    self.maybe_confirm_speech(frame_end_ms, events);
+                    if self.speech_continuation_armed {
+                        // Speech resumed immediately after a frame-aligned MaxUtteranceDuration cut;
+                        // skip onset re-confirmation so short tail speech is never dropped.
+                        self.speech_continuation_armed = false;
+                        self.start_speaking(frame_start_sample, frame_end_sample, events);
+                    } else {
+                        self.pending_start_sample = frame_start_sample;
+                        self.consecutive_speech_samples = frame_len;
+                        self.maybe_confirm_speech(frame_end_sample, events);
+                    }
+                } else {
+                    self.speech_continuation_armed = false;
                 }
             }
             EndpointState::SpeechPending => {
                 if decision.is_speech {
                     self.consecutive_speech_samples =
                         self.consecutive_speech_samples.saturating_add(frame_len);
-                    self.maybe_confirm_speech(frame_end_ms, events);
+                    self.maybe_confirm_speech(frame_end_sample, events);
                 } else {
                     self.state = EndpointState::Silence;
                     self.consecutive_speech_samples = 0;
@@ -465,76 +487,158 @@ impl<D: VadDetector> EndpointTracker<D> {
             }
             EndpointState::Speaking => {
                 if decision.is_speech {
-                    self.check_max_utterance(frame_end_ms, events);
+                    self.split_if_max_utterance_exceeded(frame_end_sample, true, events);
                 } else {
                     self.trailing_silence_samples = frame_len;
-                    if samples_to_ms(self.trailing_silence_samples)
-                        >= self.config.silence_hangover_ms
-                    {
-                        self.emit_endpoint(frame_end_ms, EndpointReason::SilenceHangover, events);
-                    } else if !self.check_max_utterance(frame_end_ms, events) {
-                        self.state = EndpointState::TrailingSilence;
-                    }
+                    self.handle_silence_inside_utterance(frame_end_sample, events);
                 }
             }
             EndpointState::TrailingSilence => {
                 if decision.is_speech {
                     self.trailing_silence_samples = 0;
-                    if !self.check_max_utterance(frame_end_ms, events) {
-                        self.state = EndpointState::Speaking;
-                    }
+                    self.state = EndpointState::Speaking;
+                    self.split_if_max_utterance_exceeded(frame_end_sample, true, events);
                 } else {
                     self.trailing_silence_samples =
                         self.trailing_silence_samples.saturating_add(frame_len);
-                    if samples_to_ms(self.trailing_silence_samples)
-                        >= self.config.silence_hangover_ms
-                    {
-                        self.emit_endpoint(frame_end_ms, EndpointReason::SilenceHangover, events);
-                    } else {
-                        self.check_max_utterance(frame_end_ms, events);
-                    }
+                    self.handle_silence_inside_utterance(frame_end_sample, events);
                 }
             }
         }
     }
 
-    fn maybe_confirm_speech(&mut self, frame_end_ms: u64, events: &mut Vec<EndpointEvent>) {
-        if samples_to_ms(self.consecutive_speech_samples) >= self.config.min_speech_ms {
-            self.state = EndpointState::Speaking;
-            self.utterance_start_ms = self.pending_start_ms;
-            self.trailing_silence_samples = 0;
-            events.push(EndpointEvent::SpeechStarted {
-                start_ms: self.utterance_start_ms,
-            });
-            self.check_max_utterance(frame_end_ms, events);
+    fn maybe_confirm_speech(&mut self, frame_end_sample: u64, events: &mut Vec<EndpointEvent>) {
+        if self.consecutive_speech_samples >= self.min_speech_samples {
+            self.start_speaking(self.pending_start_sample, frame_end_sample, events);
         } else {
             self.state = EndpointState::SpeechPending;
         }
     }
 
-    fn check_max_utterance(&mut self, frame_end_ms: u64, events: &mut Vec<EndpointEvent>) -> bool {
-        if frame_end_ms.saturating_sub(self.utterance_start_ms) >= self.config.max_utterance_ms {
-            self.emit_endpoint(frame_end_ms, EndpointReason::MaxUtteranceDuration, events);
-            true
+    fn start_speaking(
+        &mut self,
+        start_sample: u64,
+        frame_end_sample: u64,
+        events: &mut Vec<EndpointEvent>,
+    ) {
+        self.state = EndpointState::Speaking;
+        self.utterance_start_sample = start_sample;
+        self.consecutive_speech_samples = 0;
+        self.trailing_silence_samples = 0;
+        events.push(EndpointEvent::SpeechStarted {
+            start_ms: samples_to_ms(start_sample),
+        });
+        self.split_if_max_utterance_exceeded(frame_end_sample, true, events);
+    }
+
+    fn handle_silence_inside_utterance(
+        &mut self,
+        frame_end_sample: u64,
+        events: &mut Vec<EndpointEvent>,
+    ) {
+        let deadline_sample = self
+            .utterance_start_sample
+            .saturating_add(self.max_utterance_samples);
+        let hangover_hit = self.trailing_silence_samples >= self.silence_hangover_samples;
+
+        if hangover_hit {
+            let hangover_overshoot = self
+                .trailing_silence_samples
+                .saturating_sub(self.silence_hangover_samples);
+            let hangover_sample = frame_end_sample.saturating_sub(hangover_overshoot);
+            if deadline_sample < hangover_sample {
+                self.emit_endpoint_to_silence(
+                    deadline_sample,
+                    EndpointReason::MaxUtteranceDuration,
+                    false,
+                    events,
+                );
+            } else {
+                self.emit_endpoint_to_silence(
+                    frame_end_sample.min(deadline_sample),
+                    EndpointReason::SilenceHangover,
+                    false,
+                    events,
+                );
+            }
+        } else if frame_end_sample >= deadline_sample {
+            self.emit_endpoint_to_silence(
+                deadline_sample,
+                EndpointReason::MaxUtteranceDuration,
+                false,
+                events,
+            );
         } else {
-            false
+            self.state = EndpointState::TrailingSilence;
         }
     }
 
-    fn emit_endpoint(
+    /// Enforce the hard `max_utterance_ms` ceiling at the exact sample boundary.
+    ///
+    /// When a speech frame straddles the ceiling (e.g. a 32 ms Silero frame crossing
+    /// 30,000 ms at 29,984..30,016 ms), the current utterance is closed at the exact
+    /// ceiling sample (30,000 ms) and the remaining samples seamlessly begin the next
+    /// utterance in `Speaking` without losing audio or re-entering `SpeechPending`.
+    fn split_if_max_utterance_exceeded(
         &mut self,
-        end_ms: u64,
-        reason: EndpointReason,
+        frame_end_sample: u64,
+        is_speech: bool,
         events: &mut Vec<EndpointEvent>,
     ) {
+        while matches!(
+            self.state,
+            EndpointState::Speaking | EndpointState::TrailingSilence
+        ) {
+            let deadline_sample = self
+                .utterance_start_sample
+                .saturating_add(self.max_utterance_samples);
+            if frame_end_sample < deadline_sample {
+                break;
+            }
+            if is_speech && frame_end_sample > deadline_sample {
+                let start_ms = samples_to_ms(self.utterance_start_sample);
+                let split_ms = samples_to_ms(deadline_sample);
+                events.push(EndpointEvent::EndpointReached {
+                    range_ms: UtteranceRangeMs {
+                        start_ms,
+                        end_ms: split_ms.max(start_ms),
+                    },
+                    reason: EndpointReason::MaxUtteranceDuration,
+                });
+                // Remaining samples in this frame (> deadline_sample) continue seamlessly.
+                self.utterance_start_sample = deadline_sample;
+                self.state = EndpointState::Speaking;
+                self.speech_continuation_armed = false;
+                self.consecutive_speech_samples = 0;
+                self.trailing_silence_samples = 0;
+                events.push(EndpointEvent::SpeechStarted { start_ms: split_ms });
+            } else {
+                self.emit_endpoint_to_silence(
+                    deadline_sample,
+                    EndpointReason::MaxUtteranceDuration,
+                    is_speech,
+                    events,
+                );
+                break;
+            }
+        }
+    }
+
+    fn emit_endpoint_to_silence(
+        &mut self,
+        end_sample: u64,
+        reason: EndpointReason,
+        arm_speech_continuation: bool,
+        events: &mut Vec<EndpointEvent>,
+    ) {
+        let start_ms = samples_to_ms(self.utterance_start_sample);
+        let end_ms = samples_to_ms(end_sample).max(start_ms);
         events.push(EndpointEvent::EndpointReached {
-            range_ms: UtteranceRangeMs {
-                start_ms: self.utterance_start_ms,
-                end_ms: end_ms.max(self.utterance_start_ms),
-            },
+            range_ms: UtteranceRangeMs { start_ms, end_ms },
             reason,
         });
         self.state = EndpointState::Silence;
+        self.speech_continuation_armed = arm_speech_continuation;
         self.consecutive_speech_samples = 0;
         self.trailing_silence_samples = 0;
     }
@@ -542,6 +646,10 @@ impl<D: VadDetector> EndpointTracker<D> {
 
 fn samples_to_ms(samples: u64) -> u64 {
     samples.saturating_mul(1000) / u64::from(VOICE_SAMPLE_RATE_HZ)
+}
+
+fn ms_to_samples(ms: u64) -> u64 {
+    ms.saturating_mul(u64::from(VOICE_SAMPLE_RATE_HZ)) / 1000
 }
 
 #[cfg(test)]
@@ -787,6 +895,109 @@ mod tests {
         assert_eq!(
             next_events,
             vec![EndpointEvent::SpeechStarted { start_ms: 110 }]
+        );
+    }
+
+    #[test]
+    fn endpoint_tracker_preserves_short_tail_after_max_utterance_forced_split() {
+        // Default 20 ms frames, 60 ms onset gate, 30,000 ms hard utterance cap.
+        let config = VadConfig::default();
+        let vad = EnergyVadDetector::from_config(&config).unwrap();
+        let mut tracker = EndpointTracker::new(config, vad).unwrap();
+
+        // Feed 30,040 ms of uninterrupted speech (40 ms < 60 ms onset gate after the 30 s cut).
+        let mut events = Vec::new();
+        for _ in 0..1502 {
+            events.extend(tracker.push_samples(&tone_samples(20, 9_000)));
+        }
+
+        assert_eq!(
+            events,
+            vec![
+                EndpointEvent::SpeechStarted { start_ms: 0 },
+                EndpointEvent::EndpointReached {
+                    range_ms: UtteranceRangeMs {
+                        start_ms: 0,
+                        end_ms: 30_000,
+                    },
+                    reason: EndpointReason::MaxUtteranceDuration,
+                },
+                EndpointEvent::SpeechStarted { start_ms: 30_000 },
+            ]
+        );
+        assert_eq!(tracker.state(), EndpointState::Speaking);
+
+        // Immediate flush captures the final 40 ms tail instead of dropping it in SpeechPending.
+        assert_eq!(
+            tracker.flush(),
+            Some(EndpointEvent::EndpointReached {
+                range_ms: UtteranceRangeMs {
+                    start_ms: 30_000,
+                    end_ms: 30_040,
+                },
+                reason: EndpointReason::ExplicitFlush,
+            })
+        );
+
+        // Natural silence after a max split still restores the 60 ms onset click filter.
+        tracker.reset();
+        for _ in 0..1500 {
+            let _ = tracker.push_samples(&tone_samples(20, 9_000));
+        }
+        assert!(tracker.push_samples(&silence_samples(20)).is_empty());
+        assert!(tracker.push_samples(&tone_samples(40, 9_000)).is_empty());
+        assert_eq!(tracker.state(), EndpointState::SpeechPending);
+        assert_eq!(tracker.flush(), None);
+    }
+
+    #[test]
+    fn endpoint_tracker_silero_32ms_frames_split_exactly_at_max_utterance_boundary() {
+        // Silero VAD v5 framing: 32 ms = 512 samples @ 16 kHz.
+        // 937 frames = 29,984 ms; frame 938 spans 29,984..30,016 ms and straddles 30,000 ms.
+        let config = VadConfig {
+            frame_duration_ms: 32,
+            speech_threshold: 0.05,
+            min_speech_ms: 64,
+            silence_hangover_ms: 600,
+            max_utterance_ms: 30_000,
+        };
+        assert_eq!(config.frame_samples(), 512);
+        let vad = EnergyVadDetector::from_config(&config).unwrap();
+        let mut tracker = EndpointTracker::new(config, vad).unwrap();
+
+        let mut events = Vec::new();
+        for _ in 0..938 {
+            events.extend(tracker.push_samples(&tone_samples(32, 9_000)));
+        }
+
+        // First utterance closes at exact 30,000 ms (never 30,016 ms), and the trailing
+        // 16 ms of frame 938 seamlessly opens the next utterance at 30,000 ms.
+        assert_eq!(
+            events,
+            vec![
+                EndpointEvent::SpeechStarted { start_ms: 0 },
+                EndpointEvent::EndpointReached {
+                    range_ms: UtteranceRangeMs {
+                        start_ms: 0,
+                        end_ms: 30_000,
+                    },
+                    reason: EndpointReason::MaxUtteranceDuration,
+                },
+                EndpointEvent::SpeechStarted { start_ms: 30_000 },
+            ]
+        );
+        assert_eq!(tracker.state(), EndpointState::Speaking);
+
+        // Flushing right after frame 938 emits the exact 16 ms spillover segment [30_000, 30_016].
+        assert_eq!(
+            tracker.flush(),
+            Some(EndpointEvent::EndpointReached {
+                range_ms: UtteranceRangeMs {
+                    start_ms: 30_000,
+                    end_ms: 30_016,
+                },
+                reason: EndpointReason::ExplicitFlush,
+            })
         );
     }
 }

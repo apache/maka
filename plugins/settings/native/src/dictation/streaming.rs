@@ -26,8 +26,8 @@
 //! 4. `TranscriptEvent` (`Partial` / `Endpoint` / `Final` / `Cancelled`)
 //! 5. `VoiceEngine` & `VoiceSession` traits + `VoiceSessionStateMachine`
 
+use super::TranscriptionError;
 use super::vad::VadConfig;
-use super::{OPENAI_MAX_WAV_BYTES, TranscriptionError};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::configuration::policy::{
     MAX_DICTATION_LANGUAGE_CHARS, MAX_DICTATION_PROMPT_CHARS,
@@ -39,7 +39,6 @@ pub const VOICE_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const VOICE_CHANNELS: u16 = 1;
 pub const VOICE_BITS_PER_SAMPLE: u16 = 16;
 pub const PCM16_BYTES_PER_SAMPLE: usize = 2;
-pub const WAV_HEADER_BYTES: usize = 44;
 
 /// Maximum samples permitted in a single `AudioChunk` (10 seconds @ 16 kHz)
 /// to bound per-push allocation spikes.
@@ -50,8 +49,8 @@ pub const DEFAULT_MAX_CHUNK_BYTES: usize = DEFAULT_MAX_CHUNK_SAMPLES * PCM16_BYT
 pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 120_000;
 /// Hard ceiling for configurable session duration (10 minutes).
 pub const MAX_ALLOWED_SESSION_DURATION_MS: u64 = 600_000;
-/// Hard ceiling for buffered audio bytes per session (25 MiB).
-pub const MAX_SESSION_AUDIO_BYTES: usize = OPENAI_MAX_WAV_BYTES;
+/// Default per-session PCM byte budget (32 MiB; engines clamp to their own capability ceiling).
+pub const DEFAULT_MAX_SESSION_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 
 pub const MAX_VOCABULARY_HINTS: usize = 64;
 pub const MAX_VOCABULARY_HINT_CHARS: usize = 64;
@@ -319,7 +318,7 @@ pub struct VoiceSessionConfig {
     pub enable_second_pass: bool,
     /// Hard ceiling on total recording duration in milliseconds.
     pub max_duration_ms: u64,
-    /// Hard ceiling on total buffered audio bytes (including WAV framing for batch backends).
+    /// Hard ceiling on buffered audio bytes; each engine clamps this to its own capability limit.
     pub max_audio_bytes: usize,
 }
 
@@ -333,7 +332,7 @@ impl Default for VoiceSessionConfig {
             vad: Some(VadConfig::default()),
             enable_second_pass: false,
             max_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
-            max_audio_bytes: MAX_SESSION_AUDIO_BYTES,
+            max_audio_bytes: DEFAULT_MAX_SESSION_AUDIO_BYTES,
         }
     }
 }
@@ -346,11 +345,9 @@ impl VoiceSessionConfig {
                 "max_duration_ms must be between 1 and {MAX_ALLOWED_SESSION_DURATION_MS}"
             )));
         }
-        let min_audio_bytes = WAV_HEADER_BYTES + PCM16_BYTES_PER_SAMPLE;
-        if self.max_audio_bytes < min_audio_bytes || self.max_audio_bytes > MAX_SESSION_AUDIO_BYTES
-        {
+        if self.max_audio_bytes < PCM16_BYTES_PER_SAMPLE {
             return Err(VoiceError::InvalidConfig(format!(
-                "max_audio_bytes must be between {min_audio_bytes} and {MAX_SESSION_AUDIO_BYTES}"
+                "max_audio_bytes must be at least {PCM16_BYTES_PER_SAMPLE} bytes"
             )));
         }
         if let Some(language) = self.language_hint.as_deref() {
@@ -772,6 +769,15 @@ pub trait VoiceSession: Send {
 
     /// Finalize the session, applying second-pass refinement when enabled and supported,
     /// and return `TranscriptEvent::Final`.
+    ///
+    /// # Cancel safety
+    ///
+    /// This future is **not** cancel-safe for resuming: if a caller drops an in-flight
+    /// `finish()` future (for example inside `tokio::select!`), buffered audio may already
+    /// have been moved out and the session may remain in `VoiceSessionState::Finishing`.
+    /// After dropping an unfinished `finish()` future, callers must invoke `cancel()` (or
+    /// drop the session) rather than calling `push_audio()` or `finish()` again; `cancel()`
+    /// cleanly transitions `Finishing -> Cancelled` and guarantees no transcript is committed.
     fn finish(&mut self) -> BoxFuture<'_, Result<TranscriptEvent, VoiceError>>;
 
     /// Idempotently cancel the session and release all buffered audio immediately.
@@ -799,97 +805,55 @@ mod tests {
         AudioChunk::pcm_16khz_mono(samples, ts).unwrap()
     }
 
-    /// Deterministic in-memory streaming session proving end-to-end integration of
-    /// `VoiceSessionStateMachine` + `EndpointTracker<EnergyVadDetector>`.
-    struct MockStreamingEngine {
-        tokens: Vec<String>,
-    }
-
-    impl VoiceEngine for MockStreamingEngine {
-        fn engine_id(&self) -> &str {
-            "mock_streaming_engine"
-        }
-
-        fn capabilities(&self) -> VoiceEngineCapabilities {
-            VoiceEngineCapabilities {
-                tier: VoiceBackendTier::QualityGpu,
-                streaming: true,
-                built_in_vad: true,
-                second_pass_refinement: true,
-                vocabulary_biasing: true,
-                on_demand_runtime: true,
-                max_audio_bytes: MAX_SESSION_AUDIO_BYTES,
-                max_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
-            }
-        }
-
-        fn start_session(
-            &self,
-            config: VoiceSessionConfig,
-        ) -> BoxFuture<'_, Result<Box<dyn VoiceSession>, VoiceError>> {
-            let tokens = self.tokens.clone();
-            Box::pin(async move {
-                config.validate()?;
-                let vad_cfg = config.vad.clone().unwrap_or_default();
-                let detector = EnergyVadDetector::from_config(&vad_cfg)?;
-                let tracker = EndpointTracker::new(vad_cfg, detector)?;
-                let lifecycle = VoiceSessionStateMachine::new(
-                    config.format,
-                    config.max_audio_bytes,
-                    config.max_duration_ms,
-                )?;
-                Ok(Box::new(MockStreamingSession {
-                    config,
-                    lifecycle,
-                    tracker,
-                    tokens,
-                    token_cursor: 0,
-                    active_stable: Vec::new(),
-                    active_unstable: None,
-                    committed_utterances: Vec::new(),
-                    in_speech: false,
-                }) as Box<dyn VoiceSession>)
-            })
-        }
-    }
-
-    struct MockStreamingSession {
-        config: VoiceSessionConfig,
+    /// Minimal chunk-size-invariant harness composing `VoiceSessionStateMachine`
+    /// and `EndpointTracker<EnergyVadDetector>`.
+    struct VadDrivenSession {
+        enable_second_pass: bool,
         lifecycle: VoiceSessionStateMachine,
         tracker: EndpointTracker<EnergyVadDetector>,
-        tokens: Vec<String>,
-        token_cursor: usize,
-        active_stable: Vec<String>,
-        active_unstable: Option<String>,
-        committed_utterances: Vec<String>,
+        utterances: Vec<String>,
         in_speech: bool,
+        utterance_start_ms: u64,
     }
 
-    impl MockStreamingSession {
-        fn current_utterance_text(&self) -> String {
-            let mut parts = self.active_stable.clone();
-            if let Some(tail) = &self.active_unstable {
-                parts.push(tail.clone());
-            }
-            parts.join(" ")
+    impl VadDrivenSession {
+        fn new(config: VoiceSessionConfig) -> Result<Self, VoiceError> {
+            config.validate()?;
+            let vad_cfg = config.vad.clone().unwrap_or_default();
+            let detector = EnergyVadDetector::from_config(&vad_cfg)?;
+            let tracker = EndpointTracker::new(vad_cfg, detector)?;
+            let lifecycle = VoiceSessionStateMachine::new(
+                config.format,
+                config.max_audio_bytes,
+                config.max_duration_ms,
+            )?;
+            Ok(Self {
+                enable_second_pass: config.enable_second_pass,
+                lifecycle,
+                tracker,
+                utterances: Vec::new(),
+                in_speech: false,
+                utterance_start_ms: 0,
+            })
         }
 
-        fn refine_text(&self, raw: &str) -> (String, bool) {
-            if self.config.enable_second_pass && !raw.is_empty() {
-                (format!("{raw}."), true)
+        fn format_range(&self, range_ms: UtteranceRangeMs) -> (String, bool) {
+            let raw = format!("{}..{}", range_ms.start_ms, range_ms.end_ms);
+            if self.enable_second_pass {
+                (format!("{raw}!"), true)
             } else {
-                (raw.to_owned(), false)
+                (raw, false)
             }
         }
     }
 
-    impl Drop for MockStreamingSession {
+    impl Drop for VadDrivenSession {
         fn drop(&mut self) {
             let _ = self.cancel();
         }
     }
 
-    impl VoiceSession for MockStreamingSession {
+    impl VoiceSession for VadDrivenSession {
         fn state(&self) -> VoiceSessionState {
             self.lifecycle.state()
         }
@@ -902,45 +866,26 @@ mod tests {
                 if !self.lifecycle.accept_chunk(&chunk)? {
                     return Ok(Vec::new());
                 }
-                let vad_events = self.tracker.push_samples(chunk.samples());
                 let mut out = Vec::new();
-                let mut endpoint_hit = false;
-
-                for event in vad_events {
+                for event in self.tracker.push_samples(chunk.samples()) {
                     match event {
-                        EndpointEvent::SpeechStarted { .. } => {
+                        EndpointEvent::SpeechStarted { start_ms } => {
                             self.in_speech = true;
+                            self.utterance_start_ms = start_ms;
                         }
                         EndpointEvent::EndpointReached { range_ms, .. } => {
-                            endpoint_hit = true;
                             self.in_speech = false;
-                            let raw = self.current_utterance_text();
-                            let (text, refined) = self.refine_text(&raw);
-                            if !text.is_empty() {
-                                self.committed_utterances.push(text.clone());
-                            }
-                            self.active_stable.clear();
-                            self.active_unstable = None;
+                            let (text, refined) = self.format_range(range_ms);
+                            self.utterances.push(text.clone());
                             out.push(self.lifecycle.emit_endpoint(text, refined, range_ms)?);
                         }
                     }
                 }
-
-                if self.in_speech && !endpoint_hit {
-                    if let Some(prev_unstable) = self.active_unstable.take() {
-                        self.active_stable.push(prev_unstable);
-                    }
-                    if let Some(next_token) = self.tokens.get(self.token_cursor).cloned() {
-                        self.token_cursor += 1;
-                        self.active_unstable = Some(next_token);
-                    }
-                    let stable_prefix = self.active_stable.join(" ");
-                    let unstable_tail = self.active_unstable.clone().unwrap_or_default();
-                    if !stable_prefix.is_empty() || !unstable_tail.is_empty() {
-                        out.push(self.lifecycle.emit_partial(stable_prefix, unstable_tail)?);
-                    }
+                if self.in_speech {
+                    let prefix = format!("s:{}", self.utterance_start_ms);
+                    let tail = format!("..{}", self.tracker.processed_duration_ms());
+                    out.push(self.lifecycle.emit_partial(prefix, tail)?);
                 }
-
                 Ok(out)
             })
         }
@@ -957,13 +902,8 @@ mod tests {
                     return Ok(None);
                 };
                 self.in_speech = false;
-                let raw = self.current_utterance_text();
-                let (text, refined) = self.refine_text(&raw);
-                if !text.is_empty() {
-                    self.committed_utterances.push(text.clone());
-                }
-                self.active_stable.clear();
-                self.active_unstable = None;
+                let (text, refined) = self.format_range(range_ms);
+                self.utterances.push(text.clone());
                 Ok(Some(self.lifecycle.emit_endpoint(text, refined, range_ms)?))
             })
         }
@@ -975,43 +915,127 @@ mod tests {
                     return Err(VoiceError::EmptyAudio);
                 }
                 self.lifecycle.begin_finish()?;
-                if self.tracker.flush().is_some() || !self.current_utterance_text().is_empty() {
-                    let raw = self.current_utterance_text();
-                    let (text, _) = self.refine_text(&raw);
-                    if !text.is_empty() {
-                        self.committed_utterances.push(text);
-                    }
+                if let Some(EndpointEvent::EndpointReached { range_ms, .. }) = self.tracker.flush()
+                {
+                    let (text, _) = self.format_range(range_ms);
+                    self.utterances.push(text);
                 }
-                self.active_stable.clear();
-                self.active_unstable = None;
                 self.in_speech = false;
-
-                let combined = self.committed_utterances.join(" ");
-                let refined = self.config.enable_second_pass && !combined.is_empty();
+                let combined = self.utterances.join(" ");
+                let refined = self.enable_second_pass && !combined.is_empty();
                 self.lifecycle.complete_finish(combined, refined)
             })
         }
 
         fn cancel(&mut self) -> Option<TranscriptEvent> {
-            self.active_stable.clear();
-            self.active_unstable = None;
-            self.committed_utterances.clear();
+            self.utterances.clear();
             self.in_speech = false;
             self.tracker.reset();
             self.lifecycle.cancel()
         }
     }
 
+    #[test]
+    fn state_machine_enforces_monotonic_partial_endpoint_reset_cancel_and_fail_finish() {
+        let mut sm =
+            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
+
+        let p1 = sm.emit_partial(String::new(), "hello".into()).unwrap();
+        let p2 = sm.emit_partial("hello".into(), "maka".into()).unwrap();
+        let p3 = sm.emit_partial("hello maka".into(), "!".into()).unwrap();
+        assert_eq!(
+            p1,
+            TranscriptEvent::Partial {
+                stable_prefix: String::new(),
+                unstable_tail: "hello".into(),
+                seq: 1,
+            }
+        );
+        assert_eq!(
+            p2,
+            TranscriptEvent::Partial {
+                stable_prefix: "hello".into(),
+                unstable_tail: "maka".into(),
+                seq: 2,
+            }
+        );
+        assert_eq!(sm.latest_partial(), Some(p3));
+
+        // Regressing stable_prefix within an utterance fails closed.
+        assert!(matches!(
+            sm.emit_partial("hello".into(), "drift".into()),
+            Err(VoiceError::InvalidState(_))
+        ));
+
+        // Endpoint increments utterance_id and resets stable_prefix for the next utterance.
+        let ep = sm
+            .emit_endpoint(
+                "hello maka!".into(),
+                true,
+                UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 500,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ep,
+            TranscriptEvent::Endpoint {
+                utterance_id: 1,
+                text: "hello maka!".into(),
+                refined: true,
+                range_ms: UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 500,
+                },
+            }
+        );
+        assert_eq!(sm.latest_partial(), None);
+        sm.emit_partial("next".into(), String::new()).unwrap();
+
+        // Normal finish -> Finished; cancel after finish is a no-op.
+        sm.begin_finish().unwrap();
+        assert_eq!(
+            sm.complete_finish("hello maka! next".into(), true).unwrap(),
+            TranscriptEvent::Final {
+                text: "hello maka! next".into(),
+                refined: true,
+            }
+        );
+        assert_eq!(sm.state(), VoiceSessionState::Finished);
+        assert_eq!(sm.cancel(), None);
+
+        // Dropping an in-flight finish future leaves Finishing -> cancel() transitions cleanly.
+        let mut finishing =
+            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
+        finishing.begin_finish().unwrap();
+        assert_eq!(finishing.state(), VoiceSessionState::Finishing);
+        assert_eq!(finishing.cancel(), Some(TranscriptEvent::Cancelled));
+        assert_eq!(finishing.cancel(), None);
+        assert_eq!(
+            finishing.complete_finish("late".into(), false).unwrap_err(),
+            VoiceError::SessionCancelled
+        );
+
+        // Failing finish converges to Failed and suppresses stale Cancelled events.
+        let mut failed =
+            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
+        failed.begin_finish().unwrap();
+        failed.fail_finish();
+        assert_eq!(failed.state(), VoiceSessionState::Failed);
+        assert_eq!(failed.cancel(), None);
+        assert_eq!(
+            failed.ensure_active().unwrap_err(),
+            VoiceError::SessionFinished
+        );
+        assert_eq!(
+            failed.complete_finish("late".into(), false).unwrap_err(),
+            VoiceError::SessionFinished
+        );
+    }
+
     #[tokio::test]
-    async fn streaming_multi_chunk_partial_convergence_vad_endpoint_and_final_refinement() {
-        let engine = MockStreamingEngine {
-            tokens: vec![
-                "hello".into(),
-                "maka".into(),
-                "native".into(),
-                "voice".into(),
-            ],
-        };
+    async fn streaming_session_with_vad_is_chunk_size_invariant_and_enforces_cancel() {
         let config = VoiceSessionConfig {
             enable_second_pass: true,
             vad: Some(VadConfig {
@@ -1024,152 +1048,144 @@ mod tests {
             ..Default::default()
         };
 
-        let mut session = engine.start_session(config).await.unwrap();
-        assert_eq!(session.state(), VoiceSessionState::Active);
+        // Construct the exact same PCM stream: 300 ms speech + 220 ms silence + 100 ms speech.
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(speech_chunk(300, 9_000, None).samples());
+        raw_stream.extend_from_slice(silence_chunk(220, None).samples());
+        raw_stream.extend_from_slice(speech_chunk(100, 9_000, None).samples());
 
-        // Chunk 1..3: speech produces monotonically converging Partial events.
-        let e1 = session
-            .push_audio(speech_chunk(100, 9_000, Some(0)))
-            .await
-            .unwrap();
+        let mut finals = Vec::new();
+        for chunk_samples in [1_600usize, 400usize] {
+            let mut session = VadDrivenSession::new(config.clone()).unwrap();
+            let mut endpoints = Vec::new();
+            let mut last_prefix = String::new();
+            for piece in raw_stream.chunks(chunk_samples) {
+                let chunk = AudioChunk::pcm_16khz_mono(piece.to_vec(), None).unwrap();
+                for event in session.push_audio(chunk).await.unwrap() {
+                    match event {
+                        TranscriptEvent::Partial { stable_prefix, .. } => {
+                            assert!(stable_prefix.starts_with(&last_prefix));
+                            last_prefix = stable_prefix;
+                        }
+                        TranscriptEvent::Endpoint { .. } => {
+                            last_prefix.clear();
+                            endpoints.push(event);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(
+                endpoints,
+                vec![TranscriptEvent::Endpoint {
+                    utterance_id: 1,
+                    text: "0..500!".into(),
+                    refined: true,
+                    range_ms: UtteranceRangeMs {
+                        start_ms: 0,
+                        end_ms: 500,
+                    },
+                }]
+            );
+            finals.push(session.finish().await.unwrap());
+        }
+        assert_eq!(finals[0], finals[1]);
         assert_eq!(
-            e1,
-            vec![TranscriptEvent::Partial {
-                stable_prefix: String::new(),
-                unstable_tail: "hello".into(),
-                seq: 1,
-            }]
-        );
-
-        let e2 = session
-            .push_audio(speech_chunk(100, 9_000, Some(100)))
-            .await
-            .unwrap();
-        assert_eq!(
-            e2,
-            vec![TranscriptEvent::Partial {
-                stable_prefix: "hello".into(),
-                unstable_tail: "maka".into(),
-                seq: 2,
-            }]
-        );
-
-        let e3 = session
-            .push_audio(speech_chunk(100, 9_000, Some(200)))
-            .await
-            .unwrap();
-        assert_eq!(
-            e3,
-            vec![TranscriptEvent::Partial {
-                stable_prefix: "hello maka".into(),
-                unstable_tail: "native".into(),
-                seq: 3,
-            }]
-        );
-        assert_eq!(session.latest_partial(), e3.last().cloned());
-
-        // Trailing silence >= 200 ms triggers VAD Endpoint for utterance 1.
-        let ep1 = session
-            .push_audio(silence_chunk(220, Some(300)))
-            .await
-            .unwrap();
-        assert_eq!(
-            ep1,
-            vec![TranscriptEvent::Endpoint {
-                utterance_id: 1,
-                text: "hello maka native.".into(),
-                refined: true,
-                range_ms: UtteranceRangeMs {
-                    start_ms: 0,
-                    end_ms: 500,
-                },
-            }]
-        );
-        assert_eq!(session.latest_partial(), None);
-
-        // Second utterance starts fresh and finalizes via finish().
-        let e4 = session
-            .push_audio(speech_chunk(100, 9_000, Some(520)))
-            .await
-            .unwrap();
-        assert_eq!(
-            e4,
-            vec![TranscriptEvent::Partial {
-                stable_prefix: String::new(),
-                unstable_tail: "voice".into(),
-                seq: 4,
-            }]
-        );
-
-        let final_event = session.finish().await.unwrap();
-        assert_eq!(
-            final_event,
+            finals[0],
             TranscriptEvent::Final {
-                text: "hello maka native. voice.".into(),
+                text: "0..500! 520..620!".into(),
                 refined: true,
             }
         );
-        assert_eq!(session.state(), VoiceSessionState::Finished);
-        assert_eq!(session.latest_partial(), None);
-        // Cancel after finish is a safe no-op.
-        assert_eq!(session.cancel(), None);
-        assert_eq!(session.state(), VoiceSessionState::Finished);
-    }
 
-    #[tokio::test]
-    async fn cancel_is_idempotent_mid_speech_and_leaks_zero_events_afterward() {
-        let engine = MockStreamingEngine {
-            tokens: vec!["partial".into(), "secret".into()],
-        };
-        let mut session = engine
-            .start_session(VoiceSessionConfig::default())
-            .await
-            .unwrap();
-
-        let partial = session
+        // Mid-speech cancel is idempotent and blocks all post-cancel operations.
+        let mut cancelled = VadDrivenSession::new(config).unwrap();
+        let partial = cancelled
             .push_audio(speech_chunk(100, 9_000, Some(0)))
             .await
             .unwrap();
         assert_eq!(partial.len(), 1);
-        assert!(session.latest_partial().is_some());
-
-        // First cancel emits Cancelled and clears partial snapshot.
-        assert_eq!(session.cancel(), Some(TranscriptEvent::Cancelled));
-        assert_eq!(session.state(), VoiceSessionState::Cancelled);
-        assert_eq!(session.latest_partial(), None);
-
-        // Subsequent cancels are strictly idempotent (no duplicate events).
-        assert_eq!(session.cancel(), None);
-        assert_eq!(session.cancel(), None);
-
-        // Post-cancel operations fail closed with SessionCancelled.
+        assert!(cancelled.latest_partial().is_some());
+        assert_eq!(cancelled.cancel(), Some(TranscriptEvent::Cancelled));
+        assert_eq!(cancelled.cancel(), None);
+        assert_eq!(cancelled.latest_partial(), None);
         assert_eq!(
-            session
+            cancelled
                 .push_audio(speech_chunk(100, 9_000, Some(100)))
                 .await
                 .unwrap_err(),
             VoiceError::SessionCancelled
         );
         assert_eq!(
-            session
+            cancelled
                 .push_audio(AudioChunk::pcm_16khz_mono(Vec::new(), None).unwrap())
                 .await
                 .unwrap_err(),
             VoiceError::SessionCancelled
         );
         assert_eq!(
-            session.flush_endpoint().await.unwrap_err(),
+            cancelled.flush_endpoint().await.unwrap_err(),
             VoiceError::SessionCancelled
         );
         assert_eq!(
-            session.finish().await.unwrap_err(),
+            cancelled.finish().await.unwrap_err(),
             VoiceError::SessionCancelled
         );
     }
 
+    #[tokio::test]
+    async fn streaming_empty_audio_long_silence_and_explicit_flush_boundaries() {
+        let mut empty = VadDrivenSession::new(VoiceSessionConfig::default()).unwrap();
+        assert!(
+            empty
+                .push_audio(AudioChunk::pcm_16khz_mono(Vec::new(), None).unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(empty.finish().await.unwrap_err(), VoiceError::EmptyAudio);
+
+        let mut silent = VadDrivenSession::new(VoiceSessionConfig::default()).unwrap();
+        for i in 0..3 {
+            assert!(
+                silent
+                    .push_audio(silence_chunk(1_000, Some(i * 1_000)))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(silent.flush_endpoint().await.unwrap(), None);
+        assert_eq!(
+            silent.finish().await.unwrap(),
+            TranscriptEvent::Final {
+                text: String::new(),
+                refined: false,
+            }
+        );
+
+        let mut manual_flush = VadDrivenSession::new(VoiceSessionConfig::default()).unwrap();
+        let _ = manual_flush
+            .push_audio(speech_chunk(100, 9_000, Some(0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            manual_flush.flush_endpoint().await.unwrap(),
+            Some(TranscriptEvent::Endpoint {
+                utterance_id: 1,
+                text: "0..100".into(),
+                refined: false,
+                range_ms: UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 100,
+                },
+            })
+        );
+        assert_eq!(manual_flush.flush_endpoint().await.unwrap(), None);
+    }
+
     #[test]
-    fn audio_format_chunk_and_state_machine_enforce_boundaries() {
-        // Invalid sample rate / channels / bit depth.
+    fn audio_format_chunk_config_and_budget_boundaries() {
         assert!(matches!(
             AudioChunk::new(
                 AudioFormat {
@@ -1206,8 +1222,6 @@ mod tests {
             ),
             Err(VoiceError::UnsupportedAudioFormat(_))
         ));
-
-        // Odd PCM16 byte slice and oversized single chunk.
         assert!(matches!(
             AudioChunk::from_pcm16_le_bytes(AudioFormat::PCM_16KHZ_MONO, &[1, 2, 3], None),
             Err(VoiceError::InvalidAudio(_))
@@ -1217,18 +1231,60 @@ mod tests {
             Err(VoiceError::BufferLimitExceeded { .. })
         ));
 
-        // Monotonic stable_prefix regression is rejected by state machine.
-        let mut sm =
-            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
-        sm.emit_partial("hello world".into(), "!".into()).unwrap();
+        // VoiceSessionConfig is decoupled from remote WAV ceilings (64 MiB local budget is valid).
+        assert!(
+            VoiceSessionConfig {
+                max_audio_bytes: 64 * 1024 * 1024,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(matches!(
-            sm.emit_partial("hello".into(), "there".into()),
-            Err(VoiceError::InvalidState(_))
+            VoiceSessionConfig {
+                max_audio_bytes: 1,
+                ..Default::default()
+            }
+            .validate(),
+            Err(VoiceError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            VoiceSessionConfig {
+                max_duration_ms: 0,
+                ..Default::default()
+            }
+            .validate(),
+            Err(VoiceError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            VoiceSessionConfig {
+                vocabulary_hints: vec!["ok".into(), "bad\nword".into()],
+                ..Default::default()
+            }
+            .validate(),
+            Err(VoiceError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            VoiceSessionConfig {
+                vocabulary_hints: vec!["term".into(); MAX_VOCABULARY_HINTS + 1],
+                ..Default::default()
+            }
+            .validate(),
+            Err(VoiceError::InvalidConfig(_))
         ));
 
-        // Buffer ceiling & duration ceiling reject without mutating counters.
+        let raw_samples = [0i16, 1234, -5678, i16::MAX, i16::MIN];
+        let mut le_bytes = Vec::new();
+        for s in raw_samples {
+            le_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let chunk =
+            AudioChunk::from_pcm16_le_bytes(AudioFormat::PCM_16KHZ_MONO, &le_bytes, Some(42))
+                .unwrap();
+        assert_eq!(chunk.samples(), &raw_samples);
+        assert_eq!(chunk.timestamp_ms(), Some(42));
+
         let chunk_40ms = speech_chunk(40, 2_000, None); // 640 samples = 1280 bytes
-        assert!(sm.accept_chunk(&chunk_40ms).unwrap());
         let mut tight_sm =
             VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 1000, 1000).unwrap();
         assert!(matches!(
@@ -1250,187 +1306,5 @@ mod tests {
             })
         ));
         assert_eq!(short_sm.total_samples(), 0);
-    }
-
-    #[tokio::test]
-    async fn streaming_long_silence_and_empty_audio_boundaries() {
-        let engine = MockStreamingEngine {
-            tokens: vec!["ignored".into()],
-        };
-
-        // Empty session fails closed on finish() with EmptyAudio.
-        let mut empty_session = engine
-            .start_session(VoiceSessionConfig::default())
-            .await
-            .unwrap();
-        let empty_chunk = AudioChunk::pcm_16khz_mono(Vec::new(), None).unwrap();
-        assert!(
-            empty_session
-                .push_audio(empty_chunk)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            empty_session.finish().await.unwrap_err(),
-            VoiceError::EmptyAudio
-        );
-
-        // 3 seconds of silence produces zero partial/endpoint events and empty Final.
-        let mut silent_session = engine
-            .start_session(VoiceSessionConfig::default())
-            .await
-            .unwrap();
-        for i in 0..3 {
-            let ev = silent_session
-                .push_audio(silence_chunk(1_000, Some(i * 1_000)))
-                .await
-                .unwrap();
-            assert!(ev.is_empty());
-        }
-        assert_eq!(
-            silent_session.finish().await.unwrap(),
-            TranscriptEvent::Final {
-                text: String::new(),
-                refined: false,
-            }
-        );
-    }
-
-    #[test]
-    fn voice_session_config_validation_and_pcm16_le_bytes_roundtrip() {
-        assert!(VoiceSessionConfig::default().validate().is_ok());
-
-        let bad_ctrl = VoiceSessionConfig {
-            vocabulary_hints: vec!["ok".into(), "bad\nword".into()],
-            ..Default::default()
-        };
-        assert!(matches!(
-            bad_ctrl.validate(),
-            Err(VoiceError::InvalidConfig(_))
-        ));
-
-        let too_many_hints = VoiceSessionConfig {
-            vocabulary_hints: vec!["term".into(); MAX_VOCABULARY_HINTS + 1],
-            ..Default::default()
-        };
-        assert!(matches!(
-            too_many_hints.validate(),
-            Err(VoiceError::InvalidConfig(_))
-        ));
-
-        let too_small_bytes = VoiceSessionConfig {
-            max_audio_bytes: WAV_HEADER_BYTES,
-            ..Default::default()
-        };
-        assert!(matches!(
-            too_small_bytes.validate(),
-            Err(VoiceError::InvalidConfig(_))
-        ));
-
-        let zero_duration = VoiceSessionConfig {
-            max_duration_ms: 0,
-            ..Default::default()
-        };
-        assert!(matches!(
-            zero_duration.validate(),
-            Err(VoiceError::InvalidConfig(_))
-        ));
-
-        let raw_samples = [0i16, 1234, -5678, i16::MAX, i16::MIN];
-        let mut le_bytes = Vec::new();
-        for s in raw_samples {
-            le_bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        let chunk =
-            AudioChunk::from_pcm16_le_bytes(AudioFormat::PCM_16KHZ_MONO, &le_bytes, Some(42))
-                .unwrap();
-        assert_eq!(chunk.samples(), &raw_samples);
-        assert_eq!(chunk.byte_len(), raw_samples.len() * 2);
-        assert_eq!(chunk.timestamp_ms(), Some(42));
-    }
-
-    #[tokio::test]
-    async fn streaming_continuous_speech_forces_endpoint_split_and_explicit_flush() {
-        let engine = MockStreamingEngine {
-            tokens: vec!["one".into(), "two".into(), "three".into(), "four".into()],
-        };
-        let config = VoiceSessionConfig {
-            vad: Some(VadConfig {
-                frame_duration_ms: 20,
-                speech_threshold: 0.05,
-                min_speech_ms: 40,
-                silence_hangover_ms: 200,
-                max_utterance_ms: 200,
-            }),
-            ..Default::default()
-        };
-
-        let mut session = engine.start_session(config).await.unwrap();
-        // 100 ms speech -> Partial ("one"), then another 100 ms -> hits 200 ms max_utterance_ms -> Endpoint 1.
-        let p1 = session
-            .push_audio(speech_chunk(100, 9_000, Some(0)))
-            .await
-            .unwrap();
-        assert!(matches!(
-            p1.as_slice(),
-            [TranscriptEvent::Partial { seq: 1, .. }]
-        ));
-
-        let ep1 = session
-            .push_audio(speech_chunk(100, 9_000, Some(100)))
-            .await
-            .unwrap();
-        assert_eq!(
-            ep1,
-            vec![TranscriptEvent::Endpoint {
-                utterance_id: 1,
-                text: "one".into(),
-                refined: false,
-                range_ms: UtteranceRangeMs {
-                    start_ms: 0,
-                    end_ms: 200,
-                },
-            }]
-        );
-
-        // New speech followed by explicit flush_endpoint() emits Endpoint 2.
-        let _ = session
-            .push_audio(speech_chunk(100, 9_000, Some(200)))
-            .await
-            .unwrap();
-        let flushed = session.flush_endpoint().await.unwrap();
-        assert_eq!(
-            flushed,
-            Some(TranscriptEvent::Endpoint {
-                utterance_id: 2,
-                text: "two".into(),
-                refined: false,
-                range_ms: UtteranceRangeMs {
-                    start_ms: 200,
-                    end_ms: 300,
-                },
-            })
-        );
-        // Second explicit flush with no active speech is None.
-        assert_eq!(session.flush_endpoint().await.unwrap(), None);
-    }
-
-    #[test]
-    fn state_machine_fail_finish_converges_to_failed_and_suppresses_stale_cancel() {
-        let mut sm =
-            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
-        sm.begin_finish().unwrap();
-        assert_eq!(sm.state(), VoiceSessionState::Finishing);
-
-        sm.fail_finish();
-        assert_eq!(sm.state(), VoiceSessionState::Failed);
-        assert_eq!(sm.cancel(), None);
-        assert_eq!(sm.state(), VoiceSessionState::Failed);
-        assert_eq!(sm.ensure_active().unwrap_err(), VoiceError::SessionFinished);
-        assert_eq!(
-            sm.complete_finish("late".into(), false).unwrap_err(),
-            VoiceError::SessionFinished
-        );
     }
 }
