@@ -44,6 +44,7 @@ export type SessionDraftState = {
   quotes: unknown[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
   consumed?: boolean;
 };
 
@@ -501,6 +502,10 @@ export class SessionOperationStore {
             ...(typeof parsed.draft.replyTo === 'string' || parsed.draft.replyTo === null
               ? { replyTo: parsed.draft.replyTo }
               : {}),
+            ...(typeof parsed.draft.replyAutoMention === 'string' ||
+            parsed.draft.replyAutoMention === null
+              ? { replyAutoMention: parsed.draft.replyAutoMention }
+              : {}),
             ...(parsed.draft.consumed === true ? { consumed: true } : {}),
           });
         }
@@ -531,7 +536,8 @@ export class SessionOperationStore {
       draft.attachments.length === 0 &&
       draft.quotes.length === 0 &&
       (!draft.mentions || draft.mentions.length === 0) &&
-      !draft.replyTo
+      !draft.replyTo &&
+      !draft.replyAutoMention
     );
   }
 
@@ -716,6 +722,7 @@ export class SessionOperationStore {
       quotes: [...draft.quotes],
       ...(draft.mentions !== undefined ? { mentions: [...draft.mentions] } : {}),
       ...(draft.replyTo !== undefined ? { replyTo: draft.replyTo } : {}),
+      ...(draft.replyAutoMention !== undefined ? { replyAutoMention: draft.replyAutoMention } : {}),
     });
 
     const toClientSendOperation = (item: TrackedSendOperation) => ({
@@ -868,6 +875,21 @@ export class SessionOperationStore {
                 ? edit.replyTo
                 : undefined
               : cur.replyTo;
+          const replyChanged = 'replyTo' in (edit ?? {}) && replyTo !== cur.replyTo;
+          const rawReplyAutoMention =
+            'replyAutoMention' in (edit ?? {})
+              ? typeof edit?.replyAutoMention === 'string' || edit?.replyAutoMention === null
+                ? edit.replyAutoMention
+                : undefined
+              : replyChanged
+                ? null
+                : cur.replyAutoMention;
+          const replyAutoMention =
+            replyTo && rawReplyAutoMention && !(mentions ?? []).includes(rawReplyAutoMention)
+              ? rawReplyAutoMention
+              : replyTo === null || rawReplyAutoMention !== undefined
+                ? null
+                : undefined;
           const settledUploads = Array.isArray(edit?.settledUploads)
             ? edit.settledUploads.filter(
                 (entry): entry is string => typeof entry === 'string' && entry.length > 0,
@@ -882,6 +904,7 @@ export class SessionOperationStore {
             quotes: Array.isArray(edit?.quotes) ? edit.quotes : cur.quotes,
             ...(mentions !== undefined ? { mentions: [...mentions] } : {}),
             ...(replyTo !== undefined ? { replyTo } : {}),
+            ...(replyAutoMention !== undefined ? { replyAutoMention } : {}),
             consumed: false,
           };
           await persistAndPublish(next, pendingList(), () => {
@@ -939,6 +962,7 @@ export class SessionOperationStore {
             quotes: [],
             ...(cur.mentions !== undefined ? { mentions: [] } : {}),
             ...(cur.replyTo !== undefined ? { replyTo: null } : {}),
+            ...(cur.replyAutoMention !== undefined ? { replyAutoMention: null } : {}),
             consumed: true,
           };
           await persistAndPublish(clearedDraft, [...pendingList(), record], () => {
@@ -1000,8 +1024,18 @@ export class SessionOperationStore {
         if (record.draft.quotes.length > 0) {
           payload.quotes = record.draft.quotes;
         }
-        if (record.draft.mentions && record.draft.mentions.length > 0) {
-          payload.mentions = [...record.draft.mentions];
+        const sendMentions = [...(record.draft.mentions ?? [])];
+        if (
+          typeof record.draft.replyTo === 'string' &&
+          record.draft.replyTo.length > 0 &&
+          typeof record.draft.replyAutoMention === 'string' &&
+          record.draft.replyAutoMention.length > 0 &&
+          !sendMentions.includes(record.draft.replyAutoMention)
+        ) {
+          sendMentions.push(record.draft.replyAutoMention);
+        }
+        if (sendMentions.length > 0) {
+          payload.mentions = sendMentions;
         }
         if (typeof record.draft.replyTo === 'string' && record.draft.replyTo.length > 0) {
           payload.replyTo = record.draft.replyTo;
@@ -1163,6 +1197,7 @@ export class SessionOperationStore {
           const nextAttachments: DraftAttachmentLike[] = cur.consumed ? [] : [...cur.attachments];
           const existingMentions = cur.consumed ? undefined : cur.mentions;
           const existingReplyTo = cur.consumed ? null : (cur.replyTo ?? null);
+          const existingReplyAutoMention = cur.consumed ? null : (cur.replyAutoMention ?? null);
           const nextQuotes: unknown[] = cur.consumed ? [] : [...cur.quotes];
 
           const restoredText = record.draft.text;
@@ -1198,6 +1233,17 @@ export class SessionOperationStore {
 
           const hasReplyField = cur.replyTo !== undefined || record.draft.replyTo !== undefined;
           const nextReplyTo = existingReplyTo ?? record.draft.replyTo ?? null;
+          const hasReplyAutoMentionField =
+            cur.replyAutoMention !== undefined || record.draft.replyAutoMention !== undefined;
+          const candidateReplyAutoMention = existingReplyTo
+            ? existingReplyAutoMention
+            : (record.draft.replyAutoMention ?? null);
+          const nextReplyAutoMention =
+            nextReplyTo &&
+            candidateReplyAutoMention &&
+            !(nextMentions ?? []).includes(candidateReplyAutoMention)
+              ? candidateReplyAutoMention
+              : null;
 
           const restored: SessionDraftState = {
             revision: cur.revision + 1,
@@ -1206,6 +1252,7 @@ export class SessionOperationStore {
             quotes: nextQuotes,
             ...(nextMentions !== undefined ? { mentions: nextMentions } : {}),
             ...(hasReplyField ? { replyTo: nextReplyTo } : {}),
+            ...(hasReplyAutoMentionField ? { replyAutoMention: nextReplyAutoMention } : {}),
             consumed: false,
           };
           const nextSends = pendingList().filter((item) => item.id !== opId);

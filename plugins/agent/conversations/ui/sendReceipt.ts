@@ -23,6 +23,7 @@ import type {
   Receipt,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.js';
 import { sameValue } from '../../../shared/value.ts';
+import { messageBytes } from '../../../../products/maka/workbench/app/history.ts';
 import { message, type UiText } from '../../../../products/maka/workbench/app/text-value.ts';
 
 /** A failed preflight still owns an undispatched reservation, not an unknown send. */
@@ -47,7 +48,7 @@ export async function confirmAfterProjectMcp<T>(
 
 export function sendReceiptFailure(
   receipt: Receipt | null | undefined,
-  options?: { isBot?: boolean },
+  options?: { isBaka?: boolean },
 ): { detail: UiText; retryable: boolean } | null {
   if (receipt?.kind !== 'recorded') return null;
   const outcome = receipt.outcome;
@@ -72,7 +73,7 @@ export function sendReceiptFailure(
     case 'workspace_unavailable':
       return {
         detail: message(
-          options?.isBot
+          options?.isBaka
             ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
             : 'Not sent. Choose a workspace, then retry.',
         ),
@@ -124,25 +125,101 @@ export function shouldHideAcceptedQueuedStatus(options: {
 }
 
 export const DRAFT_QUOTE_LIMIT = 16;
+export const FORWARD_BYTES = 64 * 1024;
 
-/** The journal restores original quotes after the current ones, deduplicating full references. */
+export function draftQuoteLimit(quotes: readonly QuoteRef[]) {
+  if (quotes.length > DRAFT_QUOTE_LIMIT) return 'full';
+  let items = 0;
+  let bytes = 0;
+  let retained = 0;
+  for (const { transcript, text, label, note } of quotes) {
+    if (!transcript) continue;
+    items += transcript.items.length;
+    if (items > DRAFT_QUOTE_LIMIT) return 'full';
+    retained +=
+      36 +
+      messageBytes(transcript.source.sessionId) +
+      messageBytes(transcript.source.sessionName) +
+      messageBytes(text) +
+      messageBytes(label ?? '') +
+      messageBytes(note ?? '');
+    for (const item of transcript.items) {
+      bytes += messageBytes(item.text);
+      retained += messageBytes(item.sourceMessageId ?? '') + messageBytes(item.sourceTurnId ?? '');
+      if (item.position.kind !== 'live') retained += item.position.path.length * 36;
+    }
+    if (bytes > FORWARD_BYTES || bytes + retained > 2 * FORWARD_BYTES) return 'oversize';
+  }
+  return null;
+}
+
+function sameDraftQuote(left: QuoteRef, right: QuoteRef) {
+  if (left.transcript || right.transcript) return left.transcript?.id === right.transcript?.id;
+  return sameValue(left, right);
+}
+
 export function restoredDraftQuotes(current: QuoteRef[], original: readonly QuoteRef[] = []) {
-  const quotes = [...current];
+  const quotes: QuoteRef[] = [];
+  let hasReply = false;
+  for (const existing of current) {
+    if (existing.isReply) {
+      if (hasReply) continue;
+      hasReply = true;
+    }
+    quotes.push(existing);
+  }
   for (const quote of original) {
-    if (!quotes.some((existing) => sameValue(existing, quote))) quotes.push(quote);
+    if (quote.isReply) {
+      if (!hasReply) {
+        hasReply = true;
+        quotes.unshift(quote);
+      }
+      continue;
+    }
+    if (!quotes.some((existing) => sameDraftQuote(existing, quote))) quotes.push(quote);
   }
   return quotes;
 }
 
+export function reloadedDraftQuotes(previous: QuoteRef[], current: QuoteRef[], saved: QuoteRef[]) {
+  const sanitizedSaved = restoredDraftQuotes(saved);
+  if (current === previous) return { quotes: sanitizedSaved, limit: null };
+  const incoming = sanitizedSaved.filter(
+    (quote) => quote.transcript && !previous.some((old) => sameDraftQuote(old, quote)),
+  );
+  const next = restoredDraftQuotes(current, incoming);
+  const limit = draftQuoteLimit(next);
+  return { quotes: limit ? sanitizedSaved : next, limit };
+}
+
 /** Whether two quotes identify the same excerpt and source regardless of note. */
 export function sameQuoteSource(left: QuoteRef, right: QuoteRef): boolean {
+  if (left.transcript || right.transcript) return left.transcript?.id === right.transcript?.id;
   return (
+    Boolean(left.isReply) === Boolean(right.isReply) &&
     left.text === right.text &&
     (left.label ?? '') === (right.label ?? '') &&
     (left.sourceMessageId ?? '') === (right.sourceMessageId ?? '') &&
     (left.sourceTurnId ?? '') === (right.sourceTurnId ?? '') &&
     (left.source?.sessionId ?? '') === (right.source?.sessionId ?? '')
   );
+}
+
+/**
+ * Set or replace the single active reply target without disturbing ordinary quotes,
+ * draft text, or attachments. Places the reply at index 0.
+ */
+export function setDraftReplyQuote(
+  current: QuoteRef[],
+  reply: QuoteRef,
+  restoring: readonly QuoteRef[],
+): { quotes: QuoteRef[]; index: number } | null {
+  const normalized: QuoteRef = { ...reply, isReply: true };
+  const others = current.filter((item) => !item.isReply);
+  const next = [normalized, ...others];
+  return draftQuoteLimit(restoredDraftQuotes(next, restoring)) === null
+    ? { quotes: next, index: 0 }
+    : null;
 }
 
 /**
@@ -154,6 +231,7 @@ export function upsertDraftQuote(
   quote: QuoteRef,
   restoring: readonly QuoteRef[],
 ): { quotes: QuoteRef[]; index: number } | null {
+  if (quote.isReply) return setDraftReplyQuote(current, quote, restoring);
   const existing = current.findIndex((item) => sameQuoteSource(item, quote));
   if (existing >= 0) {
     const prev = current[existing];
@@ -162,12 +240,12 @@ export function upsertDraftQuote(
     const updated = current.map((item, i) =>
       i === existing ? { ...item, ...(nextNote ? { note: nextNote } : {}) } : item,
     );
-    return restoredDraftQuotes(updated, restoring).length <= DRAFT_QUOTE_LIMIT
+    return !draftQuoteLimit(restoredDraftQuotes(updated, restoring))
       ? { quotes: updated, index: existing }
       : null;
   }
   const next = [...current, quote];
-  return restoredDraftQuotes(next, restoring).length <= DRAFT_QUOTE_LIMIT
+  return !draftQuoteLimit(restoredDraftQuotes(next, restoring))
     ? { quotes: next, index: next.length - 1 }
     : null;
 }
@@ -189,27 +267,32 @@ export function updateDraftQuoteNote(
     else delete copy.note;
     return copy;
   });
-  return restoredDraftQuotes(updated, restoring).length <= DRAFT_QUOTE_LIMIT ? updated : null;
+  return draftQuoteLimit(restoredDraftQuotes(updated, restoring)) ? null : updated;
 }
 
 /**
  * Append a batch of quotes (such as independent diff/file review notes) without
- * overwriting existing comments on the same source excerpt. Deduplicates only
- * exact full-value matches and rejects atomically when over limit.
+ * overwriting existing comments on the same source excerpt.
  */
 export function appendDistinctDraftQuotes(
   current: QuoteRef[],
   incoming: readonly QuoteRef[],
   restoring: readonly QuoteRef[],
 ): QuoteRef[] | null {
-  const next = [...current];
+  const next = restoredDraftQuotes(current);
   for (const quote of incoming) {
     if (!quote.text.trim()) continue;
-    if (!next.some((existing) => sameValue(existing, quote))) {
+    if (quote.isReply) {
+      const others = next.filter((existing) => !existing.isReply);
+      next.length = 0;
+      next.push({ ...quote, isReply: true }, ...others);
+      continue;
+    }
+    if (!next.some((existing) => sameDraftQuote(existing, quote))) {
       next.push(quote);
     }
   }
-  return restoredDraftQuotes(next, restoring).length <= DRAFT_QUOTE_LIMIT ? next : null;
+  return draftQuoteLimit(restoredDraftQuotes(next, restoring)) ? null : next;
 }
 
 /** Account for quotes in an in-flight journal restore before accepting a new selection. */

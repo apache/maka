@@ -21,27 +21,51 @@ import { computed, effect, resource, safeAreaInsets, Scroll, signal, token, View
 import { Input, NavPage } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
 import { tr } from '../../locale';
-import { activeHostInfo, hostStatusText, savedHosts } from '../../state/hostPool';
+import { activeHostInfo, hostById, hostStatusText, savedHosts } from '../../state/hostPool';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { refreshJoinedRooms, type JoinedRoom } from '../../state/sessions';
-import { roomInviteAction } from '../../state/roomInvite';
+import {
+  defaultInviteComputer,
+  roomComputer,
+  roomInviteAction,
+  type RoomComputer,
+} from '../../state/roomInvite';
+import { OfflineComputer } from '../settings/ComputerContext';
 
 type Invitation = {
   uri: string;
   active(): boolean;
-  open(room: JoinedRoom): void;
+  open(room: JoinedRoom, computer: RoomComputer): void;
 };
 
 export function RoomInviteScreen(props: Invitation & { back(): void }) {
   const insets = safeAreaInsets();
-  const selected = signal(savedHosts().length === 1 ? savedHosts()[0].rootId : undefined);
+  const implicit = defaultInviteComputer(savedHosts());
+  const selected = signal(implicit);
   const busy = signal(false);
+  const verified = computed(() => {
+    const choice = selected();
+    if (!choice) return;
+    const host = hostById(choice.rootId);
+    const connection = activeHostInfo(choice.rootId);
+    if (host && choice.matches(host, connection?.generation)) return { host, connection };
+  });
   const target = computed(() => {
-    const rootId = selected();
-    const host = rootId && activeHostInfo(rootId);
-    return host && hasAgentEndpoint(host) && props.active() ? [host] : [];
+    const current = verified();
+    if (!current || !props.active() || (selected() === implicit && savedHosts().length !== 1))
+      return [];
+    const { host, connection } = current;
+    if (connection && !hasAgentEndpoint(connection)) return [];
+    return [
+      {
+        rootId: host.rootId,
+        hostName: host.hostName,
+        generation: connection?.generation,
+        computer: selected()!,
+      },
+    ];
   });
   return (
     <NavPage
@@ -58,63 +82,115 @@ export function RoomInviteScreen(props: Invitation & { back(): void }) {
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
-        <InsetGroup header={tr('Join from')}>
+        <InsetGroup
+          header={tr('Join from')}
+          footer={
+            selected() && !verified() && savedHosts().length
+              ? tr('The computer’s identity changed. Choose again to preview the invitation.')
+              : undefined
+          }
+        >
           <If when={!savedHosts().length}>
             <GroupRow title={tr('Connect a computer to join a Room.')} />
           </If>
           <Each of={savedHosts()} key={(host) => host.rootId}>
-            {(host, index) => (
-              <GroupRow
-                title={host().hostName}
-                subtitle={host().rootId.slice(0, 8) + ' · ' + hostStatusText(host().rootId)}
-                selected={selected() === host().rootId}
-                trailing={
-                  <If when={selected() === host().rootId}>
-                    <Icon name="check" size={18} color={token('primary')} />
-                  </If>
-                }
-                disabled={busy() || !hasAgentEndpoint(activeHostInfo(host().rootId))}
-                divider={index() + 1 < savedHosts().length}
-                onPress={() => selected.set(host().rootId)}
-              />
-            )}
+            {(host, index) => {
+              const rootId = host().rootId;
+              const choice = computed(() => {
+                const connection = activeHostInfo(rootId);
+                if (connection && !hasAgentEndpoint(connection)) return;
+                return roomComputer(host(), connection?.generation);
+              });
+              const checked = () => target()[0]?.rootId === rootId;
+              return (
+                <GroupRow
+                  title={host().hostName}
+                  subtitle={
+                    rootId.slice(0, 8) +
+                    ' · ' +
+                    (choice() ? hostStatusText(rootId) : tr('Unavailable'))
+                  }
+                  selected={checked()}
+                  trailing={
+                    <If when={checked()}>
+                      <Icon name="check" size={18} color={token('primary')} />
+                    </If>
+                  }
+                  disabled={busy() || !choice()}
+                  divider={index() + 1 < savedHosts().length}
+                  onPress={() => selected.set(choice())}
+                />
+              );
+            }}
           </Each>
         </InsetGroup>
-        <Each of={target()} key={(host) => host.rootId + ':' + host.generation}>
-          {(host) => (
-            <InvitationPreview
-              rootId={host().rootId}
-              uri={props.uri}
-              active={props.active}
-              open={props.open}
-              busy={busy.set}
-            />
-          )}
+        <Each
+          of={target()}
+          key={(host) => JSON.stringify([host.rootId, host.generation, host.computer.scope])}
+        >
+          {(host) => {
+            const { rootId, generation, computer } = host();
+            return (
+              <If
+                when={generation !== undefined}
+                else={<OfflineComputer rootId={rootId} source={host().hostName} />}
+              >
+                <InvitationPreview
+                  rootId={rootId}
+                  computer={computer}
+                  generation={generation!}
+                  uri={props.uri}
+                  active={() =>
+                    target().some(
+                      (current) =>
+                        current.rootId === rootId &&
+                        current.generation === generation &&
+                        current.computer.scope === computer.scope,
+                    )
+                  }
+                  open={props.open}
+                  busy={busy.set}
+                />
+              </If>
+            );
+          }}
         </Each>
       </Scroll>
     </NavPage>
   );
 }
 
-function InvitationPreview(props: Invitation & { rootId: string; busy(value: boolean): void }) {
-  const { uri, rootId } = props;
+function InvitationPreview(
+  props: Invitation & {
+    rootId: string;
+    computer: RoomComputer;
+    generation: number;
+    busy(value: boolean): void;
+  },
+) {
+  const { uri, rootId, computer } = props;
   const name = signal('');
   const work = settingsWork(rootId, props.active);
-  const rpc = settingsRpc(rootId, work.writeGeneration);
+  const rpc = settingsRpc(rootId, work.writeGeneration, () =>
+    props.active() ? props.generation : undefined,
+  );
   const preview = resource(() => rpc.query('agent', 'previewRoomInvite', { uri }));
   const action = () => roomInviteAction(preview(), name());
   const canConfirm = () => action() === 'confirm' || action() === 'refresh';
   effect(() => {
     const room = preview();
     if (!room?.sessionId || !room.membershipId || !props.active() || action() !== 'open') return;
-    props.open({
-      rootId,
-      title: room.title,
-      hostName: room.hostName,
-      mode: room.mode,
-      sessionId: room.sessionId,
-      membershipId: room.membershipId,
-    });
+    props.open(
+      {
+        rootId,
+        title: room.title,
+        hostName: room.hostName,
+        mode: room.mode,
+        sessionId: room.sessionId,
+        membershipId: room.membershipId,
+      },
+      computer,
+    );
   });
   const join = async () => {
     const room = preview();
@@ -126,15 +202,20 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
           uri,
           name: name().trim() || room.hostName || 'iOS',
         });
-        void refreshJoinedRooms(rootId);
-        if (work.canWrite())
-          props.open({
-            rootId,
-            title: room.title,
-            hostName: room.hostName,
-            mode: room.mode,
-            ...joined,
-          });
+        if (computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation))
+          void refreshJoinedRooms(rootId);
+        if (work.canWrite()) {
+          props.open(
+            {
+              rootId,
+              title: room.title,
+              hostName: room.hostName,
+              mode: room.mode,
+              ...joined,
+            },
+            computer,
+          );
+        }
       });
     } finally {
       props.busy(false);

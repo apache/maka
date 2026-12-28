@@ -93,9 +93,9 @@ pub fn secret_attachment(secret: &str) -> Attachments {
     )])
 }
 
-fn bot_stub_contract() -> Contract {
+fn baka_stub_contract() -> Contract {
     Contract {
-        name: "test.BotStub".into(),
+        name: "test.BakaStub".into(),
         version: 1,
         transport: Transport::Local,
         interface: Interface::Service {
@@ -209,7 +209,7 @@ pub struct ChannelBoundaryHost {
     pub _dir: tempfile::TempDir,
     pub root: Arc<RootOwner>,
     pub store: Arc<RootStore>,
-    pub bot_key: Uuid,
+    pub baka_key: Uuid,
     pub deployment: Uuid,
     pub client: Client,
     pub host_stop: CancellationToken,
@@ -257,7 +257,7 @@ impl ChannelBoundaryHost {
             vec![],
         );
 
-        let bot_pkg = make_package(
+        let baka_pkg = make_package(
             "maka.agent",
             &desc,
             Declaration {
@@ -268,9 +268,9 @@ impl ChannelBoundaryHost {
                     configuration: json!({ "type": "object" }).into(),
                     imports: BTreeMap::new(),
                     exports: BTreeMap::from([(
-                        "bot".into(),
+                        "baka".into(),
                         Export {
-                            contract: bot_stub_contract(),
+                            contract: baka_stub_contract(),
                             availability: Availability::Required,
                         },
                     )]),
@@ -361,9 +361,9 @@ impl ChannelBoundaryHost {
                     Box::pin(async {
                         NativeActivation {
                             exports: Ok(BTreeMap::from([(
-                                "bot".into(),
+                                "baka".into(),
                                 Published {
-                                    contract: bot_stub_contract(),
+                                    contract: baka_stub_contract(),
                                     value: Arc::new(EmptyHandler) as Arc<dyn Handler>,
                                 },
                             )])),
@@ -403,7 +403,7 @@ impl ChannelBoundaryHost {
                 .await
                 .unwrap(),
         );
-        let bot_key = Uuid::new_v4();
+        let baka_key = Uuid::new_v4();
         let gateway_key = Uuid::new_v4();
         let deployment = Uuid::new_v4();
         let channel_instance = format!("channel-{}", spec.channel);
@@ -418,12 +418,12 @@ impl ChannelBoundaryHost {
             }),
         );
         instances.insert(
-            "bot".into(),
+            "baka".into(),
             json!({
-                "key": bot_key,
-                "package": { "source": "pinned", "package": bot_pkg.application_ref() },
+                "key": baka_key,
+                "package": { "source": "pinned", "package": baka_pkg.application_ref() },
                 "usePackage": "host",
-                "configuration": { "values": { "bot": true } }
+                "configuration": { "values": { "baka": true } }
             }),
         );
         instances.insert(
@@ -463,7 +463,7 @@ impl ChannelBoundaryHost {
                 0,
                 serde_json::from_value(json!({ "instances": instances })).unwrap(),
                 vec![],
-                vec![settings_pkg, bot_pkg, channel_pkg, gateway_pkg],
+                vec![settings_pkg, baka_pkg, channel_pkg, gateway_pkg],
             )
             .await
             .unwrap();
@@ -538,7 +538,7 @@ impl ChannelBoundaryHost {
             _dir: dir,
             root,
             store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop,

@@ -56,12 +56,17 @@ import type { OutlineHeading } from './markdownCodec';
 import {
   clearNoteFilters,
   countActiveNoteFilters,
+  createNoteTitleComparator,
   DEFAULT_NOTE_FILTER_STATE,
   extractNoteFilterFacets,
   filterAndSortNotes,
   formatPriorityBadge,
   hasActiveMetadataFilter,
+  isNotesFolderCollapsed,
   matchesNoteMetadataFilters,
+  noteFilterSignature,
+  revealNotesFolderPath,
+  toggleFolderPath,
   normalizeNoteStatus,
   normalizeNoteTag,
   prioritySortRank,
@@ -239,7 +244,7 @@ function buildPersonalRows(
   const emitDir = (dir: string, depth: number) => {
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
-      const isCollapsed = !isFiltered && collapsed.has(sub);
+      const isCollapsed = collapsed.has(sub);
       const count = folderCounts.get(sub) ?? 0;
       rows.push({
         kind: 'folder',
@@ -271,7 +276,8 @@ function buildWorkspaceRows(
   toggledFolders: ReadonlySet<string>,
   defaultCollapsed: boolean,
   filterState: NoteFilterState,
-): WorkspaceRow[] {
+  filteredCollapsed: ReadonlySet<string>,
+): { rows: WorkspaceRow[]; matchedCount: number } {
   const q = filterState.query.trim().toLowerCase();
   const hasMeta = hasActiveMetadataFilter(filterState);
   const isFiltered = Boolean(q || hasMeta);
@@ -324,16 +330,14 @@ function buildWorkspaceRows(
   }
   for (const list of childFoldersByParent.values()) list.sort();
   if (filterState.sortBy !== 'updated') {
+    const compareTitles = createNoteTitleComparator();
     for (const list of filesByFolder.values()) {
       list.sort((a, b) => {
         if (filterState.sortBy === 'priority') {
           const rankDiff = prioritySortRank(a.meta.priority) - prioritySortRank(b.meta.priority);
           if (rankDiff !== 0) return rankDiff;
         }
-        const cmp = a.title.localeCompare(b.title, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
+        const cmp = compareTitles(a.title, b.title);
         return cmp !== 0 ? cmp : a.label.localeCompare(b.label);
       });
     }
@@ -343,8 +347,12 @@ function buildWorkspaceRows(
   const emitDir = (dir: string, depth: number) => {
     const subFolders = childFoldersByParent.get(dir) ?? [];
     for (const sub of subFolders) {
-      const isCollapsed =
-        !isFiltered && (defaultCollapsed ? !toggledFolders.has(sub) : toggledFolders.has(sub));
+      const isCollapsed = isNotesFolderCollapsed(sub, {
+        filtered: isFiltered,
+        defaultCollapsed,
+        regular: toggledFolders,
+        filteredCollapsed,
+      });
       rows.push({
         kind: 'folder',
         key: `wf:${sub}`,
@@ -367,7 +375,7 @@ function buildWorkspaceRows(
     }
   };
   emitDir('', 0);
-  return rows;
+  return { rows, matchedCount: filtered.length };
 }
 
 function joinPath(parent: string, name: string) {
@@ -406,11 +414,19 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
   const filtersExpanded = signal(false);
   const showAllTags = signal(false);
   const personalCollapsed = props.collapsed;
+  const personalFilterCollapsed = signal<ReadonlySet<string>>(new Set());
   const workspaceToggled = signal<ReadonlySet<string>>(new Set());
+  const workspaceFilterCollapsed = signal<ReadonlySet<string>>(new Set());
   const edit = props.edit;
   cleanup(() => edit.set(null));
   effect(() => {
     if (edit()) return keymap.bind('escape', () => edit.set(null), { when: 'always' });
+  });
+  const activeFilterSignature = computed(() => noteFilterSignature(filterState()));
+  effect(() => {
+    activeFilterSignature();
+    personalFilterCollapsed.set(new Set());
+    workspaceFilterCollapsed.set(new Set());
   });
 
   const filterQuery = () => filterState().query;
@@ -462,17 +478,19 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
   });
 
   const togglePersonalFolder = (path: string) => {
-    const next = new Set(personalCollapsed());
-    if (next.has(path)) next.delete(path);
-    else next.add(path);
-    personalCollapsed.set(next);
+    if (anyFilterActive()) {
+      personalFilterCollapsed.set(toggleFolderPath(personalFilterCollapsed(), path));
+      return;
+    }
+    personalCollapsed.set(toggleFolderPath(personalCollapsed(), path));
   };
 
   const toggleWorkspaceFolder = (path: string) => {
-    const next = new Set(workspaceToggled());
-    if (next.has(path)) next.delete(path);
-    else next.add(path);
-    workspaceToggled.set(next);
+    if (anyFilterActive()) {
+      workspaceFilterCollapsed.set(toggleFolderPath(workspaceFilterCollapsed(), path));
+      return;
+    }
+    workspaceToggled.set(toggleFolderPath(workspaceToggled(), path));
   };
 
   const run = async (action: () => Promise<unknown>) => {
@@ -489,10 +507,20 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     }
   };
 
-  const showFolder = (path: string) => {
-    const next = new Set(personalCollapsed());
-    for (let parent = path; parent; parent = folderOf(parent)) next.delete(parent);
-    personalCollapsed.set(next);
+  const showFolder = (path: string, options?: { readonly activeViewOnly?: boolean }) => {
+    const next = revealNotesFolderPath(
+      {
+        filtered: anyFilterActive(),
+        regular: personalCollapsed(),
+        filteredCollapsed: personalFilterCollapsed(),
+      },
+      path,
+      options,
+    );
+    if (next.regular !== personalCollapsed()) personalCollapsed.set(next.regular);
+    if (next.filteredCollapsed !== personalFilterCollapsed()) {
+      personalFilterCollapsed.set(next.filteredCollapsed);
+    }
   };
 
   const newNote = (folder: string) => {
@@ -500,7 +528,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     props.onCreateNew(folder);
   };
   const createFolder = (parent = '') => {
-    showFolder(parent);
+    showFolder(parent, { activeViewOnly: true });
     edit.set({
       key: 'create:' + parent,
       initial: '',
@@ -584,10 +612,11 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     onHoverDwell: (target) => {
       if (target.data.kind !== 'folder') return false;
       const path = target.data.path;
-      if (!personalCollapsed().has(path)) return false;
-      const next = new Set(personalCollapsed());
+      const targetSet = anyFilterActive() ? personalFilterCollapsed : personalCollapsed;
+      if (!targetSet().has(path)) return false;
+      const next = new Set(targetSet());
       next.delete(path);
-      personalCollapsed.set(next);
+      targetSet.set(next);
       return true;
     },
     onDrop: (item, target) => {
@@ -619,21 +648,26 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
   };
 
   const personalRows = computed(() =>
-    buildPersonalRows(props.notes(), props.folders(), personalCollapsed(), filterState()),
+    buildPersonalRows(
+      props.notes(),
+      props.folders(),
+      anyFilterActive() ? personalFilterCollapsed() : personalCollapsed(),
+      filterState(),
+    ),
   );
 
   const wsDefaultCollapsed = computed(() => props.workspaceDocs().length > 20);
-  const workspaceRows = computed(() =>
+  const workspaceResult = computed(() =>
     buildWorkspaceRows(
       props.workspaceDocs(),
       workspaceToggled(),
       wsDefaultCollapsed(),
       filterState(),
+      workspaceFilterCollapsed(),
     ),
   );
-  const filteredWorkspaceCount = computed(
-    () => workspaceRows().filter((r) => r.kind === 'file').length,
-  );
+  const workspaceRows = () => workspaceResult().rows;
+  const filteredWorkspaceCount = () => workspaceResult().matchedCount;
 
   const list = (
     <View style={{ gap: 8 }}>

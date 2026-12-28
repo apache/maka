@@ -98,6 +98,8 @@ import {
   radius,
   sheetElevation,
   stateLayer,
+  COMPOSER_CORNER,
+  roomComposerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
   fontSizes,
@@ -113,12 +115,17 @@ import {
   formatInlineRoleMention,
   formatRoomPreviewText,
   formatRoomQuote,
+  mergeRoomMentions,
+  normalizeRestoredRoomDraft,
+  planReplyAutoMention,
   replaceInlineRoleMention,
   roomAuthorMember,
   roomMemberId,
+  roomSessionId,
   roomMentionAt,
   roomResult,
   stripInlineMention,
+  visibleRoomExtraMentions,
   workspaceTailName,
   type RoomMentionChoice,
 } from './roomMessage';
@@ -178,8 +185,11 @@ export function RoomComposer(props: {
   const client = guest ? null : host.session(props.sessionId);
   const draftKey = guest && 'maka.room.draft.' + guest.membershipId;
   const text = signal('');
-  // Extra explicit mentions (e.g. from reply) in addition to inline [@Title](maka://session/<id>) tokens.
+  // Manual explicit mentions in addition to inline [@Title](maka://session/<id>) tokens.
   const extraMentions = signal<string[]>([]);
+  // Mention automatically added for the active reply target, kept separate so cancelling
+  // or switching replies never leaves stale recipients behind or drops manual mentions.
+  const replyAutoMention = signal<string | null>(null);
   const replyTo = signal<string | null>(null);
   const replyQuote = signal<AgentRoomMessage | null>(null);
   const delivery = signal<AgentSendDelivery>('steer');
@@ -241,29 +251,37 @@ export function RoomComposer(props: {
       dismiss: () => dismissPicker(),
     });
 
-  // Single source of truth for effective mentions: inline tokens in text + explicit extra chips.
-  const effectiveMentions = () => {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    for (const id of extractInlineMentionIds(text())) {
-      if (id !== props.sessionId && !seen.has(id)) {
-        seen.add(id);
-        merged.push(id);
-      }
-    }
-    for (const id of extraMentions()) {
-      if (id !== props.sessionId && !seen.has(id)) {
-        seen.add(id);
-        merged.push(id);
-      }
-    }
-    return merged;
-  };
+  // Manual mentions only (inline tokens + explicit extra chips), kept separate from replyAutoMention in persisted drafts.
+  const manualMentions = () =>
+    mergeRoomMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: null,
+      selfSessionId: props.sessionId,
+    });
 
-  const snapshot = () => ({
+  // Effective outgoing mentions merged at the send boundary: manual mentions + active replyAutoMention.
+  const effectiveMentions = () =>
+    mergeRoomMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: replyAutoMention(),
+      selfSessionId: props.sessionId,
+    });
+
+  const visibleExtraMentions = () =>
+    visibleRoomExtraMentions({
+      text: text(),
+      extraMentions: extraMentions(),
+      replyAutoMention: replyAutoMention(),
+      selfSessionId: props.sessionId,
+    });
+
+  const draftSnapshot = () => ({
     text: text(),
-    mentions: effectiveMentions(),
+    mentions: manualMentions(),
     replyTo: replyTo(),
+    replyAutoMention: replyTo() ? replyAutoMention() : null,
   });
 
   function changed() {
@@ -280,10 +298,10 @@ export function RoomComposer(props: {
     saving = (async () => {
       while (dirty) {
         dirty = false;
-        const edit = snapshot();
+        const edit = draftSnapshot();
         try {
           if (draftKey) {
-            if (edit.text || edit.replyTo || edit.mentions.length)
+            if (edit.text || edit.replyTo || edit.mentions.length || edit.replyAutoMention)
               await Storage.setItem(draftKey, JSON.stringify(edit));
             else await Storage.removeItem(draftKey);
           } else {
@@ -335,16 +353,43 @@ export function RoomComposer(props: {
         pending.set(operations[0] ?? null);
         ready.set(true);
       });
-      void props.resolveNames(draft.mentions ?? []).catch(() => {});
+      const pendingDraft = operations[0]?.correlation.draft;
+      const restoredMentionIds = mergeRoomMentions({
+        text: draft.text,
+        extraMentions: [
+          ...(draft.mentions ?? []),
+          ...(pendingDraft?.mentions ?? []),
+          ...(pendingDraft?.replyAutoMention ? [pendingDraft.replyAutoMention] : []),
+        ],
+        replyAutoMention: draft.replyAutoMention ?? null,
+        selfSessionId: props.sessionId,
+      });
+      void props.resolveNames(restoredMentionIds).catch(() => {});
     }
     await hydrateRestoredDraft();
   };
-  function applyText(draft: { text: string; mentions?: string[]; replyTo?: string | null }) {
-    const inlineIds = new Set(extractInlineMentionIds(draft.text));
+  function applyText(draft: {
+    text: string;
+    mentions?: string[];
+    replyTo?: string | null;
+    replyAutoMention?: string | null;
+  }) {
+    const nextReplyTo = draft.replyTo ?? null;
+    const normalized = normalizeRestoredRoomDraft({
+      text: draft.text,
+      mentions: draft.mentions,
+      replyTo: nextReplyTo,
+      replyAutoMention: draft.replyAutoMention,
+      selfSessionId: props.sessionId,
+    });
+    const knownReply = nextReplyTo
+      ? (props.message(nextReplyTo) ?? (replyQuote()?.id === nextReplyTo ? replyQuote() : null))
+      : null;
     text.set(draft.text);
-    extraMentions.set((draft.mentions ?? []).filter((id) => !inlineIds.has(id)));
-    replyTo.set(draft.replyTo ?? null);
-    if (!draft.replyTo) replyQuote.set(null);
+    extraMentions.set(normalized.extraMentions);
+    replyAutoMention.set(normalized.replyAutoMention);
+    replyTo.set(nextReplyTo);
+    replyQuote.set(knownReply);
   }
 
   void restore().catch((reason) => {
@@ -353,7 +398,13 @@ export function RoomComposer(props: {
 
   const addExtraMention = (id: string) => {
     if (id === props.sessionId) return;
-    if (!effectiveMentions().includes(id)) extraMentions.set([...extraMentions(), id]);
+    const inline = extractInlineMentionIds(text()).includes(id);
+    batch(() => {
+      if (replyAutoMention() === id) replyAutoMention.set(null);
+      if (!inline && !extraMentions().includes(id)) {
+        extraMentions.set([...extraMentions(), id]);
+      }
+    });
     changed();
   };
 
@@ -362,6 +413,7 @@ export function RoomComposer(props: {
     batch(() => {
       if (stripped !== text()) text.set(stripped);
       extraMentions.set(extraMentions().filter((value) => value !== id));
+      if (replyAutoMention() === id) replyAutoMention.set(null);
     });
     changed();
   };
@@ -382,11 +434,23 @@ export function RoomComposer(props: {
     },
     reply(message) {
       if (!ready() || busy() || pending()) return;
-      replyTo.set(message.id);
-      replyQuote.set(message);
       const sender = roomAuthorMember(message, Boolean(guest));
-      if (sender && (!guest || props.members().some((member) => roomMemberId(member) === sender)))
-        addExtraMention(sender);
+      const eligibleSender =
+        sender && (!guest || props.members().some((member) => roomMemberId(member) === sender))
+          ? sender
+          : null;
+      batch(() => {
+        replyTo.set(message.id);
+        replyQuote.set(message);
+        replyAutoMention.set(
+          planReplyAutoMention({
+            sender: eligibleSender,
+            selfSessionId: props.sessionId,
+            text: text(),
+            extraMentions: extraMentions(),
+          }),
+        );
+      });
       changed();
       editor()?.focus();
     },
@@ -400,7 +464,7 @@ export function RoomComposer(props: {
         existing.trim().length > 0 ||
         attachments.files().length > 0 ||
         replyTo() !== null ||
-        extraMentions().length > 0;
+        effectiveMentions().length > 0;
       const hasRecipientMention =
         extractInlineMentionIds(incoming).length > 0 ||
         extractInlineRoleMentions(incoming).length > 0;
@@ -614,7 +678,12 @@ export function RoomComposer(props: {
 
   const postGuest = async () => {
     await flush();
-    const { reply } = await host.control('roomPost', { sessionId: props.sessionId, ...snapshot() });
+    const { reply } = await host.control('roomPost', {
+      sessionId: props.sessionId,
+      text: text(),
+      mentions: effectiveMentions(),
+      replyTo: replyTo(),
+    });
     await accept(reply);
   };
 
@@ -734,6 +803,15 @@ export function RoomComposer(props: {
       applyDraft(draft);
       await refreshPending();
       if (!alive) return;
+      const restoredReplyId = replyTo();
+      if (
+        restoredReplyId &&
+        !props.message(restoredReplyId) &&
+        replyQuote()?.id !== restoredReplyId
+      ) {
+        await hydrateRestoredDraft();
+        if (!alive) return;
+      }
       error.set('');
       editor()?.focus();
     } catch (reason) {
@@ -1061,7 +1139,14 @@ export function RoomComposer(props: {
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;
     if (!draft) return '';
-    const mentions = (draft.mentions ?? []).map((id) => '@' + props.name(id)).join(' ');
+    const mentions = mergeRoomMentions({
+      text: draft.text,
+      extraMentions: draft.mentions ?? [],
+      replyAutoMention: draft.replyAutoMention ?? null,
+      selfSessionId: props.sessionId,
+    })
+      .map((id) => '@' + props.name(id))
+      .join(' ');
     return [draft.text.trim(), mentions].filter(Boolean).join(' ');
   };
   const retryFailure = () => {
@@ -1101,11 +1186,8 @@ export function RoomComposer(props: {
   return (
     <View
       style={{
-        width: '100%',
-        maxWidth: 960,
-        alignSelf: 'center',
+        ...roomComposerColumnStyle,
         gap: 6,
-        paddingHorizontal: 24,
         paddingBottom: 13,
       }}
     >
@@ -1381,7 +1463,9 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(18) : {}),
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
+            ? composerTrayStyle(COMPOSER_CORNER)
+            : {}),
         }}
       >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
@@ -1451,7 +1535,7 @@ export function RoomComposer(props: {
                   borderColor: editorFocused() ? C.line : C.lineSoft,
                   ...sheetElevation(),
                 }),
-            borderRadius: radius(18),
+            borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 10,
             paddingTop: 11,
             paddingBottom: 10,
@@ -1482,8 +1566,11 @@ export function RoomComposer(props: {
                 accessibilityLabel={tr('Cancel reply')}
                 disabled={busy() || pending() !== null}
                 onPress={() => {
-                  replyTo.set(null);
-                  replyQuote.set(null);
+                  batch(() => {
+                    replyTo.set(null);
+                    replyQuote.set(null);
+                    replyAutoMention.set(null);
+                  });
                   changed();
                 }}
                 style={{
@@ -1499,20 +1586,9 @@ export function RoomComposer(props: {
             </View>
           </If>
 
-          <If
-            when={(() => {
-              const inline = new Set(extractInlineMentionIds(text()));
-              return extraMentions().some((id) => !inline.has(id));
-            })()}
-          >
+          <If when={visibleExtraMentions().length > 0}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 6 }}>
-              <Each
-                of={(() => {
-                  const inline = new Set(extractInlineMentionIds(text()));
-                  return extraMentions().filter((id) => !inline.has(id));
-                })()}
-                key={(id) => id}
-              >
+              <Each of={visibleExtraMentions()} key={(id) => id}>
                 {(id) => (
                   <Button
                     accessibilityLabel={tr('Remove mention {name}', { name: props.name(id()) })}
@@ -1575,7 +1651,9 @@ export function RoomComposer(props: {
               selection.set(value);
               historyCursor.set(touchPromptHistoryCursor(historyCursor(), text(), value));
             }}
-            onOpenSessionReference={({ sessionId }) => props.openAgent(sessionId)}
+            onOpenSessionReference={({ rootId, sessionId }) =>
+              props.openAgent(roomSessionId(sessionId, rootId))
+            }
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;
               if (candidate) void selectChoice(candidate);

@@ -606,9 +606,12 @@ impl AttemptWriter {
         self.snapshot().partial()
     }
     pub fn has_output(&self) -> bool {
-        !self.builder.parts.is_empty()
-            || !self.builder.tool_inputs.is_empty()
+        !self.builder.tool_inputs.is_empty()
             || matches!(self.builder.state, StepState::Finished { .. })
+            || self.builder.parts.iter().any(|part| match part {
+                PartSlot::Text { text, options, .. } => !text.is_empty() || options.is_some(),
+                PartSlot::Closed(_) => true,
+            })
     }
     pub fn completed(&self) -> Result<CompletedAttempt, super::ModelError> {
         let (finish_reason, usage, provider_options, compaction) = match &self.builder.state {

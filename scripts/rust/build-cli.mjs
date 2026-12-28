@@ -70,6 +70,14 @@ const linuxMultiarchDirs = {
 };
 
 const LINUX_GLIBC_FLOOR = '2.28';
+const MACOS_DEPLOYMENT_FLOOR = '11.0';
+
+export function cargoPortableTargetSpec(triple) {
+  if (triple.includes('-linux-')) return `${triple}.${LINUX_GLIBC_FLOOR}`;
+  if (triple.includes('-apple-darwin')) return `${triple}.${MACOS_DEPLOYMENT_FLOOR}`;
+  if (triple.includes('-pc-windows-msvc')) return triple;
+  throw new Error(`Unsupported cargo-portable target: ${triple}`);
+}
 
 // cargo-portable links against a glibc 2.28 stub sysroot and excludes host system
 // library directories; pass host dirs via `-C link-arg=-L...` (never `-L native=...`)
@@ -113,7 +121,14 @@ export function cargoPortableEnv(
   triple,
   { cwd = root, env = process.env, native = false, exec = execFileSync, exists = existsSync } = {},
 ) {
-  const targetSpec = `${triple}.${LINUX_GLIBC_FLOOR}`;
+  const targetSpec = cargoPortableTargetSpec(triple);
+  const isLinux = triple.includes('-linux-');
+  const isDarwin = triple.includes('-apple-darwin');
+  if (isDarwin && !env.SDKROOT?.trim()) {
+    throw new Error(
+      `Cross-compiling ${triple} requires SDKROOT (run: cargo-portable fetch-macos-sdk)`,
+    );
+  }
   const raw = exec(
     'cargo-portable',
     ['env', '--target', targetSpec, '--cmake', '--bindgen', '--json'],
@@ -128,7 +143,8 @@ export function cargoPortableEnv(
   const pkgConfigSysrootKey = `PKG_CONFIG_SYSROOT_DIR_${lower}`;
   let sysroot;
   const filteredVars = { ...portableVars };
-  if (native) {
+  const useNativeLinux = native && isLinux;
+  if (useNativeLinux) {
     sysroot =
       filteredVars[pkgConfigSysrootKey]?.trim() ||
       exec('cargo-portable', ['sysroot', '--target', targetSpec], {
@@ -153,7 +169,7 @@ export function cargoPortableEnv(
         }
       : {}),
   };
-  return native
+  return useNativeLinux
     ? { ...merged, ...linuxSystemLibraryRustflags(triple, merged, exists, { sysroot }) }
     : merged;
 }
@@ -175,11 +191,20 @@ export async function compileCli({
   const triple = target ?? host;
   const isRelease = release || (profile !== undefined && profile !== 'dev');
   const linuxRelease = isRelease && target !== undefined && triple.includes('-linux-');
+  const macosCross = platform !== 'darwin' && triple.includes('-apple-darwin');
+  const windowsCross = platform !== 'win32' && triple.includes('-pc-windows-msvc');
+  const useCargoPortable = linuxRelease || macosCross || windowsCross;
   if (linuxRelease && !/^(x86_64|aarch64)-unknown-linux-gnu$/u.test(triple)) {
     throw new Error('Linux releases require an x86_64 or aarch64 GNU target');
   }
-  // Explicit Linux release targets pin the distribution's glibc floor via cargo-portable env
-  // so plain Cargo (including Forge) builds under the standard Rust triple.
+  if (macosCross && !/^(x86_64|aarch64)-apple-darwin$/u.test(triple)) {
+    throw new Error('macOS cross-compilation requires an x86_64 or aarch64 Darwin target');
+  }
+  if (windowsCross && !/^(x86_64|aarch64)-pc-windows-msvc$/u.test(triple)) {
+    throw new Error('Windows cross-compilation requires an x86_64 or aarch64 MSVC target');
+  }
+  // Pin Linux glibc and cross-compiled macOS/Windows MSVC toolchains via cargo-portable env
+  // so plain Cargo (or Forge on Linux) builds under the standard Rust triple.
   const args = [
     'build',
     '--locked',
@@ -201,7 +226,7 @@ export async function compileCli({
   else if (release) args.push('--release');
   if (timings) args.push('--timings');
   if (target) args.push('--target', target);
-  const buildEnv = linuxRelease
+  const buildEnv = useCargoPortable
     ? cargoPortableEnv(triple, { cwd: repositoryRoot, env, native: triple === host })
     : env;
   const result = await cargoBuild(args, { cwd: repositoryRoot, env: buildEnv });
@@ -211,15 +236,21 @@ export async function compileCli({
     throw new Error('Cargo did not report the Maka executable');
   if (result.code === 0 && !result.signal && !artifact.outDir)
     throw new Error('Cargo did not report the Maka build output directory');
-  if (result.code === 0 && !result.signal && linuxRelease) {
+  if (result.code === 0 && !result.signal && useCargoPortable) {
     const builtBinaries = [...result.executables.values()].map((entry) => entry.path);
     execFileSync(
       'cargo-portable',
-      ['audit', '--target', `${triple}.${LINUX_GLIBC_FLOOR}`, ...builtBinaries],
+      ['audit', '--target', cargoPortableTargetSpec(triple), ...builtBinaries],
       { cwd: repositoryRoot, env: buildEnv, stdio: 'inherit' },
     );
   }
-  if (result.code === 0 && !result.signal && desktop && triple.includes('-apple-darwin')) {
+  if (
+    result.code === 0 &&
+    !result.signal &&
+    desktop &&
+    triple.includes('-apple-darwin') &&
+    platform === 'darwin'
+  ) {
     const directory = dirname(binary);
     await stageDesktopBundle(
       repositoryRoot,
@@ -549,7 +580,7 @@ function codesignArgs(identity, id, { entitlements } = {}) {
   ];
 }
 
-function signMachO(binary, id, options = {}) {
+export function signMachO(binary, id, options = {}) {
   const identity = options.identity ?? resolveCodesignIdentity();
   execFileSync('/usr/bin/codesign', [...codesignArgs(identity, id, options), binary], {
     stdio: 'pipe',

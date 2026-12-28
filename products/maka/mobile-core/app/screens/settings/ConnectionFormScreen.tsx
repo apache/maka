@@ -42,6 +42,7 @@ import { credentialBasis, settingsRpc, settingsWork } from '../../state/settings
 import { type } from '../../theme/tokens';
 import {
   confirmDeleteApiKey,
+  confirmSettingAction,
   SettingField,
   SettingsForm,
   SettingSwitch,
@@ -81,6 +82,7 @@ export function ConnectionFormScreen(
   const progress = signal('');
   const login = signal<SettingsLoginPrompt | null>(null);
   const target = props.target;
+  let initial: ReturnType<typeof suggestConnection>;
   let connectionId = 'connectionId' in target ? target.connectionId : undefined;
 
   cleanup(() => {
@@ -117,7 +119,7 @@ export function ConnectionFormScreen(
     detail.set(facts);
     credential.set(stored);
     usage.set(storedUsage);
-    const initial = facts
+    initial = facts
       ? { name: facts.name, slug: facts.target.slug }
       : suggestConnection(
           descriptor,
@@ -125,20 +127,19 @@ export function ConnectionFormScreen(
         );
     name.set(initial.name);
     slug.set(initial.slug);
+    provider.set(descriptor);
     baseUrl.set(String(configuration().baseUrl ?? ''));
     enabled.set(facts?.enabled ?? true);
     compaction.set(configuration().serverSideCompaction === true);
     overlay.set(initialOverlay());
-    provider.set(descriptor);
-    if (!facts) baseUrl.set(String(configuration().baseUrl ?? ''));
   };
   const reload = () => void work.run(load);
   const dirtyDetails = () =>
     !!provider() &&
-    (!detail() ||
-      name() !== detail()!.name ||
+    (name() !== initial.name ||
+      slug() !== initial.slug ||
       baseUrl() !== String(configuration().baseUrl ?? '') ||
-      enabled() !== detail()!.enabled ||
+      enabled() !== (detail()?.enabled ?? true) ||
       compaction() !== (configuration().serverSideCompaction === true) ||
       overlay() !== initialOverlay());
   const save = () =>
@@ -186,6 +187,7 @@ export function ConnectionFormScreen(
       if (result.kind !== 'committed' || !result.connection)
         throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
       connectionId = result.connection.connectionId;
+      provider.set(null);
       props.onChanged();
       await load();
     });
@@ -295,6 +297,17 @@ export function ConnectionFormScreen(
     const status = credential()!;
     if ((await confirmDeleteApiKey()) && current()) await removeKey(status);
   };
+  const deleteUsageCredential = async () => {
+    const current = work.fence();
+    const connection = detail()!;
+    const status = usage()!;
+    const confirmed = await confirmSettingAction(
+      tr('Delete the usage credential for “{name}”?', { name: connection.name }),
+      tr('Delete'),
+    );
+    if (confirmed && current() && detail() === connection && usage() === status)
+      await removeKey(status);
+  };
   const interactive = () =>
     provider()?.descriptor.authentication.filter((method) => method.interactive) ?? [];
   const afterApiKey = () => interactive().length > 0 || !!progress();
@@ -321,8 +334,8 @@ export function ConnectionFormScreen(
       work={work}
       ready={!!provider()}
       reload={reload}
-      dirty={dirtyDetails() || !!key() || !!usageSecret()}
-      save={dirtyDetails() ? save : undefined}
+      dirty={dirtyDetails() || key() || usageId() || usageSecret() || team() ? true : undefined}
+      save={provider() && (!detail() || dirtyDetails()) ? save : undefined}
     >
       <InsetGroup header={tr('Connection')}>
         <GroupRow title={tr('Provider')} value={provider()?.descriptor.label} divider />
@@ -481,12 +494,12 @@ export function ConnectionFormScreen(
               title={tr('Delete usage credential')}
               tone="destructive"
               disabled={!canOperate()}
-              onPress={() => void removeKey(usage()!)}
+              onPress={() => void deleteUsageCredential()}
             />
           </If>
         </InsetGroup>
       </If>
-      <If when={detail()}>
+      <If when={detail() && (provider()?.descriptor.discovery || models().length)}>
         <InsetGroup header={tr('Models')}>
           <If when={provider()?.descriptor.discovery}>
             <GroupRow
@@ -509,6 +522,8 @@ export function ConnectionFormScreen(
             )}
           </Each>
         </InsetGroup>
+      </If>
+      <If when={detail()}>
         <InsetGroup>
           <GroupRow
             title={tr('Remove connection')}

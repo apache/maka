@@ -94,6 +94,7 @@ import { countPatchLines } from './patchStats';
 type InspectorTab = 'assets' | 'workspace';
 
 const ASSET_PAGE_SIZE = 100;
+const OPEN_TABS_PREVIEW_LIMIT = 6;
 
 const ASSET_FILTERS: readonly {
   id: SessionAssetFilter;
@@ -159,6 +160,7 @@ export function SessionInspector(props: {
   const searchFocused = signal(false);
   const assetFilter = signal<SessionAssetFilter>('all');
   const visibleLimit = signal(ASSET_PAGE_SIZE);
+  const openTabsExpanded = signal(false);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
@@ -210,6 +212,12 @@ export function SessionInspector(props: {
     void query();
     void assetFilter();
     visibleLimit.set(ASSET_PAGE_SIZE);
+  });
+
+  effect(() => {
+    if (openSources().length <= OPEN_TABS_PREVIEW_LIMIT) {
+      openTabsExpanded.set(false);
+    }
   });
 
   const refreshGit = async () => {
@@ -1136,7 +1144,14 @@ export function SessionInspector(props: {
                 </Text>
               }
             >
-              <Each of={openSources().slice(0, 6)} key={(item) => item.id}>
+              <Each
+                of={
+                  openTabsExpanded()
+                    ? openSources()
+                    : openSources().slice(0, OPEN_TABS_PREVIEW_LIMIT)
+                }
+                key={(item) => item.id}
+              >
                 {(item) => (
                   <Button
                     accessibilityLabel={item().title}
@@ -1181,10 +1196,10 @@ export function SessionInspector(props: {
                 )}
               </Each>
             </If>
-            <If when={props.openFiles !== undefined}>
+            <If when={openSources().length > OPEN_TABS_PREVIEW_LIMIT}>
               <Button
-                accessibilityLabel={tr('View all')}
-                onPress={() => props.openFiles?.()}
+                accessibilityLabel={openTabsExpanded() ? tr('Show less') : tr('View all')}
+                onPress={() => openTabsExpanded.set(!openTabsExpanded())}
                 style={{
                   minHeight: 28,
                   paddingHorizontal: 8,
@@ -1194,9 +1209,13 @@ export function SessionInspector(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  {openTabsExpanded() ? tr('Show less') : tr('View all')}
+                </Text>
               </Button>
             </If>
           </View>

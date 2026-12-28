@@ -71,7 +71,7 @@ impl ConfigurationStore {
                         memory_epoch FROM runtime_policy WHERE singleton=1"
             )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or((false, 0));
+                .unwrap_or((true, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -329,25 +329,25 @@ impl ConfigurationStore {
             .await
     }
 
-    pub async fn set_bot_choice_auto_expire(
+    pub async fn set_baka_choice_auto_expire(
         &self,
         expected_revision: u64,
-        value: maka_agent_facts::configuration::policy::BotChoiceAutoExpire,
+        value: maka_agent_facts::configuration::policy::BakaChoiceAutoExpire,
     ) -> Result<RuntimePolicyMutationResult> {
         let input =
             maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
                 "expectedRevision": expected_revision,
-                "operation": { "kind": "set_bot_choice_auto_expire", "value": value }
+                "operation": { "kind": "set_baka_choice_auto_expire", "value": value }
             }))
             .map_err(ConfigError::Invalid)?;
-        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBotChoiceAutoExpire {
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetBakaChoiceAutoExpire {
             value,
         } = input.operation
         else {
-            unreachable!("normalized set_bot_choice_auto_expire operation")
+            unreachable!("normalized set_baka_choice_auto_expire operation")
         };
         self.update_policy(expected_revision, move |policy| {
-            policy.bot_choice_auto_expire = value
+            policy.baka_choice_auto_expire = value
         })
         .await
     }
@@ -449,7 +449,7 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
            WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
              <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { 0 } else { revision }, revision],
     )?;
     Ok(())
 }

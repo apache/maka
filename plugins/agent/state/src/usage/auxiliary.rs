@@ -432,12 +432,7 @@ fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreErro
             {
                 return Err(invalid("auxiliary source Run provenance differs"));
             }
-            if let AuxiliarySource::MemoryExtraction {
-                operation,
-                claim_attempt,
-                ..
-            } = &spec.source
-            {
+            if matches!(spec.source, AuxiliarySource::MemoryExtraction { .. }) {
                 let maka_agent_facts::durable::BackendSpec::Model { binding, .. } = &run.backend
                 else {
                     return Err(invalid("auxiliary memory extraction backend differs"));
@@ -445,14 +440,6 @@ fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreErro
                 if binding != &spec.accounting.binding {
                     return Err(invalid("auxiliary memory extraction model differs"));
                 }
-                crate::memory::automatic::check_usage(
-                    c,
-                    &spec.owner,
-                    &spec.session,
-                    execution.run_id,
-                    *operation,
-                    *claim_attempt,
-                )?;
             }
         }
         AuxiliarySource::ApplicationOperation {

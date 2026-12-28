@@ -60,13 +60,13 @@ impl Owner {
         workspace: Option<CheckpointWorkspaceConsistency>,
         quiescence: &maka_agent_state::SessionQuiescenceGuard,
     ) -> Result<ContinuationCapture, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
+        self.baka.load().await.map_err(|error| error.to_string())?;
         let reason = if self.store.checkpoint_execution().is_none() {
             Some(ContinuationRejection::Unmanaged)
         } else if workspace.is_none() {
             Some(ContinuationRejection::WorkspaceOmitted)
-        } else if self.bot.is(session) {
-            Some(ContinuationRejection::Bot)
+        } else if self.baka.is(session) {
+            Some(ContinuationRejection::Baka)
         } else if self.todo.has_items(session).await? {
             Some(ContinuationRejection::Checklist)
         } else if self

@@ -3337,7 +3337,7 @@ mod maka_worker_and_offscreen {
     };
 
     use nsh_base::{
-        MarkdownPlugin, MarkdownPlugins, text_view,
+        MarkdownPlugin, MarkdownPlugins, TextViewHeadingsEvent, text_view,
         text_view::{Block, ParseContext, mdast},
     };
     use nsh_core::{
@@ -3408,6 +3408,7 @@ mod maka_worker_and_offscreen {
         let source = signal(SharedString::from("**FIRST**"));
         let source_id = signal(SharedString::from("message"));
         let visible = signal(true);
+        let outline = signal(String::from("awaiting headings"));
         let status = signal(SharedString::from("ready"));
         view()
             .flex_col()
@@ -3442,11 +3443,15 @@ mod maka_worker_and_offscreen {
                     .on_press(move || status.set("probe received".into())),
             )
             .child(text(move || status.get()))
+            .child(text(move || outline.get()))
             .child(dynamic(move || {
                 visible.get().then(|| {
                     text_view()
                         .markdown(move || Some(source.get()))
                         .source_id(move || Some(source_id.get()))
+                        .on_headings_change(move |event: &TextViewHeadingsEvent| {
+                            outline.set(format!("headings {}", event.headings.len()))
+                        })
                         .selectable(true)
                 })
             }))
@@ -3462,8 +3467,10 @@ mod maka_worker_and_offscreen {
         })
         .unwrap();
         let _release = Release(gate.clone());
-        app.wait_for("text:**FIRST**").unwrap();
         gate.entered(1);
+        app.wait_for("ready").unwrap();
+        assert!(app.screen().shows("awaiting headings"));
+        assert!(!app.screen().shows("**FIRST**"));
         app.press("id:append1").unwrap();
         app.press("id:append2").unwrap();
         app.wait_for("append2 received").unwrap();
@@ -3471,6 +3478,7 @@ mod maka_worker_and_offscreen {
         gate.release(1);
         gate.entered(2);
         app.wait_for("text:FIRST").unwrap();
+        app.wait_for("headings 0").unwrap();
         assert_eq!(gate.sources(), ["**FIRST**", "**FIRST** tail2"]);
         gate.release(2);
         app.wait_for("text:FIRST tail2").unwrap();
@@ -3481,14 +3489,82 @@ mod maka_worker_and_offscreen {
         gate.entered(4);
         app.press("id:probe").unwrap();
         app.wait_for("probe received").unwrap();
-        // The prior identity's completed parse must not replace this literal.
-        app.wait_for("text:**REPLACED**").unwrap();
+        assert!(!app.shows("**REPLACED**"));
         assert!(!app.shows("REPLACED"));
+        assert!(!app.shows("FIRST tail2"));
         app.press("id:dispose").unwrap();
         gate.release(4);
         app.wait_for("disposed").unwrap();
-        app.wait_for_gone("text:**REPLACED**", Duration::from_secs(5))
+        assert!(!app.shows("REPLACED"));
+    }
+
+    #[component]
+    fn MappedReply() -> impl IntoElement {
+        let step = signal(0);
+        view()
+            .test_id("advance")
+            .on_press(move || step.update(|n| *n += 1))
+            .child(text_view().source_id("reply").markdown(move || {
+                let prefix = "# **First**";
+                Some(match step.get() {
+                    0 => prefix.into(),
+                    1 => format!("{prefix}\n\n## Second").into(),
+                    2 => format!("{prefix}\n\n## Second\n\n{}", "x".repeat(8192)).into(),
+                    3 => format!("{prefix}\n\n## Second\n\n## New").into(),
+                    _ => format!(
+                        "{prefix}\n\n## Second\n\n## New\n\n**Done**{}",
+                        " ".repeat(8192)
+                    )
+                    .into(),
+                })
+            }))
+    }
+
+    #[test]
+    fn mapped_first_frame_and_replacement_survive_an_older_prefix_in_flight() {
+        use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || gate.recv());
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(500.0), px(800.0)));
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&nsh_testing::windowed_root_with::<MappedReply>(|| ()));
+        let mut screen = nsh_testing::Screen::default();
+        screen.apply(&core.commit().unwrap());
+        assert!(screen.shows("First"), "{:?}", screen.texts());
+        let advance = screen.id("id:advance").unwrap();
+        let press = |core: &mut Core<ApproxTextEngine>, screen: &mut nsh_testing::Screen| {
+            assert!(core.component_event(advance, EventKind::Press, &EventPayload::None));
+            if let Some(batch) = core.commit() {
+                screen.apply(&batch);
+            }
+        };
+        press(&mut core, &mut screen);
+        core.run_component_tasks();
+        assert!(screen.shows("First"));
+        assert!(!screen.shows("Second"));
+        press(&mut core, &mut screen);
+        press(&mut core, &mut screen);
+        assert!(screen.shows("New"));
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap().unwrap();
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            screen.apply(&batch);
+        }
+        assert!(screen.shows("New"));
+        press(&mut core, &mut screen);
+        assert!(screen.shows("New"));
+        assert!(!screen.shows("Done"));
+        core.run_component_tasks();
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        core.run_component_tasks();
+        screen.apply(&core.commit().unwrap());
+        assert!(screen.shows("Done"), "{:?}", screen.texts());
     }
 
     struct Failing;
@@ -3497,7 +3573,7 @@ mod maka_worker_and_offscreen {
             "test parser failure"
         }
         fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
-            if matches!(node, mdast::Node::Paragraph(_)) && cx.source().contains("tail") {
+            if matches!(node, mdast::Node::Paragraph(_)) && cx.source().ends_with("tail") {
                 panic!("test parser failure");
             }
             None
@@ -3521,6 +3597,12 @@ mod maka_worker_and_offscreen {
                     .test_id("recover")
                     .h(px(20.0))
                     .on_press(move || source.set("**RECOVERED**".into())),
+            )
+            .child(
+                view()
+                    .test_id("append")
+                    .h(px(20.0))
+                    .on_press(move || source.set("**FIRST** full tail **done**".into())),
             )
             .child(text(move || failure.get()))
             .child(
@@ -3551,6 +3633,36 @@ mod maka_worker_and_offscreen {
         app.press("id:recover").unwrap();
         app.wait_for("text:RECOVERED").unwrap();
         app.wait_for("no error").unwrap();
+    }
+
+    #[test]
+    fn a_failed_prefix_cannot_publish_the_appended_source_or_an_error() {
+        let gate = Arc::new(Gate::default());
+        gate.release(1);
+        let plugins = MarkdownPlugins::new()
+            .with(Paused(gate.clone()))
+            .with(Failing);
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            context: EngineContext::default().with(plugins),
+            ..EngineConfig::new(Root::of::<Failure>())
+        })
+        .unwrap();
+        let _release = Release(gate.clone());
+        app.wait_for("text:FIRST").unwrap();
+        app.press("id:fail").unwrap();
+        gate.entered(2);
+        app.press("id:append").unwrap();
+        assert!(app.settle());
+        gate.release(2);
+        gate.entered(3);
+        assert!(app.settle());
+        assert!(app.shows("no error"));
+        assert!(app.shows("FIRST"));
+        assert!(!app.shows("**FIRST** full tail **done**"));
+        gate.release(3);
+        app.wait_for("text:FIRST full tail done").unwrap();
+        assert!(app.shows("no error"));
     }
 
     #[component]
@@ -3609,6 +3721,7 @@ mod maka_worker_and_offscreen {
             .map(|index| format!("[Paragraph{index:02}](https://example.invalid/{path}{index})"))
             .collect::<Vec<_>>()
             .join("\n\n");
+        let source = signal(SharedString::from(format!("{source} tail")));
         view()
             .flex_col()
             .w_full()
@@ -3635,6 +3748,14 @@ mod maka_worker_and_offscreen {
                             })
                             .child(text("Top")),
                     )
+                    .child(
+                        view()
+                            .test_id("retry")
+                            .w(px(60.0))
+                            .h(px(20.0))
+                            .on_press(move || source.update(|s| *s = format!("{s}\n").into()))
+                            .child(text("Retry")),
+                    )
                     .child(text(move || format!("extent {:.0}", extent.get())).text_size(px(10.0)))
                     .child(
                         text(move || format!("scrolled {:.0}", scrolled.get())).text_size(px(10.0)),
@@ -3656,7 +3777,7 @@ mod maka_worker_and_offscreen {
                             .child(
                                 text_view()
                                     .source_id("offscreen-paragraphs")
-                                    .markdown(source)
+                                    .markdown(move || Some(source.get()))
                                     .content_style(ListContentStyle {
                                         row_gap: px(16.0),
                                         ..Default::default()
@@ -3679,7 +3800,9 @@ mod maka_worker_and_offscreen {
     #[test]
     fn an_offscreen_parsed_paragraph_does_not_inherit_the_whole_literal_rows_height() {
         let gate = Arc::new(Gate::default());
-        let plugins = MarkdownPlugins::new().with(Paused(gate.clone()));
+        let plugins = MarkdownPlugins::new()
+            .with(Failing)
+            .with(Paused(gate.clone()));
         let observed = Arc::new(Mutex::new(ObservedParagraphs::default()));
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(px(500.0), px(220.0)),
@@ -3714,7 +3837,6 @@ mod maka_worker_and_offscreen {
         };
         // Thirty unmeasured parsed rows, plus their twenty-nine exact gaps.
         let parsed_upper = 30.0 * 50.0 + 29.0 * 16.0;
-        gate.entered(1);
         app.wait_until(
             "the complete literal has its actual measured extent",
             Duration::from_secs(5),
@@ -3741,8 +3863,11 @@ mod maka_worker_and_offscreen {
         )
         .unwrap();
 
+        app.press("id:retry").unwrap();
+        gate.entered(1);
+        assert!(app.settle());
+        assert_eq!(extent(app.screen()), Some(literal_extent));
         gate.release(usize::MAX);
-        gate.entered(30);
         // Wait for any actual layout publication, including the wrong larger
         // extent. The bound below is the assertion, rather than the wait target.
         app.wait_until(
@@ -3753,7 +3878,7 @@ mod maka_worker_and_offscreen {
         .unwrap();
         let parsed_extent = extent(app.screen()).unwrap();
         assert!(
-            parsed_extent <= parsed_upper,
+            parsed_extent > 0.0 && parsed_extent <= parsed_upper,
             "the offscreen parsed tree kept a literal measurement: raw {literal_extent}, parsed {parsed_extent}, upper {parsed_upper}"
         );
         assert_eq!(app.screen().matches("text:/Paragraph00/"), Ok(false));
@@ -6247,4 +6372,504 @@ fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
     )
     .unwrap();
     assert_eq!(selected_text(&app), "right link");
+}
+
+#[component]
+fn ShrinkToFitMarkdownBubbles() -> impl IntoElement {
+    let bubble = |id: &'static str, md: &'static str, with_wrap: bool| {
+        let actions = if with_wrap {
+            vec![
+                nsh_base::TextViewCodeAction::new("wrap"),
+                nsh_base::TextViewCodeAction::new("copy"),
+            ]
+        } else {
+            vec![nsh_base::TextViewCodeAction::new("copy")]
+        };
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .code_block_actions(actions)
+                    .markdown(md),
+            )
+    };
+    let bubble_custom_image =
+        |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+            view()
+                .test_id(id)
+                .self_end()
+                .max_w(relative(0.78))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(
+                    text_view()
+                        .source_id(id)
+                        .virtualized(false)
+                        .content_style(nsh_core::ListContentStyle {
+                            row_gap: px(16.0),
+                            ..Default::default()
+                        })
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                view()
+                                    .test_id(img_id)
+                                    .w(px(img_w))
+                                    .max_w(relative(1.0))
+                                    .h(px(120.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(md),
+                )
+        };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble("b-inline", "**hello**", false))
+        .child(bubble("b-heading", "# Hi", false))
+        .child(bubble("b-multiline", "line 1\n\nline 2", false))
+        .child(bubble(
+            "b-long",
+            "This is a **very long markdown paragraph** with enough words that it must definitely wrap cleanly inside the seventy eight percent maximum width of an eight hundred point conversation column without overflowing.",
+            false,
+        ))
+        .child(bubble("b-list", "- one\n- two", false))
+        .child(bubble("b-quote", "> short quote", false))
+        .child(bubble("b-code-nowrap", "```js\nconst x = 1;\n```", false))
+        .child(bubble("b-code-wrap", "```js\nconst x = 1;\n```", true))
+        .child(bubble(
+            "b-code-long-nowrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            false,
+        ))
+        .child(bubble(
+            "b-code-long-wrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            true,
+        ))
+        .child(bubble("b-table-small", "| a | b |\n|---|---|\n| 1 | 2 |", false))
+        .child(bubble(
+            "b-table-wide",
+            "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n|---|---|---|---|---|---|\n| alpha beta | gamma delta | epsilon zeta | eta theta | iota kappa | lambda mu |",
+            false,
+        ))
+        .child(bubble("b-rule", "above\n\n---\n\nbelow", false))
+        .child(bubble_custom_image("b-image-only", "img:b-image-only", 240.0, "![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-text", "img:b-image-text", 240.0, "hi\n\n![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-wide", "img:b-image-wide", 900.0, "![Wide](https://example.com/w.png)"))
+}
+
+#[test]
+fn non_virtualized_text_view_sizes_to_content_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(2400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ShrinkToFitMarkdownBubbles>())
+    })
+    .unwrap();
+    app.wait_for("text:hello").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    // Two paragraphs with content_style row_gap(16) stay taller than one paragraph by at least one line + gap.
+    assert!(
+        bounds_of(&app, "b-multiline").size.height
+            >= bounds_of(&app, "b-inline").size.height + px(32.0),
+        "expected content_style row_gap on non-virtualized TextView"
+    );
+    for short_id in [
+        "b-inline",
+        "b-heading",
+        "b-multiline",
+        "b-list",
+        "b-quote",
+        "b-code-nowrap",
+        "b-code-wrap",
+        "b-table-small",
+        "b-rule",
+    ] {
+        let b = bounds_of(&app, short_id);
+        assert!(
+            b.size.width > px(40.0) && b.size.width < px(240.0),
+            "{short_id}: expected compact intrinsic width, got {b:?}"
+        );
+        assert!(
+            (b.origin.x + b.size.width - px(800.0)).abs() <= px(1.0),
+            "{short_id}: expected right-aligned bubble, got {b:?}"
+        );
+    }
+    for wide_id in [
+        "b-long",
+        "b-code-long-nowrap",
+        "b-code-long-wrap",
+        "b-table-wide",
+        "b-image-wide",
+    ] {
+        let b = bounds_of(&app, wide_id);
+        assert!(
+            b.size.width <= max_bubble + px(1.0) && b.size.width > px(500.0),
+            "{wide_id}: expected capped width near {max_bubble:?}, got {b:?}"
+        );
+    }
+    assert_eq!(bounds_of(&app, "img:b-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "img:b-image-text").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "b-image-only").size.width, px(272.0));
+    assert_eq!(bounds_of(&app, "b-image-text").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:b-image-wide").size.width <= max_bubble - px(31.0),
+        "wide image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:b-image-wide")
+    );
+}
+
+#[component]
+fn NonVirtualizedTerminalImageBubbles() -> impl IntoElement {
+    let bubble_image = |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .render_image(
+                        move |InContext(img, _ctx): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            view()
+                                .test_id(img_id)
+                                .w(px(img_w))
+                                .max_w(relative(1.0))
+                                .h(px(120.0))
+                                .label(img.alt.clone())
+                        },
+                    )
+                    .markdown(md),
+            )
+    };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble_image(
+            "t-image-only",
+            "img:t-image-only",
+            240.0,
+            "![Photo](https://example.com/a.png)",
+        ))
+        .child(bubble_image(
+            "t-image-wide",
+            "img:t-image-wide",
+            900.0,
+            "![Wide](https://example.com/w.png)",
+        ))
+}
+
+#[test]
+fn non_virtualized_terminal_block_images_do_not_collapse_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(800.0)),
+        environment: nsh_engine::Environment {
+            idiom: Idiom::Terminal,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<
+            NonVirtualizedTerminalImageBubbles,
+        >())
+    })
+    .unwrap();
+    app.wait_for("id:img:t-image-only").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    assert_eq!(bounds_of(&app, "img:t-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "t-image-only").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:t-image-wide").size.width <= max_bubble - px(31.0),
+        "wide terminal image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:t-image-wide")
+    );
+    let wide = bounds_of(&app, "t-image-wide");
+    assert!(
+        wide.size.width <= max_bubble + px(1.0) && wide.size.width > px(500.0),
+        "wide terminal bubble should cap near {max_bubble:?}, got {wide:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedBlockImageAnchor() -> impl IntoElement {
+    let list_ref = element_ref();
+    let spacer = signal(px(200.0));
+    let scrolled = signal(0.0f32);
+    view()
+        .flex_col()
+        .size_full()
+        .child(
+            view()
+                .flex_row()
+                .h(px(20.0))
+                .child(
+                    view()
+                        .test_id("jump")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            list_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(220.0)), false)
+                        })
+                        .child(text("Jump")),
+                )
+                .child(
+                    view()
+                        .test_id("grow")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || spacer.set(px(260.0)))
+                        .child(text("Grow")),
+                )
+                .child(text(move || format!("scrolled {:.1}", scrolled.get()))),
+        )
+        .child(
+            list(
+                move || 3usize,
+                move |row| {
+                    let row = row.index();
+                    match row {
+                        0 => view().w_full().h(move || spacer.get()).into_element(),
+                        1 => view()
+                            .w_full()
+                            .child(
+                                text_view()
+                                    .source_id("img-anchor")
+                                    .virtualized(false)
+                                    .render_image(
+                                        |InContext(img, _ctx): &InContext<
+                                            nsh_base::text_view::Image,
+                                            nsh_base::TextViewImageContext,
+                                        >| {
+                                            view()
+                                                .test_id("anchored-img")
+                                                .w(px(240.0))
+                                                .max_w(relative(1.0))
+                                                .h(px(400.0))
+                                                .label(img.alt.clone())
+                                        },
+                                    )
+                                    .markdown("![Anchored](https://example.com/a.png)"),
+                            )
+                            .into_element(),
+                        _ => view().w_full().h(px(400.0)).into_element(),
+                    }
+                },
+            )
+            .element_ref(&list_ref)
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .w_full()
+            .on_scroll(move |e: &nsh_core::element::ScrollEvent| scrolled.set(e.offset.y.0)),
+        )
+}
+
+#[test]
+fn non_virtualized_block_image_retains_reading_source_anchor() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedBlockImageAnchor>())
+    })
+    .unwrap();
+    app.wait_for("id:anchored-img").unwrap();
+    let scrolled = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("scrolled ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    app.press("id:jump").unwrap();
+    app.wait_until(
+        "scroll offset reaches 220",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 220.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_before = bounds_of(&app, "anchored-img").origin.y;
+    app.press("id:grow").unwrap();
+    app.wait_until(
+        "reading anchor shifts scroll by +60pt when header grows",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 280.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_after = bounds_of(&app, "anchored-img").origin.y;
+    assert!(
+        (img_y_after - img_y_before).abs() <= px(1.0),
+        "block image should stay anchored at {img_y_before:?}, moved to {img_y_after:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedContentStyleUpdate() -> impl IntoElement {
+    let mounts =
+        (*engine_context::<Arc<std::sync::atomic::AtomicUsize>>().expect("mount counter")).clone();
+    let style = signal(Some(nsh_core::ListContentStyle {
+        row_gap: px(8.0),
+        padding: nsh_core::Edges::all(px(0.0)),
+        ..Default::default()
+    }));
+    let height = signal(0.0f32);
+    view()
+        .flex_col()
+        .w(px(500.0))
+        .child(
+            view()
+                .test_id("update-style")
+                .h(px(20.0))
+                .on_press(move || {
+                    style.set(Some(nsh_core::ListContentStyle {
+                        row_gap: px(24.0),
+                        padding: nsh_core::Edges::all(px(12.0)),
+                        ..Default::default()
+                    }));
+                }),
+        )
+        .child(text(move || format!("doc-height {:.1}", height.get())))
+        .child(
+            view()
+                .test_id("doc-box")
+                .on_layout(move |frame: &Bounds<Points>| height.set(frame.size.height.0))
+                .child(
+                    text_view()
+                        .source_id("style-update")
+                        .virtualized(false)
+                        .content_style(move || style.get())
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                mounts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                view()
+                                    .test_id("counted-img")
+                                    .w(px(120.0))
+                                    .max_w(relative(1.0))
+                                    .h(px(40.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(
+                            "first
+
+![Photo](https://example.com/a.png)
+
+last",
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn updating_non_virtualized_content_style_does_not_remount_blocks() {
+    let mounts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(600.0)),
+        context: nsh_engine::EngineContext::default().with(mounts.clone()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedContentStyleUpdate>())
+    })
+    .unwrap();
+    app.wait_for("id:counted-img").unwrap();
+    assert_eq!(mounts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let height_of = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("doc-height ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    let height_before = height_of(app.screen()).expect("initial doc-height");
+    app.press("id:update-style").unwrap();
+    app.wait_until(
+        "content_style update increases doc-box height",
+        std::time::Duration::from_secs(5),
+        |screen| height_of(screen).is_some_and(|h| h >= height_before + 40.0),
+    )
+    .unwrap();
+    assert_eq!(
+        mounts.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "updating content_style must not tear down and remount TextView blocks"
+    );
+}
+
+#[test]
+fn heading_after_rule_part_applies_only_to_headings_following_a_rule() {
+    const DOC: &str = "Intro paragraph.\n\n## After Paragraph\n\n---\n\n## After Rule";
+
+    #[component]
+    fn HeadingAfterRuleBaseline() -> impl IntoElement {
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(TextViewStyles::default()).markdown(DOC))
+    }
+
+    #[component]
+    fn HeadingAfterRuleStyled() -> impl IntoElement {
+        let styles = TextViewStyles {
+            heading_after_rule: Some(
+                Style::default()
+                    .with(
+                        StyleKey::MarginTop,
+                        StyleKey::MarginTop.number_value(0.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(styles).markdown(DOC))
+    }
+
+    let top_of =
+        |app: &mut Headless, text: &str| app.screen().layout(text).unwrap().unwrap().bounds.top().0;
+
+    let mut baseline = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleBaseline>())
+    })
+    .unwrap();
+    baseline.wait_for("After Rule").unwrap();
+    let baseline_after_para = top_of(&mut baseline, "After Paragraph");
+    let baseline_after_rule = top_of(&mut baseline, "After Rule");
+
+    let mut styled = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleStyled>())
+    })
+    .unwrap();
+    styled.wait_for("After Rule").unwrap();
+    let styled_after_para = top_of(&mut styled, "After Paragraph");
+    let styled_after_rule = top_of(&mut styled, "After Rule");
+
+    assert!(
+        (styled_after_para - baseline_after_para).abs() < 0.01,
+        "Part::HeadingAfterRule must not affect headings following a paragraph (baseline={baseline_after_para}, styled={styled_after_para})",
+    );
+    assert!(
+        baseline_after_rule - styled_after_rule > 0.5,
+        "Part::HeadingAfterRule (marginTop: 0) must tighten the heading following a rule (baseline={baseline_after_rule}, styled={styled_after_rule})",
+    );
 }

@@ -197,7 +197,7 @@ impl OperationRequest {
 }
 
 impl OperationRequest<RecoveryContract> {
-    fn stored_reference(&self) -> Result<RecoveryRef, StoreError> {
+    pub(super) fn stored_reference(&self) -> Result<RecoveryRef, StoreError> {
         self.consumer
             .validate()
             .map_err(|error| invalid(error.to_string()))?;

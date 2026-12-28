@@ -22,7 +22,7 @@ import type {
   AgentWorkerProgressFrame,
   AgentExecutionResult,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import type { ObservedState } from './botTranscriptCore';
+import type { ObservedState } from './bakaTranscriptCore';
 
 export function trackWorkerProgress(
   execution: (

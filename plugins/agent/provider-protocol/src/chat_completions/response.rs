@@ -113,7 +113,9 @@ pub(super) fn stop(reason: Option<&str>) -> Stop {
         Some("stop") => Stop::Stop,
         Some("length") => Stop::Length,
         Some("tool_calls" | "function_call") => Stop::ToolCalls,
-        Some("content_filter") => Stop::ContentFilter,
+        Some("content_filter" | "sensitive") => Stop::ContentFilter,
+        // OpenRouter and Zhipu report a failed inference as a finish reason.
+        Some("error" | "network_error") => Stop::Interrupted,
         _ => Stop::Other,
     }
 }
@@ -448,6 +450,11 @@ impl Envelope {
     }
     pub fn timestamp(&self) -> Option<f64> {
         self.created.filter(|v| *v != 0.0)
+    }
+    pub fn failed(&self) -> bool {
+        self.choices
+            .first()
+            .is_some_and(|choice| choice.finish_reason.as_deref() == Some("error"))
     }
 }
 pub fn generate(

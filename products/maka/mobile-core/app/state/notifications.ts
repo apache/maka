@@ -59,9 +59,14 @@ const key = 'maka.ios.notifications';
 const enabled = signal<Set<Category>>();
 const permission = signal<Awaited<ReturnType<typeof Notifications.permission>>>();
 const saving = signal(false);
+const storageReadFailed = signal(false);
+const permissionReadFailed = signal(false);
+let permissionRead = 0;
 export const notificationsBusy = () =>
   !enabled() || !permission() || permission() === 'unavailable' || saving();
 export const notificationsDenied = () => permission() === 'denied';
+export const notificationsUnavailable = () => permission() === 'unavailable';
+export const notificationsReadFailed = () => storageReadFailed() || permissionReadFailed();
 export const notificationEnabled = (category: Category) =>
   permission() === 'granted' && !!enabled()?.has(category);
 
@@ -71,6 +76,40 @@ function report(cause: unknown) {
 function settingsError(cause: unknown) {
   report(cause);
   showToast(tr('Could not read or update settings.'));
+}
+
+function readNotificationPreferences() {
+  storageReadFailed.set(false);
+  void Storage.getItem(key).then(
+    (value) => {
+      const saved = value?.split(',');
+      enabled.set(new Set(categories.filter((category) => saved?.includes(category))));
+    },
+    (cause) => {
+      report(cause);
+      storageReadFailed.set(true);
+    },
+  );
+}
+
+function readNotificationPermission() {
+  const read = ++permissionRead;
+  permissionReadFailed.set(false);
+  void Notifications.permission().then(
+    (value) => {
+      if (read === permissionRead) permission.set(value);
+    },
+    (cause) => {
+      if (read !== permissionRead) return;
+      report(cause);
+      permissionReadFailed.set(true);
+    },
+  );
+}
+
+export function retryNotificationReads() {
+  if (storageReadFailed()) readNotificationPreferences();
+  if (permissionReadFailed()) readNotificationPermission();
 }
 
 export async function openNotificationSettings() {
@@ -86,8 +125,12 @@ export async function setNotification(category: Category, checked: boolean) {
   if (!previous || notificationsBusy()) return;
   saving.set(true);
   try {
-    if (checked && permission() === 'default')
-      permission.set(await Notifications.requestPermission());
+    if (checked && permission() === 'default') {
+      const result = await Notifications.requestPermission();
+      permissionRead++;
+      permissionReadFailed.set(false);
+      permission.set(result);
+    }
     if (checked && permission() !== 'granted') return;
     const next = new Set(previous);
     if (checked) next.add(category);
@@ -371,13 +414,10 @@ export function startNotifications() {
   // No request ledger survives a cold launch. Retire the previous process's
   // NSH notices; the first complete inbox for each connection is a baseline.
   writes = writes.then(() => Notifications.closeAll()).catch(report);
-  void Storage.getItem(key).then((value) => {
-    const saved = value?.split(',');
-    enabled.set(new Set(categories.filter((category) => saved?.includes(category))));
-  }, settingsError);
+  readNotificationPreferences();
   effect(() => {
-    if (lifecycle() !== 'active') return;
-    void Notifications.permission().then((value) => permission.set(value), settingsError);
+    if (lifecycle() === 'active') readNotificationPermission();
+    else permissionRead++;
   });
   effect(() => {
     const hosts = savedHosts();

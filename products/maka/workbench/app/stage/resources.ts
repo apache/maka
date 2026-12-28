@@ -72,6 +72,12 @@ import {
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
 import {
+  appendNavStep,
+  navStepForSelectedTab,
+  pullRequestIdentity,
+  type StageNavStep,
+} from './stageHistoryCore';
+import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
   type CodeLocation as AgentCodeLocation,
@@ -153,12 +159,7 @@ type StageOverlayEntry = {
 
 type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
 
-type NavStep =
-  | { kind: 'section'; section: 'launchpad' | 'files' | 'changes' }
-  | { kind: 'file'; target: WorkspaceFileTarget; rawSource?: boolean }
-  | { kind: 'diff'; target: CurrentDiffTarget }
-  | { kind: 'pr'; target: WorkspacePullRequestTarget }
-  | { kind: 'stage'; route: StageRoute };
+type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
 
@@ -175,7 +176,7 @@ export function createResources(
     onToggle?(open: boolean): void;
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
-    botSession?(): string | null;
+    bakaSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -242,33 +243,10 @@ export function createResources(
 
   const recordStep = (step: NavStep) => {
     if (navigatingHistory) return;
-    const stack = navStack().slice(0, navIndex() + 1);
-    const last = stack.at(-1);
-    if (
-      last &&
-      last.kind === step.kind &&
-      ((last.kind === 'section' && step.kind === 'section' && last.section === step.section) ||
-        (last.kind === 'pr' && step.kind === 'pr' && last.target.number === step.target.number) ||
-        (last.kind === 'file' &&
-          step.kind === 'file' &&
-          last.target.sessionId === step.target.sessionId &&
-          filePathKey(last.target.path) === filePathKey(step.target.path) &&
-          last.target.anchor?.line === step.target.anchor?.line) ||
-        (last.kind === 'diff' &&
-          step.kind === 'diff' &&
-          last.target.area === step.target.area &&
-          last.target.path.bytesBase64 === step.target.path.bytesBase64) ||
-        (last.kind === 'stage' &&
-          step.kind === 'stage' &&
-          last.route.tabKey === step.route.tabKey &&
-          last.route.target.id === step.route.target.id &&
-          last.route.target.path.join('/') === step.route.target.path.join('/')))
-    ) {
-      return;
-    }
-    const next = [...stack, step].slice(-32);
-    navStack.set(next);
-    navIndex.set(next.length - 1);
+    const next = appendNavStep(navStack(), navIndex(), step, filePathKey);
+    if (!next) return;
+    navStack.set(next.stack);
+    navIndex.set(next.index);
   };
 
   const sameScope = (a: StageScope | null, b: StageScope | null): boolean => {
@@ -423,7 +401,7 @@ export function createResources(
       sessionId,
       options.sessions(),
       options.hideWorkspaceTools,
-      options.botSession?.() ?? null,
+      options.bakaSession?.() ?? null,
     );
 
   const terminalBackingSession = computed(() => terminalBackingFor(session()));
@@ -482,31 +460,15 @@ export function createResources(
     imageViewer.set(null);
     active.set(target.instance);
     const chosen = tabs().find((t) => t.instance === target.instance);
-    if (chosen?.kind === 'file') {
-      recordStep({ kind: 'file', target: chosen.model.target });
-    } else if (chosen?.kind === 'diff') {
-      recordStep({ kind: 'diff', target: chosen.model.target });
-    } else if (chosen?.kind === 'pr') {
-      recordStep({
-        kind: 'pr',
-        target: {
-          sessionId: chosen.sessionId,
-          ...(chosen.repo ? { repo: chosen.repo } : {}),
-          number: chosen.number,
-          title: chosen.title,
-        },
-      });
-    }
+    const step = navStepForSelectedTab(chosen, untracked);
+    if (step) recordStep(step);
     reveal();
   };
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
     if (deferSelectionLeave(() => openPullRequest(target))) return;
-    const repoKey = target.repo
-      ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
-      : 'default';
-    const identity = `pr:${repoKey}#${target.number}`;
+    const identity = pullRequestIdentity(target);
     const initialTitle = target.title
       ? `#${target.number} ${target.title}`
       : `PR #${target.number}`;
@@ -1560,8 +1522,8 @@ export function createResources(
 
   const terminalSessions = () => {
     const mounted = options.sessions();
-    const bot = options.botSession?.();
-    return bot && !mounted.includes(bot) ? [...mounted, bot] : mounted;
+    const baka = options.bakaSession?.();
+    return baka && !mounted.includes(baka) ? [...mounted, baka] : mounted;
   };
 
   const terminals = createTerminals(host, {

@@ -19,9 +19,10 @@
 
 import {
   Button,
-  actionFocusStyle,
+  composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
+  COMPOSER_CORNER,
   COMPOSER_TRAY_INSET,
   displayTextStyle,
   fontSizes,
@@ -350,8 +351,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   const hero = () => props.session() === null || props.session()!.empty();
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
-  // Crisp desktop composer corner radius shared with its inline detail strip.
-  const COMPOSER_CORNER = 18;
   const cardRadius = () =>
     platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
@@ -506,6 +505,14 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       return;
     }
     if (completion.composing()) return;
+    const owner = props.session();
+    if (owner && owner.editable()) {
+      const replyIndex = owner.quotes().findIndex((quote) => Boolean(quote.isReply));
+      if (replyIndex >= 0) {
+        owner.removeQuote(replyIndex);
+        return;
+      }
+    }
     const suggestion = suggestedMessage();
     const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
     if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);
@@ -578,9 +585,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </Button>
     );
   const primaryButton = () => (
-    <View
-      role="button"
-      focusable
+    <Button
+      surface="action"
+      pressScale="icon"
       accessibilityLabel={
         stopPrimary()
           ? props.session()!.stopping()
@@ -598,6 +605,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
+      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -630,9 +638,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         borderRadius: radius(PILL),
         ...controlShadow(),
       }}
-      hoverStyle={{ backgroundColor: C.actionHover }}
-      focusVisibleStyle={actionFocusStyle()}
-      activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
@@ -648,7 +653,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       >
         <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
       </If>
-    </View>
+    </Button>
   );
   const noticeToastId = `composer.${nextComposerToastOwner++}.notice`;
   let lastNoticeKey = '';
@@ -759,12 +764,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         flexShrink: 1,
         minHeight: 0,
         justifyContent: 'center',
-        width: '100%',
-        // The conversation column's width: the box lines up with the
-        // messages and the turn navigation beside them.
-        maxWidth: 800,
-        alignSelf: 'center',
-        paddingHorizontal: 16,
+        ...composerColumnStyle,
         paddingTop: 0,
         paddingBottom: platform.idiom === 'terminal' ? (hero() ? 16 : 8) : hero() ? 16 : 13,
       }}
@@ -937,7 +937,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   editor,
                   selection,
                   draft: () => (owner ?? local!).draft(),
-                  active: props.active,
+                  quotes: owner?.quotes,
+                  active: () => props.active() && (!owner || owner.editable()),
                   send: (text, previous) => {
                     const target = owner ?? local!;
                     if (!props.active() || (props.session() ?? pending()) !== target) return;

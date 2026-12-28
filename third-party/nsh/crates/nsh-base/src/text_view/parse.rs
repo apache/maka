@@ -19,9 +19,12 @@
 
 //! One component-owned parser worker. Source effects replace the latest work;
 //! an already-started blocking parse is allowed to finish before the next starts.
+use std::{cell::Cell, time::Duration};
+
 use nsh_core::{
     element::{Owner, Stored, stored},
     prelude::*,
+    time::Instant,
 };
 
 use super::{
@@ -29,6 +32,14 @@ use super::{
     markdown::{Incremental, Projection, ProjectionKind},
     view::{TextViewEvent, TextViewProps},
 };
+
+const SYNC_MARKDOWN_BYTES: usize = 8 * 1024;
+const SYNC_BUDGET: Duration = Duration::from_millis(3);
+const FRAME_WINDOW: Duration = Duration::from_millis(16);
+
+nsh_core::pooled_thread_local! {
+    static SYNC_WINDOW: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Input {
@@ -106,6 +117,26 @@ impl Request {
             },
         }
     }
+    fn try_initial_markdown(&self) -> Option<Projection> {
+        if !self.plugins.is_empty()
+            || !matches!(&self.input, Input::Markdown(text) if text.len() <= SYNC_MARKDOWN_BYTES)
+        {
+            return None;
+        }
+        SYNC_WINDOW.with(|window| {
+            let now = Instant::now();
+            let (start, spent) = window
+                .get()
+                .filter(|(start, _)| now.saturating_duration_since(*start) < FRAME_WINDOW)
+                .unwrap_or((now, Duration::ZERO));
+            if spent >= SYNC_BUDGET {
+                return None;
+            }
+            let projection = self.parse(None);
+            window.set(Some((start, spent + now.elapsed())));
+            Some(projection)
+        })
+    }
     fn literal(&self) -> Projection {
         match &self.input {
             Input::Markdown(source) | Input::Html(source) => {
@@ -115,7 +146,7 @@ impl Request {
                         content: vec![Inline::text(source.to_string())],
                         segments: super::markdown::source::literal(0, source),
                     }])]),
-                    kind: ProjectionKind::LiteralWholeDocument,
+                    kind: ProjectionKind::Unparsed,
                     raw_len,
                     rows: vec![if raw_len == 0 {
                         Vec::new()
@@ -138,7 +169,7 @@ struct Work {
     pending: bool,
     running: bool,
     reader: Incremental,
-    last_read: Option<Request>,
+    sync_revision: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -208,33 +239,50 @@ pub(super) fn document(
             extensions: props.extensions.get(),
             plugins: plugins.clone(),
         };
-        if matches!(request.input, Input::Document(_))
-            || (request.source_id.is_none() && request.plugins.is_empty())
-        {
-            let replacement = work.with(|work| {
-                let previous = work.latest.replace(request.clone());
-                work.pending = false;
-                previous.as_ref().is_none_or(|old| {
-                    !(request.continues_source(old)
-                        || (request.source_id == old.source_id
-                            && request.options == old.options
-                            && request.extensions == old.extensions
-                            && request.plugins == old.plugins
-                            && matches!(
-                                (&request.input, &old.input),
-                                (Input::Markdown(_), Input::Markdown(_))
-                            )))
-                })
+        let unmapped = request.source_id.is_none() && request.plugins.is_empty();
+        let Some(replacement) = work.with(|work| {
+            if work.latest.as_ref() == Some(&request) {
+                return None;
+            }
+            let replacement = work.latest.as_ref().is_none_or(|old| {
+                !(request.continues_source(old)
+                    || (unmapped
+                        && old.source_id.is_none()
+                        && request.options == old.options
+                        && request.extensions == old.extensions
+                        && matches!(
+                            (&request.input, &old.input),
+                            (Input::Markdown(_), Input::Markdown(_))
+                        )))
             });
-            let projection = incremental.with(|reader| match &request.input {
-                Input::Markdown(text) => Projection {
-                    document: reader.parse(&request.parser(), text).document(),
-                    raw_len: text.len() as u64,
-                    ..Projection::default()
-                },
-                _ => {
-                    reader.clear();
-                    request.parse(None)
+            work.latest = Some(request.clone());
+            Some(replacement)
+        }) else {
+            return;
+        };
+        let projection = incremental.with(|reader| match &request.input {
+            Input::Markdown(text) if unmapped => Some(Projection {
+                document: reader.parse(&request.parser(), text).document(),
+                raw_len: text.len() as u64,
+                ..Projection::default()
+            }),
+            input => {
+                reader.clear();
+                if unmapped || matches!(input, Input::Document(_)) {
+                    Some(request.parse(None))
+                } else if replacement {
+                    request.try_initial_markdown()
+                } else {
+                    None
+                }
+            }
+        });
+        if let Some(projection) = projection {
+            work.with(|work| {
+                work.pending = false;
+                if replacement {
+                    work.sync_revision += 1;
+                    work.reader.clear();
                 }
             });
             document.set(projection);
@@ -246,29 +294,20 @@ pub(super) fn document(
             failure.set(None);
             return;
         }
-        incremental.with(|reader| reader.clear());
-        let (start, replacement) = work.with(|work| {
-            if work.latest.as_ref() == Some(&request) {
-                return (false, false);
-            }
-            let replacement = work
-                .latest
-                .as_ref()
-                .is_none_or(|previous| !request.continues_source(previous));
-            work.latest = Some(request.clone());
+        let start = work.with(|work| {
             work.pending = true;
-            if work.running {
-                (false, replacement)
-            } else {
-                work.running = true;
-                (true, replacement)
-            }
+            !std::mem::replace(&mut work.running, true)
         });
-        if shown.with(|old| {
-            old.as_ref()
-                .is_none_or(|old| !request.continues_source(old))
-        }) {
-            document.set(request.literal());
+        if replacement
+            && shown.with(|old| {
+                old.as_ref()
+                    .is_none_or(|old| !request.continues_source(old))
+            })
+        {
+            document.set(Projection {
+                kind: ProjectionKind::Unparsed,
+                ..Projection::default()
+            });
             shown.replace(None);
         }
         pending.set(true);
@@ -296,31 +335,30 @@ async fn worker(
     pending: Signal<bool>,
     failure: Signal<Option<SharedString>>,
 ) {
-    let (mut reader, mut previous) =
-        work.with(|work| (std::mem::take(&mut work.reader), work.last_read.take()));
+    let mut reader = work.with(|work| std::mem::take(&mut work.reader));
     loop {
         let request = work.with(|work| {
             if !work.pending {
                 None
             } else {
                 work.pending = false;
-                work.latest.clone()
+                work.latest
+                    .clone()
+                    .map(|request| (request, work.sync_revision))
             }
         });
-        let Some(request) = request else {
+        let Some((request, sync_revision)) = request else {
             work.with(|work| {
                 work.running = false;
                 work.reader = reader;
-                work.last_read = previous;
             });
             pending.set(false);
             return;
         };
-        let append = previous.as_ref().is_some_and(|old| request.admits(old));
+        let append = shown.with(|old| old.as_ref().is_some_and(|old| request.admits(old)));
         if !append {
             reader.clear();
         }
-        previous = Some(request.clone());
         let captured = request.clone();
         let parse = move || {
             let parsed = captured.parse(append.then_some(&mut reader));
@@ -346,6 +384,10 @@ async fn worker(
         if !owner.is_live() {
             return;
         }
+        if work.with(|work| work.sync_revision != sync_revision) {
+            reader.clear();
+            continue;
+        }
         match parsed {
             Ok(parsed)
                 if work.with(|work| {
@@ -360,11 +402,8 @@ async fn worker(
             }
             Err(reason) => {
                 log::error!("TextView parser worker: {reason}");
-                let current = work.with(|work| work.latest.clone());
-                if let Some(current) = current
-                    && current.admits(&request)
-                {
-                    document.set(current.literal());
+                if work.with(|work| work.latest.as_ref() == Some(&request)) {
+                    document.set(request.literal());
                     shown.replace(None);
                     failure.set(Some(reason.to_string().into()));
                 }

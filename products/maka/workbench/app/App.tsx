@@ -103,7 +103,7 @@ import {
   windowDrag,
   windowTitle,
 } from './chrome';
-import { CONTROL_RADIUS } from './sideCardLayout';
+import { CONTROL_RADIUS, planExistingSideReveal } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -171,11 +171,17 @@ import {
 } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
+import {
+  hasStashedPendingDraft,
+  openPendingDraftStashScope,
+  prunePendingDrafts,
+} from '../../../../plugins/agent/conversations/ui/draftPermissions';
 import { createRootCatalog } from './rootCatalog';
 import {
   resolveMultiComputerTargetRoot,
+  resolveNewConversationRoute,
   resolveSidebarSearch,
-  selectBotOnRoot,
+  selectBakaOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
 import {
@@ -373,7 +379,7 @@ function App(
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
-  const botOpens = createRootWrites('openBot', mutateRoot, onWritesChanged);
+  const bakaOpens = createRootWrites('openBaka', mutateRoot, onWritesChanged);
   const writeLoads = signal(new Map<string, symbol | true>());
   const canWrite = (root: RootInfo) =>
     root.kind === 'local' || root.kind === 'wsl' || writeLoads().get(root.rootId) === true;
@@ -688,6 +694,7 @@ function App(
   const preview = signal<ConversationPreviewHandle | null>(null);
   let alive = true;
   let navigationGeneration = 0;
+  cleanup(openPendingDraftStashScope());
   cleanup(() => {
     alive = false;
     navigationGeneration++;
@@ -720,6 +727,7 @@ function App(
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
     if (!rootsLoaded()) rootsLoaded.set(true);
+    prunePendingDrafts(new Set([...found.map((root) => root.rootId), localRootId]));
     const filtered = untracked(computerFilter);
     if (filtered !== null && !found.some((root) => root.rootId === filtered)) {
       computerFilter.set(null);
@@ -1484,6 +1492,93 @@ function App(
     const card = sideCard();
     if (card !== null && card.parent !== selected()) void closeSideCard();
   });
+  const previewOverlay = () =>
+    platform.idiom !== 'terminal' &&
+    previewShown() &&
+    !previewFullscreen() &&
+    !conversationLayout().previewDocked;
+  const effectivePreviewShown = () => previewShown() || Boolean(preview()?.stageShown?.());
+  const effectivePreviewOverlay = (sideCount: number) =>
+    platform.idiom !== 'terminal' &&
+    effectivePreviewShown() &&
+    !workbenchLayout(sidebarWidth(), sideCount, effectivePreviewShown()).previewDocked;
+  const sideCurrentlyVisible = (index: number) =>
+    !previewFullscreen() && !previewOverlay() && sideVisible(index);
+  const revealExistingSide = (id: string): boolean => {
+    const fullscreen = previewFullscreen();
+    const targetLayout = fullscreen
+      ? workbenchLayout(sidebarWidth(), sides().length, previewShown())
+      : conversationLayout();
+    const targetPreviewOverlay =
+      platform.idiom !== 'terminal' && previewShown() && !targetLayout.previewDocked;
+    if (targetPreviewOverlay) return false;
+
+    const existing = sideFor(id);
+    if (existing) {
+      const existingIndex = sides().indexOf(existing);
+      if (existingIndex < 0) return false;
+      const targetSlots = targetLayout.sideOverlay ? 1 : targetLayout.slots;
+      const targetPreferred = targetLayout.previewDocked ? preferredSide() : -1;
+      const plan = planExistingSideReveal(sides(), existingIndex, {
+        visibleSlots: targetSlots,
+        preferred: targetPreferred,
+        previewFullscreen: fullscreen,
+        previewOverlay: targetPreviewOverlay,
+      });
+      if (plan.kind !== 'reveal') return false;
+      batch(() => {
+        if (plan.exitPreviewFullscreen) preview()?.setFullscreen?.(false);
+        if (plan.promoted) sides.set(plan.promoted);
+      });
+      existing.handle()?.revealConversation?.();
+      return true;
+    }
+    if (sideCard()?.pane()?.id() === id) {
+      if (targetLayout.sideOverlay) return false;
+      if (fullscreen) preview()?.setFullscreen?.(false);
+      sideCard()?.pane()?.handle()?.revealConversation?.();
+      return true;
+    }
+    return false;
+  };
+  const leavePrimaryAutomations = async (): Promise<boolean> => {
+    const guard = preview()?.leaveAutomations;
+    if (guard) return guard();
+    return !session()?.automationsOpen?.();
+  };
+  const revealPrimaryConversation = async (current = () => true): Promise<boolean> => {
+    if (!alive || blocked() || !current()) return false;
+    const targetId = selected();
+    if (previewOverlay() || effectivePreviewOverlay(0)) return false;
+    const overlayPanes = workbenchLayout(sidebarWidth(), sides().length, effectivePreviewShown())
+      .sideOverlay
+      ? [...sides()]
+      : [];
+    for (const overlayPane of overlayPanes) {
+      const overlayHandle = overlayPane.handle();
+      if (overlayHandle && !(await overlayHandle.leave(current))) return false;
+      if (!alive || blocked() || !current() || selected() !== targetId) return false;
+    }
+    if (effectivePreviewOverlay(0)) return false;
+    if (!(await leavePrimaryAutomations())) return false;
+    if (!alive || blocked() || !current() || selected() !== targetId || previewOverlay()) {
+      return false;
+    }
+    const closed = new Set(overlayPanes);
+    const remaining = sides().filter((side) => !closed.has(side));
+    if (
+      remaining.length > 0 &&
+      workbenchLayout(sidebarWidth(), remaining.length, previewShown()).sideOverlay
+    ) {
+      return false;
+    }
+    batch(() => {
+      if (overlayPanes.length > 0) sides.set(remaining);
+      if (previewFullscreen()) preview()?.setFullscreen?.(false);
+    });
+    session()?.revealConversation?.();
+    return true;
+  };
   const openSide = async (
     pane: SidePane,
     id: string | null,
@@ -1494,22 +1589,77 @@ function App(
     if (!alive || blocked() || !(await releaseAssistant(id, current)) || !current()) return false;
     const original = pane.id();
     if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
+    if (id !== null && id !== original) {
+      const currentIndex = sides().indexOf(pane);
+      if (currentIndex < 0 || !sideCurrentlyVisible(currentIndex)) return false;
+      if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+        return revealExistingSide(id);
+      }
+    }
     const owner = pane.handle();
     try {
       if (id !== original && owner && !(await owner.leave(current))) return false;
       if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
-      if (
-        !alive ||
-        !current() ||
-        blocked() ||
-        index < 0 ||
-        pane.id() !== original ||
-        (id !== null &&
-          id !== original &&
-          (!sideVisible(index) || id === selected() || openElsewhere(id)))
-      )
-        return false;
+      if (!alive || !current() || blocked() || index < 0 || pane.id() !== original) return false;
+      if (id !== null && id !== original) {
+        if (!sideCurrentlyVisible(index)) return false;
+        if (id === selected()) {
+          if (effectivePreviewOverlay(0)) return false;
+          const remainingIfOnlyThis = sides().filter((side) => side !== pane);
+          const stillCoveredByOverlay =
+            remainingIfOnlyThis.length > 0 &&
+            workbenchLayout(sidebarWidth(), remainingIfOnlyThis.length, effectivePreviewShown())
+              .sideOverlay;
+          const extraPanesToClose = stillCoveredByOverlay ? remainingIfOnlyThis : [];
+          for (const extraPane of extraPanesToClose) {
+            const extraHandle = extraPane.handle();
+            if (extraHandle && !(await extraHandle.leave(current))) return false;
+            if (
+              !alive ||
+              !current() ||
+              blocked() ||
+              sides().indexOf(pane) < 0 ||
+              pane.id() !== original ||
+              selected() !== id
+            ) {
+              return false;
+            }
+          }
+          if (effectivePreviewOverlay(0)) return false;
+          if (!(await leavePrimaryAutomations())) return false;
+          const postIndex = sides().indexOf(pane);
+          if (
+            !alive ||
+            !current() ||
+            blocked() ||
+            postIndex < 0 ||
+            pane.id() !== original ||
+            selected() !== id ||
+            previewOverlay()
+          ) {
+            return false;
+          }
+          const panesToClose = new Set<SidePane>([pane, ...extraPanesToClose]);
+          const nextSides = sides().filter((side) => !panesToClose.has(side));
+          if (
+            nextSides.length > 0 &&
+            workbenchLayout(sidebarWidth(), nextSides.length, previewShown()).sideOverlay
+          ) {
+            return false;
+          }
+          batch(() => {
+            sides.set(nextSides);
+            if (previewFullscreen()) preview()?.setFullscreen?.(false);
+          });
+          session()?.revealConversation?.();
+          return true;
+        }
+        if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+          return revealExistingSide(id);
+        }
+        if (openElsewhere(id)) return false;
+      }
       batch(() => {
         if (id === null) {
           sides.set(sides().filter((side) => side !== pane));
@@ -1530,30 +1680,35 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  type WslDestination = 'bot' | 'automations' | 'rooms';
+  const pendingDraft = signal<{
+    rootId: string;
+    workspace: AgentWorkspaceSelection;
+    label?: string;
+  } | null>(null);
+  type WslDestination = 'baka' | 'automations' | 'rooms';
   const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
   const activatingFor = (destination: WslDestination) => {
     const pending = pendingWsl();
     return pending?.destination === destination ? pending.distro : null;
   };
-  const pendingOpenBot = new Map<string, Promise<string | null>>();
+  const pendingOpenBaka = new Map<string, Promise<string | null>>();
 
-  const ensureBotSession = (targetRootId: string): Promise<string | null> => {
-    const inFlight = pendingOpenBot.get(targetRootId);
+  const ensureBakaSession = (targetRootId: string): Promise<string | null> => {
+    const inFlight = pendingOpenBaka.get(targetRootId);
     if (inFlight) return inFlight;
     const task = (async (): Promise<string | null> => {
       const mountedSession = activeViewOwner()?.rootId === targetRootId ? session() : null;
-      if (mountedSession?.openBot) {
-        return await mountedSession.openBot();
+      if (mountedSession?.openBaka) {
+        return await mountedSession.openBaka();
       }
       const targetRoot = roots().find((root) => root.rootId === targetRootId);
       const value =
         targetRoot?.kind === 'remote'
-          ? botOpens.get(targetRootId, 'openBot')
-            ? await botOpens.retry(targetRootId, 'openBot')
-            : await botOpens.start(targetRootId, 'openBot', {})
+          ? bakaOpens.get(targetRootId, 'openBaka')
+            ? await bakaOpens.retry(targetRootId, 'openBaka')
+            : await bakaOpens.start(targetRootId, 'openBaka', {})
           : await (async () => {
-              const reply = await mutateRoot(rootWrite(targetRootId, 'openBot', {}));
+              const reply = await mutateRoot(rootWrite(targetRootId, 'openBaka', {}));
               if (reply.kind === 'rejected') throw new Error(reply.error);
               return reply.value;
             })();
@@ -1564,9 +1719,9 @@ function App(
       }
       return value.sessionId;
     })().finally(() => {
-      if (pendingOpenBot.get(targetRootId) === task) pendingOpenBot.delete(targetRootId);
+      if (pendingOpenBaka.get(targetRootId) === task) pendingOpenBaka.delete(targetRootId);
     });
-    pendingOpenBot.set(targetRootId, task);
+    pendingOpenBaka.set(targetRootId, task);
     return task;
   };
 
@@ -1582,6 +1737,24 @@ function App(
     });
   });
 
+  effect(() => {
+    const targetDraft = pendingDraft();
+    const owner = activeViewOwner();
+    const currentSession = session();
+    if (!targetDraft || !owner || !currentSession) return;
+    if (owner.rootId !== targetDraft.rootId) return;
+    untracked(() => {
+      const apply = currentSession.openDraft?.(targetDraft.workspace, targetDraft.label);
+      if (!apply) {
+        if (pendingDraft() === targetDraft) pendingDraft.set(null);
+        return;
+      }
+      void Promise.resolve(apply).finally(() => {
+        if (alive && pendingDraft() === targetDraft) pendingDraft.set(null);
+      });
+    });
+  });
+
   const switchSelection = async (
     next: Selection,
     isLatest: () => boolean,
@@ -1589,6 +1762,7 @@ function App(
       preserveStageOpen?: boolean;
       anchor?: RecallAnchor;
       automations?: { rootId: string; sessionId: string | null } | null;
+      draft?: { rootId: string; workspace: AgentWorkspaceSelection; label?: string } | null;
     },
   ) => {
     cancelRoomOpen();
@@ -1686,6 +1860,7 @@ function App(
         activatingWsl.set(null);
         wslError.set(null);
         pendingAutomations.set(options?.automations ?? null);
+        pendingDraft.set(options?.draft ?? null);
         pendingWsl.set(null);
         if (next.kind === 'agent' && preferredSide() >= 0)
           preview()?.selectionConversation?.()?.dismiss();
@@ -1769,7 +1944,7 @@ function App(
   });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
     explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
-  const openBotOn = (explicitRootId?: string | null) => {
+  const openBakaOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
     if (!targetRootId) return;
@@ -1778,16 +1953,16 @@ function App(
     if (isCompactViewport()) setSidebarExpanded(false);
     void (async () => {
       try {
-        const opened = await selectBotOnRoot({
+        const opened = await selectBakaOnRoot({
           rootId: targetRootId,
           activeSessionId: () => {
-            const state = rootCatalog.botStates().get(targetRootId);
+            const state = rootCatalog.bakaStates().get(targetRootId);
             if (state) return state.activeSessionId;
             return activeViewOwner()?.rootId === targetRootId
-              ? (session()?.activeBotSessionId?.() ?? null)
+              ? (session()?.activeBakaSessionId?.() ?? null)
               : null;
           },
-          ensureBotSession,
+          ensureBakaSession,
           switchSelection,
           current,
         });
@@ -1850,8 +2025,8 @@ function App(
       void refreshRoots().catch(reportRoots);
       if (generation !== navigationGeneration) return;
       switch (destination) {
-        case 'bot':
-          return openBotOn(confirmed.rootId);
+        case 'baka':
+          return openBakaOn(confirmed.rootId);
         case 'automations':
           return openAutomationsOn(confirmed.rootId, null);
         case 'rooms':
@@ -1959,9 +2134,9 @@ function App(
         .retry(rootId, 'create')
         .then((result) => showCreated(rootId, result, navigation))
         .catch(report('Could not open the conversation.'));
-    const botOpen = botOpens.get(rootId, 'openBot');
-    if (botOpen && !botOpens.running(botOpen))
-      void botOpens.retry(rootId, 'openBot').catch(() => {});
+    const bakaOpen = bakaOpens.get(rootId, 'openBaka');
+    if (bakaOpen && !bakaOpens.running(bakaOpen))
+      void bakaOpens.retry(rootId, 'openBaka').catch(() => {});
   };
   async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
     const { rootId } = root;
@@ -1978,9 +2153,9 @@ function App(
             write.method === 'create' ? [{ scope: 'create', write }] : [],
           ),
         );
-        botOpens.restore(
+        bakaOpens.restore(
           writes.flatMap((write) =>
-            write.method === 'openBot' ? [{ scope: 'openBot', write }] : [],
+            write.method === 'openBaka' ? [{ scope: 'openBaka', write }] : [],
           ),
         );
         writeLoads.update((previous) => new Map(previous).set(rootId, true));
@@ -2005,27 +2180,55 @@ function App(
   const pickingFolder = signal(false);
   const creationBlocked = () =>
     creating() || blocked() || picker() !== null || pickingFolder() || connection();
+  const openDraftOn = (root: RootInfo, workspace: AgentWorkspaceSelection, label?: string) => {
+    if (platform.idiom === 'terminal') {
+      void createScoped(root, workspace);
+      return;
+    }
+    if (!alive || blocked()) return;
+    if (!root.connected || !root.endpoints.includes('agent') || !canWrite(root)) {
+      toast.show({
+        tone: 'danger',
+        message: renderText(tr('Could not open the conversation.')),
+      });
+      return;
+    }
+    if (isCompactViewport()) setSidebarExpanded(false);
+    chooseTarget(root.rootId);
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    const resolvedLabel =
+      label ??
+      (workspace.kind === 'directory' || workspace.kind === 'project' ? workspace.path : undefined);
+    void switchSelection({ rootId: root.rootId, sessionId: null, kind: 'agent' }, current, {
+      draft: { rootId: root.rootId, workspace, label: resolvedLabel },
+    });
+  };
   const openRootPicker = async (root: RootInfo) => {
     if (!ownTitleBar || !root.hostFs) {
       picker.set({ root, instance: ++pickerInstance });
       return;
     }
     pickingFolder.set(true);
+    let chosenPath: string | null = null;
     try {
       const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
-      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+      chosenPath = await nativeShell.call('workspace.chooseFolder', folderParams, {
         timeout: 0,
       });
-      if (!path || !alive) return;
-      const dest = roots().find((r) => r.rootId === root.rootId);
-      if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest))
-        throw new UiError('Could not open the conversation.');
-      void createScoped(dest, { kind: 'directory', path });
     } catch (reason) {
       if (alive) reportRoots(reason);
+      return;
     } finally {
       if (alive) pickingFolder.set(false);
     }
+    if (!chosenPath || !alive) return;
+    const dest = roots().find((r) => r.rootId === root.rootId);
+    if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest)) {
+      reportRoots(new UiError('Could not open the conversation.'));
+      return;
+    }
+    openDraftOn(dest, { kind: 'directory', path: chosenPath }, chosenPath);
   };
   const newScoped = () => {
     const root = target();
@@ -2046,7 +2249,7 @@ function App(
       const workspace: AgentWorkspaceSelection = projectId
         ? { kind: 'project', path, projectId }
         : { kind: 'directory', path };
-      void createScoped(root, workspace);
+      openDraftOn(root, workspace, path);
     } else {
       void openRootPicker(root);
     }
@@ -2059,7 +2262,7 @@ function App(
       const workspace: AgentWorkspaceSelection = nextCheckout.projectId
         ? { kind: 'project', path: nextCheckout.path, projectId: nextCheckout.projectId }
         : { kind: 'directory', path: nextCheckout.path };
-      void createScoped(root, workspace);
+      openDraftOn(root, workspace, nextCheckout.path);
     } else {
       void openRootPicker(root);
     }
@@ -2086,13 +2289,18 @@ function App(
   };
   const fleetNew = () => {
     if (workspaceMode() !== 'conversations' || settingsOpened()) return false;
-    const filter = computerFilter();
-    if (filter && filter !== localRootId) {
-      newConversationOn(filter);
+    const route = resolveNewConversationRoute({
+      computerFilter: computerFilter(),
+      activeRootId: rootId(),
+      localRootId: platform.os === 'web' ? null : localRootId,
+      roots: roots(),
+      isWeb: platform.os === 'web',
+    });
+    if (route.kind === 'on-root') {
+      newConversationOn(route.rootId);
       return true;
     }
-    const connected = roots().filter((r) => r.connected && r.endpoints.includes('agent'));
-    if (platform.os === 'web' || (filter === null && connected.length > 1)) {
+    if (route.kind === 'multi') {
       newConversationMulti();
       return true;
     }
@@ -2215,6 +2423,7 @@ function App(
   const roomDirectory: RoomDirectory = {
     rootId,
     roots,
+    mentionWindow: rootCatalog.mentionWindow,
     async searchAgents(rootId, query) {
       const page = await rootClient(rootId).query('agent', 'list', {
         kind: 'agent',
@@ -2230,35 +2439,15 @@ function App(
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);
-      if (!found) {
+      if (!found?.connected || !found.endpoints.includes('agent')) {
         reportRoots(new UiError('Could not open the conversation.'));
         return false;
       }
-      const generation = ++navigationGeneration;
-      const current = () => alive && !blocked() && navigationGeneration === generation;
-      let kind: AgentSessionKind = 'agent';
-      if (found.connected && found.endpoints.includes('agent')) {
-        try {
-          const meta = (
-            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
-              sessionIds: [sessionId],
-            })
-          ).sessions[0];
-          kind =
-            meta?.kind ??
-            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
-        } catch {
-          kind = 'agent';
-        }
-      }
-      if (!current()) return false;
-      const opened = await switchSelection({ rootId: targetRootId, sessionId, kind }, current);
-      if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
-      return opened;
+      return openSessionOn(targetRootId, sessionId);
     },
-    botSessionId: (targetRootId) => rootCatalog.botStates().get(targetRootId)?.sessionId ?? null,
-    openBot: (targetRootId) =>
-      ensureBotSession(targetRootId).catch((reason) => {
+    bakaSessionId: (targetRootId) => rootCatalog.bakaStates().get(targetRootId)?.sessionId ?? null,
+    openBaka: (targetRootId) =>
+      ensureBakaSession(targetRootId).catch((reason) => {
         if (alive) {
           toast.show({
             tone: 'danger',
@@ -2506,8 +2695,8 @@ function App(
       toggleLauncher: (options) => {
         trayLauncherControls?.toggle(options);
       },
-      openMakaBot: () => {
-        runTrayActionLeavingSettings(() => openBotOn(localRootId));
+      openMakaBaka: () => {
+        runTrayActionLeavingSettings(() => openBakaOn(localRootId));
       },
       openSettings: (page) => {
         shell.openSettings(undefined, page);
@@ -2753,7 +2942,15 @@ function App(
   const roomsModeSwitchBar = makeModeSwitch('rooms');
 
   function openBeside(id: string) {
-    if (!alive || blocked() || id === selected() || sideFor(id)) return;
+    if (!alive || blocked()) return;
+    if (id === selected()) {
+      void revealPrimaryConversation();
+      return;
+    }
+    if (sideFor(id) || sideCard()?.pane()?.id() === id) {
+      revealExistingSide(id);
+      return;
+    }
     if (assistant()?.id() === id) {
       void closeLauncher().then((closed) => {
         if (closed) openBeside(id);
@@ -2866,7 +3063,12 @@ function App(
   const automationsForCurrentRoot = () =>
     pendingAutomations()?.rootId === rootId() ||
     (activeViewOwner()?.rootId === rootId() && Boolean(session()?.automationsOpen?.()));
-  const showEmptyRoot = () => selected() === null && !isLocal() && !automationsForCurrentRoot();
+  const draftForCurrentRoot = () =>
+    pendingDraft()?.rootId === rootId() ||
+    hasStashedPendingDraft(rootId()) ||
+    (activeViewOwner()?.rootId === rootId() && Boolean(session()?.draftOpen?.()));
+  const showEmptyRoot = () =>
+    selected() === null && !isLocal() && !automationsForCurrentRoot() && !draftForCurrentRoot();
   const fallbackSidebarVisible = () =>
     conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded());
   const toggleFallbackSidebar = () => {
@@ -2985,9 +3187,9 @@ function App(
       openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
-    openBotOn,
-    activateWslForBot: (distro) => void activateWslFor('bot', distro),
-    activatingBotWsl: () => activatingFor('bot'),
+    openBakaOn,
+    activateWslForBaka: (distro) => void activateWslFor('baka', distro),
+    activatingBakaWsl: () => activatingFor('baka'),
     openAutomationsOn,
     activateWslForAutomations: (distro) => void activateWslFor('automations', distro),
     activatingAutomationsWsl: () => activatingFor('automations'),
@@ -3057,17 +3259,17 @@ function App(
       let expandError: unknown = null;
       for (const targetRootId of expandRoots) {
         if (!alive) break;
-        const cachedBot = rootCatalog.botStates().get(targetRootId);
-        let botId = cachedBot?.sessionId ?? null;
-        let botUnread = Boolean(cachedBot?.unread);
-        let botThrough = cachedBot?.unreadThrough ?? null;
-        if (!cachedBot?.ready) {
+        const cachedBaka = rootCatalog.bakaStates().get(targetRootId);
+        let bakaId = cachedBaka?.sessionId ?? null;
+        let bakaUnread = Boolean(cachedBaka?.unread);
+        let bakaThrough = cachedBaka?.unreadThrough ?? null;
+        if (!cachedBaka?.ready) {
           try {
-            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            const head = await rootClient(targetRootId).query('agent', 'bakaOutbox', { limit: 0 });
             if (!alive) break;
-            botId = head.isBot ? (head.sessionId ?? null) : null;
-            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
-            botThrough = botUnread ? head.through : null;
+            bakaId = head.isBaka ? (head.sessionId ?? null) : null;
+            bakaUnread = Boolean(head.isBaka && bakaId && head.through > head.readThrough);
+            bakaThrough = bakaUnread ? head.through : null;
           } catch (reason) {
             if (expandError === null) expandError = reason;
             continue;
@@ -3079,7 +3281,7 @@ function App(
           const seenCursors = new Set<string>();
           const seenSessionIds = new Set<string>();
           const rootTargets: FleetMarkReadTarget[] = [];
-          let botRowUnread = false;
+          let bakaRowUnread = false;
           for (;;) {
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
@@ -3096,8 +3298,8 @@ function App(
             if (!alive) break;
             if (revision === undefined) revision = page.revision;
             const eligible = collectUnread(page.sessions, {
-              isBot: false,
-              sessionId: botId,
+              isBaka: false,
+              sessionId: bakaId,
               through: 0,
               readThrough: 0,
             }).sessions;
@@ -3107,26 +3309,26 @@ function App(
               rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
             }
             if (
-              botId &&
-              botUnread &&
-              !botRowUnread &&
+              bakaId &&
+              bakaUnread &&
+              !bakaRowUnread &&
               page.sessions.some(
-                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+                (s) => s.id === bakaId && !s.archived && s.hasUnread && s.tailMessageId,
               )
             ) {
-              botRowUnread = true;
+              bakaRowUnread = true;
             }
             if (!page.after || seenCursors.has(page.after)) break;
             seenCursors.add(page.after);
             after = page.after;
           }
-          if (botId && botUnread && botThrough != null) {
+          if (bakaId && bakaUnread && bakaThrough != null) {
             rootTargets.push({
-              kind: 'bot',
+              kind: 'baka',
               rootId: targetRootId,
-              sessionId: botId,
-              through: botThrough,
-              markSessionRead: botRowUnread,
+              sessionId: bakaId,
+              through: bakaThrough,
+              markSessionRead: bakaRowUnread,
             });
           }
           merged.push(...rootTargets);
@@ -3155,7 +3357,7 @@ function App(
         } else {
           tasks.push(async () => {
             const reply = await mutateRoot(
-              rootWrite(target.rootId, 'markBotRead', {
+              rootWrite(target.rootId, 'markBakaRead', {
                 sessionId: target.sessionId,
                 through: target.through,
               }),
@@ -3449,7 +3651,10 @@ function App(
                       <If
                         when={activeViewOwner() !== null}
                         else={
-                          selected() !== null || isLocal() || automationsForCurrentRoot()
+                          selected() !== null ||
+                          isLocal() ||
+                          automationsForCurrentRoot() ||
+                          draftForCurrentRoot()
                             ? withFallbackHeader(<ConversationSkeleton />)
                             : emptyRootView()
                         }
@@ -4026,13 +4231,13 @@ function App(
                   }
                   return null;
                 }}
-                create={(workspace, _label, chosenRootId) => {
+                create={(workspace, label, chosenRootId) => {
                   const dest = chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : root;
                   if (!dest) {
                     reportRoots(new UiError('Could not open the conversation.'));
                     return;
                   }
-                  void createScoped(dest, workspace);
+                  openDraftOn(dest, workspace, label);
                 }}
               />
             );

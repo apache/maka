@@ -54,10 +54,13 @@ import { InteractionAction } from './InteractionComposer';
 import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
+  beginRoomSearch,
   formatGuestAgentName,
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
+  type RoomSearchState,
+  resolveRoomSearchSuccess,
   roomDeliveryReasonKey,
   guestMember,
   isHumanRoomMember,
@@ -202,7 +205,7 @@ export function RoomHeaderControls(props: {
   const searchOpen = signal(false);
   const avatarGroupHovered = signal(false);
   const hoveredAvatarIndex = signal<number | null>(null);
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
@@ -773,35 +776,41 @@ function RoomSearchPopoverBody(props: {
   onJump(messageId: string): void;
 }) {
   const query = signal('');
-  const results = signal<SearchMatch[]>([]);
-  const loading = signal(false);
-  const error = signal('');
-  const showSearchLoading = delayed(loading, LOADING_DELAY_MS);
+  const searchState = signal<RoomSearchState<SearchMatch>>({ kind: 'idle' });
+  const showSearchLoading = delayed(() => searchState().kind === 'loading', LOADING_DELAY_MS);
+  let alive = true;
   let gen = 0;
+
+  cleanup(() => {
+    alive = false;
+    gen += 1;
+  });
 
   effect(() => {
     const q = query().trim();
     const current = ++gen;
-    if (!q) {
-      results.set([]);
-      loading.set(false);
-      error.set('');
-      return;
-    }
-    loading.set(true);
-    error.set('');
+    const next = beginRoomSearch<SearchMatch>(q);
+    searchState.set(next);
+    if (next.kind !== 'loading') return;
     void props.host
       .query('agent', 'roomSearch', { sessionId: props.sessionId, query: q, limit: 25 })
       .then((res) => {
-        if (current === gen) results.set(res.items);
+        if (alive && current === gen) {
+          searchState.set(resolveRoomSearchSuccess(q, res.items));
+        }
       })
       .catch((reason) => {
-        if (current === gen) error.set(reason instanceof Error ? reason.message : String(reason));
-      })
-      .finally(() => {
-        if (current === gen) loading.set(false);
+        if (alive && current === gen) {
+          const message = (reason instanceof Error ? reason.message : String(reason)).trim();
+          searchState.set({ kind: 'error', query: q, message: message || tr('Search failed') });
+        }
       });
   });
+
+  const visibleResults = () => {
+    const state = searchState();
+    return state.kind === 'results' ? state.items.slice(0, 8) : [];
+  };
 
   return (
     <View style={{ gap: 8 }}>
@@ -843,21 +852,31 @@ function RoomSearchPopoverBody(props: {
         </If>
         <SearchClearButton compact visible={query().length > 0} onPress={() => query.set('')} />
       </View>
-      <If when={Boolean(error())}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+      <If when={searchState().kind === 'error'}>
+        <Text style={{ ...captionTextStyle, color: C.danger }}>
+          {(() => {
+            const state = searchState();
+            return state.kind === 'error' ? state.message : '';
+          })()}
+        </Text>
       </If>
-      <If when={!loading() && Boolean(query().trim()) && results().length === 0}>
+      <If when={searchState().kind === 'empty'}>
         <Text style={{ ...captionTextStyle, color: C.muted, paddingHorizontal: 4 }}>
           {tr('No matching messages')}
         </Text>
       </If>
-      <If when={results().length > 0}>
+      <If when={searchState().kind === 'results'}>
         <View style={{ gap: 4 }}>
-          <Each of={results().slice(0, 8)} key={(m) => m.message.id}>
+          <Each of={visibleResults()} key={(m) => m.message.id}>
             {(match) => (
               <Button
                 accessibilityLabel={formatRoomPreviewText(match().snippet)}
-                onPress={() => props.onJump(match().message.id)}
+                onPress={() => {
+                  const state = searchState();
+                  if (state.kind === 'results' && state.query === query().trim()) {
+                    props.onJump(match().message.id);
+                  }
+                }}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -982,7 +1001,8 @@ export function RoomWorkingFooter(props: {
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
-  const working = () => props.members().filter((m) => !m.unavailable && m.activity === 'working');
+  const working = () =>
+    props.members().filter((m) => !m.unavailable && !m.archived && m.activity === 'working');
   const summary = () =>
     tr('Members working', {
       names: working()
@@ -1047,7 +1067,7 @@ export function RoomEmptySeating(props: {
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
 }) {
-  const active = () => props.members().filter((m) => !m.unavailable);
+  const active = () => props.members().filter((m) => !m.unavailable && !m.archived);
   return (
     <View
       style={{
@@ -1160,12 +1180,12 @@ export function RoomMembersModal(props: {
   const renameDraft = signal('');
   const pickingGuestAgent = signal(false);
   const guestAgentQuery = signal('');
-  const guestAgentBot = signal<{ id: string; title: string } | null>(null);
+  const guestAgentBaka = signal<{ id: string; title: string } | null>(null);
   const guestAgentCandidates = signal<AgentSession[]>([]);
   const selectedGuestSession = signal<{ id: string; title: string } | null>(null);
   const guestAgentTitleDraft = signal('');
   let guestAgentGen = 0;
-  let guestBotLoaded = false;
+  let guestBakaLoaded = false;
   let gen = 0;
   let alive = true;
   let roleStream: { close(): Promise<void> } | null = null;
@@ -1225,10 +1245,10 @@ export function RoomMembersModal(props: {
     if (!props.guest || !pickingGuestAgent()) return;
     const q = guestAgentQuery();
     const current = ++guestAgentGen;
-    if (!guestBotLoaded) {
-      guestBotLoaded = true;
+    if (!guestBakaLoaded) {
+      guestBakaLoaded = true;
       void props.host
-        .query('agent', 'botOutbox', { limit: 0 })
+        .query('agent', 'bakaOutbox', { limit: 0 })
         .then(async (head) => {
           if (!alive || !head.sessionId) return;
           let title = tr('Local Baka');
@@ -1241,7 +1261,7 @@ export function RoomMembersModal(props: {
             // Keep fallback label.
           }
           if (alive) {
-            guestAgentBot.set({ id: head.sessionId, title });
+            guestAgentBaka.set({ id: head.sessionId, title });
             if (!selectedGuestSession() && props.guestLocalSessionId?.() === head.sessionId) {
               selectedGuestSession.set({ id: head.sessionId, title });
             }
@@ -1272,7 +1292,7 @@ export function RoomMembersModal(props: {
       });
   });
 
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
   const canManageGuestAgent = () =>
     Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
@@ -1289,14 +1309,14 @@ export function RoomMembersModal(props: {
     guestAgentQuery.set('');
     guestAgentTitleDraft.set(currentAgent?.title ?? '');
     const boundId = props.guestLocalSessionId?.();
-    const bot = guestAgentBot();
-    if (boundId && bot && bot.id === boundId) {
-      selectedGuestSession.set(bot);
+    const baka = guestAgentBaka();
+    if (boundId && baka && baka.id === boundId) {
+      selectedGuestSession.set(baka);
     } else if (boundId) {
       const existing = guestAgentCandidates().find((s) => s.id === boundId);
       selectedGuestSession.set(existing ? { id: existing.id, title: existing.title } : null);
     } else {
-      selectedGuestSession.set(bot);
+      selectedGuestSession.set(baka);
     }
     pickingGuestAgent.set(true);
   };
@@ -2038,16 +2058,16 @@ export function RoomMembersModal(props: {
                 {ownGuestAgent() ? tr('Change Agent') : tr('Add my Agent')}
               </Text>
               <View style={{ gap: 4 }}>
-                <If when={guestAgentBot()}>
-                  {(bot) => {
-                    const selected = () => selectedGuestSession()?.id === bot().id;
+                <If when={guestAgentBaka()}>
+                  {(baka) => {
+                    const selected = () => selectedGuestSession()?.id === baka().id;
                     return (
                       <Button
                         accessibilityLabel={tr('Local Baka')}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
                         onPress={() => {
-                          selectedGuestSession.set(bot());
+                          selectedGuestSession.set(baka());
                           error.set('');
                         }}
                         style={{
@@ -2102,7 +2122,7 @@ export function RoomMembersModal(props: {
                   focusStyle={{ borderColor: C.accent }}
                 />
                 <Each
-                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBot()?.id)}
+                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBaka()?.id)}
                   key={(s) => s.id}
                 >
                   {(session) => {
@@ -2425,7 +2445,7 @@ export function RoomInspectorPane(props: {
       }}
     />
   );
-  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const activeMembers = () => props.members().filter((m) => !m.unavailable && !m.archived);
   const humanMembers = () => activeMembers().filter(isHumanRoomMember);
   const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);

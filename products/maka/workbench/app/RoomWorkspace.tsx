@@ -103,6 +103,7 @@ import {
   PILL,
   quietFocusStyle,
   radius,
+  roomComposerColumnStyle,
   SearchClearButton,
   sectionHeaderTextStyle,
   sidebarLabelStyle,
@@ -165,7 +166,9 @@ import {
   hasChatSpace,
   loadInstalledRoomSpaces,
   normalizeRoomLayout,
+  planRoomMessageReveal,
   primarySpaceBinding,
+  shouldClearRoomAtEndForJump,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
   type RoomLayout,
@@ -310,7 +313,7 @@ function SidebarRoomGlyph(props: {
   members: readonly AgentRoomMember[];
   pinned: boolean;
 }) {
-  const active = () => props.members.filter((m) => !m.unavailable).slice(0, 3);
+  const active = () => props.members.filter((m) => !m.unavailable && !m.archived).slice(0, 3);
   return (
     <If
       when={active().length > 0}
@@ -722,11 +725,11 @@ export function createRoomWorkspace(options: {
     const id = room.localSessionId;
     if (!id) return;
     try {
-      const [{ session }, { isBot }] = await Promise.all([
+      const [{ session }, { isBaka }] = await Promise.all([
         host.query('agent', 'observe', { sessionId: id }),
-        host.query('agent', 'botOutbox', { sessionId: id, limit: 0 }),
+        host.query('agent', 'bakaOutbox', { sessionId: id, limit: 0 }),
       ]);
-      if (alive && leaving() === room && !isBot && !session.archived) archiveTarget.set(session);
+      if (alive && leaving() === room && !isBaka && !session.archived) archiveTarget.set(session);
     } catch (reason) {
       if (alive && leaving() === room) error.set(reasonText(reason));
     }
@@ -1698,8 +1701,14 @@ export function RoomTimeline(props: {
   const ownerAvatarId = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
+  const historicalParticipants = signal<Map<string, AgentRoomMember>>(new Map());
+  const allMembersById = computed(() => {
+    const merged = new Map(historicalParticipants());
+    for (const member of members()) merged.set(roomMemberId(member), member);
+    return merged;
+  });
   const name = (id: string) => {
-    const guestLabel = formatGuestMemberLabel(id, membersById(), {
+    const guestLabel = formatGuestMemberLabel(id, allMembersById(), {
       guest: tr('Guest'),
       guestAgent: tr('Guest agent'),
     });
@@ -1721,7 +1730,8 @@ export function RoomTimeline(props: {
       return props.name(id);
     }
     if (id === 'human') return roomOwnerLabel(membersById().get('human')?.title, guest.hostName);
-    return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
+    const member = membersById().get(id) ?? historicalParticipants().get(id);
+    return (member?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
   };
   const pinnedMessages = signal<AgentRoomMessage[]>([]);
   const before = signal<string | null>(null);
@@ -1933,32 +1943,50 @@ export function RoomTimeline(props: {
   };
 
   const map = () => new Map(messages().map((message) => [message.id, message]));
-  const historicalAvatars = signal<Map<string, string>>(new Map());
-  const rememberHistoricalAvatars = (list: readonly AgentRoomMember[] | undefined) => {
-    if (!list || list.length === 0) return;
-    let next: Map<string, string> | null = null;
-    const current = historicalAvatars();
-    for (const member of list) {
-      if (!member.avatarId) continue;
-      const key = roomMemberId(member);
-      if (current.get(key) === member.avatarId) continue;
-      if (!next) next = new Map(current);
-      next.set(key, member.avatarId);
+  const rememberHistoricalParticipants = (
+    list: readonly AgentRoomMember[] | undefined,
+    replace = false,
+  ) => {
+    if (!list || list.length === 0) {
+      if (replace && historicalParticipants().size > 0) historicalParticipants.set(new Map());
+      return;
     }
-    if (next) historicalAvatars.set(next);
+    const current = historicalParticipants();
+    let next: Map<string, AgentRoomMember> | null = replace ? new Map() : null;
+    for (const member of list) {
+      if (!member.unavailable) continue;
+      const key = roomMemberId(member);
+      if (next) {
+        next.set(key, member);
+        continue;
+      }
+      const prev = current.get(key);
+      if (
+        prev &&
+        prev.title === member.title &&
+        prev.ownerName === member.ownerName &&
+        prev.avatarId === member.avatarId
+      ) {
+        continue;
+      }
+      next = new Map(current);
+      next.set(key, member);
+    }
+    if (next) historicalParticipants.set(next);
   };
   const avatarId = (id: string): string | undefined => {
     if (id === 'human') {
       return ownerAvatarId() ?? membersById().get('human')?.avatarId ?? undefined;
     }
-    const member = membersById().get(id);
-    if (member) return member.avatarId ?? undefined;
-    return historicalAvatars().get(id) ?? undefined;
+    return (membersById().get(id) ?? historicalParticipants().get(id))?.avatarId ?? undefined;
   };
 
   const waitingMembers = () =>
     members().filter(
-      (m) => !m.unavailable && (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
+      (m) =>
+        !m.unavailable &&
+        !m.archived &&
+        (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
     );
 
   const read = async (position: HistoryPosition): Promise<AgentRoomHistoryPage> => {
@@ -2107,8 +2135,10 @@ export function RoomTimeline(props: {
   ) => {
     if (!alive) return;
     if (page.participants && page.participants.length > 0) {
-      rememberHistoricalAvatars(page.participants);
+      rememberHistoricalParticipants(page.participants, mode === 'replace');
       if (!guest) props.rememberParticipants?.(page.participants);
+    } else if (mode === 'replace') {
+      rememberHistoricalParticipants(undefined, true);
     }
     if (markLive) {
       const existingIds = new Set(messages().map((m) => m.id));
@@ -2149,9 +2179,20 @@ export function RoomTimeline(props: {
 
   const scrollToMessage = (messageId: string): boolean => {
     const y = rowOffsets.get(messageId);
-    if (y === undefined || !scroll) return false;
+    if (y === undefined || !scroll || viewportHeight <= 0 || contentHeight <= y) return false;
     pendingScrollId = null;
-    scroll.scrollTo({ y: Math.max(0, y - 80), animated: !reduceMotion() });
+    const targetY = Math.max(0, y - 80);
+    atEnd.set(
+      after() === null &&
+        !shouldClearRoomAtEndForJump({
+          targetY,
+          contentHeight,
+          viewportHeight,
+          padding: ROOM_CONTENT_PADDING_VERTICAL,
+          threshold: ROOM_AT_END_THRESHOLD,
+        }),
+    );
+    scroll.scrollTo({ y: targetY, animated: !reduceMotion() });
     return true;
   };
 
@@ -2316,7 +2357,7 @@ export function RoomTimeline(props: {
       const page = await read(position);
       if (!alive) return false;
       if (page.participants?.length) {
-        rememberHistoricalAvatars(page.participants);
+        rememberHistoricalParticipants(page.participants);
         if (!guest) props.rememberParticipants?.(page.participants);
       }
       for (const item of page.items) updated.set(item.id, item);
@@ -2365,6 +2406,7 @@ export function RoomTimeline(props: {
   const latest = async () => {
     cancelRoomRestore();
     cancelRoomScrollSave();
+    pendingScrollId = null;
     clearSessionReadingPosition(props.sessionId);
     try {
       await runTimeline(async () => {
@@ -2425,20 +2467,44 @@ export function RoomTimeline(props: {
 
   const focusMessage = async (messageId: string) => {
     cancelRoomRestore();
+    const revealAction = planRoomMessageReveal(roomLayout(), {
+      pluginSpaceActive: pluginSpaceActive(),
+      chatDrawerOpen: chatDrawerOpen(),
+    });
+    if (revealAction === 'open-drawer') {
+      rowOffsets.clear();
+      contentHeight = 0;
+      pendingScrollId = messageId;
+      chatDrawerOpen.set(true);
+    } else if (revealAction === 'escape-to-chat') {
+      rowOffsets.clear();
+      contentHeight = 0;
+      pendingScrollId = messageId;
+      localEscapedToChat.set(true);
+    }
     try {
       await runTimeline(async () => {
         if (!alive) return;
         if (!map().has(messageId)) {
-          atEnd.set(false);
+          const page = await read({ kind: 'around_message', messageId });
+          if (!alive) return;
+          const hasTarget = page.items.some((item) => item.id === messageId);
           rowOffsets.clear();
-          pendingScrollId = messageId;
-          publish(await read({ kind: 'around_message', messageId }), 'replace');
+          if (hasTarget) {
+            pendingScrollId = messageId;
+            if (page.after !== null) atEnd.set(false);
+          } else {
+            if (pendingScrollId === messageId) pendingScrollId = null;
+            if (page.after !== null) atEnd.set(false);
+          }
+          publish(page, 'replace');
         } else if (!scrollToMessage(messageId)) {
           pendingScrollId = messageId;
         }
       });
       if (alive) flashHighlight(messageId);
     } catch (reason) {
+      if (pendingScrollId === messageId) pendingScrollId = null;
       if (alive) error.set(reasonText(reason));
     }
   };
@@ -3012,14 +3078,17 @@ export function RoomTimeline(props: {
               style={{ flex: 1, minHeight: 0 }}
               onLayout={({ bounds }) => {
                 viewportHeight = bounds.size.height;
+                if (pendingScrollId) scrollToMessage(pendingScrollId);
                 tryPlace();
               }}
               onScrollDragStart={() => {
                 cancelRoomRestore();
+                pendingScrollId = null;
                 stopPlacing();
               }}
               onScrollIntent={() => {
                 cancelRoomRestore();
+                pendingScrollId = null;
                 stopPlacing();
               }}
               onScroll={(event) => {
@@ -3050,6 +3119,8 @@ export function RoomTimeline(props: {
                     prependAnchor = null;
                   } else if (pendingRestore) {
                     tryApplyRestore();
+                  } else if (pendingScrollId) {
+                    scrollToMessage(pendingScrollId);
                   } else if (holdTail()) {
                     tryPlace();
                   } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
@@ -3383,7 +3454,7 @@ export function RoomTimeline(props: {
             </Presence>
           </View>
 
-          <MessageSelectionBar controller={batchExport} />
+          <MessageSelectionBar controller={batchExport} style={roomComposerColumnStyle} />
 
           <RoomComposer
             guest={guest}
