@@ -72,6 +72,7 @@ export interface ConversationShell {
   dismissRoute(): boolean;
   /** Opens a conversation in another pane beside this one, where the shell has them. */
   openBeside?(sessionId: string): void;
+  openInMain?(sessionId: string): void;
   /** The conversations open in panes beside this one, left to right. */
   besideSessionIds?(): readonly string[];
   /** Present on a pane the shell opened beside another: closes that pane. */
@@ -466,8 +467,8 @@ export interface RoomWorkspaceHandle<Element = unknown> {
   leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
-  /** Agent conversation currently inspected beside the room, if any. */
-  agentPane?(): {
+  openBeside?(id: string): void;
+  sidePane?(): {
     sessionId(): string | null;
     handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
     close(expectedSessionId: string): Promise<boolean>;
@@ -489,6 +490,7 @@ export interface RoomWorkspaceInput<Element = unknown> {
   openSession(sessionId: string): void;
   openSettings(model?: ModelSelection, page?: string): void;
   openRoom(id: string): void;
+  openRoomBeside?(id: string): void;
   attach(handle: RoomWorkspaceHandle<Element>): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   sessionRemoved?(sessionId: string): Promise<boolean>;

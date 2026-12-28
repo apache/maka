@@ -251,12 +251,8 @@ impl Owner {
         &self,
         worker: &str,
         revision: u64,
-        mode: WorkMode,
         enqueue: PreparedEnqueue,
     ) -> Result<bool, String> {
-        if mode == WorkMode::Direct {
-            return Ok(false);
-        }
         let writer = self.store.data_writer().map_err(|e| e.to_string())?;
         writer
             .write(EnqueueWake {
@@ -526,7 +522,6 @@ impl Owner {
                 let source = WakeSource {
                     worker,
                     revision: revision.expect("live watch revision"),
-                    mode: watch.mode,
                     run,
                 };
                 if let Some(terminal) = &snapshot.terminal {
@@ -600,7 +595,6 @@ impl Owner {
             let source = WakeSource {
                 worker,
                 revision,
-                mode: watch.mode,
                 run: latest.run,
             };
             if let Some(terminal) = latest.terminal.clone() {
@@ -941,7 +935,6 @@ impl Owner {
                 BackgroundGuard::Watch {
                     worker: &wake.worker,
                     revision: wake.revision,
-                    mode: wake.mode,
                 },
                 effort,
                 maka_agent_facts::durable::UnixMillis(now() as i64),

@@ -5591,7 +5591,56 @@ async fn desktop_undocked_sidebar_task_and_room_creation() {
     fixture.finish().await;
 }
 
+async fn desktop_new_conversation_leaves_the_direct_draft() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let baka = mutate(&client, "openBaka", json!({})).await;
+    fixture.session = baka["sessionId"].as_str().unwrap().to_owned();
+    client
+        .set_recent_workspace(
+            fixture
+                .directory
+                .path()
+                .join("workspace")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    desktop.press("Task board").await;
+    desktop.press("New task").await;
+    desktop.control("Back to Baka").await;
+    desktop.press("Focus message composer").await;
+    desktop.type_text("UNSENT_DIRECT_TASK").await;
+    desktop.press("New conversation").await;
+    desktop
+        .until("the sidebar button kept the Direct task active", || {
+            (desktop.controls("Back to Baka").is_empty()
+                && desktop.platform.editor_text().as_deref() == Some(""))
+            .then_some(())
+        })
+        .await;
+    desktop.type_text("UNSENT_CHAT").await;
+
+    desktop.press("Baka · Ready").await;
+    desktop.press("Task board").await;
+    desktop.press("New task").await;
+    desktop.control("Back to Baka").await;
+    desktop.expect_text("UNSENT_DIRECT_TASK").await;
+    desktop.key("n", true);
+    desktop.expect_text("UNSENT_CHAT").await;
+    assert!(desktop.controls("Back to Baka").is_empty());
+    assert_eq!(fixture.request_count(), 0);
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 pub(crate) const CASES: &[&str] = &[
+    "desktop_new_conversation_leaves_the_direct_draft",
     "desktop_undocked_sidebar_task_and_room_creation",
     "desktop_external_agent_satisfies_new_session_connection_prompt",
     "desktop_room_mention_keys_preserve_editor_focus",
@@ -5642,6 +5691,9 @@ pub(crate) fn run(name: &str) {
         .build()
         .unwrap();
     match name {
+        "desktop_new_conversation_leaves_the_direct_draft" => {
+            runtime.block_on(desktop_new_conversation_leaves_the_direct_draft())
+        }
         "desktop_undocked_sidebar_task_and_room_creation" => {
             runtime.block_on(desktop_undocked_sidebar_task_and_room_creation())
         }

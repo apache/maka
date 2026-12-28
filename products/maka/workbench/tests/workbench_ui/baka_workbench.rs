@@ -51,6 +51,11 @@ const CHAT: &str = "role:button[Open conversation Main task]";
 const WAITING: &str = "id:navigation >> role:button[Deploy staging, Needs you]";
 const REVIEW: &str = "id:navigation >> role:button[Release notes, To review]";
 const BACK: &str = "role:button[Back to Baka]";
+const INBOX: &str = "id:main >> text:Baka inbox";
+const TAKE: &str = "id:main >> role:button[Take over]";
+const HAND_BACK: &str = "id:main >> role:button[Hand back to Baka]";
+const DEPLOY: &str = "id:main >> role:button[Record for Deploy staging · Waiting]";
+const PREP: &str = "id:main >> role:button[Record for staging setup · Working]";
 
 #[test]
 fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
@@ -119,7 +124,7 @@ fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
 fn baka_and_conversations_share_one_sidebar() {
     let mut app = workbench();
     app.wait_for(WAITING).unwrap();
-    app.wait_for("id:main >> text:Baka inbox").unwrap();
+    app.wait_for(INBOX).unwrap();
     app.wait_for(CHAT).unwrap();
     app.wait_for("role:button[Open conversation Pending approval · Waiting for you]")
         .unwrap();
@@ -162,7 +167,7 @@ fn baka_and_conversations_share_one_sidebar() {
     app.wait_for(WAITING).unwrap();
     assert!(!app.screen().matches(BOARD).unwrap());
     app.press(BAKA).unwrap();
-    app.wait_for("id:main >> text:Baka inbox").unwrap();
+    app.wait_for(INBOX).unwrap();
     assert_eq!(app.screen().id("id:navigation").unwrap(), navigation);
     app.wait_for(CHAT).unwrap();
 
@@ -272,13 +277,14 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
     assert!(app.screen().selected("role:tab[Tasks]").unwrap());
     app.press("role:tab[Discovery]").unwrap();
     app.wait_for("id:board >> text:Discovery plans").unwrap();
+    assert!(!app.screen().matches("role:button[New task]").unwrap());
     assert!(app.screen().selected("role:tab[Discovery]").unwrap());
     app.press("role:tab[Tasks]").unwrap();
     app.wait_for("id:board >> role:button[Done (1)]").unwrap();
     app.press("id:board >> role:button[Close]").unwrap();
     app.wait_for_gone("id:board", Duration::from_secs(2))
         .unwrap();
-    app.wait_for("id:main >> text:Baka inbox").unwrap();
+    app.wait_for(INBOX).unwrap();
     app.press("id:navigation >> role:button[In progress (1)]")
         .unwrap();
     app.wait_for("id:board >> role:button[Build package, In progress]")
@@ -331,13 +337,18 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
         }
 
         app.press(&row).unwrap();
-        let pane = format!("id:main >> text:Record for {title}");
+        app.wait_for(&format!("id:main >> text:{title}")).unwrap();
+        let pane = format!("id:record >> text:Record for {title}");
         app.wait_for(&pane).unwrap();
         app.wait_for_gone("id:board", Duration::from_secs(2))
             .unwrap();
         let content = app.screen().layout(&pane).unwrap().unwrap().bounds;
         assert!(content.origin.x < button.origin.x);
         app.wait_for(BACK).unwrap();
+        if heading == "Done" {
+            assert!(!app.screen().matches(TAKE).unwrap());
+            assert!(!app.screen().matches(HAND_BACK).unwrap());
+        }
         if matches!(heading, "Needs you" | "To review") {
             assert!(
                 app.screen()
@@ -346,14 +357,241 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
             );
         }
         app.press(BACK).unwrap();
-        app.wait_for("id:main >> text:Baka inbox").unwrap();
+        app.wait_for(INBOX).unwrap();
         assert!(!app.screen().matches(BACK).unwrap());
     }
     app.press(WAITING).unwrap();
     app.wait_for(BACK).unwrap();
     app.press(BAKA).unwrap();
-    app.wait_for("id:main >> text:Baka inbox").unwrap();
+    app.wait_for(INBOX).unwrap();
     assert!(!app.screen().selected(WAITING).unwrap());
+    assert!(!app.screen().matches(BACK).unwrap());
+}
+
+#[test]
+fn task_header_switches_members_and_hides_the_strip_for_a_single_chat() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+    app.press(WAITING).unwrap();
+    app.wait_for(DEPLOY).unwrap();
+    assert!(app.screen().selected(DEPLOY).unwrap());
+    assert!(!app.screen().selected(PREP).unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:main >> role:button[Done]")
+            .unwrap()
+    );
+
+    app.press(PREP).unwrap();
+    app.wait_for("id:record >> text:Record for staging setup")
+        .unwrap();
+    assert!(app.screen().selected(PREP).unwrap());
+    assert!(!app.screen().selected(DEPLOY).unwrap());
+    assert!(app.screen().selected(WAITING).unwrap());
+    app.press(DEPLOY).unwrap();
+    app.wait_for("id:record >> text:Record for Deploy staging")
+        .unwrap();
+    assert!(app.screen().selected(DEPLOY).unwrap());
+    assert!(!app.screen().selected(PREP).unwrap());
+
+    app.press("id:navigation >> role:button[In progress (1)]")
+        .unwrap();
+    let build = "id:board >> role:button[Build package, In progress]";
+    app.wait_for(build).unwrap();
+    app.press(build).unwrap();
+    app.wait_for("id:record >> text:Record for Build package")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:main >> role:button[/^Record for/]")
+            .unwrap()
+    );
+    assert!(app.screen().matches(TAKE).unwrap());
+}
+
+#[test]
+fn header_hands_control_back_and_the_review_menu_moves_work_to_done() {
+    let mut app = workbench();
+    let record = "id:record >> text:Record for Release notes";
+    let done = "role:menuitem[Mark as done]";
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for(TAKE).unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:main >> role:button[Done]")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:main >> role:button[Mark as done]")
+            .unwrap()
+    );
+    app.press(TAKE).unwrap();
+    app.wait_for(HAND_BACK).unwrap();
+    assert!(app.screen().matches("id:main >> text:Manual").unwrap());
+    assert!(!app.screen().matches(TAKE).unwrap());
+    assert!(app.screen().selected(REVIEW).unwrap());
+    app.press(HAND_BACK).unwrap();
+    app.wait_for(TAKE).unwrap();
+    assert!(!app.screen().matches(HAND_BACK).unwrap());
+    assert!(!app.shows("Manual"));
+
+    app.right_click(REVIEW).unwrap();
+    app.wait_for(done).unwrap();
+    app.press(done).unwrap();
+    app.wait_for_gone(REVIEW, Duration::from_secs(2)).unwrap();
+    assert!(!app.screen().matches(done).unwrap());
+    assert!(app.screen().matches(record).unwrap());
+    app.press(BACK).unwrap();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    let group = "id:board >> role:button[Done (2)]";
+    let completed = "id:board >> role:button[Release notes, Done]";
+    app.wait_for(group).unwrap();
+    assert!(!app.screen().matches(completed).unwrap());
+    app.press(group).unwrap();
+    app.wait_for(completed).unwrap();
+    app.right_click(completed).unwrap();
+    app.wait_for("role:menuitem[Archive]").unwrap();
+    assert!(!app.screen().matches(done).unwrap());
+    app.press_key("escape").unwrap();
+    app.press(completed).unwrap();
+    app.wait_for(record).unwrap();
+    app.wait_for(BACK).unwrap();
+}
+
+#[test]
+fn sidebar_and_board_menus_switch_the_same_task_without_opening_it() {
+    let mut app = workbench();
+    let take = "role:menuitem[Take over]";
+    let hand_back = "role:menuitem[Hand back to Baka]";
+    let task = "id:board >> role:button[Deploy staging, Needs you]";
+    let manual = "id:board >> role:button[Deploy staging, Needs you] >> text:Manual";
+    app.wait_for(WAITING).unwrap();
+    app.right_click(WAITING).unwrap();
+    app.wait_for(take).unwrap();
+    app.press(take).unwrap();
+    app.wait_for_gone(take, Duration::from_secs(2)).unwrap();
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().selected(WAITING).unwrap());
+
+    app.press(BOARD).unwrap();
+    app.wait_for(manual).unwrap();
+    app.right_click(task).unwrap();
+    app.wait_for(hand_back).unwrap();
+    assert!(!app.screen().matches(take).unwrap());
+    app.press(hand_back).unwrap();
+    app.wait_for_gone(manual, Duration::from_secs(2)).unwrap();
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().selected(task).unwrap());
+    app.press(WAITING).unwrap();
+    app.wait_for(TAKE).unwrap();
+}
+
+#[test]
+fn handoff_card_opens_the_named_member_in_place_or_beside_the_inbox() {
+    let mut app = workbench();
+    let open = "id:main >> role:button[Open chat]";
+    let split = "id:main >> role:button[Open beside]";
+    let prep = "id:side >> text:Record for staging setup";
+    app.wait_for(INBOX).unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event("baka-handoff", serde_json::json!(null))
+        .unwrap();
+    app.wait_for(open).unwrap();
+    assert!(app.shows("Staging setup"));
+    assert!(app.shows("Review the staging configuration"));
+
+    app.press(split).unwrap();
+    app.wait_for(prep).unwrap();
+    let main = app.screen().layout("id:main").unwrap().unwrap().bounds;
+    let side = app.screen().layout(prep).unwrap().unwrap().bounds;
+    assert!(side.origin.x >= main.origin.x + main.size.width);
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().matches(split).unwrap());
+    app.press("id:side >> role:button[Close side pane]")
+        .unwrap();
+    app.wait_for(split).unwrap();
+    assert!(!app.screen().matches(prep).unwrap());
+
+    app.press(open).unwrap();
+    app.wait_for(PREP).unwrap();
+    app.wait_for("id:record >> text:Record for staging setup")
+        .unwrap();
+    assert!(app.screen().selected(PREP).unwrap());
+    assert!(app.screen().selected(WAITING).unwrap());
+    assert!(!app.screen().matches(INBOX).unwrap());
+    app.press(BACK).unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.wait_for(open).unwrap();
+}
+
+#[test]
+fn handoff_and_member_strip_distinguish_same_id_on_another_computer() {
+    let mut app = workbench();
+    let open = "id:main >> role:button[Open chat]";
+    let split = "id:main >> role:button[Open beside]";
+    let peer = "id:main >> role:button[Studio setup on Studio · Working]";
+    let offline = "id:main >> role:button[Studio setup on Studio · Offline]";
+    app.wait_for(INBOX).unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event("remote-task", serde_json::json!(false))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Check build on Studio · Offline, To review]")
+        .unwrap();
+    app.send_host_event("baka-handoff", serde_json::json!("remote"))
+        .unwrap();
+    app.wait_for("id:main >> text:Studio is offline").unwrap();
+    assert!(!app.screen().enabled(open).unwrap());
+    assert!(!app.screen().matches(split).unwrap());
+
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    app.wait_for(split).unwrap();
+    app.press(split).unwrap();
+    app.wait_for("id:side >> text:Studio setup").unwrap();
+    app.press(open).unwrap();
+    app.wait_for("id:record >> text:Studio setup").unwrap();
+    assert!(app.screen().selected(peer).unwrap());
+    assert!(!app.screen().selected(PREP).unwrap());
+    app.press(PREP).unwrap();
+    app.wait_for("id:record >> text:Record for staging setup")
+        .unwrap();
+    assert!(!app.screen().selected(peer).unwrap());
+    assert!(app.screen().selected(PREP).unwrap());
+    app.send_host_event("remote-task", serde_json::json!(false))
+        .unwrap();
+    app.wait_for(offline).unwrap();
+    assert!(!app.screen().enabled(offline).unwrap());
+    assert!(!app.screen().enabled(TAKE).unwrap());
+    app.press(BACK).unwrap();
+    app.wait_for(INBOX).unwrap();
+}
+
+#[test]
+fn new_task_from_the_board_returns_to_baka_unlike_a_regular_draft() {
+    let mut app = workbench();
+    let new_task = "id:board >> role:button[New task]";
+    app.wait_for(INBOX).unwrap();
+    app.wait_for(BOARD).unwrap();
+    assert!(!app.screen().matches("role:button[New task]").unwrap());
+    app.press(BOARD).unwrap();
+    app.wait_for(new_task).unwrap();
+    app.press(new_task).unwrap();
+    app.wait_for("id:main >> text:New task").unwrap();
+    app.wait_for(BACK).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(!app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().matches(TAKE).unwrap());
+    assert!(!app.screen().matches(HAND_BACK).unwrap());
+    assert!(app.screen().matches(CHAT).unwrap());
+    app.press(BACK).unwrap();
+    app.wait_for(INBOX).unwrap();
+    assert!(!app.screen().matches(BACK).unwrap());
+    app.press("role:button[New conversation]").unwrap();
+    app.wait_for("id:main >> text:New conversation").unwrap();
+    assert!(!app.screen().matches("role:button[New task]").unwrap());
     assert!(!app.screen().matches(BACK).unwrap());
 }
 
@@ -377,6 +615,8 @@ fn handing_a_chat_to_baka_keeps_the_chat_and_opens_the_same_conversation() {
     app.press(task).unwrap();
     app.wait_for("id:main >> text:Main task").unwrap();
     assert!(app.screen().selected(task).unwrap());
+    assert!(!app.screen().selected(CHAT).unwrap());
+    app.wait_for("id:record >> text:Main task").unwrap();
     app.wait_for(BACK).unwrap();
 }
 
@@ -464,7 +704,7 @@ fn right_clicking_a_review_task_offers_all_actions_without_opening_the_task() {
     app.wait_for("text:Restored Record for Release notes")
         .unwrap();
     app.wait_for(REVIEW).unwrap();
-    app.wait_for("id:main >> text:Baka inbox").unwrap();
+    app.wait_for(INBOX).unwrap();
 }
 
 #[test]
@@ -473,20 +713,22 @@ fn work_rows_only_offer_valid_comparisons_and_reminders() {
     let compare = "role:menuitem[Open beside]";
     app.wait_for(REVIEW).unwrap();
     app.press(REVIEW).unwrap();
-    app.wait_for("id:main >> text:Record for Release notes")
+    app.wait_for("id:record >> text:Record for Release notes")
         .unwrap();
     app.right_click(REVIEW).unwrap();
     app.wait_for("role:menuitem[Mark as done]").unwrap();
     assert!(!app.screen().matches(compare).unwrap());
     app.press_key("escape").unwrap();
     app.press(WAITING).unwrap();
-    app.wait_for("id:main >> text:Record for Deploy staging")
+    app.wait_for("id:record >> text:Record for Deploy staging")
         .unwrap();
     app.right_click(WAITING).unwrap();
     app.wait_for("role:menuitem[Mute reminder]").unwrap();
     assert!(!app.screen().matches("role:menuitem[Mark as done]").unwrap());
     app.press(compare).unwrap();
-    app.wait_for("text:Alongside session-prep").unwrap();
+    app.wait_for("id:side >> text:Record for staging setup")
+        .unwrap();
+    assert!(app.screen().selected(DEPLOY).unwrap());
 }
 
 #[test]

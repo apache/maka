@@ -38,6 +38,45 @@ use std::collections::BTreeSet;
 const ITEMS: &str = "work_item/";
 const CURSORS: &str = "cursor/";
 
+impl AppendBakaOutbox {
+    pub(super) fn check_handoff(
+        &self,
+        db: &rusqlite::Connection,
+        card: &BakaHandoff,
+    ) -> Result<(), RootError> {
+        let remote_key = card.root_id.as_ref().map(|root| {
+            WorkMemberRef {
+                root_id: root.clone(),
+                session_id: card.session_id.clone(),
+            }
+            .qualified_id()
+        });
+        let key = remote_key.as_deref().unwrap_or(&card.session_id);
+        let (_, watch) = self.read_optional::<Watch>(db, &watch_key(key))?;
+        let direct = watch.filter(|watch| watch.mode == WorkMode::Direct);
+        let active = match (&card.root_id, direct) {
+            (Some(root), Some(watch)) => watch.remote.is_some_and(|work| {
+                let member = work.snapshot.member;
+                work.manager_session_id == self.session
+                    && member.root_id == *root
+                    && member.session_id == card.session_id
+                    && !member.archived
+            }),
+            (None, Some(watch)) if watch.remote.is_none() => {
+                maka_event_log::sessions::read_visible_session::<serde::de::IgnoredAny>(db, key)?
+                    .is_some_and(|session| !session.archived)
+            }
+            _ => false,
+        };
+        if !active {
+            return Err(RootError::InvalidTransition(format!(
+                "handoff.sessionId '{key}' must refer to an active managed Agent session in direct mode"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkItemRecord {
@@ -316,45 +355,29 @@ impl Owner {
         }
 
         let mut choices = BTreeMap::<String, Vec<BakaOpenChoice>>::new();
-        let mut linked = BTreeMap::<(u64, String), BTreeSet<String>>::new();
+        let mut linked = BTreeMap::<(u64, &str), Vec<&String>>::new();
         for (id, (_, item)) in &records {
             for (choice, link) in &item.choice_ids {
                 if link.source.root_id == self.data_source.state_domain
                     && link.source.session_id == baka
                 {
-                    linked
-                        .entry((link.sequence, choice.clone()))
-                        .or_default()
-                        .insert(id.clone());
+                    linked.entry((link.sequence, choice)).or_default().push(id);
                 }
             }
         }
-        for card in self
-            .baka
-            .read_open_choices(baka)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            let mut targets = linked
-                .remove(&(card.sequence, card.choices.id.clone()))
-                .unwrap_or_default();
-            if let Some(worker) = self
+        if !linked.is_empty() {
+            for card in self
                 .baka
-                .outbox_message(baka, card.sequence)
-                .await?
-                .and_then(|m| m.worker_session_id)
-                && let Some((id, (_, watch))) =
-                    watches.get_key_value(&self.work_member(None, &worker)?)
+                .read_open_choices(baka)
+                .await
+                .map_err(|e| e.to_string())?
             {
-                targets.insert(
-                    watch
-                        .work_item_id
-                        .clone()
-                        .unwrap_or_else(|| id.qualified_id()),
-                );
-            }
-            for id in targets {
-                choices.entry(id).or_default().push(card.clone());
+                let Some(targets) = linked.get(&(card.sequence, card.choices.id.as_str())) else {
+                    continue;
+                };
+                for &id in targets {
+                    choices.entry(id.clone()).or_default().push(card.clone());
+                }
             }
         }
         let mut items = Vec::new();

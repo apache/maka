@@ -1229,7 +1229,6 @@ impl Owner {
                 Some((revision, WorkMode::Delegated)) => BackgroundGuard::Watch {
                     worker: worker_session,
                     revision,
-                    mode: WorkMode::Delegated,
                 },
                 None if watches.iter().any(|watch| !watch.request.managed_at_send) => {
                     BackgroundGuard::Target(None)

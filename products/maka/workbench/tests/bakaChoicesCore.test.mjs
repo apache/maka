@@ -61,7 +61,6 @@ import {
   bakaTurnStartTimestamps,
   createBakaTranscriptCore,
   reportedImageSession,
-  reportedWorker,
 } from '../app/bakaTranscriptCore.ts';
 import { exportMessageFromBakaMessage } from '../app/messageExport.ts';
 import { isBakaMessageExportable } from '../app/messageExportSelectionCore.ts';
@@ -1994,22 +1993,6 @@ test('bakaTranscriptCore falls back cleanly to legacy after=0 paging on real jso
     assert.equal(core.hasMoreBefore(), false, rejection);
     core.close();
   }
-});
-
-test('reportedWorker resolves worker attribution from raw origin, WorkGroup, and FoldedWork', () => {
-  assert.equal(
-    reportedWorker([{ turnId: 't1', origin: { kind: 'baka_worker', sessionId: 'w-raw' } }], 't1'),
-    'w-raw',
-  );
-  assert.equal(
-    reportedWorker([{ turnId: 't2', work: { reportedWorker: 'w-group' } }], 't2'),
-    'w-group',
-  );
-  assert.equal(
-    reportedWorker([{ turnId: 't3', foldedWork: { reportedWorker: 'w-folded' } }], 't3'),
-    'w-folded',
-  );
-  assert.equal(reportedWorker([{ turnId: 't4', foldedWork: {} }], 't4'), undefined);
 });
 
 test('reportedImageSession resolves folded WorkGroup and FoldedWork multi-worker attachments and rejects ambiguous ids', () => {

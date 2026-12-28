@@ -64,6 +64,13 @@ export type BakaWorkbench = {
   openBoard(): void;
   archive(item: WorkItem): void;
   openBaka(): void;
+  newTask(): void;
+  draftRootId(): string | null;
+  canNewTask(): boolean;
+  openMember(ref: ScopedSessionRef): Promise<boolean>;
+  itemFor(ref: ScopedSessionRef): WorkItem | undefined;
+  bindDirect(manager: string, ref: ScopedSessionRef): Promise<void>;
+  setMode(item: WorkItem, mode: WorkItem['mode']): void;
   openItem(item: WorkItem): void;
   besideTarget(item: WorkItem): ScopedSessionRef | null;
   openBeside(ref: ScopedSessionRef): void;
@@ -102,16 +109,18 @@ export function workForRoot(root: string) {
   return { sessionId: snapshot?.sessionId, native: native ?? emptyWorkers };
 }
 
+function boardItem(item: WorkItem): WorkItem | undefined {
+  if (!item.members.some((member) => member.archived)) return item;
+  const members = item.members.filter((member) => !member.archived);
+  if (members.length) return { ...item, members };
+  return item.bucket === 'accepted' ? item : undefined;
+}
+
 function boardItems(snapshot: WorkSnapshot): WorkItem[] {
   const items: WorkItem[] = [];
   for (const item of snapshot.items) {
-    if (!item.members.some((member) => member.archived)) {
-      items.push(item);
-      continue;
-    }
-    const members = item.members.filter((member) => !member.archived);
-    if (members.length) items.push({ ...item, members });
-    else if (item.bucket === 'accepted') items.push(item);
+    const visible = boardItem(item);
+    if (visible) items.push(visible);
   }
   return items;
 }
@@ -349,6 +358,22 @@ export function createBakaWorkCatalog(options: {
     nativeWorkers: (root: string) => workForRoot(root)?.native,
     adopt: ({ sessionId, rootId }: ScopedSessionRef) =>
       mutate({ kind: 'adopt', sessionId, rootId }),
+    itemFor(ref: ScopedSessionRef) {
+      const item = snapshot()?.managed.get(sessionKey(ref));
+      return item && boardItem(item);
+    },
+    async bindDirect(manager: string, { rootId, sessionId }: ScopedSessionRef) {
+      if (manager !== options.managerRootId() || !online(manager) || !online(rootId))
+        throw new UiError('The computer is unavailable.');
+      await change(manager, {
+        kind: 'adopt',
+        rootId,
+        sessionId,
+        mode: 'direct',
+      });
+    },
+    setMode: (item: WorkItem, mode: WorkItem['mode']) =>
+      mutate({ kind: 'set_mode', id: item.id, mode }),
     accept: (item: WorkItem) => mutate({ kind: 'accept', id: item.id }),
     archive: (item: WorkItem) => void archive(item).catch(reportChange),
     mute: (item: WorkItem) =>

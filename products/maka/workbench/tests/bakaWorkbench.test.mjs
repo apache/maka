@@ -30,6 +30,7 @@ import { workspaceSessions } from '../app/sessionNesting.ts';
 import assert from 'node:assert/strict';
 import {
   attentionItems,
+  canHandOff,
   shouldOpenBaka,
   workMember,
   workItemsOn,
@@ -45,6 +46,17 @@ test('desktop startup respects session targets, explicit restores and WSL launch
   assert.equal(shouldOpenBaka(true, { kind: 'agent' }, null, null), false);
   assert.equal(shouldOpenBaka(true, undefined, 'one', null), false);
   assert.equal(shouldOpenBaka(true, undefined, null, 'linux'), false);
+});
+
+test('handoff needs a live member, including in a partially archived group', () => {
+  const archived = { archived: true, adopted: false };
+  const live = { rootId: 'desk', archived: false, adopted: true };
+  const offline = { ...live, rootId: 'lab' };
+  const online = (root) => root === 'desk';
+  assert.equal(canHandOff({ members: [] }, online), false);
+  assert.equal(canHandOff({ members: [archived] }, online), false);
+  assert.equal(canHandOff({ members: [archived, live] }, online), true);
+  assert.equal(canHandOff({ members: [live, offline] }, online), false);
 });
 
 test('opening a group remembers only surviving members, then prefers attention, activity and recency', () => {

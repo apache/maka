@@ -427,13 +427,13 @@ export function Workbench(props: {
   const layout = computed(() =>
     workbenchLayout(
       props.sidebarWidth(),
-      fullscreen() ? 0 : (props.sides?.().length ?? 0),
+      fullscreen() || props.visible?.() === false ? 0 : (props.sides?.().length ?? 0),
       props.previewShown() && !fullscreen(),
     ),
   );
   const preview = () => fullscreen() || layout().previewDocked;
   const browser = () => props.expanded() && layout().canDock;
-  const room = () => (fullscreen() ? 0 : layout().slots);
+  const room = () => (fullscreen() || props.visible?.() === false ? 0 : layout().slots);
   const sideOverlay = () => !fullscreen() && layout().sideOverlay;
   const previewOverlay = () => !terminal && props.previewShown() && !preview();
   const mobileDrawer = () => !terminal && isCompactViewport() && props.expanded() && !fullscreen();
@@ -705,44 +705,68 @@ export function Workbench(props: {
   const sides = () => props.sides?.() ?? [];
   const sidePanels = () => (
     <Each of={rtl() ? sides().slice().reverse() : sides()} key={(pane) => pane}>
-      {(pane, index) => (
-        <ResizablePanel
-          visible={
-            !fullscreen() &&
-            sidePaneVisible(
-              rtl() ? sides().length - 1 - index() : index(),
-              sideOverlay() ? 1 : room(),
-              preferredSide(),
-            )
-          }
-          size={terminal || sideOverlay() ? undefined : SECOND_WIDTH}
-          minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
-          style={
-            sideOverlay()
-              ? {
-                  ...cardStyle(),
-                  position: 'absolute',
-                  top: 0,
-                  bottom: 0,
-                  [rtl() ? 'right' : 'left']: Math.max(
-                    0,
-                    paneWidth() + 2 * lineWidth() - overlayWidth(),
-                  ),
-                  width: overlayWidth(),
-                  zIndex: 10,
-                }
-              : cardStyle()
-          }
-        >
-          <View
-            disabled={previewOverlay()}
-            accessibilityElementsHidden={previewOverlay()}
-            style={{ flex: 1, minHeight: 0 }}
+      {(pane, index) => {
+        const focused = signal(false);
+        return (
+          <ResizablePanel
+            visible={
+              props.visible?.() !== false &&
+              !fullscreen() &&
+              sidePaneVisible(
+                rtl() ? sides().length - 1 - index() : index(),
+                sideOverlay() ? 1 : room(),
+                preferredSide(),
+              )
+            }
+            size={terminal || sideOverlay() ? undefined : SECOND_WIDTH}
+            minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
+            style={
+              sideOverlay()
+                ? {
+                    ...cardStyle(),
+                    position: 'absolute',
+                    top: 0,
+                    bottom: 0,
+                    [rtl() ? 'right' : 'left']: Math.max(
+                      0,
+                      paneWidth() + 2 * lineWidth() - overlayWidth(),
+                    ),
+                    width: overlayWidth(),
+                    zIndex: 10,
+                  }
+                : cardStyle()
+            }
           >
-            {pane().render()}
-          </View>
-        </ResizablePanel>
-      )}
+            <View
+              disabled={previewOverlay()}
+              accessibilityElementsHidden={previewOverlay()}
+              onFocusIn={() => focused.set(true)}
+              onFocusOut={() => focused.set(false)}
+              style={{
+                flex: 1,
+                minHeight: 0,
+              }}
+            >
+              {pane().render()}
+              <If when={!terminal && focused()}>
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    left: 0,
+                    pointerEvents: 'none',
+                    borderWidth: 1,
+                    borderRadius: radius(PAGE_RADIUS),
+                    borderColor: C.line,
+                  }}
+                />
+              </If>
+            </View>
+          </ResizablePanel>
+        );
+      }}
     </Each>
   );
   const stageWidth = signal(preferredPreviewWidth());

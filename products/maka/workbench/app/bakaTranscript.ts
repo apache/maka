@@ -30,7 +30,6 @@ export {
   bakaTurnStartTimestamps,
   parseBakaMessageSequence,
   replyToBakaMessage,
-  reportedWorker,
   rowStartTimestamp,
   summarizeBakaReplyExcerpt,
   summarizeTextExcerpt,
@@ -44,28 +43,13 @@ export function createBakaTranscript(
   known: () => string | null | undefined = () => undefined,
 ) {
   const version = signal(0);
-  const workerIdsVersion = signal(0);
-  let lastWorkerIds: ReadonlySet<string> | null = null;
-  let core: ReturnType<typeof createBakaTranscriptCore> | undefined;
-  core = createBakaTranscriptCore(
+  const bound = createBakaTranscriptCore(
     host as never,
     sessionId,
-    () => {
-      if (core) {
-        const nextWorkerIds = core.workerSessionIds();
-        if (nextWorkerIds !== lastWorkerIds) {
-          lastWorkerIds = nextWorkerIds;
-          workerIdsVersion.set(workerIdsVersion() + 1);
-        }
-      }
-      version.set(version() + 1);
-    },
+    () => version.set(version() + 1),
     undefined,
-    // Read through a signal so a later answer from the application is noticed.
-    () => known(),
+    known,
   );
-  const bound = core;
-  lastWorkerIds = bound.workerSessionIds();
   return {
     isBaka: () => (version(), known(), bound.isBaka()),
     /** `unknown` until the Host answers; Chat must not treat unknown as ordinary. */
@@ -74,7 +58,6 @@ export function createBakaTranscript(
     outboxStatus: () => (version(), bound.outboxStatus()),
     forTurn: (turnId: string) => (version(), bound.forTurn(turnId)),
     turns: () => (version(), bound.turns()),
-    workerSessionIds: () => (workerIdsVersion(), bound.workerSessionIds()),
     latest: () => (version(), bound.latest()),
     hasMoreBefore: () => (version(), bound.hasMoreBefore()),
     coversBefore: (timestamp: number | null) => (version(), bound.coversBefore(timestamp)),

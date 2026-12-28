@@ -146,6 +146,7 @@ import {
   quietFocusStyle,
   radius,
   sidebarLabelStyle,
+  textTooltip,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
@@ -230,6 +231,7 @@ type SavedRoot = {
   sideSessions?: ScopedSessionRef[];
   managerRootId?: string;
   terminalSidebar?: boolean;
+  directDraft?: boolean;
   sidebarWidth?: number;
   settings: { model?: ModelSelection; page?: string; rootId?: string | null } | null;
 };
@@ -261,6 +263,7 @@ function App(
       kind: 'agent',
     },
   );
+  const directDraft = signal(saved?.directDraft ?? false);
   const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
   const rootId = computed(() => selection().rootId);
   const isLocalRoot = (id: string) => platform.os !== 'web' && id === localRootId;
@@ -589,6 +592,12 @@ function App(
       .filter((pane) => pane.ref.rootId === root)
       .map((pane) => pane.ref.sessionId);
   const besideSessionIds = (root = rootId()) => {
+    const rooms = activeRooms();
+    if (rooms) {
+      if (root !== rootId()) return [];
+      const id = rooms.sidePane?.().sessionId();
+      return id ? [id] : [];
+    }
     const card = sideCard()?.pane()?.ref;
     return card?.rootId === root ? [...besides(root), card.sessionId] : besides(root);
   };
@@ -638,21 +647,25 @@ function App(
                 cleanup(() => {
                   if (attached && pane.handle() === attached) pane.handle.set(null);
                 });
-                return owner().runtime.renderView(
-                  configuration.session,
-                  conversationSessionView,
-                  {
-                    shell: paneShell(pane),
-                    active: () => workspaceSurface() === 'conversations',
-                    firstMessage: opening?.text,
-                    firstQuotes: opening?.quotes,
-                    compact,
-                    attach(handle) {
-                      attached = handle;
-                      if (pane.handle() !== handle) pane.handle.set(handle);
-                    },
-                  },
-                  { loading: () => <ConversationSkeleton /> },
+                return (
+                  <BakaNavigationProvider value={bakaNavigation}>
+                    {owner().runtime.renderView(
+                      configuration.session,
+                      conversationSessionView,
+                      {
+                        shell: paneShell(pane),
+                        active: () => workspaceSurface() === 'conversations',
+                        firstMessage: opening?.text,
+                        firstQuotes: opening?.quotes,
+                        compact,
+                        attach(handle) {
+                          attached = handle;
+                          if (pane.handle() !== handle) pane.handle.set(handle);
+                        },
+                      },
+                      { loading: () => <ConversationSkeleton /> },
+                    )}
+                  </BakaNavigationProvider>
                 );
               }}
             </Each>
@@ -1376,7 +1389,7 @@ function App(
               },
             ]
           : []),
-        ...(main && roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
+        ...(main && roomWorkspace()?.sidePane ? [roomWorkspace()!.sidePane!()] : []),
       ];
     });
   const { flushSessionDraft, sessionRemoved, sessionChanged } = paneSessions(rootId);
@@ -1814,6 +1827,7 @@ function App(
     isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
+      directDraft?: boolean;
       anchor?: RecallAnchor;
 
       automations?: { rootId: string; sessionId: string | null } | null;
@@ -1843,9 +1857,15 @@ function App(
         if (!current()) return false;
         // Rooms stays mounted while Conversations shows; its side conversation must not, or the
         // session would be open in two panes.
-        const side = leavingPanes ? undefined : roomWorkspace()?.agentPane?.();
+        const side = roomWorkspace()?.sidePane?.();
         const sideId = side?.sessionId() ?? null;
-        if (side && sideId !== null && !(await side.close(sideId))) return false;
+        if (
+          side &&
+          sideId !== null &&
+          (!leavingPanes || (!changesRoot && next.sessionId === sideId)) &&
+          !(await side.close(sideId))
+        )
+          return false;
         if (!current()) return false;
       }
       if (!leavingPanes) {
@@ -1862,7 +1882,9 @@ function App(
           !options?.automations &&
           (pendingAutomations() !== null || Boolean(session()?.automationsOpen?.()));
         if (
-          (id !== original.sessionId || leavingAutomations) &&
+          (id !== original.sessionId ||
+            (id === null && directDraft() !== Boolean(options?.directDraft)) ||
+            leavingAutomations) &&
           session() &&
           !(await session()!.leave(current))
         )
@@ -1918,6 +1940,7 @@ function App(
         menuOpen.set(false);
         if (leavingPanes) sideSlot.set([]);
         else removeBoard();
+        directDraft.set(Boolean(options?.directDraft));
         pendingAutomations.set(options?.automations ?? null);
         pendingDraft.set(options?.draft ?? null);
         pendingWsl.set(null);
@@ -2735,7 +2758,10 @@ function App(
       return true;
     },
     get openBeside() {
-      return sideRoom() > 0 ? (id: string) => openBeside(agentRef(id)) : undefined;
+      if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;
+      return shell.visible() && sideRoom() > 0
+        ? (id: string) => openBeside(agentRef(id))
+        : undefined;
     },
     besideSessionIds,
     ...(platform.idiom === 'terminal'
@@ -2888,6 +2914,19 @@ function App(
     const ref = scopedSelection();
     return ref !== null && workCatalog.managed(ref);
   };
+  const canOpenBeside = (ref: ScopedSessionRef) => {
+    if (
+      blocked() ||
+      !work.online(ref.rootId) ||
+      !shell.openBeside ||
+      sameSession(ref, scopedSelection())
+    )
+      return false;
+    if (activeRooms())
+      return ref.rootId === rootId() && !besideSessionIds().includes(ref.sessionId);
+    return !sideFor(ref) && !inCard(ref);
+  };
+  const taskRoot = () => computerFilter() ?? rootId();
   const work: BakaWorkbench = {
     ...workCatalog,
     openBakaOn,
@@ -2906,9 +2945,8 @@ function App(
     },
     active: () =>
       shell.visible() &&
-      bakaEnabled() &&
       !automationsForCurrentRoot() &&
-      (work.isBakaSelected() || inTask()),
+      (directDraft() || (bakaEnabled() && (work.isBakaSelected() || inTask()))),
     enabled: bakaEnabled,
     selected: scopedSelection,
     isBakaSelected: () =>
@@ -2928,30 +2966,51 @@ function App(
       );
     },
     openBaka: () => void openBakaOn(managerRootId()),
-    openItem(item) {
-      const ref = workMember(item, memberHistory.get(memberKey(item)), (m) =>
-        work.online(m.rootId),
+    draftRootId: () => (directDraft() ? rootId() : null),
+    canNewTask() {
+      const root = roots().find((r) => r.rootId === taskRoot());
+      return (
+        !creationBlocked() && work.enabled() && work.online(taskRoot()) && !!root && canWrite(root)
       );
-      if (!ref) {
-        if (!item.members.length) work.openBaka();
-        return;
-      }
+    },
+    newTask() {
+      if (!work.canNewTask()) return;
+      const execution = taskRoot();
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
-      void openSessionOn(ref.rootId, ref.sessionId, { kind: ref.kind });
+      const generation = ++navigationGeneration;
+      void switchSelection(
+        { rootId: execution, sessionId: null, kind: 'agent' },
+        () =>
+          alive &&
+          !blocked() &&
+          generation === navigationGeneration &&
+          work.online(execution) &&
+          work.enabled(),
+        { directDraft: true },
+      );
+    },
+    openMember(ref) {
+      if (!work.online(ref.rootId)) return Promise.resolve(false);
+      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+      return openSessionOn(ref.rootId, ref.sessionId, { kind: ref.kind });
+    },
+    openItem(item) {
+      const ref = workMember(item, memberHistory.get(memberKey(item)), (member) =>
+        work.online(member.rootId),
+      );
+      if (ref) void work.openMember(ref);
+      else if (!item.members.length) work.openBaka();
     },
     besideTarget(item) {
-      if (!shell.visible() || blocked() || sideRoom() === 0) return null;
-      return workMember(item, memberHistory.get(memberKey(item)), (member) => {
-        const ref = workRef(member);
-        return (
-          work.online(ref.rootId) &&
-          !sameSession(ref, scopedSelection()) &&
-          !sideFor(ref) &&
-          !inCard(ref)
-        );
-      });
+      return workMember(item, memberHistory.get(memberKey(item)), (member) =>
+        canOpenBeside(workRef(member)),
+      );
     },
-    openBeside,
+    openBeside(ref) {
+      if (!canOpenBeside(ref)) return;
+      if (activeRooms()) shell.openBeside!(ref.sessionId);
+      else openBeside(ref);
+    },
     openAutomations: () => openAutomationsOn(rootId()),
     async openBoard() {
       const root = managerRootId();
@@ -3000,43 +3059,64 @@ function App(
     };
   };
   const newDiscovery = () => session()?.newDiscovery?.() ?? false;
+  const bakaRef = () => agentRef(work.sessionId()!, work.managerRootId());
   const bakaNavigation = {
     work,
     ownsDiscovery: () => work.enabled(),
     board: () => (
-      <If when={work.active() && work.isBakaSelected()}>
-        <Button
-          accessibilityLabel={tr('Task board')}
-          selected={Boolean(taskBoard())}
-          onPress={() => (taskBoard() ? closeBoard() : work.openBoard())}
-          style={{
-            ...controlStyle(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            paddingHorizontal: 10,
-            height: 28,
-            backgroundColor: taskBoard() ? C.line : 'transparent',
-          }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={quietFocusStyle()}
-          activeStyle={quietActiveStyle()}
-        >
-          <Icon name="inspector" size={15} color={C.secondary} />
-          <Text style={{ ...sidebarLabelStyle, color: C.text }}>{tr('Task board')}</Text>
-          <If when={work.attentionCount() > 0}>
-            <Text style={{ fontSize: fontSizes.small, color: C.accentText }}>
-              {String(work.attentionCount())}
-            </Text>
-          </If>
-          <If when={newDiscovery()}>
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }} />
-          </If>
-        </Button>
-      </If>
+      <>
+        <If when={work.enabled() && work.sessionId() && canOpenBeside(bakaRef())}>
+          <Button
+            accessibilityLabel={tr('Open Baka alongside')}
+            tooltip={textTooltip(() => tr('Open Baka alongside'))}
+            onPress={() => work.openBeside(bakaRef())}
+            style={{
+              ...controlStyle(),
+              width: 28,
+              height: 28,
+              paddingHorizontal: 0,
+              alignItems: 'center',
+            }}
+            hoverStyle={controlHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="baka" size={16} color={C.secondary} />
+          </Button>
+        </If>
+        <If when={work.active() && work.isBakaSelected()}>
+          <Button
+            accessibilityLabel={tr('Task board')}
+            selected={Boolean(taskBoard())}
+            onPress={() => (taskBoard() ? closeBoard() : work.openBoard())}
+            style={{
+              ...controlStyle(),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 10,
+              height: 28,
+              backgroundColor: taskBoard() ? C.line : 'transparent',
+            }}
+            hoverStyle={controlHoverStyle()}
+            focusStyle={quietFocusStyle()}
+            activeStyle={quietActiveStyle()}
+          >
+            <Icon name="inspector" size={15} color={C.secondary} />
+            <Text style={{ ...sidebarLabelStyle, color: C.text }}>{tr('Task board')}</Text>
+            <If when={work.attentionCount() > 0}>
+              <Text style={{ fontSize: fontSizes.small, color: C.accentText }}>
+                {String(work.attentionCount())}
+              </Text>
+            </If>
+            <If when={newDiscovery()}>
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }} />
+            </If>
+          </Button>
+        </If>
+      </>
     ),
-    inTask: () => work.active() && inTask(),
-    openBaka: work.openBaka,
+    canOpenBeside,
     needsYou: () =>
       !sidebarShown() &&
       work.isBakaSelected() &&
@@ -3102,6 +3182,7 @@ function App(
         !appUpdater.isInstalling() &&
         (runtimeFor(pane.ref.rootId)?.updateError() != null || !work.online(pane.ref.rootId)),
       openSession: (id) => openSide(pane, id === null ? null : agentRef(id, pane.ref.rootId)),
+      openInMain: (id) => void openSessionOn(pane.ref.rootId, id, { kind: 'room' }),
       openSettings: (model, page) => openSettingsFor(pane.ref.rootId, model, page),
       sidebarShown: () => true,
       sidebarDocked: () => true,
@@ -3178,7 +3259,11 @@ function App(
     hasStashedPendingDraft(rootId()) ||
     (activeViewOwner()?.rootId === rootId() && Boolean(session()?.draftOpen?.()));
   const showEmptyRoot = () =>
-    selected() === null && !isLocal() && !automationsForCurrentRoot() && !draftForCurrentRoot();
+    selected() === null &&
+    !directDraft() &&
+    !isLocal() &&
+    !automationsForCurrentRoot() &&
+    !draftForCurrentRoot();
   const fallbackSidebarVisible = sidebarShown;
   const toggleFallbackSidebar = () => {
     if (blocked()) return;
@@ -3516,6 +3601,7 @@ function App(
     connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
     openSession: (id) => (isLocal() ? openSession(id) : openSessionOn(localRootId, id)),
     get openBeside() {
+      if (workspaceSurface() === 'rooms') return isLocal() ? shell.openBeside : undefined;
       return shell.visible() && sideRoom() > 0
         ? (id: string) => openBeside(agentRef(id, localRootId))
         : undefined;
@@ -3595,6 +3681,7 @@ function App(
       if (workspaceSurface() === 'rooms') await roomWorkspace()?.flush();
       return {
         selection: selection(),
+        directDraft: directDraft(),
         computerFilter: computerFilter(),
         activeWslDistro: activeWslDistro(),
         targetRootId: targetRootId(),
@@ -3692,8 +3779,11 @@ function App(
           }
           closePreview={() => (activeRooms() ? activeRooms()!.closePreview() : closePreview())}
           sides={() =>
-            activeRooms()?.sides() ??
-            (workspaceSurface() !== 'conversations' ? [] : taskBoard() ? [taskBoard()!] : sides())
+            workspaceSurface() === 'rooms'
+              ? (roomWorkspace()?.sides() ?? [])
+              : taskBoard()
+                ? [taskBoard()!]
+                : sides()
           }
           preferredSide={() => activeRooms()?.preferredSide() ?? preferredSide()}
           card={() => (shell.visible() ? sideCard() : null)}
@@ -3964,6 +4054,14 @@ function App(
                           openSession: (id) => void openSession(id),
                           openSettings: (model, page) => shell.openSettings(model, page),
                           openRoom: (id) => void openSessionOn(root, id, { kind: 'room' }),
+                          get openRoomBeside() {
+                            if (blocked()) return undefined;
+                            if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;
+                            return shell.visible() && sideRoom() > 0
+                              ? (sessionId: string) =>
+                                  openBeside({ rootId: root, sessionId, kind: 'room' })
+                              : undefined;
+                          },
                           flushSessionDraft,
                           sessionRemoved,
                           sessionChanged,

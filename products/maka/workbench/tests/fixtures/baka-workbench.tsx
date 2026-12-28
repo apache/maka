@@ -17,19 +17,20 @@
  * under the License.
  */
 
-import { host as nshHost, mount, signal, Text, View } from 'nsh';
+import { host as nshHost, type JSX, mount, signal, Text, View } from 'nsh';
 import { defaultBakaAppearance, type BakaAppearance } from '../../app/bakaAppearance';
 import { visualState, workbenchAvatar } from '../../app/bakaAvatarState';
 import { BakaCapsule, bakaCapsuleLayout } from '../../app/BakaCapsule';
 import type { WorkspaceBrowserFleet } from '../../app/ComputerFilterPopover';
 import { BakaComposerActions } from '../../app/BakaComposerActions';
+import { BakaHandoffCard } from '../../app/BakaReply';
 import { BakaTaskBoard } from '../../app/BakaTaskBoard';
 import { type BakaWorkbench, createBakaWorkCatalog, type WorkItem } from '../../app/bakaWorkbench';
 import { sameSession, workMember, workRef } from '../../app/bakaWorkbenchCore';
 import { createBrowsing, type BrowserProject, type BrowserSession } from '../../app/browsing';
 import { DiscoveryPanel } from '../../app/DiscoveryPanel';
 import { Toaster } from '../../app/Feedback';
-import { type Host, type Input, HostProvider } from '../../app/host';
+import { type Host, HostProvider, type Input } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { createRoomWorkspace } from '../../app/RoomWorkspace';
 import { createRootCatalog } from '../../app/rootCatalog';
@@ -113,11 +114,22 @@ function task(id: string, title: string, bucket: WorkItem['bucket']): WorkItem {
 function Fixture() {
   installWorkbenchLocaleCatalog();
   const baseNow = Date.now();
-  const board = signal(false);
-  const closeBoard = () => board.set(false);
+  const side = signal<{ ref?: ScopedSessionRef; render(): JSX.Element } | null>(null);
+  const closeSide = () => side.set(null);
+  const board = () => side() === boardPane;
   const action = signal('');
-  const selection = signal<ScopedSessionRef | null>(null);
-  const selected = () => (selection()?.rootId === 'local' ? selection()!.sessionId : null);
+  const taskDraft = Symbol('task');
+  const selection = signal<ScopedSessionRef | null | typeof taskDraft>(null);
+  const selectedRef = () => {
+    const ref = selection();
+    return ref === taskDraft ? null : ref;
+  };
+  const selected = () => (selectedRef()?.rootId === 'local' ? selectedRef()!.sessionId : null);
+  const canOpenBeside = (ref: ScopedSessionRef) =>
+    work.online(ref.rootId) &&
+    !sameSession(ref, selectedRef()) &&
+    !sameSession(ref, side()?.ref ?? null);
+  const handoff = signal<'local' | 'remote' | null>(null);
   const deploy = task('deploy', 'Deploy staging', 'needs_you');
   deploy.members.unshift({
     ...deploy.members[0]!,
@@ -126,7 +138,7 @@ function Fixture() {
     waiting: false,
     working: true,
   });
-  const items = [
+  let items = [
     task('notes', 'Release notes', 'to_review'),
     deploy,
     task('docs', 'Publish docs', 'accepted'),
@@ -149,6 +161,7 @@ function Fixture() {
     makeSession('baka-root', 'Baka inbox', baseNow),
     ...bakaWorkers,
   ];
+  const title = (id: string) => sessions.find((session) => session.id === id)!.title;
   const waitingChild = makeSession('s-main-child', 'Pending approval', baseNow - 15_000, {
     parentSessionId: 's-main',
     activity: 'waiting',
@@ -157,10 +170,21 @@ function Fixture() {
   const roots = signal<RootInfo[]>([]);
   type Snapshot = { sessionId: string; items: WorkItem[] };
   let notify: (snapshot: Snapshot | null) => void;
+  const peer = { ...deploy.members[0]!, rootId: 'remote', title: 'Studio setup' };
+  nshHost.on('baka-handoff', (root) => {
+    if (root === 'remote') {
+      items = items.map((item) =>
+        item === deploy ? { ...item, members: [...item.members, peer] } : item,
+      );
+      notify({ sessionId: 'baka-root', items });
+    }
+    handoff.set(root === 'remote' ? 'remote' : 'local');
+  });
   const selfActivity = signal<'working' | 'idle'>('idle');
   const unread = signal(false);
   nshHost.on('baka-status', (status: unknown) => {
-    notify({ sessionId: 'baka-root', items: [] });
+    items = [];
+    notify({ sessionId: 'baka-root', items });
     selfActivity.set(status === 'working' ? 'working' : 'idle');
     unread.set(status === 'unread');
   });
@@ -241,15 +265,13 @@ function Fixture() {
       const archived = input.action === 'archive';
       const updated = { ...session, archived, revision: session.revision + 1 };
       sessions[sessions.indexOf(session)] = updated;
-      notify({
-        sessionId: 'baka-root',
-        items: items.map((item) => ({
-          ...item,
-          members: item.members.map((member) =>
-            member.sessionId === updated.id ? { ...member, archived } : member,
-          ),
-        })),
-      });
+      items = items.map((item) => ({
+        ...item,
+        members: item.members.map((member) =>
+          member.sessionId === updated.id ? { ...member, archived } : member,
+        ),
+      }));
+      notify({ sessionId: 'baka-root', items });
       return reply({ kind: 'changed', session: updated });
     },
     async subscribe(
@@ -349,10 +371,7 @@ function Fixture() {
       if (endpoint !== 'agent' || method !== 'changeBakaWorkItem')
         throw new Error('Unexpected method');
       if (input.kind === 'detach_item' && input.id === 'notes') {
-        notify({
-          sessionId: 'baka-root',
-          items: items.filter((item) => item.id !== 'notes'),
-        });
+        items = items.filter((item) => item.id !== 'notes');
       } else if (
         input.kind === 'adopt' &&
         input.rootId === 'local' &&
@@ -361,8 +380,15 @@ function Fixture() {
         const adopted = task('adopted', 'Main task', 'to_review');
         adopted.members[0]!.sessionId = input.sessionId;
         adopted.members[0]!.adopted = true;
-        notify({ sessionId: 'baka-root', items: [...items, adopted] });
+        items = [...items, adopted];
+      } else if (input.kind === 'set_mode') {
+        items = items.map((item) => (item.id === input.id ? { ...item, mode: input.mode } : item));
+      } else if (input.kind === 'accept') {
+        items = items.map((item) =>
+          item.id === input.id ? { ...item, bucket: 'accepted', statusOverride: 'accepted' } : item,
+        );
       } else throw new Error('Unexpected work change ' + JSON.stringify(input));
+      notify({ sessionId: 'baka-root', items });
       return reply({ id: 'sessionId' in input ? input.sessionId : input.id });
     },
   } as unknown as Host;
@@ -384,30 +410,35 @@ function Fixture() {
       action.set(`${session.archived ? 'Archived' : 'Restored'} ${session.title}`);
     },
   });
-  const select = (id: string | null) => {
-    closeBoard();
-    selection.set(id === null ? null : { rootId: 'local', sessionId: id, kind: 'agent' });
+  const select = (id: string | null | typeof taskDraft | ScopedSessionRef) => {
+    closeSide();
+    selection.set(typeof id === 'string' ? { rootId: 'local', sessionId: id, kind: 'agent' } : id);
   };
   const work: BakaWorkbench = {
     ...workCatalog,
     visualState: () => visualState(work.avatar()),
     openBakaOn: async (rootId) => {
-      selection.set({ rootId, sessionId: 'baka-root', kind: 'agent' });
+      select({ rootId, sessionId: 'baka-root', kind: 'agent' });
       return true;
     },
     active: () => {
-      const ref = work.selected();
-      return work.enabled() && ref !== null && (work.isBakaSelected() || work.managed(ref));
+      const ref = selectedRef();
+      return (
+        work.enabled() &&
+        (selection() === taskDraft || work.isBakaSelected() || (!!ref && work.managed(ref)))
+      );
     },
     enabled: () => workCatalog.available() === true,
-    selected: selection,
-    isBakaSelected: () => selected() !== null && selected() === work.sessionId(),
+    isBakaSelected: () => selectedRef()?.rootId === 'local' && selected() === work.sessionId(),
+    selected: selectedRef,
+    canNewTask: () => true,
+    draftRootId: () => (selection() === taskDraft ? 'local' : null),
     sessionId: () => workCatalog.snapshot()?.sessionId ?? null,
     avatar: () =>
       workbenchAvatar(
         work.items(),
         { activity: selfActivity() },
-        unread() && selected() !== work.sessionId(),
+        unread() && !work.isBakaSelected(),
       ),
     openBaka: () =>
       void selectBakaOnRoot({
@@ -420,30 +451,45 @@ function Fixture() {
           return true;
         },
       }),
+    newTask: () => select(taskDraft),
     openItem(item) {
-      closeBoard();
-      selection.set(workMember(item, undefined, (m) => work.online(m.rootId)));
+      const ref = workMember(item, undefined, (member) => work.online(member.rootId));
+      if (ref) void work.openMember(ref);
+      else if (!item.members.length) work.openBaka();
     },
-    besideTarget: (item) =>
-      workMember(
-        item,
-        undefined,
-        (m) => !sameSession(workRef(m), work.selected()) && work.online(m.rootId),
-      ),
-    openBeside: ({ sessionId }) => action.set(`Alongside ${sessionId}`),
+    async openMember(ref) {
+      select(ref);
+      return true;
+    },
+    besideTarget: (item) => workMember(item, undefined, (m) => canOpenBeside(workRef(m))),
+    openBeside(ref) {
+      side.set({
+        ref,
+        render: () => (
+          <View testID="side">
+            <Header
+              title={sessionTitle(ref)}
+              commands={() => {}}
+              browser={{ ...browser(), close: closeSide }}
+            />
+          </View>
+        ),
+      });
+    },
     openBoard() {
       select(work.sessionId());
-      board.set(true);
+      side.set(boardPane);
     },
     openAutomations: () => action.set('Opened automations'),
   };
   work.openBaka();
+  const inbox = () => work.active() && work.isBakaSelected();
   const boardPane = {
     render: () => (
       <View testID="board" style={{ flex: 1 }}>
         <BakaTaskBoard
           work={work}
-          close={closeBoard}
+          close={closeSide}
           discoveries={() => <Text>Discovery plans</Text>}
         />
       </View>
@@ -484,6 +530,12 @@ function Fixture() {
       throw new Error('Unexpected room link');
     },
   });
+  const sessionTitle = (ref: ScopedSessionRef) => {
+    if (ref.rootId === 'remote')
+      return sameSession(ref, workRef(peer)) ? peer.title : 'Studio conversation';
+    return ref.sessionId === room.id ? rooms.title() : title(ref.sessionId);
+  };
+  const currentTitle = () => (selectedRef() ? sessionTitle(selectedRef()!) : 'New conversation');
   const roomWorkspace = {
     ...rooms,
     sides: () => [],
@@ -504,11 +556,11 @@ function Fixture() {
     activeRootId: () => 'local',
     roots,
     wslEnvs: () => [],
-    selectedRef: selection,
+    selectedRef,
     catalog,
     computerFilter: () => null,
     setComputerFilter() {},
-    openSession: selection.set,
+    openSession: select,
     newConversationOn: () => select(null),
     newConversationMulti: () => select(null),
     activateWsl() {},
@@ -528,8 +580,11 @@ function Fixture() {
         previewDialog={() => false}
         closePreview={() => {}}
         preview={() => null}
-        sides={() => (board() ? [boardPane] : [])}
-        closeSide={closeBoard}
+        sides={() => {
+          const pane = side();
+          return pane ? [pane] : [];
+        }}
+        closeSide={closeSide}
         navigation={() => (
           <View testID="navigation" style={{ flex: 1 }}>
             <WorkspaceBrowser
@@ -573,20 +628,19 @@ function Fixture() {
             work,
             ownsDiscovery: work.enabled,
             board: () => (
-              <If when={work.active() && selected() === work.sessionId()}>
+              <If when={inbox()}>
                 <Button
                   accessibilityLabel="Task board"
                   selected={board()}
-                  onPress={() => (board() ? closeBoard() : work.openBoard())}
+                  onPress={() => (board() ? closeSide() : work.openBoard())}
                 >
                   <Text>Task board</Text>
                 </Button>
               </If>
             ),
-            inTask: () =>
-              work.active() && Boolean(work.selected() && work.managed(work.selected()!)),
-            openBaka: work.openBaka,
-            needsYou: () => !expanded() && work.items().some((item) => item.bucket === 'needs_you'),
+            canOpenBeside,
+            needsYou: () =>
+              !expanded() && inbox() && work.items().some((item) => item.bucket === 'needs_you'),
             showSidebar: () => expanded.set(true),
           }}
         >
@@ -604,14 +658,7 @@ function Fixture() {
                       chooseModel={() => {}}
                     />
                   }
-                  title={
-                    roomActive()
-                      ? rooms.title()
-                      : selection()?.rootId === 'remote'
-                        ? 'Studio conversation'
-                        : (sessions.find((session) => session.id === selected())?.title ??
-                          'New conversation')
-                  }
+                  title={currentTitle()}
                   commands={() => {}}
                   browser={browser()}
                 />
@@ -637,7 +684,22 @@ function Fixture() {
                 }}
               />
             </If>
-            <If when={work.active() && selected() !== null && selected() === work.sessionId()}>
+            <If when={selectedRef() && work.managed(selectedRef()!)}>
+              <View testID="record">
+                <Text>{currentTitle()}</Text>
+              </View>
+            </If>
+            <If when={inbox()}>
+              <If when={handoff()}>
+                <BakaHandoffCard
+                  handoff={{
+                    rootId: handoff() === 'remote' ? peer.rootId : undefined,
+                    sessionId: 'session-prep',
+                    title: 'Staging setup',
+                    summary: 'Review the\n  staging configuration',
+                  }}
+                />
+              </If>
               <BakaComposerActions />
             </If>
             <Text>{action()}</Text>

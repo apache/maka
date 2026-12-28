@@ -323,6 +323,7 @@ mount(() => {
         </View>
         <View testID="baka-text">
           <BakaReply
+            bakaChat={() => true}
             messages={() => bakaText}
             sessionId="s1"
             quote={() => true}

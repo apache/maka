@@ -457,6 +457,10 @@
       "plugins/agent/state/migrations/0115_rename_bot_to_baka.sql": {
         "version": 115,
         "sha384": "f8799be2ff080c75cbc4893853c4a1128a8763f8d5238b7d3c3380f208c8ca6ece0040b3087ef101edbdcbf89c90f639"
+      },
+      "plugins/agent/state/migrations/0116_remove_outbox_worker_attribution.sql": {
+        "version": 116,
+        "sha384": "3083dbcd7e978983d01dca235c0973b3f21013aeab091d393785338026a1ef668707adada9e9384e72ab89ecc2f6fce2"
       }
     },
     "checkpoint-repository": {

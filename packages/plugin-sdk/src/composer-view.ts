@@ -372,6 +372,7 @@ export interface ComposerShelfStatus {
 }
 
 export interface ComposerViewInput<Element = unknown> {
+  messageTarget?(): string | null;
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;

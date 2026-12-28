@@ -20,12 +20,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  bakaReplyHeaders,
   bakaChatHidesRow,
   bakaTurnActivity,
   bakaTurnEnding,
   createBakaTranscriptCore,
-  describeBakaReplyMessages,
-  groupBakaReplyMessages,
   parseBakaMessageSequence,
   replyToBakaMessage,
   shouldAcknowledgeBakaReply,
@@ -467,173 +466,6 @@ test('a folded wake anchors the Baka SendUser reply without creating a direct pr
   assert.deepEqual(reply.anchor.position, anchor.position);
 });
 
-test('same turnId with two independent worker SendUser reports preserves attribution across reload', async () => {
-  const persistedOutbox = [
-    {
-      sequence: 1,
-      messageId: 'su-n1',
-      index: 0,
-      text: 'Ordinary 1.',
-      at: 1_700_000_000_000,
-      turnId: 'turn-shared',
-    },
-    {
-      sequence: 2,
-      messageId: 'su-n2',
-      index: 0,
-      text: 'Ordinary 2.',
-      at: 1_700_000_000_500,
-      turnId: 'turn-shared',
-    },
-    {
-      sequence: 3,
-      messageId: 'su-w1',
-      index: 0,
-      text: 'Git status checked.',
-      at: 1_700_000_001_000,
-      turnId: 'turn-shared',
-      workerSessionId: 'worker-git',
-    },
-    {
-      sequence: 4,
-      messageId: 'su-w1-extra',
-      index: 0,
-      text: 'Git status details.',
-      at: 1_700_000_001_500,
-      turnId: 'turn-shared',
-      workerSessionId: 'worker-git',
-    },
-    {
-      sequence: 5,
-      messageId: 'su-w2',
-      index: 0,
-      text: 'Docs counted.',
-      at: 1_700_000_002_000,
-      turnId: 'turn-shared',
-      workerSessionId: 'worker-docs',
-    },
-    {
-      sequence: 6,
-      messageId: 'su-w1-again',
-      index: 0,
-      text: 'Git follow-up.',
-      at: 1_700_000_003_000,
-      turnId: 'turn-shared',
-      workerSessionId: 'worker-git',
-    },
-  ];
-
-  // Simulate reloading history from bakaOutbox into a fresh transcript core.
-  const host = {
-    query: async (_endpoint, _method, input) => {
-      if (input.limit === 0) {
-        return { sessionId: SESSION, isBaka: true, through: 6, messages: [] };
-      }
-      return {
-        sessionId: SESSION,
-        isBaka: true,
-        through: 6,
-        nextAfter: null,
-        nextBefore: null,
-        messages: persistedOutbox.map((m) => ({ ...m })),
-      };
-    },
-    subscribe: async () => ({
-      next: () => new Promise(() => {}),
-      close: async () => {},
-    }),
-  };
-
-  let resolveReady;
-  const ready = new Promise((resolve) => {
-    resolveReady = resolve;
-  });
-  const transcript = createBakaTranscriptCore(host, SESSION, () => {
-    if (transcript.outboxStatus() === 'ready') resolveReady();
-  });
-  transcript.isBaka();
-  await ready;
-
-  const reloaded = transcript.forTurn('turn-shared');
-  assert.equal(reloaded.length, 6);
-  assert.deepEqual(
-    reloaded.map((m) => m.workerSessionId ?? null),
-    [null, null, 'worker-git', 'worker-git', 'worker-docs', 'worker-git'],
-  );
-
-  // Adjacent same-source messages share one group: [ordinary x2], [A x2], [B], [A] => 4 groups.
-  const groups = groupBakaReplyMessages(reloaded);
-  assert.equal(groups.length, 4);
-  assert.equal(groups[0].workerSessionId, undefined);
-  assert.deepEqual(
-    groups[0].messages.map((m) => m.sequence),
-    [1, 2],
-  );
-  assert.equal(groups[1].workerSessionId, 'worker-git');
-  assert.deepEqual(
-    groups[1].messages.map((m) => m.sequence),
-    [3, 4],
-  );
-  assert.equal(groups[2].workerSessionId, 'worker-docs');
-  assert.deepEqual(
-    groups[2].messages.map((m) => m.sequence),
-    [5],
-  );
-  assert.equal(groups[3].workerSessionId, 'worker-git');
-  assert.deepEqual(
-    groups[3].messages.map((m) => m.sequence),
-    [6],
-  );
-
-  transcript.close();
-});
-
-test('groupBakaReplyMessages uses explicit per-message workerSessionId uniformly and stays invariant across pagination', () => {
-  const unattributedTail = [
-    {
-      sequence: 10,
-      messageId: 'm10',
-      index: 0,
-      text: 'Part 1',
-      at: 1000,
-      turnId: 't-paged',
-    },
-    {
-      sequence: 11,
-      messageId: 'm11',
-      index: 0,
-      text: 'Part 2',
-      at: 1005,
-      turnId: 't-paged',
-    },
-  ];
-  const earlierAttributed = {
-    sequence: 9,
-    messageId: 'm9',
-    index: 0,
-    text: 'Earlier worker report',
-    at: 990,
-    turnId: 't-paged',
-    workerSessionId: 'worker-a',
-  };
-
-  // Without explicit workerSessionId, messages stay unattributed (never guessed from turn summaries).
-  const page1Groups = groupBakaReplyMessages(unattributedTail);
-  assert.equal(page1Groups.length, 1);
-  assert.equal(page1Groups[0].workerSessionId, undefined);
-  assert.equal(page1Groups[0].messages.length, 2);
-
-  // Loading an earlier attributed message into the same turn does not alter the tail's attribution.
-  const combinedGroups = groupBakaReplyMessages([earlierAttributed, ...unattributedTail]);
-  assert.equal(combinedGroups.length, 2);
-  assert.equal(combinedGroups[0].workerSessionId, 'worker-a');
-  assert.equal(combinedGroups[1].workerSessionId, undefined);
-  assert.deepEqual(
-    combinedGroups[1].messages.map((m) => m.sequence),
-    [10, 11],
-  );
-});
-
 test('Baka long user message preview uses 7-line width-aware threshold while ordinary chats keep 5 lines', () => {
   const sixLines = ['任务一', '', '任务二', '1. 独立执行', '2. 不要统一总结', '3. 不改文件'].join(
     '\n',
@@ -658,148 +490,25 @@ test('Baka long user message preview uses 7-line width-aware threshold while ord
   assert.ok(folded.endsWith('…'));
 });
 
-test('describeBakaReplyMessages keeps flat per-sequence layout stable when prepending older same-source messages', () => {
-  const isVisible = (m) => m.text.trim().length > 0 || Boolean(m.choices);
-  const tailOnly = [
-    {
-      sequence: 11,
-      messageId: 'm11',
-      index: 0,
-      text: 'Choose an option',
-      choices: { id: 'c1', prompt: 'Proceed?', mode: 'single', options: [], allowOther: false },
-      at: 2000,
-      turnId: 't-flat',
-      workerSessionId: 'worker-a',
-    },
-    {
-      sequence: 12,
-      messageId: 'm12',
-      index: 0,
-      text: 'Worker B summary',
-      at: 3000,
-      turnId: 't-flat',
-      workerSessionId: 'worker-b',
-    },
-  ];
-  const beforePrepend = describeBakaReplyMessages(tailOnly, isVisible);
-  assert.equal(beforePrepend.get(11)?.isFirstVisibleInGroup, true);
-  assert.equal(beforePrepend.get(11)?.isLastInGroup, true);
-  assert.equal(beforePrepend.get(11)?.groupIndex, 0);
-  assert.equal(beforePrepend.get(12)?.isGroupStart, true);
-  assert.equal(beforePrepend.get(12)?.groupIndex, 1);
-
-  // Prepending sequence 10 from the same worker shifts header ownership to 10 without changing
-  // sequence 11's key identity, keeping BakaChoiceCard mounted state intact.
-  const prepended = [
-    {
-      sequence: 10,
-      messageId: 'm10',
-      index: 0,
-      text: 'Earlier Worker A message',
-      at: 1000,
-      turnId: 't-flat',
-      workerSessionId: 'worker-a',
-    },
-    ...tailOnly,
-  ];
-  const afterPrepend = describeBakaReplyMessages(prepended, isVisible);
-  assert.equal(afterPrepend.get(10)?.isFirstVisibleInGroup, true);
-  assert.equal(afterPrepend.get(10)?.isLastInGroup, false);
-  assert.equal(afterPrepend.get(11)?.isFirstVisibleInGroup, false);
-  assert.equal(afterPrepend.get(11)?.isLastInGroup, true);
-  assert.equal(afterPrepend.get(11)?.workerSessionId, 'worker-a');
-  assert.equal(afterPrepend.get(12)?.isGroupStart, true);
-  assert.equal(afterPrepend.get(12)?.groupIndex, 1);
-  assert.equal(afterPrepend.get(12)?.workerSessionId, 'worker-b');
-});
-
-test('createBakaTranscriptCore tracks workerSessionIds incrementally with stable reference when unchanged', async () => {
-  const pages = [
-    [
-      {
-        sequence: 1,
-        messageId: 'm1',
-        index: 0,
-        text: 'Ordinary greeting',
-        at: 1000,
-        turnId: 't1',
-      },
-      {
-        sequence: 2,
-        messageId: 'm2',
-        index: 0,
-        text: 'Worker report',
-        at: 2000,
-        turnId: 't1',
-        workerSessionId: 'worker-alpha',
-      },
-    ],
-  ];
-  let resolveSubNext;
-  const host = {
-    query: async (_endpoint, _method, input) => {
-      if (input.limit === 0) {
-        return { sessionId: SESSION, isBaka: true, through: 2, messages: [] };
-      }
-      return {
-        sessionId: SESSION,
-        isBaka: true,
-        through: 2,
-        nextAfter: null,
-        nextBefore: null,
-        messages: pages[0],
-      };
-    },
-    subscribe: async () => ({
-      next: () =>
-        new Promise((resolve) => {
-          resolveSubNext = resolve;
-        }),
-      close: async () => {},
-    }),
+test('Baka headers follow visible replies and keep proactive discovery separate', () => {
+  const empty = { sequence: 10, messageId: 'm10', index: 0, text: '', at: 1000 };
+  const choice = {
+    ...empty,
+    sequence: 11,
+    messageId: 'm11',
+    at: 2000,
+    choices: { id: 'c1', prompt: 'Proceed?', mode: 'single', options: [], allowOther: false },
   };
-
-  let resolveReady;
-  const ready = new Promise((resolve) => {
-    resolveReady = resolve;
-  });
-  const transcript = createBakaTranscriptCore(host, SESSION, () => {
-    if (transcript.outboxStatus() === 'ready') resolveReady();
-  });
-  transcript.isBaka();
-  await ready;
-
-  const firstSet = transcript.workerSessionIds();
-  assert.deepEqual([...firstSet], ['worker-alpha']);
-
-  // A read_through tick with no new worker IDs must preserve the exact Set reference.
-  resolveSubNext?.({ sessionId: SESSION, through: 2 });
-  await settle();
-  assert.equal(transcript.workerSessionIds(), firstSet);
-  transcript.close();
-
-  // Opening a known Baka session triggers `changed()` synchronously during startup; reading
-  // `workerSessionIds()` inside `changed()` after binding must never fail or stall sync.
-  let syncReady;
-  const knownReady = new Promise((resolve) => {
-    syncReady = resolve;
-  });
-  let knownCore;
-  let syncCallbacks = 0;
-  knownCore = createBakaTranscriptCore(
-    host,
-    SESSION,
-    () => {
-      syncCallbacks += 1;
-      if (knownCore && knownCore.outboxStatus() === 'ready') syncReady();
-    },
-    undefined,
-    () => SESSION,
-  );
-  await knownReady;
-  assert.ok(syncCallbacks >= 1);
-  assert.deepEqual([...knownCore.workerSessionIds()], ['worker-alpha']);
-  knownCore.close();
+  const discovery = {
+    ...empty,
+    sequence: 12,
+    messageId: 'm12',
+    at: 3000,
+    discovery: { recordId: 'rec', workerSessionId: 'investigation', workerTurnId: 'turn' },
+  };
+  const reply = { sequence: 13, messageId: 'm13', index: 0, text: 'Done', at: 4000 };
+  assert.deepEqual([...bakaReplyHeaders([empty, choice, reply]).keys()], [11]);
+  assert.deepEqual([...bakaReplyHeaders([empty, choice, discovery, reply]).keys()], [11, 12, 13]);
 });
 
 test('native onTextLayout overflow helper handles proportional CJK, wide Latin, and markdown links accurately', () => {
@@ -883,11 +592,11 @@ test('replyToBakaMessage summarizes code/attachments/choices and setDraftReplyQu
   };
   assert.equal(summarizeBakaReplyExcerpt(choiceMsg), '确认发布到生产环境吗？');
 
-  const reply1 = replyToBakaMessage(codeMsg, 'baka-session', 'Baka', 2000, '检查运行环境');
+  const reply1 = replyToBakaMessage(codeMsg, 'baka-session', 'Baka', 2000);
   assert.ok(reply1);
   assert.equal(reply1.isReply, true);
   assert.equal(reply1.sourceMessageId, 'baka/4');
-  assert.equal(reply1.label, 'Baka · 检查运行环境');
+  assert.equal(reply1.label, 'Baka');
 
   const ordinaryQuote = { text: 'ordinary passage', label: 'Doc', note: 'keep this note' };
   const afterFirst = setDraftReplyQuote([ordinaryQuote], reply1, []);

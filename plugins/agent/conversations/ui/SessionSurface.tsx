@@ -198,13 +198,18 @@ import {
   type SessionRevealState,
 } from './sessionPoolCore';
 import {
+  changePendingWorkspace,
   clipAccessByRole,
   draftCreation,
+  prepareDraftSession,
+  type DraftTarget,
+  recordDraftReceipt,
+  setDraftTarget,
+  trackDraftCreation,
   draftHostPermissions,
   draftPermissionChange,
   hasPendingDraftEdits,
   resolveNewConversationStart,
-  resolvePendingWorkspaceTransition,
   stashPendingDraft,
   takePendingDraft,
 } from './draftPermissions';
@@ -434,10 +439,10 @@ type PendingDraft = {
   hostCapabilities: HostCapabilities;
   modelChosen: boolean;
   files: PendingFile[];
-  target: { kind: 'creating'; operationId: string } | { kind: 'session'; sessionId: string } | null;
+  target: DraftTarget;
   revision: number;
 };
-type SubmissionAttempt = object;
+type SubmissionAttempt = { slot: Signal<PendingDraft | null> };
 type Submission =
   | { kind: 'idle' }
   | { kind: 'preparing'; attempt: SubmissionAttempt }
@@ -716,28 +721,56 @@ export function createConversationUi(
       untracked(() => void owner.refresh().catch(report));
     }
   });
-  const initialPending =
-    !side && platform.idiom !== 'terminal' ? takePendingDraft<PendingDraft>(host.rootId) : null;
-  const pending = signal<PendingDraft | null>(initialPending);
+  const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
+  const effectiveFleet = () =>
+    navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const taskDraft = computed(() => {
+    const fleet = effectiveFleet();
+    return !side && fleet?.bakaWorkbench?.draftRootId() === host.rootId;
+  });
+  const draftSlot = (kind: 'chat' | 'task') => {
+    const slot = signal<PendingDraft | null>(
+      !side && platform.idiom !== 'terminal'
+        ? takePendingDraft<PendingDraft>(host.rootId, kind)
+        : null,
+    );
+    cleanup(() => {
+      const current = slot();
+      if (!current) return;
+      if (!side && platform.idiom !== 'terminal' && hasPendingDraftEdits(current)) {
+        stashPendingDraft(host.rootId, current, kind);
+      } else {
+        for (const file of current.files) file.file.dispose();
+      }
+    });
+    return slot;
+  };
+  const chat = draftSlot('chat');
+  const task = draftSlot('task');
+  const pendingSlot = () => (taskDraft() ? task : chat);
+  const pending = computed(() => pendingSlot()());
+  const taskIssue = computed(() => {
+    if (!taskDraft()) return null;
+    const work = effectiveFleet()!.bakaWorkbench!;
+    const manager = task()?.target?.managerRootId ?? work.managerRootId();
+    const computer = work.computerName(manager);
+    if (!work.online(manager)) return tr('{computer} is offline', { computer });
+    if (manager !== work.managerRootId())
+      return tr('Return to Baka on {computer} to send this task.', {
+        computer,
+      });
+    if (!work.enabled() || !work.online(host.rootId)) return tr('The computer is unavailable.');
+    return null;
+  });
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
     const current = pending();
-    if (current) pending.set({ ...current, ...patch, revision: current.revision + 1 });
+    if (current) pendingSlot().set({ ...current, ...patch, revision: current.revision + 1 });
   };
   const replacePending = (next: PendingDraft | null) => {
     const previous = pending();
-    pending.set(next);
+    pendingSlot().set(next);
     for (const file of previous?.files ?? []) file.file.dispose();
   };
-  cleanup(() => {
-    const current = pending();
-    if (!current) return;
-    if (!side && platform.idiom !== 'terminal' && hasPendingDraftEdits(current)) {
-      pending.set(null);
-      stashPendingDraft(host.rootId, current);
-      return;
-    }
-    replacePending(null);
-  });
   const recentWorkspaces = signal<RecentWorkspace[]>([]);
   const recentKnown = signal(platform.idiom === 'terminal' || !!side);
   const workspaceReady = signal(false);
@@ -749,8 +782,8 @@ export function createConversationUi(
     const write = recentWrite.then(async () => {
       const recent = (await host.setRecentWorkspace(path)) as RecentWorkspace[];
       if (!alive) return;
-      recentKnown.set(true);
       recentWorkspaces.set(recent);
+      recentKnown.set(true);
     });
     recentWrite = write.catch(() => {});
     return write;
@@ -898,15 +931,11 @@ export function createConversationUi(
     message: uiMessage('Choose a model.'),
   });
   const pendingModelInstance = signal<number | null>(null);
-  const pendingTarget = computed(() => pending()?.target ?? null);
-  const pendingCreated = computed(() => {
-    const target = pendingTarget();
+  const pendingCreated = (slot = pendingSlot()) => {
+    const target = slot()?.target;
     return target?.kind === 'session' ? target.sessionId : null;
-  });
-  const pendingCreateAttempt = computed(() => {
-    const target = pendingTarget();
-    return target?.kind === 'creating' ? target.operationId : null;
-  });
+  };
+  const pendingCreateUncertain = () => pending()?.target?.kind === 'creating';
   const pendingHandoff = computed(() => {
     const current = submission();
     return current.kind === 'handing_off' ? current.sessionId : null;
@@ -922,7 +951,6 @@ export function createConversationUi(
       current.kind === 'handing_off' ? { ...current, task: 'settled' } : { kind: 'idle' },
     );
   };
-  const pendingCreateUncertain = () => pendingCreateAttempt() !== null;
   let pendingModelGeneration = 0;
   const pendingDraftGeneration = signal(0);
   let pendingDefaultEpoch = 0;
@@ -1028,11 +1056,17 @@ export function createConversationUi(
       await pendingModel.refreshModel();
     })().catch(report);
   };
-  if (initialPending) {
-    refreshDefaultAccess();
-    if (initialPending.backend) void pendingModel.refreshModel();
-    else loadPendingDefaultModel();
-  }
+  effect(() => {
+    const slot = pendingSlot();
+    untracked(() => {
+      pendingDefaultEpoch++;
+      pendingModelGeneration++;
+      if (!slot()) return;
+      refreshDefaultAccess();
+      if (pendingBackend()) void pendingModel.refreshModel();
+      else loadPendingDefaultModel();
+    });
+  });
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   const composerEditor = signal<ComposerFocusHandle | null>(null);
@@ -1160,14 +1194,14 @@ export function createConversationUi(
   });
   let observedSession: string | null = null;
   let wasVisible = false;
-  const readPendingSession = async () => {
-    const id = pendingCreated();
+  const readPendingSession = async (slot = pendingSlot()) => {
+    const id = pendingCreated(slot);
     if (!id) return null;
     try {
       return await host.query('agent', 'observe', { sessionId: id });
     } catch (reason) {
       if (!unavailableSession(reason)) throw reason;
-      if (pendingCreated() === id) updatePending({ target: null });
+      if (pendingCreated(slot) === id) setDraftTarget(slot, null);
       return null;
     }
   };
@@ -1278,7 +1312,19 @@ export function createConversationUi(
           pendingReveal = request;
           armedReveal = { request, promise };
         }
-        const committed = await shell()!.openSession(id);
+        // The create receipt can arrive before the work-item subscription.
+        const submitting = submission();
+        const taskHandoff =
+          submitting.kind === 'handing_off' &&
+          submitting.sessionId === id &&
+          submitting.attempt.slot === task;
+        const committed = await (taskHandoff
+          ? effectiveFleet()!.bakaWorkbench!.openMember({
+              rootId: host.rootId,
+              sessionId: id,
+              kind: 'agent',
+            })
+          : shell()!.openSession(id));
         if (!committed || !stillLatest()) return false;
         if (priorFork && priorFork.id !== id && forkNotice()?.id === priorFork.id) {
           forkNotice.set(null);
@@ -1399,7 +1445,9 @@ export function createConversationUi(
     );
     const key = controlKey(method, input);
     if (unresolved || (!urgent && activeControls().has(key))) throw new ActionPending();
-    const pendingCreation = method === 'create' && pendingSending() && pendingWorkspace() !== null;
+    const current = submission();
+    const creating =
+      method === 'create' && current.kind === 'preparing' ? current.attempt.slot : null;
     if (!urgent) {
       const next = new Set(activeControls());
       next.add(key);
@@ -1407,34 +1455,17 @@ export function createConversationUi(
     }
     try {
       let result: any;
-      if (pendingCreation) {
-        const original = await host.beginControl(method, input);
-        updatePending({
-          target: { kind: 'creating', operationId: original.operationId },
-        });
-        for (;;) {
-          const event = await original.next();
-          if (event === null) throw new ActionPending();
-          if (event.kind === 'not_dispatched') {
-            updatePending({ target: null });
-            throw notExecuted(method);
-          }
-          if (event.kind === 'finished') {
-            if (
-              event.reply?.receipt?.kind === 'recorded' &&
-              event.reply.receipt.outcome?.kind === 'unknown'
-            )
-              updatePending({ target: null });
-            result = returned(method, event.reply);
-            updatePending({
-              target:
-                result.kind === 'created'
-                  ? { kind: 'session', sessionId: result.session.id }
-                  : null,
-            });
-            break;
-          }
-        }
+      if (creating) {
+        const manager =
+          creating === task ? effectiveFleet()!.bakaWorkbench!.managerRootId() : undefined;
+        const event = await trackDraftCreation(
+          creating,
+          await host.beginControl(method, input),
+          manager,
+        );
+        if (!event) throw new ActionPending();
+        if (event.kind === 'not_dispatched') throw notExecuted(method);
+        result = returned(method, event.reply);
       } else result = returned(method, (await host.control(method, input)).reply);
       if (method === 'respond' && result.kind === 'recorded') presentInteraction(input, result);
       return result;
@@ -1449,6 +1480,30 @@ export function createConversationUi(
         activeControls.set(next);
       }
     }
+  };
+  const prepareSession = (
+    attempt: SubmissionAttempt,
+    id: string | null,
+    workspace: BrowserWorkspace,
+    role: RoleSummary | null,
+    backend: ModelBackend,
+    hostCapabilities: Required<HostCapabilities>,
+  ) => {
+    if (attempt.slot !== pendingSlot() || taskIssue() !== null)
+      throw new UiError('The computer is unavailable.');
+    const work = attempt.slot === task ? effectiveFleet()!.bakaWorkbench! : null;
+    return prepareDraftSession(host.rootId, id, work, async (direct) => {
+      const result = await control(
+        'create',
+        draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities, direct),
+      );
+      if (result.kind !== 'created')
+        throw new UiError('Conversation creation rejected: {reason}', {
+          reason: result.reason ?? result.kind,
+        });
+      if (role) rememberUsedRole(role.slug, host.rootId);
+      return result.session.id as string;
+    });
   };
   const createForwardSession: ForwardDestinations['create'] = async (workspace, current) => {
     const backend = await resolveScopedCreateBackend({
@@ -1615,10 +1670,12 @@ export function createConversationUi(
     workspace: BrowserWorkspace,
     expectedSessionId = selected(),
     workspaceLabel?: string,
-    remember = true,
-    options?: { alreadyOpen?: boolean },
+    {
+      remember = true,
+      intent = 'current',
+    }: { remember?: boolean; intent?: 'new-chat' | 'current' } = {},
   ) => {
-    if (!alive || (!options?.alreadyOpen && selected() !== expectedSessionId)) return;
+    if (!alive || selected() !== expectedSessionId) return;
     if (platform.idiom !== 'terminal') {
       if (pendingSending() || pendingFileBusy() || pendingCreateUncertain()) return;
       let recentWorkspace = workspace;
@@ -1634,45 +1691,37 @@ export function createConversationUi(
         if (!observed.session.workspace.worktree)
           recentWorkspace = { kind: 'directory', path: label };
       }
-      if (!options?.alreadyOpen) {
-        if (!(await shell()!.openSession(null)) || !alive || selected() !== null) return;
-      } else if (selected() !== null) {
+      const currentSlot = () => (alive && selected() === null ? pendingSlot() : null);
+      let change;
+      try {
+        change = await changePendingWorkspace({
+          intent,
+          sessionId: expectedSessionId,
+          workspace,
+          workspaceLabel: label,
+          openSession: (id) => shell()!.openSession(id),
+          currentSlot,
+          readPendingSession,
+        });
+      } catch (reason) {
+        report(reason);
         return;
       }
-      const transition = resolvePendingWorkspaceTransition({
-        currentWorkspace: pendingWorkspace(),
-        nextWorkspace: workspace,
-        fromDraftScreen: expectedSessionId === null,
-        hasEdits: hasPendingDraftEdits(pending()),
-        currentRoleScope: pendingRole()?.scope ?? null,
-      });
-      if (transition.kind === 'keep') {
+      if (!change || change.slot !== currentSlot()) return;
+      if (change.kind === 'created') {
+        report(
+          new UiError(
+            'This conversation was already created. Finish sending it before changing workspaces.',
+          ),
+        );
+        return;
+      }
+      if (change.kind === 'keep') {
         overlay.set(null);
         focusComposer();
         return;
       }
-      if (transition.kind === 'update-workspace') {
-        if (pendingCreated()) {
-          try {
-            await readPendingSession();
-          } catch (reason) {
-            report(reason);
-            return;
-          }
-          if (pendingCreated()) {
-            report(
-              new UiError(
-                'This conversation was already created. Finish sending it before changing workspaces.',
-              ),
-            );
-            return;
-          }
-        }
-        updatePending({
-          workspace,
-          workspaceLabel: label,
-          ...(transition.clearRole ? { role: null } : {}),
-        });
+      if (change.kind === 'update-workspace') {
         if (remember) rememberWorkspace(recentWorkspace, label);
         pendingDraftGeneration.set(pendingDraftGeneration() + 1);
         pendingModelInstance.set(null);
@@ -1846,7 +1895,7 @@ export function createConversationUi(
       const action = resolveNewConversationStart({
         sessionId,
         bakaSessionId: bakaSession() ?? null,
-        hasPendingWorkspace: pendingWorkspace() !== null,
+        hasPendingWorkspace: chat() !== null,
         recentWorkspacePath: recentWorkspaces()[0]?.path ?? null,
       });
       switch (action.kind) {
@@ -1865,7 +1914,9 @@ export function createConversationUi(
           focusComposer();
           return;
         case 'directory':
-          void create({ kind: 'directory', path: action.path }, sessionId, action.path, false);
+          void create({ kind: 'directory', path: action.path }, sessionId, action.path, {
+            remember: false,
+          });
           return;
         case 'pick-workspace':
           void openWorkspacePicker(sessionId);
@@ -1875,8 +1926,10 @@ export function createConversationUi(
   };
   const removeSelected = async (sessionId: string) => {
     if (alive) {
-      if (pendingCreated() === sessionId) {
-        updatePending({ target: null });
+      for (const slot of [chat, task]) {
+        const target = slot()?.target;
+        if (target?.kind === 'session' && target.sessionId === sessionId)
+          setDraftTarget(slot, null);
       }
       const scope = browsing.scope();
       if (scope.kind === 'workspace' && scope.sessionId === sessionId)
@@ -2082,7 +2135,8 @@ export function createConversationUi(
       },
       confirmation,
       sending: pendingSending,
-      ready: () => workspaceReady() && !pendingCreateUncertain() && !pendingFileBusy(),
+      ready: () =>
+        taskIssue() === null && workspaceReady() && !pendingCreateUncertain() && !pendingFileBusy(),
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
@@ -2126,6 +2180,7 @@ export function createConversationUi(
           !owns() ||
           !workspace ||
           !workspaceReady() ||
+          taskIssue() !== null ||
           text !== pendingText() ||
           (expected !== undefined && expected !== confirmation()) ||
           (!text.trim() && files.length === 0) ||
@@ -2135,13 +2190,13 @@ export function createConversationUi(
           selected() !== null
         )
           return;
-        const attempt: SubmissionAttempt = {};
+        const attempt: SubmissionAttempt = { slot: pendingSlot() };
         submission.set({ kind: 'preparing', attempt });
         void (async () => {
           try {
             error.set('');
             const requireUnchangedDraft = () => {
-              if (pendingText() !== text)
+              if (pendingSlot() !== attempt.slot || attempt.slot()?.text !== text)
                 throw new UiError(
                   'The draft changed before confirmation. Send again to confirm it.',
                 );
@@ -2174,11 +2229,11 @@ export function createConversationUi(
                   ? `${details.kind === 'ready' ? details.choice.label : backendName(initialBackend)} · ${blockedEffort}`
                   : backendName(initialBackend),
               });
-            let id = pendingCreated();
+            let id = pendingCreated(attempt.slot);
             let sendFirst = true;
             if (id) {
-              const previous = await readPendingSession();
-              id = pendingCreated();
+              const previous = await readPendingSession(attempt.slot);
+              id = pendingCreated(attempt.slot);
               if (id && previous) {
                 const history = await host.query('agent', 'history', {
                   sessionId: id,
@@ -2192,18 +2247,7 @@ export function createConversationUi(
               }
             }
             const reusingSession = id !== null;
-            if (!id) {
-              const result = await control(
-                'create',
-                draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
-              );
-              if (result.kind !== 'created')
-                throw new UiError('Conversation creation rejected: {reason}', {
-                  reason: result.reason ?? result.kind,
-                });
-              if (role) rememberUsedRole(role.slug, host.rootId);
-              id = result.session.id as string;
-            }
+            id = await prepareSession(attempt, id, workspace, role, backend, hostCapabilities);
             requireUnchangedDraft();
             const effectiveAccess = isExternalBackend(backend) ? null : access;
             if (reusingSession || effectiveAccess !== null || requests !== null) {
@@ -2248,7 +2292,12 @@ export function createConversationUi(
               throw new UiError(
                 'The conversation draft changed. Open the conversation to review it.',
               );
-            if (!currentSubmission(attempt)) return;
+            if (
+              !currentSubmission(attempt) ||
+              pendingSlot() !== attempt.slot ||
+              taskIssue() !== null
+            )
+              return;
             prefills.set(id, { text, send: sendFirst, files, first: true });
             submission.set({ kind: 'handing_off', attempt, sessionId: id, task: 'pending' });
             const switched = await switchSession(id, {
@@ -2387,8 +2436,10 @@ export function createConversationUi(
         within: handle() !== null,
       });
   };
-  const commandNew = (context: ActionContext) => {
-    if (closeCommand(context) && !tryRouteRootCreation()) newConversation(context.sessionId);
+  const commandNew = async (context: ActionContext) => {
+    if (!closeCommand(context) || tryRouteRootCreation()) return;
+    if (context.sessionId === null && taskDraft() && !(await shell()!.openSession(null))) return;
+    newConversation(context.sessionId);
   };
   // The Baka is one persistent Session per installation; the first open creates it
   // in the current conversation's workspace, later opens return the same Session.
@@ -2923,6 +2974,7 @@ export function createConversationUi(
       if (
         !workspace ||
         !workspaceReady() ||
+        taskIssue() !== null ||
         goalCreating() ||
         pendingSending() ||
         pendingFileBusy() ||
@@ -2936,15 +2988,17 @@ export function createConversationUi(
       const access = clipAccessByRole(draftAccess(), role);
       const requests = pendingRequests();
       const { hostCapabilities } = draftHost();
+      const attempt: SubmissionAttempt = { slot: pendingSlot() };
       const owns = () =>
         alive &&
         selected() === null &&
+        pendingSlot() === attempt.slot &&
+        taskIssue() === null &&
         pendingWorkspace() === workspace &&
         pendingDraftGeneration() === generation;
       const requireOwner = () => {
         if (!owns()) throw new UiError('Conversation navigation was cancelled.');
       };
-      const attempt: SubmissionAttempt = {};
       goalCreating.set(true);
       submission.set({ kind: 'preparing', attempt });
       pendingGoalError.set('');
@@ -2966,18 +3020,9 @@ export function createConversationUi(
           unsupportedThinkingLevel(backend, model.choice)
         )
           throw new UiError('Choose a model.');
-        let id = pendingCreated();
+        let id = pendingCreated(attempt.slot);
         const reusingSession = id !== null;
-        if (!id) {
-          const result = await control(
-            'create',
-            draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
-          );
-          if (result.kind !== 'created')
-            throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
-          if (role) rememberUsedRole(role.slug, host.rootId);
-          id = result.session.id as string;
-        }
+        id = await prepareSession(attempt, id, workspace, role, backend, hostCapabilities);
         requireOwner();
         const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
@@ -3004,6 +3049,7 @@ export function createConversationUi(
           (prior.current.objective !== objective || prior.current.tokenBudget !== tokenBudget)
         )
           throw new UiError('Finish or cancel the current Goal before starting another.');
+        requireOwner();
         if (!prior.current) {
           const created = await control('changeGoal', {
             sessionId: id,
@@ -3141,7 +3187,7 @@ export function createConversationUi(
     if (overlay() !== null) return;
     const work = effectiveFleet()?.bakaWorkbench;
     const ref = work?.selected();
-    if (!side && ref && work?.active() && work.managed(ref)) work.openBaka();
+    if (!side && work?.active() && (!ref || work.managed(ref))) work.openBaka();
     else handle()?.stepSibling?.(-1);
   };
   const bindKeys = (input?: ComposerFocusHandle, into?: (() => void)[]) => {
@@ -3276,6 +3322,13 @@ export function createConversationUi(
     try {
       const originals = await host.pendingControls();
       for (const original of originals) {
+        const creating =
+          original.method === 'create'
+            ? [chat, task].find((slot) => {
+                const target = slot()?.target;
+                return target?.kind === 'creating' && target.operationId === original.id;
+              })
+            : undefined;
         try {
           const reply = await host.recoverControl(original.id);
           if (!alive) return;
@@ -3303,13 +3356,7 @@ export function createConversationUi(
           }
           if (reply?.receipt?.kind === 'recorded' && reply.receipt.outcome?.kind === 'unresolved')
             continue;
-          if (
-            original.method === 'create' &&
-            original.id === pendingCreateAttempt() &&
-            reply?.receipt?.kind === 'recorded' &&
-            reply.receipt.outcome?.kind === 'unknown'
-          )
-            updatePending({ target: null });
+          if (creating) recordDraftReceipt(creating, reply);
           const result = returned(original.method, reply);
           if (
             original.method === 'respond' &&
@@ -3342,14 +3389,7 @@ export function createConversationUi(
             bakaSession.set(result.sessionId);
             await switchSession(result.sessionId, { sessionId: selected(), instance: null });
           }
-          if (original.method === 'create' && original.id === pendingCreateAttempt()) {
-            updatePending({
-              target:
-                result.kind === 'created'
-                  ? { kind: 'session', sessionId: result.session.id }
-                  : null,
-            });
-          } else if (original.method === 'create' && result.kind === 'created') {
+          if (!creating && original.method === 'create' && result.kind === 'created') {
             const opened = await switchSession(result.session.id, {
               sessionId: selected(),
               instance: null,
@@ -3362,12 +3402,8 @@ export function createConversationUi(
               });
           }
         } catch (reason) {
-          if (
-            original.method === 'create' &&
-            original.id === pendingCreateAttempt() &&
-            errorMessage(reason) === 'client operation ended before dispatch'
-          )
-            updatePending({ target: null });
+          if (creating && errorMessage(reason) === 'client operation ended before dispatch')
+            setDraftTarget(creating, null);
           if (!(reason instanceof ActionPending)) {
             failed = true;
             if ((original.sessionId ?? null) === selected()) report(reason);
@@ -3558,9 +3594,6 @@ export function createConversationUi(
       }
     });
   };
-  const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
-  const effectiveFleet = () =>
-    navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
   if (!side)
     effect(() => {
       const owner = handle();
@@ -3920,12 +3953,12 @@ export function createConversationUi(
       if (automationsOpen() && automationsLeaveGuard) {
         automationsLeaveGuard(() => {
           closeAutomations();
-          void create(workspace, expectedSessionId, label);
+          void create(workspace, expectedSessionId, label, { intent: 'new-chat' });
         });
         return;
       }
       closeAutomations();
-      await create(workspace, expectedSessionId, label);
+      await create(workspace, expectedSessionId, label, { intent: 'new-chat' });
     },
     newConversation: (sessionId) => {
       if (isCompactViewport()) sidebarExpanded.set(false);
@@ -4025,16 +4058,36 @@ export function createConversationUi(
       if (!owner?.visible()) return;
       const recent = (await host.recentWorkspaces()) as RecentWorkspace[];
       if (!alive || recentKnown() || shell() !== owner || !owner.visible()) return;
-      recentKnown.set(true);
       recentWorkspaces.set(recent);
-      if (selected() === null && !pendingWorkspace() && overlay() === null && recent[0])
-        await create({ kind: 'directory', path: recent[0].path }, null, recent[0].path, false);
+      recentKnown.set(true);
+      if (
+        !taskDraft() &&
+        selected() === null &&
+        !pendingWorkspace() &&
+        overlay() === null &&
+        recent[0]
+      )
+        await create({ kind: 'directory', path: recent[0].path }, null, recent[0].path, {
+          remember: false,
+        });
     },
   });
   createPendingRecovery({
     pending: () => shell() !== null && (!controlsKnown() || controls().length > 0),
     blocked: () => recovering() || busy() || projectActionBusy(),
     recover: recoverControls,
+  });
+  effect(() => {
+    if (
+      !taskDraft() ||
+      selected() !== null ||
+      !recentKnown() ||
+      pendingWorkspace() ||
+      pendingSending()
+    )
+      return;
+    const path = recentWorkspaces()[0]?.path ?? '~';
+    untracked(() => void create({ kind: 'directory', path }, null, path, { remember: false }));
   });
   const connectionStatus = signal<'unknown' | 'connected' | 'missing'>('unknown');
   const noConnections = computed(() => connectionStatus() === 'missing');
@@ -4374,7 +4427,7 @@ export function createConversationUi(
     draftOpen: () => pendingWorkspace() !== null,
     openDraft(workspace, label) {
       closeAutomations();
-      return create(workspace, null, label, true, { alreadyOpen: true });
+      return create(workspace, null, label);
     },
     async leave(current = () => true) {
       if (!current()) return false;
@@ -4844,6 +4897,9 @@ export function createConversationUi(
               style={{ marginBottom: 8 }}
             />
           </If>
+          <If when={selected() === null && taskIssue()}>
+            <InlineCallout tone="warning" message={taskIssue()!} style={{ marginBottom: 8 }} />
+          </If>
           <If when={selected() === null && Boolean(workspaceError())}>
             <InlineCallout
               tone="warning"
@@ -5271,7 +5327,9 @@ export function createConversationUi(
                       if (!available) {
                         if (handoff) {
                           submission.set({ kind: 'idle' });
-                          void shell()!.openSession(null).catch(report);
+                          if (handoff.attempt.slot === task)
+                            effectiveFleet()!.bakaWorkbench!.newTask();
+                          else void shell()!.openSession(null).catch(report);
                         }
                         if (prefill)
                           report(
@@ -5282,7 +5340,7 @@ export function createConversationUi(
                         return null;
                       }
                       if (handoff) {
-                        pending.set(null);
+                        handoff.attempt.slot.set(null);
                         submission.set(
                           handoff.task === 'pending'
                             ? { kind: 'finishing', attempt: handoff.attempt }
@@ -5490,6 +5548,11 @@ export function createConversationUi(
               </If>
               <If when={input.compact === undefined}>
                 <ComposerView
+                  messageTarget={() => {
+                    const pane = shell();
+                    if (!pane?.closePane && !pane?.besideSessionIds?.().length) return null;
+                    return isBakaSession() ? tr('Baka') : (handle()?.title() ?? null);
+                  }}
                   dropFiles={(drop) => {
                     dropFiles = drop;
                   }}

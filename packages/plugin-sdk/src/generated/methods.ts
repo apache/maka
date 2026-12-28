@@ -10325,6 +10325,7 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    * Optional non-blocking inline choice card attached to this message.
    */
   choices?: AgentBakaOutboxOutput_AgentBakaChoicePrompt | null;
+  handoff?: AgentBakaOutboxOutput_AgentBakaHandoff | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -10334,11 +10335,6 @@ export interface AgentBakaOutboxOutput_AgentBakaMessage {
    * Turn's reply.
    */
   turnId?: string | null;
-  /**
-   * Worker Session whose completion or result this message reports, when known
-   * from structured attribution (never guessed from text, title, or ordering).
-   */
-  workerSessionId?: string | null;
   /**
    * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
@@ -10355,6 +10351,12 @@ export interface AgentBakaOutboxOutput_AgentBakaAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentBakaOutboxOutput_AttachmentKind;
+}
+export interface AgentBakaOutboxOutput_AgentBakaHandoff {
+  rootId?: string | null;
+  sessionId: string;
+  title?: string | null;
+  summary?: string | null;
 }
 export interface AgentBakaWorkItemsOutput_AgentWorkItem {
   id: string;
@@ -11678,6 +11680,7 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    * Optional non-blocking inline choice card attached to this message.
    */
   choices?: AgentMarkBakaReadOutput_AgentBakaChoicePrompt | null;
+  handoff?: AgentMarkBakaReadOutput_AgentBakaHandoff | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -11687,11 +11690,6 @@ export interface AgentMarkBakaReadOutput_AgentBakaMessage {
    * Turn's reply.
    */
   turnId?: string | null;
-  /**
-   * Worker Session whose completion or result this message reports, when known
-   * from structured attribution (never guessed from text, title, or ordering).
-   */
-  workerSessionId?: string | null;
   /**
    * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
@@ -11708,6 +11706,12 @@ export interface AgentMarkBakaReadOutput_AgentBakaAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentMarkBakaReadOutput_AttachmentKind;
+}
+export interface AgentMarkBakaReadOutput_AgentBakaHandoff {
+  rootId?: string | null;
+  sessionId: string;
+  title?: string | null;
+  summary?: string | null;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   id: string;
@@ -13137,6 +13141,7 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    * Optional non-blocking inline choice card attached to this message.
    */
   choices?: AgentWatchBakaOutboxOutput_AgentBakaChoicePrompt | null;
+  handoff?: AgentWatchBakaOutboxOutput_AgentBakaHandoff | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -13146,11 +13151,6 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
    * Turn's reply.
    */
   turnId?: string | null;
-  /**
-   * Worker Session whose completion or result this message reports, when known
-   * from structured attribution (never guessed from text, title, or ordering).
-   */
-  workerSessionId?: string | null;
   /**
    * Optional user message ID in this Baka session that this message explicitly replies to.
    * Host-validated at publish time; omitted for ordinary adjacent Q&A.
@@ -13167,6 +13167,12 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentWatchBakaOutboxOutput_AttachmentKind;
+}
+export interface AgentWatchBakaOutboxOutput_AgentBakaHandoff {
+  rootId?: string | null;
+  sessionId: string;
+  title?: string | null;
+  summary?: string | null;
 }
 export interface AgentWatchBakaWorkItemsOutput_AgentWorkItem {
   id: string;

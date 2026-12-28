@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { groupBakaChatTurns, quietGroupKey } from '../app/bakaQuietRuns.ts';
-import { describeBakaReplyMessages } from '../app/bakaTranscriptCore.ts';
+import { bakaReplyHeaders, isVisibleBakaMessage } from '../app/bakaTranscriptCore.ts';
 import {
   firstVisibleBakaGroupHeader,
   isTurnSummaryMergeable,
@@ -41,12 +41,6 @@ function bakaMessage(sequence, overrides = {}) {
     ...overrides,
   };
 }
-
-const isVisibleMessage = (message) =>
-  Boolean(message.text?.trim()) ||
-  Boolean(message.attachments?.length) ||
-  Boolean(message.discovery) ||
-  Boolean(message.choices);
 
 test('merges single-turn summary with following Baka reply across collapsed and expanded states including folded work rows', () => {
   const collapsed = [
@@ -218,28 +212,19 @@ test('resolves merged anchor scroll targets to the hoisted header while collapse
 test('multi-message single turn merges only the first visible group header and preserves subsequent group headers', () => {
   const messages = [
     bakaMessage(1, { text: '' }),
-    bakaMessage(2, { text: 'First visible reply', workerSessionId: 'worker-a', at: 1_000 }),
-    bakaMessage(3, { text: 'Follow-up in same group', workerSessionId: 'worker-a', at: 2_000 }),
-    bakaMessage(4, { text: 'Second worker report', workerSessionId: 'worker-b', at: 3_000 }),
+    bakaMessage(2, { text: '', handoff: { sessionId: 'task-a' }, at: 1_000 }),
+    bakaMessage(3, { text: 'Follow-up in same group', at: 2_000 }),
+    bakaMessage(4, { text: 'A discovery', discovery: {}, at: 3_000 }),
   ];
-
-  const firstHeader = firstVisibleBakaGroupHeader(messages, isVisibleMessage);
-  assert.deepEqual(firstHeader, {
-    groupIndex: 1,
-    firstVisibleSequence: 2,
-    workerSessionId: 'worker-a',
-    groupHasDiscovery: false,
-    firstVisibleAt: 1_000,
-  });
-
-  const layouts = describeBakaReplyMessages(messages, isVisibleMessage);
+  const firstHeader = firstVisibleBakaGroupHeader(messages, (message) =>
+    isVisibleBakaMessage(message),
+  );
+  assert.deepEqual(firstHeader, { firstVisibleSequence: 2, firstVisibleAt: 1_000 });
+  const headers = bakaReplyHeaders(messages);
+  assert.equal(headers.get(firstHeader.firstVisibleSequence), 'first');
   const shownHeaders = messages
-    .filter((message) => {
-      const layout = layouts.get(message.sequence);
-      return Boolean(layout?.isFirstVisibleInGroup) && layout.groupIndex !== firstHeader.groupIndex;
-    })
+    .filter((message) => headers.get(message.sequence) === 'subsequent')
     .map((message) => message.sequence);
-
   assert.deepEqual(shownHeaders, [4]);
 });
 
@@ -267,90 +252,20 @@ test('inline summary emphasis stays muted at rest on desktop and emphasizes on e
   }
 });
 
-test('narrow-width header layout stacks recordButton and summary cleanly across 340px-632px widths', () => {
-  // Unmerged header preserves 340px recordButton stacking threshold
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 380,
-      showRecord: true,
-      hasInlineSummary: false,
-      hasTrailing: false,
-    }),
-    { stackRecord: false, stackSummary: false, compactTrailing: false },
-  );
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 330,
-      showRecord: true,
-      hasInlineSummary: false,
-      hasTrailing: false,
-    }),
-    { stackRecord: true, stackSummary: false, compactTrailing: false },
-  );
-
-  // 380px with inline summary only: stays on one clean row
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 380,
-      showRecord: false,
-      hasInlineSummary: true,
-      hasTrailing: false,
-    }),
-    { stackRecord: false, stackSummary: false, compactTrailing: false },
-  );
-
-  // 380px with recordButton + inlineSummary (no trailing): recordButton drops to row 2, summary stays on row 1
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 380,
-      showRecord: true,
-      hasInlineSummary: true,
-      hasTrailing: false,
-    }),
-    { stackRecord: true, stackSummary: false, compactTrailing: false },
-  );
-
-  // 380px with recordButton + inlineSummary + trailing: record stacks to row 2, summary stays inline on row 1, trailing compacts
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 380,
-      showRecord: true,
-      hasInlineSummary: true,
-      hasTrailing: true,
-    }),
-    { stackRecord: true, stackSummary: false, compactTrailing: true },
-  );
-
-  // Ultra-narrow (<340px) with recordButton + inlineSummary + trailing: summary also stacks cleanly
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 320,
-      showRecord: true,
-      hasInlineSummary: true,
-      hasTrailing: true,
-    }),
-    { stackRecord: true, stackSummary: true, compactTrailing: true },
-  );
-
-  // 480px with recordButton + inlineSummary + trailing: record stacks, summary stays inline, trailing compacts
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 480,
-      showRecord: true,
-      hasInlineSummary: true,
-      hasTrailing: true,
-    }),
-    { stackRecord: true, stackSummary: false, compactTrailing: true },
-  );
-
-  // 632px wide pane: everything fits inline on one row
-  assert.deepEqual(
-    resolveBakaHeaderLayout({
-      width: 632,
-      showRecord: true,
-      hasInlineSummary: true,
-      hasTrailing: true,
-    }),
-    { stackRecord: false, stackSummary: false, compactTrailing: false },
-  );
+test('narrow headers stack the inline summary and compact trailing actions at their respective thresholds', () => {
+  const layout = (width, hasInlineSummary, hasTrailing) =>
+    resolveBakaHeaderLayout({ width, hasInlineSummary, hasTrailing });
+  const single = { stackSummary: false, compactTrailing: false };
+  const compact = { stackSummary: false, compactTrailing: true };
+  assert.deepEqual(layout(330, false, false), single);
+  assert.deepEqual(layout(380, true, false), single);
+  assert.deepEqual(layout(380, true, true), compact);
+  assert.deepEqual(layout(320, true, true), { stackSummary: true, compactTrailing: true });
+  assert.deepEqual(layout(340, true, true), compact);
+  assert.deepEqual(layout(480, true, true), compact);
+  assert.deepEqual(layout(479, false, true), compact);
+  assert.deepEqual(layout(480, false, true), single);
+  assert.deepEqual(layout(559, true, true), compact);
+  assert.deepEqual(layout(560, true, true), single);
+  assert.deepEqual(layout(632, true, true), single);
 });

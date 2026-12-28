@@ -37,6 +37,9 @@ import {
   untracked,
   windowSize,
 } from 'nsh';
+import type { ScopedSessionRef } from './scopedRoots';
+import { BakaComputer, BakaTaskActions, BakaMemberStrip } from './BakaTaskHeader';
+import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import {
@@ -1125,18 +1128,14 @@ export const composerTrayStyle = (corner: number, hasShelf = true) =>
         padding: COMPOSER_TRAY_INSET - lineWidth(),
         ...sheetElevation(),
       };
-/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
- * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
- * focus still draws `line`. */
 export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
     ? {
         borderWidth: standalone ? lineWidth() : 1,
-        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
+        borderColor: focused ? focusRingColor() : standalone ? C.lineSoft : 'transparent',
       }
-    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
+    : { borderWidth: lineWidth(), borderColor: focused ? focusRingColor() : C.lineSoft }),
   ...(standalone
     ? sheetElevation()
     : (() => {
@@ -2198,11 +2197,10 @@ export function ViewSegment(props: {
 
 // The main pane and the conversation plugin are compiled as separate UI bundles.
 type BakaNavigation = {
-  work: import('./bakaWorkbench').BakaWorkbench;
   board(): JSX.Element;
   ownsDiscovery(): boolean;
-  inTask(): boolean;
-  openBaka(): void;
+  work: BakaWorkbench;
+  canOpenBeside(ref: ScopedSessionRef): boolean;
   needsYou(): boolean;
   showSidebar(): void;
 };
@@ -2243,6 +2241,12 @@ export function Header(props: {
   overflowItems?: JSX.Element;
 }) {
   const bakaNavigation = useBakaNavigation();
+  const work = bakaNavigation?.work;
+  const taskView = () => !props.browser.close && work?.active();
+  const task = computed(() => {
+    const ref = work?.selected();
+    return ref && taskView() ? work!.itemFor(ref) : undefined;
+  });
   const desktop = platform.idiom !== 'terminal';
   const narrow = signal(false);
   const toolsWidth = signal(0);
@@ -2281,7 +2285,7 @@ export function Header(props: {
     );
   };
   const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
-  return (
+  const bar = (
     <View
       onLayout={({ bounds }) => narrow.set(desktop && bounds.size.width < 640)}
       accessibilityElementsHidden={props.browser.hidden}
@@ -2331,21 +2335,29 @@ export function Header(props: {
           <Icon name="command" color={C.secondary} />
         </Button>
       </If>
-      <If when={desktop && !props.browser.close && bakaNavigation?.inTask()}>
+      <If when={desktop && taskView() && (work!.selected() === null || task())}>
         <Button
           accessibilityLabel={tr('Back to Baka')}
           tooltip={textTooltip(() => tr('Back to Baka'), 'bottom')}
-          onPress={() => bakaNavigation!.openBaka()}
-          style={iconStyle()}
+          disabled={!work!.online(work!.managerRootId())}
+          onPress={() => work!.openBaka()}
+          style={{
+            ...iconStyle(),
+            width: 'auto',
+            flexDirection: 'row',
+            paddingHorizontal: 6,
+            gap: 4,
+          }}
           focusStyle={quietFocusStyle()}
           hoverStyle={quietHoverStyle()}
           activeStyle={quietActiveStyle()}
         >
-          <Icon name="back" size={18} color={C.secondary} />
+          <Icon name="back" size={16} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Baka')}</Text>
         </Button>
       </If>
       <If
-        when={Boolean(props.titleSlot)}
+        when={!task() && Boolean(props.titleSlot)}
         else={
           <Text
             style={[
@@ -2357,7 +2369,8 @@ export function Header(props: {
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
-            {props.title}
+            {task()?.title ??
+              (taskView() && work!.selected() === null ? tr('New task') : props.title)}
           </Text>
         }
       >
@@ -2469,7 +2482,13 @@ export function Header(props: {
         <View style={{ flex: 1 }} />
       </If>
       <If when={desktop && !props.browser.close}>{bakaNavigation?.board()}</If>
-      <If when={Boolean(props.actions)}>
+      <If when={taskView() && work!.draftRootId()}>
+        <BakaComputer work={work!} rootId={work!.draftRootId()!} />
+      </If>
+      <If when={task()}>
+        <BakaTaskActions work={work!} item={() => task()!} />
+      </If>
+      <If when={!task() && Boolean(props.actions)}>
         <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
       </If>
       {/* Newly mounted controls start at their final frame in NSH. Anchor them to the moving toggle. */}
@@ -2650,5 +2669,13 @@ export function Header(props: {
         </Button>
       </If>
     </View>
+  );
+  return (
+    <>
+      {bar}
+      <If when={task()}>
+        <BakaMemberStrip work={work!} item={() => task()!} />
+      </If>
+    </>
   );
 }

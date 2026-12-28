@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, View, type JSX } from 'nsh';
+import { host as nativeHost } from 'maka/host';
+import { cleanup, effect, platform, signal, View, type JSX } from 'nsh';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   UiCommandContext,
@@ -41,7 +42,11 @@ import { StageComposerOutlet } from '../../../../products/maka/workbench/app/Sta
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { RoomView } from './RoomView';
-import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
+import {
+  createHost,
+  HostProvider,
+  type Output,
+} from '../../../../products/maka/workbench/app/host';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import { initializeSidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
@@ -49,12 +54,17 @@ import {
   createRoomPeople,
   RoomTimeline,
 } from '../../../../products/maka/workbench/app/RoomWorkspace';
+import { qualifiedRoomSession } from '../../../../products/maka/workbench/app/roomMessage';
 import type { RoomComposerHandle } from '../../../../products/maka/workbench/app/RoomComposer';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { Header } from '../../../../products/maka/workbench/app/ui';
-import { createText, errorText } from '../../../../products/maka/workbench/app/text';
+import { Header, IconButton } from '../../../../products/maka/workbench/app/ui';
+import { createText, errorText, UiError } from '../../../../products/maka/workbench/app/text';
+
+type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
+type SplitTarget = AgentSession | JoinedRoom;
+const splitId = (target: SplitTarget) => ('membershipId' in target ? target.sessionId : target.id);
 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
@@ -123,10 +133,15 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     cleanup(() => sides.set(sides().filter((pane) => pane !== side)));
     return side.session(props.input);
   };
-  const SplitHeader = (props: { title: string; close(): void }) => (
+  const SplitHeader = (props: { title: string; close(): void; openInMain?(): void }) => (
     <Header
       title={props.title}
       commands={() => {}}
+      actions={
+        props.openInMain && (
+          <IconButton icon="expand" label={tr('Open in main pane')} onPress={props.openInMain} />
+        )
+      }
       browser={{
         navigationDocked: true,
         previewDocked: false,
@@ -137,11 +152,31 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }}
     />
   );
-  const RoomSide = (props: { room: AgentSession; input: ConversationSessionInput }) => {
+  type SplitProps = {
+    input: ConversationSessionInput;
+    workspace(): Pick<
+      WorkspaceViewHandle,
+      'openLink' | 'openAttachment' | 'confirmLeaveSession'
+    > | null;
+  };
+  const RoomSide = (
+    props: SplitProps & {
+      room(): SplitTarget;
+      refresh(): Promise<void>;
+    },
+  ) => {
     const { shell } = props.input;
-    const people = createRoomPeople(host, shell.roomDirectory);
+    const room = props.room();
+    const guest = 'membershipId' in room ? room : undefined;
+    const id = splitId(room);
+    const directory = guest ? undefined : shell.roomDirectory;
+    const people = createRoomPeople(host, directory);
     const foreground = createWindowForeground();
-    const id = props.room.id;
+    const title = () => props.room().title;
+    const guestLocalSessionId = () => {
+      const current = props.room();
+      return 'membershipId' in current ? (current.localSessionId ?? undefined) : undefined;
+    };
     let composer: RoomComposerHandle | null = null;
     const pane = {
       id,
@@ -151,42 +186,71 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     };
     rooms.set([...rooms(), pane]);
     cleanup(() => rooms.set(rooms().filter((room) => room !== pane)));
-    const title = () => props.room.title;
+    const hasUnsavedDraft = () => composer?.hasUnsavedDraft() ?? false;
     props.input.attach({
-      ...views.sessionHandle,
       title,
-      hasUnsavedDraft: () => composer?.hasUnsavedDraft() ?? false,
+      kind: (sessionId) =>
+        sessionId === id ? Promise.resolve('room') : views.sessionHandle.kind(sessionId),
+      openBaka: views.sessionHandle.openBaka,
+      hasUnsavedDraft,
+      async flushDraft() {
+        await pane.flush();
+        return !hasUnsavedDraft();
+      },
+      async refreshSession(sessionId) {
+        if (sessionId === id) await props.refresh();
+      },
       async leave(current = () => true) {
         if (!rooms().includes(pane)) return current();
         await pane.flush();
-        if (!current() || !rooms().includes(pane)) return false;
-        return window.workspace()?.confirmLeaveSession?.(id, current) ?? true;
+        const valid = () => current() && rooms().includes(pane) && !hasUnsavedDraft();
+        if (!valid()) return false;
+        const confirmed = await props.workspace()?.confirmLeaveSession?.(id, valid);
+        return confirmed !== false && valid();
       },
     });
     return (
       <View style={{ flex: 1, minHeight: 0 }}>
-        <SplitHeader title={title()} close={shell.closePane!} />
+        <SplitHeader
+          title={title()}
+          close={shell.closePane!}
+          openInMain={shell.openInMain && (() => shell.openInMain!(id))}
+        />
         <RoomTimeline
           deploymentRevision={() => context.runtime.source()?.revision}
           sessionId={id}
+          guest={guest}
+          guestLocalSessionId={guest ? guestLocalSessionId : undefined}
+          onGuestUnavailable={guest ? props.refresh : undefined}
+          localOwner={
+            !guest &&
+            Boolean(host.rootId) &&
+            platform.os !== 'web' &&
+            host.rootId === nativeHost.rootId
+          }
           host={host}
-          directory={shell.roomDirectory}
-          visible={shell.visible}
+          directory={directory}
+          visible={shell.paneVisible ?? shell.visible}
           foreground={foreground}
-          workspacePath={() => props.room.workspace.path}
+          title={title}
+          workspacePath={'workspace' in room ? () => room.workspace.path : undefined}
           name={people.name}
           resolveNames={people.resolveNames}
           rememberParticipants={people.rememberParticipants}
           searchSessions={people.searchSessions}
           openAgent={(id) => void shell.openSession(id)}
           openLink={async (target, restoreFocus) => {
-            const workspace = window.workspace();
+            const workspace = props.workspace();
             if (!workspace) throw new Error(tr('Workspace preview is unavailable.'));
             await workspace.openLink(id, target, restoreFocus);
           }}
-          openAttachment={(attachment) => {
-            window.workspace()?.openAttachment?.(attachment);
-          }}
+          openAttachment={
+            guest
+              ? undefined
+              : (attachment) => {
+                  props.workspace()?.openAttachment?.(attachment);
+                }
+          }
           attach={(handle) => {
             composer = handle;
           }}
@@ -194,51 +258,75 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       </View>
     );
   };
-  const Split = (props: { input: ConversationSessionInput }) => {
+  const Split = (props: SplitProps) => {
     const { shell } = props.input;
-    const target = signal<AgentSession | null>(null);
+    const target = signal<SplitTarget | null>(null);
     const failure = createText();
-    let alive = true;
+    let revision = 0;
     cleanup(() => {
-      alive = false;
+      revision++;
     });
-    const resolve = async (sessionId: string) => {
+    const resolve = async () => {
+      const sessionId = shell.sessionId();
+      const request = ++revision;
+      if (!sessionId) return;
+      const current = () => request === revision && shell.sessionId() === sessionId;
       failure.set('');
       try {
-        const { session } = await host.query('agent', 'observe', { sessionId });
-        if (alive && shell.sessionId() === sessionId) target.set(session);
+        let next: SplitTarget;
+        if (qualifiedRoomSession(sessionId)) {
+          const { rooms } = await host.query('agent', 'joinedRooms', {});
+          const guest = rooms.find((room) => room.sessionId === sessionId);
+          if (!guest) throw new UiError('Could not open the conversation.');
+          next = guest;
+        } else {
+          next = (await host.query('agent', 'observe', { sessionId })).session;
+        }
+        if (current()) target.set(next);
       } catch (reason) {
-        if (alive && shell.sessionId() === sessionId)
-          failure.set(errorText(reason, 'Could not open the conversation.'));
+        if (!current()) return;
+        target.set(null);
+        failure.set(errorText(reason, 'Could not open the conversation.'));
       }
     };
-    effect(() => {
-      const id = shell.sessionId();
-      if (id) void resolve(id);
-    });
+    effect(() => void resolve());
+    const agentId = () => {
+      const current = target();
+      return current && 'kind' in current && current.kind === 'agent' ? current.id : null;
+    };
+    const ready = () => {
+      const current = target();
+      return current && (agentId() !== null || splitId(current) === shell.sessionId());
+    };
     const agentInput = {
       ...props.input,
-      shell: { ...shell, sessionId: () => target()?.id ?? null },
+      shell: { ...shell, sessionId: agentId },
     };
     return (
       <If
-        when={target() && !failure()}
+        when={ready()}
         else={
           <View style={{ flex: 1 }}>
             <SplitHeader title="" close={shell.closePane!} />
             <If when={failure()} else={<ConversationSkeleton />}>
-              <RegionEmptyError
-                tone="danger"
-                title={failure()!}
-                retry={() => void resolve(shell.sessionId()!)}
-              />
+              <RegionEmptyError tone="danger" title={failure()!} retry={resolve} />
             </If>
           </View>
         }
       >
-        <If when={target()?.kind === 'room'} else={<AgentSide input={agentInput} />}>
-          <Each of={(props.input.active?.() ?? true) ? [target()!] : []} key={(room) => room.id}>
-            {(room) => <RoomSide room={room()} input={props.input} />}
+        <If when={!agentId()} else={<AgentSide input={agentInput} />}>
+          <Each
+            of={(props.input.active?.() ?? true) ? [target()!] : []}
+            key={(room) => ('membershipId' in room ? room.membershipId : room.id)}
+          >
+            {(room) => (
+              <RoomSide
+                room={room}
+                input={props.input}
+                workspace={props.workspace}
+                refresh={resolve}
+              />
+            )}
           </Each>
         </If>
       </If>
@@ -264,7 +352,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       });
     }
     if (props.input.compact) return <AgentSide input={props.input} />;
-    return <Split input={props.input} />;
+    return <Split input={props.input} workspace={window.workspace} />;
   };
   const Preview = (props: { input: ConversationPreviewInput }) => views.preview(props.input);
   const commands: UiExports<JSX.Element> = Object.fromEntries(
@@ -317,32 +405,37 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               input={input}
               sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
-              renderAgentSide={(side) => (
-                <AgentSide
-                  input={{
-                    active: side.active,
-                    attach: side.attach,
-                    shell: {
-                      sessionId: side.sessionId,
-                      visible: side.visible,
-                      paneVisible: side.visible,
-                      blocked: side.blocked,
-                      connectionLost: () => false,
-                      openSession: side.openSession,
-                      openSettings: (model, page) => side.openSettings(model, page),
-                      sidebarShown: () => true,
-                      sidebarDocked: () => true,
-                      previewDocked: () => false,
-                      showSidebar() {},
-                      hideSidebar() {},
-                      dismissRoute: () => false,
-                      closePane: side.close,
-                      flushSessionDraft: side.flushSessionDraft,
-                      sessionRemoved: side.sessionRemoved,
-                      sessionChanged: side.sessionChanged,
-                    },
-                  }}
-                />
+              renderSide={(side) => (
+                <HostProvider value={host}>
+                  <Split
+                    workspace={() => side}
+                    input={{
+                      active: side.active,
+                      attach: side.attach,
+                      shell: {
+                        sessionId: side.sessionId,
+                        roomDirectory: side.directory,
+                        visible: side.visible,
+                        paneVisible: side.visible,
+                        blocked: side.blocked,
+                        connectionLost: () => false,
+                        openSession: side.openSession,
+                        openInMain: side.openInMain,
+                        openSettings: (model, page) => side.openSettings(model, page),
+                        sidebarShown: () => true,
+                        sidebarDocked: () => true,
+                        previewDocked: () => false,
+                        showSidebar() {},
+                        hideSidebar() {},
+                        dismissRoute: () => false,
+                        closePane: side.close,
+                        flushSessionDraft: side.flushSessionDraft,
+                        sessionRemoved: side.sessionRemoved,
+                        sessionChanged: side.sessionChanged,
+                      },
+                    }}
+                  />
+                </HostProvider>
               )}
             />
           );

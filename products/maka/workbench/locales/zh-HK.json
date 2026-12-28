@@ -650,6 +650,14 @@
   "This link requires sharing this computer as a host.": "呢條連結要求你將呢部電腦共享為主機。",
   "Local voice assets": "本機語音資源",
   "On-device": "本機裝置",
+  "Return to Baka on {computer} to send this task.": "請切換至 {computer} 上的 Baka，再傳送此任務。",
+  "New task": "建立任務",
+  "Open chat": "打開對話",
+  "Open Baka alongside": "在旁邊打開 Baka",
+  "Open in main pane": "在主視窗打開",
+  "Manual": "手動",
+  "{title} on {computer}": "{computer} 上的「{title}」",
+  "The computer is unavailable.": "這部電腦暫時無法使用。",
   "Open beside": "在旁邊打開",
   "{key}Click": "{key}點按"
 }

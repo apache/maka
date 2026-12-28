@@ -24,6 +24,7 @@ import type {
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { historyTurnKey, type Row } from './history.ts';
+import { isBakaMessageExportable } from './messageExportSelectionCore.ts';
 import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
@@ -62,10 +63,9 @@ export type BakaTranscriptMessage = {
   text: string;
   attachments?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['attachments'];
   choices?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['choices'];
+  handoff?: ServiceMethods['agent']['bakaOutbox']['output']['messages'][number]['handoff'];
   at: number;
   turnId?: string;
-  /** Structured worker session id when this message reports a background worker. */
-  workerSessionId?: string | null;
   /** Optional user message id in this Baka session that this message explicitly replies to. */
   replyToMessageId?: string | null;
 };
@@ -99,6 +99,22 @@ export function bakaRowOutputSources(
   return bakaOutlineSources(forTurn(turnKey));
 }
 
+export function isVisibleBakaMessage(message: BakaTranscriptMessage, sessionId?: string): boolean {
+  return Boolean(message.handoff) || canReplyToBakaMessage(message, sessionId);
+}
+
+export function canReplyToBakaMessage(message: BakaTranscriptMessage, sessionId?: string): boolean {
+  return (
+    isBakaMessageExportable(message) ||
+    Boolean(sessionId && message.attachments?.length) ||
+    Boolean(message.discovery || handoffPreview(message))
+  );
+}
+
+function handoffPreview({ handoff }: BakaTranscriptMessage) {
+  return handoff?.title?.trim() || handoff?.summary?.trim();
+}
+
 /** The latest SendUser in transcript order supplies this turn's preview. */
 export function bakaTurnReply(messages: readonly BakaTranscriptMessage[]): string | undefined {
   const latest = messages.at(-1);
@@ -106,7 +122,7 @@ export function bakaTurnReply(messages: readonly BakaTranscriptMessage[]): strin
   if (latest.text.trim()) return latest.text;
   if (latest.choices?.prompt?.trim()) return latest.choices.prompt;
   const atts = latest.attachments;
-  if (!atts || atts.length === 0) return latest.text;
+  if (!atts || atts.length === 0) return handoffPreview(latest) || latest.text;
   return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
 }
 
@@ -178,7 +194,7 @@ export function summarizeBakaReplyExcerpt(message: BakaTranscriptMessage): strin
   if (atts && atts.length > 0) {
     return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
   }
-  return '';
+  return summarizeTextExcerpt(handoffPreview(message) ?? '');
 }
 
 export function quoteBakaMessage(
@@ -202,7 +218,6 @@ export function replyToBakaMessage(
   sessionId: string,
   name: string,
   at: number,
-  workerTitle?: string,
 ): QuoteRef | null {
   const excerpt = summarizeBakaReplyExcerpt(message);
   if (!excerpt) return null;
@@ -211,10 +226,9 @@ export function replyToBakaMessage(
   const text = truncated
     ? `${sliceCompleteUtf16(fullText, REPLY_CONTEXT_MAX_CHARS - 1).trimEnd()}…`
     : fullText;
-  const label = workerTitle?.trim() ? `${name} · ${workerTitle.trim()}` : name;
   return {
     text,
-    label,
+    label: name,
     sourceMessageId: `baka/${message.sequence}`,
     sourceTurnId: message.turnId,
     isReply: true,
@@ -261,7 +275,6 @@ export function createBakaTranscriptCore(
   /** Whether this Session is the Baka now; a replaced Baka is read once and not watched. */
   let current = identity === 'baka';
   let byTurn: ReadonlyMap<string, BakaTranscriptMessage[]> = new Map();
-  let workerIds: ReadonlySet<string> = new Set();
   let alive = true;
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
@@ -337,31 +350,6 @@ export function createBakaTranscriptCore(
     }
     if (updated) changed();
     return updated;
-  };
-
-  const recordWorkerIds = (messages: readonly BakaTranscriptMessage[]) => {
-    let next: Set<string> | null = null;
-    for (const message of messages) {
-      if (!message.turnId) continue;
-      const id = message.workerSessionId?.trim();
-      if (!id || workerIds.has(id)) continue;
-      if (next === null) next = new Set(workerIds);
-      next.add(id);
-    }
-    if (next !== null) workerIds = next;
-  };
-
-  const rebuildWorkerIds = (turns: ReadonlyMap<string, BakaTranscriptMessage[]>) => {
-    const next = new Set<string>();
-    for (const list of turns.values()) {
-      for (const message of list) {
-        const id = message.workerSessionId?.trim();
-        if (id) next.add(id);
-      }
-    }
-    if (next.size !== workerIds.size || [...next].some((id) => !workerIds.has(id))) {
-      workerIds = next;
-    }
   };
 
   const mergeMessages = (
@@ -453,8 +441,6 @@ export function createBakaTranscriptCore(
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        if (rebuild) rebuildWorkerIds(turns);
-        else recordWorkerIds(page.messages);
         latest = last ? preserveKnownResolution(last) : null;
         if (rebuild) {
           if (rebuildMinAt !== null) {
@@ -493,7 +479,6 @@ export function createBakaTranscriptCore(
         if (page.messages.length > 0) {
           const merged = mergeMessages(byTurn, latest, page.messages);
           byTurn = merged.turns;
-          recordWorkerIds(page.messages);
           latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
           cursor = merged.maxSequence;
           if (merged.minAt !== null) {
@@ -604,7 +589,6 @@ export function createBakaTranscriptCore(
         }
         const merged = mergeMessages(byTurn, latest, page.messages);
         byTurn = merged.turns;
-        recordWorkerIds(page.messages);
         latest = merged.latest ? preserveKnownResolution(merged.latest) : null;
         if (merged.minAt !== null) {
           earliestAt = earliestAt === null ? merged.minAt : Math.min(earliestAt, merged.minAt);
@@ -823,7 +807,6 @@ export function createBakaTranscriptCore(
     outboxStatus: (): BakaOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BakaTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
-    workerSessionIds: (): ReadonlySet<string> => workerIds,
     latest: () => latest,
     hasMoreBefore: () => nextBefore !== null,
     coversBefore: (timestamp: number | null): boolean =>
@@ -1018,131 +1001,16 @@ export function bakaTurnEnding(turn: {
   return turn.activity === 'slept' ? 'quiet' : 'unanswered';
 }
 
-/**
- * The worker a Baka Turn reports, when the Baka started that Turn because the worker
- * finished a run: the Host marks the Turn's opening message with the worker as its origin.
- */
-export function reportedWorker(
-  rows: Iterable<{
-    turnId?: string;
-    origin?: { kind: string; sessionId?: string | null } | null;
-    work?: { reportedWorker?: string | null } | null;
-    foldedWork?: { reportedWorker?: string | null } | null;
-  }>,
-  turnId: string,
-): string | undefined {
-  for (const row of rows) {
-    if (row.turnId !== turnId) continue;
-    if (
-      row.origin?.kind === 'baka_worker' ||
-      row.origin?.kind === 'discovery_report' ||
-      row.origin?.kind === 'session_completion'
-    )
-      return row.origin.sessionId ?? undefined;
-    if (row.work?.reportedWorker) return row.work.reportedWorker;
-    if (row.foldedWork?.reportedWorker) return row.foldedWork.reportedWorker;
-  }
-  return undefined;
-}
-
-export type BakaReplyMessageGroup = {
-  /** Stable key anchored to the first message sequence in this group. */
-  readonly key: string;
-  /** Explicit structured worker session id for this group, or undefined for ordinary Baka / discovery. */
-  readonly workerSessionId: string | undefined;
-  readonly messages: readonly BakaTranscriptMessage[];
-};
-
-/**
- * Splits one Baka Turn's `SendUser` messages into visual attribution groups.
- *
- * Explicit per-message `workerSessionId` is the single source of truth (so grouping
- * stays deterministic across pagination and never infers attribution from lossy folded
- * turn-level worker summaries):
- * - Adjacent messages sharing the same `workerSessionId` (or both ordinary) share one header.
- * - Independent worker reports within the same `turnId` split into separate groups.
- * - Discovery messages stay unattributed to a worker header (they keep their own action button).
- */
-export function groupBakaReplyMessages(
-  messages: readonly BakaTranscriptMessage[],
-): BakaReplyMessageGroup[] {
-  if (messages.length === 0) return [];
-  const groups: {
-    key: string;
-    workerSessionId: string | undefined;
-    isDiscovery: boolean;
-    messages: BakaTranscriptMessage[];
-  }[] = [];
-
+export function bakaReplyHeaders(messages: readonly BakaTranscriptMessage[], sessionId?: string) {
+  const headers = new Map<number, 'first' | 'subsequent'>();
+  let previousDiscovery: boolean | undefined;
   for (const message of messages) {
-    const isDiscovery = Boolean(message.discovery);
-    const workerSessionId = isDiscovery ? undefined : message.workerSessionId?.trim() || undefined;
-    const prev = groups[groups.length - 1];
-    if (prev && prev.workerSessionId === workerSessionId && prev.isDiscovery === isDiscovery) {
-      prev.messages.push(message);
-    } else {
-      groups.push({
-        key: `${message.sequence}:${workerSessionId ?? (isDiscovery ? 'discovery' : 'baka')}`,
-        workerSessionId,
-        isDiscovery,
-        messages: [message],
-      });
-    }
+    const discovery = Boolean(message.discovery);
+    if (discovery === previousDiscovery || !isVisibleBakaMessage(message, sessionId)) continue;
+    headers.set(message.sequence, headers.size === 0 ? 'first' : 'subsequent');
+    previousDiscovery = discovery;
   }
-
-  return groups.map(({ key, workerSessionId, messages: groupMessages }) => ({
-    key,
-    workerSessionId,
-    messages: groupMessages,
-  }));
-}
-
-export type BakaReplyMessageLayout = {
-  /** Zero-based index of the attribution group containing this message. */
-  readonly groupIndex: number;
-  /** Explicit structured worker session id for this message's group, or undefined. */
-  readonly workerSessionId: string | undefined;
-  /** True for the first message of the group. */
-  readonly isGroupStart: boolean;
-  /** True for the first visible message of the group (where the group header renders). */
-  readonly isFirstVisibleInGroup: boolean;
-  /** True for the last message of the group. */
-  readonly isLastInGroup: boolean;
-  /** True when any message in this group is a proactive discovery report. */
-  readonly groupHasDiscovery: boolean;
-  /** Timestamp of the first visible message in this group, if any. */
-  readonly groupFirstVisibleAt: number | undefined;
-};
-
-/**
- * Derives flat per-message attribution and spacing metadata keyed by `sequence` so UI lists
- * can stay mounted with a stable per-message `sequence` key across upward pagination.
- */
-export function describeBakaReplyMessages(
-  messages: readonly BakaTranscriptMessage[],
-  isVisible: (message: BakaTranscriptMessage) => boolean,
-): Map<number, BakaReplyMessageLayout> {
-  const groups = groupBakaReplyMessages(messages);
-  const layout = new Map<number, BakaReplyMessageLayout>();
-  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
-    const group = groups[groupIndex]!;
-    const groupHasDiscovery = group.messages.some((message) => Boolean(message.discovery));
-    const firstVisible = group.messages.find(isVisible);
-    const lastIndex = group.messages.length - 1;
-    for (let index = 0; index < group.messages.length; index += 1) {
-      const message = group.messages[index]!;
-      layout.set(message.sequence, {
-        groupIndex,
-        workerSessionId: group.workerSessionId,
-        isGroupStart: index === 0,
-        isFirstVisibleInGroup: firstVisible?.sequence === message.sequence,
-        isLastInGroup: index === lastIndex,
-        groupHasDiscovery,
-        groupFirstVisibleAt: firstVisible?.at,
-      });
-    }
-  }
-  return layout;
+  return headers;
 }
 
 /** Source attribution comes from the delivered report in the same turn. */
