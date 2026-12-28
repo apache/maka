@@ -614,5 +614,9 @@ fn document_pages_keep_message_order_and_retry_the_original_history_address() {
     page(history(1), true);
     page(history(1), false);
     app.wait_for("text:verified").unwrap();
+    app.wait_for("role:button[Quick Look]").unwrap();
+    app.press("role:button[Quick Look]").unwrap();
+    page(history(0), false);
+    app.wait_for("text:paged").unwrap();
     assert!(reads.try_recv().is_err());
 }
