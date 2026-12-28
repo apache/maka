@@ -384,24 +384,27 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
 #[test]
 fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
     let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
-    for (own, other) in [
-        ("Quick Links", "Text Snippets"),
-        ("Text Snippets", "Quick Links"),
-    ] {
+    for own in ["Quick Links", "Text Snippets"] {
         app.wait_for(&format!("role:switch[{own}]")).unwrap();
-        app.wait_for(&format!("text:Shares one switch with {other}"))
-            .unwrap();
     }
+    app.wait_for(r"text:/Quick Links · Text Snippets share one switch\./")
+        .unwrap();
+    assert!(!app.shows("Shares one switch with Text Snippets"));
+    assert!(!app.shows("Shares one switch with Quick Links"));
     assert!(!app.shows("Quick Library"));
     // Tools without pages of their own stay under their plugin.
     app.wait_for("role:switch[Quick Notes]").unwrap();
 
     app.press("text:Quick Links").unwrap();
     app.wait_for("text:page:linksSettings").unwrap();
+    app.wait_for("text:Shares one switch with Text Snippets")
+        .unwrap();
     app.press_key("escape").unwrap();
     app.wait_for("text:Text Snippets").unwrap();
     app.press("text:Text Snippets").unwrap();
     app.wait_for("text:page:snippetsSettings").unwrap();
+    app.wait_for("text:Shares one switch with Quick Links")
+        .unwrap();
     app.press_key("escape").unwrap();
 
     app.wait_for("role:switch[Quick Links]").unwrap();
