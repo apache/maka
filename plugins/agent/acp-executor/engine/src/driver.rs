@@ -259,14 +259,7 @@ impl<'a> Driver<'a> {
             live.options = options;
         }
         if !self.context.cancellation.is_cancelled() {
-            projection
-                .finish(
-                    self.context.output.as_ref(),
-                    result.as_ref().is_ok_and(|response: &acp::PromptResponse| {
-                        response.stop_reason == acp::StopReason::EndTurn
-                    }),
-                )
-                .await?;
+            projection.finish(self.context.output.as_ref()).await?;
         }
         let response = result?;
         journal

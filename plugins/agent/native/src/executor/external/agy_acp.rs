@@ -875,7 +875,6 @@ impl Turn {
         if is_response(&event, self.prompt_id) {
             let result = &event["result"];
             let reason = result["stopReason"].as_str();
-            let completed = reason == Some("end_turn");
             let failure = match reason {
                 Some("end_turn" | "cancelled") => None,
                 Some("max_tokens" | "max_turn_requests" | "refusal") => reason,
@@ -892,7 +891,7 @@ impl Turn {
                 }
                 _ => return Err(Error::Unknown),
             };
-            self.projection.finish(output, completed).await?;
+            self.projection.finish(output).await?;
             if let Some(usage) = usage(result) {
                 let model_time_ms = self
                     .clock
@@ -1523,6 +1522,12 @@ mod tests {
 
     #[tokio::test]
     async fn live_turn_usage_binding_version_and_v7_v8_replay_parity() {
+        for reason in ["end_turn", "cancelled", "max_tokens"] {
+            assert_turn_replay(reason).await;
+        }
+    }
+
+    async fn assert_turn_replay(reason: &str) {
         use sha2::{Digest, Sha256};
 
         let binding = NativeBinding {
@@ -1539,11 +1544,23 @@ mod tests {
         };
         assert!(binding.supported());
 
-        let input_rows = [
+        let mut input_rows = vec![
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/"}}),
             json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]}}),
         ];
+        if reason == "cancelled" {
+            input_rows.push(
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}),
+            );
+        }
+        let thought = json!({
+            "method":"session/update",
+            "params":{"sessionId":"s1","update":{
+                "sessionUpdate":"agent_thought_chunk",
+                "content":{"type":"text","text":"After sleep"}
+            }}
+        });
         let step1_usage = json!({
             "method": "session/update",
             "params": {
@@ -1588,7 +1605,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 3,
             "result": {
-                "stopReason": "end_turn",
+                "stopReason": reason,
                 "usage": {
                     "inputTokens": 1200,
                     "outputTokens": 120,
@@ -1600,6 +1617,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
             json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}),
             step1_usage.clone(),
+            thought.clone(),
             step2_usage.clone(),
             prompt_resp.clone(),
         ];
@@ -1690,7 +1708,7 @@ mod tests {
 
         let (mut in_v8, mut out_v8) = make_streams("v8");
         let sink_v8 = UsageSink::default();
-        replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &sink_v8)
+        let replayed = replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &sink_v8)
             .await
             .unwrap();
         let v8_outputs: Vec<Output> = sink_v8
@@ -1705,8 +1723,20 @@ mod tests {
         live_turn.clock = Some(crate::model_time::ModelTime::new());
         let live_sink = UsageSink::default();
         live_turn.event(step1_usage, &live_sink).await.unwrap();
+        live_turn.event(thought, &live_sink).await.unwrap();
         live_turn.event(step2_usage, &live_sink).await.unwrap();
-        live_turn.event(prompt_resp, &live_sink).await.unwrap();
+        let outcome = live_turn
+            .event(prompt_resp, &live_sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replay::same_outcome(&outcome, &replayed));
+        assert!(matches!(
+            (reason, outcome),
+            ("end_turn", Outcome::Completed { message_id: None })
+                | ("cancelled", Outcome::Cancelled { .. })
+                | ("max_tokens", Outcome::Failed { .. })
+        ));
         let live_outputs: Vec<Output> = live_sink
             .events
             .lock()
@@ -1716,7 +1746,17 @@ mod tests {
             .collect();
 
         assert_eq!(v8_outputs, live_outputs);
-        assert_eq!(prefix_hash(&v8_outputs), prefix_hash(&live_outputs));
+        assert!(matches!(
+            live_outputs.last(),
+            Some(Output::MessageEnd { .. })
+        ));
+        let count = replay::Count::new(live_outputs.len() as u64);
+        in_v8.rewind().await.unwrap();
+        out_v8.rewind().await.unwrap();
+        replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &count)
+            .await
+            .unwrap();
+        assert_eq!(count.prefix(), prefix_hash(&live_outputs));
     }
 
     #[tokio::test]

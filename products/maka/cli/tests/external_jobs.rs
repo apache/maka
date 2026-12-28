@@ -3639,6 +3639,93 @@ async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_sleep_timeout_closes_thinking_without_a_final_answer() {
+    configured_case(
+        "antigravity",
+        "sleep timeout",
+        async |rig, anchor, sdk, _| {
+            let label = "ACP-baka-cancel";
+            let started = std::time::Instant::now();
+            let (session, run) = launch_baka(rig, &sdk, label).await?;
+            let cancel = rig.controller.event(label, "cancel").await?;
+            assert!(started.elapsed() >= Duration::from_secs(30));
+            let terminal = terminal_state(&sdk, &session, &run, "completed").await;
+            let wire = rig.transcript(cancel["pid"].as_u64().unwrap()).await?;
+            assert!(
+                wire.input
+                    .iter()
+                    .any(|row| row["method"] == "session/cancel")
+            );
+            assert!(
+                wire.output
+                    .iter()
+                    .any(|row| row["id"] == wire.task_prompt()["id"]
+                        && row["result"]["stopReason"] == "cancelled")
+            );
+            let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+            assert_eq!(outbox["through"], 1, "{outbox}");
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].quit(anchor).await?;
+            let facts = rig.inspect(&session, &run).await?;
+            let closed = facts
+                .iter()
+                .find(|f| f["kind"] == "external_task_closed")
+                .unwrap();
+            terminal.map_err(|error| format!("{error}, closure: {closed}"))?;
+            assert_eq!(closed["outcome"], "completed");
+            assert_eq!(closed.get("final_message"), Some(&Value::Null));
+            let returns: Vec<_> = facts
+                .iter()
+                .filter(|f| f["kind"] == "external_effect" && f["event"]["kind"] == "returned")
+                .collect();
+            assert_eq!(returns.len(), 1);
+            assert_eq!(returns[0]["event"]["finish_turn"], true);
+            let outputs: Vec<_> = facts
+                .iter()
+                .filter(|f| f["kind"] == "external_task_observed")
+                .map(|f| &f["output"])
+                .collect();
+            let [start, thought, context, usage, end] = outputs.as_slice() else {
+                panic!("unexpected ACP output: {outputs:?}");
+            };
+            assert_eq!(start["type"], "message_start");
+            assert_eq!(thought["type"], "thinking_delta");
+            assert_eq!(thought["text"], "After sleep");
+            assert_eq!(context["type"], "context_usage");
+            assert_eq!(context["used"], 1320);
+            assert_eq!(usage["type"], "turn_usage");
+            assert_eq!(usage["usage"]["totalTokens"], 1320);
+            assert_eq!(end["type"], "message_end");
+            assert_eq!(start["messageId"], thought["messageId"]);
+            assert_eq!(start["messageId"], end["messageId"]);
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_stop_after_sleep_stays_cancelled() {
+    configured_case("antigravity", "stop after sleep", async |rig, _, sdk, _| {
+        let label = "ACP-baka-cancel";
+        let (session, run) = launch_baka(rig, &sdk, label).await?;
+        rig.controller.event(label, "thinking").await?;
+        let stop = mutate(
+            &sdk,
+            "agent",
+            "stop",
+            json!({"sessionId":session,"runId":run}),
+        )
+        .await?;
+        assert_eq!(stop["requested"], true, "{stop}");
+        terminal_state(&sdk, &session, &run, "cancelled").await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_baka_wakes_resume_the_private_thread() {
     for label in ["ACP-schedule", "ACP-parent", "ACP-watch"] {
         configured_case("antigravity", label, async |rig, _, sdk, _| {

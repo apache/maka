@@ -374,6 +374,8 @@ async function terminal(status) {
   await record('terminal', { thread, turn, status });
   socket.end(() => process.exit(0));
 }
+const sleepUsage = { inputTokens: 1200, outputTokens: 120, thoughtTokens: 70, totalTokens: 1320 };
+
 async function acp(id, method, params) {
   if (method === 'initialize') {
     const systemPromptAppend = !existsSync(
@@ -436,7 +438,7 @@ async function acp(id, method, params) {
         await event('session/update', { sessionId: thread, update });
       }
     }
-    if (job.label !== 'ACP-followup') {
+    if (job.label !== 'ACP-followup' && job.label !== 'ACP-baka-cancel') {
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -458,11 +460,30 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
-    if (job.label === 'ACP-baka-sleep' || job.label === 'ACP-baka-overrun') {
+    if (['ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(job.label)) {
       const result = await callTool('sleep', {
         reply: { messageId: job.label, messages: [{ text: 'All done.' }] },
       });
       await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-cancel') {
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'After sleep' },
+          },
+        });
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 1320,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: sleepUsage } },
+          },
+        });
+        return record('thinking');
+      }
       if (job.label === 'ACP-baka-overrun') {
         const late = await rpc(
           'tools/call',
@@ -642,6 +663,10 @@ async function acp(id, method, params) {
   if (method === 'session/cancel' && params.sessionId === thread) {
     if (['ACP-handoff', 'ACP-manual'].includes(job.label))
       return record('cancel_pending', { thread });
+    if (job.label === 'ACP-baka-cancel') {
+      await record('cancel');
+      return reply(turn, { stopReason: 'cancelled', usage: sleepUsage });
+    }
     return reply(turn, { stopReason: 'cancelled' });
   }
   if (method === 'session/close' && params.sessionId === thread) {
