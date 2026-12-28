@@ -351,13 +351,26 @@ export function ModelSettings(props: {
     cleanup(props.input.attach({ leave, busy }));
   }
   const choose = (request: { from: string | null; to: string }) => {
+    const sameSection = request.from === request.to;
     const valid = () =>
       alive &&
       !busy() &&
       (contributed()?.key ?? null) === request.from &&
-      request.from !== request.to;
+      (!sameSection || Boolean(page()?.nested() && page()?.returnToRoot));
     if (!valid()) return;
     leave(() => {
+      if (sameSection) {
+        const current = page();
+        if (!valid() || !current?.nested() || !current.returnToRoot) return;
+        if (!operations.pending().length) {
+          operations.error.set('');
+          operations.notice.set('');
+        }
+        anchor.set(null);
+        pending.set(null);
+        current.returnToRoot();
+        return;
+      }
       const target = pages().find((item) => item.key === request.to);
       if (!valid() || !target) return;
       if (!operations.pending().length) {
@@ -621,16 +634,6 @@ export function ModelSettings(props: {
           props.route.set({ instance: target.instance.instance, id: target.id });
           pending.set(targetRow);
         });
-        return;
-      }
-      if (from === target.key) {
-        const current = page();
-        if (current?.nested() && current.returnToRoot) {
-          leave(() => {
-            if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;
-            current.returnToRoot?.();
-          });
-        }
         return;
       }
       choose({ from, to: target.key });
