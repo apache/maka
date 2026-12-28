@@ -202,6 +202,23 @@ export async function openHostBaka(
   hostName: string,
   generation = activeHostInfo(rootId)?.generation,
 ): Promise<ScopedSession> {
+  const sub = activeSubscriptions.get(rootId);
+  if (sub && sub.connectionGeneration === generation && sub.restartingBaka) {
+    const item = await sub.restartingBaka;
+    if (
+      activeSubscriptions.get(rootId) === sub &&
+      activeHostBakaSessionId(rootId) === item.session.id
+    )
+      return item;
+  }
+  return requestHostBaka(rootId, hostName, generation);
+}
+
+async function requestHostBaka(
+  rootId: string,
+  hostName: string,
+  generation: number | undefined,
+): Promise<ScopedSession> {
   const previous = untracked(bakasByHost)[rootId];
   const result = await hostMutate<ServiceMethods['agent']['openBaka']['output']>(
     'agent',
@@ -256,13 +273,21 @@ export async function restartHostBaka(
   if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
   if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
     throw new Error(tr('Refresh and try again.'));
-  try {
-    const next = await openHostBaka(rootId, hostName, generation);
+  const sub = activeSubscriptions.get(rootId);
+  // Publish the operation before openBaka can wake Home via the outbox watch or refresh.
+  const opening = Promise.resolve().then(async () => {
+    const next = await requestHostBaka(rootId, hostName, generation);
     if (next.session.id === sessionId || next.session.archived)
       throw new Error(tr('Could not open the conversation.'));
     return next;
+  });
+  if (sub && sub.connectionGeneration === generation) sub.restartingBaka = opening;
+  try {
+    return await opening;
   } catch (cause) {
     throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  } finally {
+    if (sub?.restartingBaka === opening) sub.restartingBaka = undefined;
   }
 }
 
@@ -276,6 +301,7 @@ interface SessionSubscription {
   stopBaka: HostWatch;
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
+  restartingBaka?: Promise<ScopedSession>;
   roomsRequest?: Promise<JoinedRooms>;
 }
 

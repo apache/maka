@@ -3489,6 +3489,10 @@ mod tests {
         if latest.contains("D3 怎么画柱状图") {
             return send_user(n, "d3-chart", &["d3 bar chart tutorial reply"]);
         }
+        if latest.contains("hold for Room Space wakes") {
+            script.hold().await;
+            return TurnPlan::text("Ready").finish(FinishReason::Stop);
+        }
         if latest.contains("hold active run for steer now test") {
             script.hold().await;
             return tool_call(format!("steer-now-step1-{n}"), "SessionList", json!({}));
@@ -4676,7 +4680,12 @@ mod tests {
                     const target = arg.params.target;
                     if (arg.action === 'explicit') return {reply, wake:[target, target, 'missing', arg.seatId]};
                     const wake = arg.action === 'broadcast' ? [...ids] : [target];
-                    const events = Object.fromEntries(wake.map(id => [id, [{kind:'turn_changed', payload:42}]]));
+                    if (arg.action === 'burst') {
+                        const batch = Array(65).fill({kind:'move', payload:42});
+                        return {reply, events:Object.fromEntries([...ids].map(id => [id, batch]))};
+                    }
+                    const count = arg.action === 'direct' ? 65 : 1;
+                    const events = Object.fromEntries(wake.map(id => [id, Array(count).fill({kind:'turn_changed', payload:42})]));
                     return {reply, events, wake};
                 }
             }};
@@ -4696,6 +4705,16 @@ mod tests {
             .await
             .unwrap();
         let mut seats = Vec::new();
+        let mut joins = Vec::new();
+        let join = async |seat: &SpaceSeatDescriptor, session: &str| {
+            let target = AgentTarget::Local {
+                session: session.to_owned(),
+            };
+            let removal = rooms
+                .subscribe_agent_removal(room, "home", &target)
+                .unwrap();
+            instance.ensure_agent_joined(seat, target, removal).await
+        };
         for session in &sessions {
             let actor_id = agent_id(room, session);
             let seat = SpaceSeatDescriptor {
@@ -4705,16 +4724,9 @@ mod tests {
                 display_name: session.clone(),
                 kind: "agent".into(),
             };
-            instance
-                .ensure_agent_joined(
-                    &seat,
-                    AgentTarget::Local {
-                        session: session.clone(),
-                    },
-                )
-                .await
-                .unwrap();
+            let joined = join(&seat, session).await.unwrap();
             seats.push(seat);
+            joins.push(joined);
         }
         let act = |action: &str| {
             instance.act_raw(
@@ -4728,7 +4740,7 @@ mod tests {
         h.post(
             &services,
             &sessions[1],
-            "hold active run for steer now test",
+            "hold for Room Space wakes",
             "queue",
         )
         .await;
@@ -4740,32 +4752,87 @@ mod tests {
             .unwrap()
             .run;
         let queue = owner.durable.queue();
-        let steers = || queue.steering(sessions[1].clone(), active);
+        let wakes = || async {
+            let pending = queue.read(sessions[1].clone()).await.unwrap();
+            for entry in &pending.entries {
+                assert!(matches!(
+                    entry.placement,
+                    maka_agent_state::queue::Placement::Steering { run, .. } if run == active
+                ));
+                assert_eq!(
+                    entry.request.spec.memory_admission,
+                    maka_agent_facts::memory::MemoryAdmission::Disabled
+                );
+            }
+            pending.entries
+        };
         let revision = |i: usize| queue.revision(sessions[i].clone());
         let tail = rooms.capture(room).await.unwrap();
+        let take = |i: usize| {
+            instance
+                .take_events(&seats[i].seat_id, joins[i])
+                .unwrap()
+                .into_parts()
+        };
         assert_eq!(act("explicit").await.unwrap()["ok"], true);
-        assert_eq!(steers().await.unwrap().entries.len(), 1);
+        assert_eq!(take(1), (Default::default(), 0));
+        assert_eq!(wakes().await.len(), 1);
         assert_eq!(revision(0).await.unwrap(), 0);
         assert_eq!(revision(2).await.unwrap(), 0);
         assert_eq!(act("direct").await.unwrap()["ok"], true);
-        assert_eq!(steers().await.unwrap().entries.len(), 2);
+        assert_eq!(wakes().await.len(), 2);
         assert_eq!(revision(2).await.unwrap(), 0);
-        assert_eq!(
-            instance.take_events(&seats[1].seat_id)[0].payload,
-            json!(42)
-        );
-        assert!(instance.take_events(&seats[2].seat_id).is_empty());
+        let (events, dropped) = take(1);
+        assert_eq!((events.len(), dropped), (64, 1));
+        assert!(events.iter().all(|event| event.payload == json!(42)));
+        assert_eq!(take(2), (Default::default(), 0));
         assert_eq!(act("broadcast").await.unwrap()["ok"], true);
         assert_eq!(revision(0).await.unwrap(), 0);
-        assert_eq!(steers().await.unwrap().entries.len(), 3);
+        let queued = wakes().await;
+        assert_eq!(queued.len(), 3);
         script.release.notify_one();
         assert!(revision(2).await.unwrap() > 0);
-        assert_eq!(
-            instance.take_events(&seats[0].seat_id)[0].name,
-            "turn_changed"
-        );
+        for i in 0..3 {
+            let (events, dropped) = take(i);
+            assert_eq!((events.len(), dropped), (1, 0));
+            assert_eq!(events[0].name, "turn_changed");
+        }
         assert_eq!(rooms.capture(room).await.unwrap(), tail);
         assert_space_wake(&owner, &sessions[2], room, &seats[2].seat_id).await;
+        for wake in queued {
+            wait_baka_run_completed(&services, &sessions[1], &wake.request.message_id).await;
+        }
+        assert_eq!(act("burst").await.unwrap()["ok"], true);
+        let bob = vec![sessions[1].clone()];
+        assert_eq!(
+            data.write(rooms.remove_members_statement(room.into(), bob.clone()))
+                .await
+                .unwrap(),
+            bob
+        );
+        assert_eq!(
+            data.write(rooms.add_members_statement(room.into(), bob.clone(), UnixMillis(1)))
+                .await
+                .unwrap(),
+            bob
+        );
+        for i in 0..3 {
+            let current = join(&seats[i], &sessions[i]).await.unwrap();
+            if i == 1 {
+                assert!(instance.take_events(&seats[i].seat_id, joins[i]).is_err());
+            } else {
+                assert_eq!(current, joins[i]);
+            }
+            let (events, dropped) = instance
+                .take_events(&seats[i].seat_id, current)
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                (events.len(), dropped),
+                if i == 1 { (0, 0) } else { (64, 1) }
+            );
+        }
+        assert_eq!(rooms.capture(room).await.unwrap(), tail);
         retire(&host).await;
         h.finish(mock).await;
     }

@@ -200,14 +200,18 @@ export function ModelsSettingsScreen(
     const expectedRevision = snapshot.images.revision;
     void work.run(async () => {
       try {
-        const result = await rpc.mutate('settings', 'updateAssistantPreferences', {
-          expectedRevision,
-          mutation: { kind: 'image_generation', value: option.policy },
-        });
+        const result = await rpc
+          .mutate('settings', 'updateAssistantPreferences', {
+            expectedRevision,
+            mutation: { kind: 'image_generation', value: option.policy },
+          })
+          .catch((cause: unknown) => ({ kind: 'unknown' as const, cause }));
         if (!work.canWrite() || !ready()) return;
         if (result.kind === 'rejected')
           throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
+        // A lost reply does not tell us whether the Host committed the change.
         await refreshImages();
+        if (result.kind === 'unknown') throw result.cause;
         if (result.kind === 'revision_conflict')
           throw new Error(tr('Refresh and try again.'), { cause: result.kind });
       } finally {

@@ -353,12 +353,11 @@ function MainTabShell() {
     nativeTabs ? { name: 'baka', rootId: initialComputer() } : { name: 'pending' },
   ]);
   const showPending = (review?: Extract<InboxRoute, { name: 'review' }>) => {
-    const root = homeNav.routes()[0]!;
-    homeNav.setRoutes([
-      ...(nativeTabs ? [root] : []),
-      { name: 'pending' },
-      ...(review ? [review] : []),
-    ]);
+    const routes = homeNav.routes().slice();
+    if (routes.at(-1)?.name === 'review') routes.pop();
+    if (routes.at(-1)?.name !== 'pending') routes.push({ name: 'pending' });
+    if (review) routes.push(review);
+    homeNav.setRoutes(routes);
     selectTab(homeTab);
   };
   const switchComputer = (rootId: string) => {
@@ -746,6 +745,7 @@ function MainTabShell() {
       if (
         server?.generation !== link.generation ||
         server.sync === 'accessDenied' ||
+        server.sync === 'unavailable' ||
         homeNav.routes() !== launchRoutes ||
         isPairingModalOpen() ||
         runningOpen()
