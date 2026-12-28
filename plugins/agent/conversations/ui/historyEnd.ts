@@ -18,9 +18,9 @@
  */
 
 import type { ScrollEvent, Size } from 'nsh';
+import { historyEndZone } from '../../../../products/maka/workbench/app/turnNavigationCore.ts';
 
 export const historyEndTolerance = 1;
-export const historyFollowThreshold = 24;
 
 export function createHistoryEnd({
   signal,
@@ -29,7 +29,7 @@ export function createHistoryEnd({
   const readingSize = signal({ width: 640, height: 192 });
   const readingSizeMeasured = signal(false);
   const historyBelow = signal(false);
-  const historyAwayFromEnd = signal(false);
+  const historyZone = signal(historyEndZone(0));
   let historyContentHeight: number | null = null;
 
   const measureEnd = (contentHeight: number, viewportHeight: number) => {
@@ -43,14 +43,16 @@ export function createHistoryEnd({
     if (!untracked(readingSizeMeasured) || historyContentHeight === null) return;
     const distance = measureEnd(historyContentHeight, untracked(readingSize).height);
     if (distance <= historyEndTolerance) historyBelow.set(false);
-    if (distance <= historyFollowThreshold) historyAwayFromEnd.set(false);
+    const zone = historyEndZone(distance);
+    if (zone === 'near' || untracked(historyZone) === 'showLatest') historyZone.set(zone);
   };
 
   const historyEnd = {
     readingSize,
     readingSizeMeasured,
     historyBelow,
-    historyAwayFromEnd,
+    historyZone,
+    historyAwayFromEnd: () => historyZone() !== 'near',
     offset: 0,
     maxOffset: 0,
     onLayout(size: Size) {
@@ -69,7 +71,7 @@ export function createHistoryEnd({
       historyContentHeight = event.contentSize.height;
       const distance = measureEnd(historyContentHeight, event.size.height);
       historyBelow.set(distance > historyEndTolerance);
-      historyAwayFromEnd.set(distance > historyFollowThreshold);
+      historyZone.set(historyEndZone(distance));
       return distance;
     },
   };

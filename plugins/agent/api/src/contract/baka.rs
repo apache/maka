@@ -521,6 +521,9 @@ pub enum BakaWorkChange {
         root_id: Option<String>,
         session_id: String,
     },
+    DetachItem {
+        id: String,
+    },
     SetMode {
         id: String,
         mode: WorkMode,

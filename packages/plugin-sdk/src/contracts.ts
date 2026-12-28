@@ -4507,6 +4507,20 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'detach_item',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'set_mode',
                   },
                   id: {
@@ -90466,9 +90480,12 @@ export const contracts: {
                   avatar: {
                     $ref: '#/$defs/BakaAvatar',
                   },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['avatar'],
+                required: ['avatar', 'showCapsuleAvatar'],
               },
               BakaAvatar: {
                 oneOf: [
@@ -99417,9 +99434,12 @@ export const contracts: {
                   avatar: {
                     $ref: '#/$defs/BakaAvatar',
                   },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['avatar'],
+                required: ['avatar', 'showCapsuleAvatar'],
               },
               BakaAvatar: {
                 oneOf: [
@@ -103234,9 +103254,12 @@ export const contracts: {
                   avatar: {
                     $ref: '#/$defs/BakaAvatar',
                   },
+                  showCapsuleAvatar: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['avatar'],
+                required: ['avatar', 'showCapsuleAvatar'],
               },
               BakaAvatar: {
                 oneOf: [

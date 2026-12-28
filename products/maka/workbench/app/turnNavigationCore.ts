@@ -30,6 +30,13 @@ import {
 } from './bakaTranscriptCore.ts';
 import { compareHistoryOrder, historyTurnKey, sameHistoryRow, type Row } from './history.ts';
 
+export const historyFollowThreshold = 24;
+
+export function historyEndZone(distance: number): 'near' | 'away' | 'showLatest' {
+  if (distance <= historyFollowThreshold) return 'near';
+  return distance >= 140 ? 'showLatest' : 'away';
+}
+
 export type TurnNavigationItem = {
   turnKey: string;
   label: string;

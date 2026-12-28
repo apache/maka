@@ -283,6 +283,10 @@ import {
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
+import {
+  BakaCapsule,
+  bakaCapsuleLayout,
+} from '../../../../products/maka/workbench/app/BakaCapsule';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
 import {
   canDockPreview,
@@ -294,21 +298,13 @@ import {
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { needsStandaloneBakaSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBakaWorkers } from '../../../../products/maka/workbench/app/bakaWorkers';
-import {
-  activeWorkers,
-  type ActiveWorker,
-} from '../../../../products/maka/workbench/app/bakaTranscriptCore';
-import { BakaWorkerPills } from '../../../../products/maka/workbench/app/BakaWorkerPills';
+import { activeWorkers } from '../../../../products/maka/workbench/app/bakaTranscriptCore';
+import { BakaComposerActions } from '../../../../products/maka/workbench/app/BakaComposerActions';
 import {
   bakaChoiceItemKey,
   createBakaChoiceDispatcher,
   type BakaOpenChoiceLike,
 } from '../../../../products/maka/workbench/app/bakaChoicesCore';
-import {
-  hasWorkerReferenceInDraft,
-  insertWorkerReferenceDraft,
-  workerReferenceToken,
-} from '../../../../products/maka/workbench/app/bakaWorkerStatus';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
@@ -316,12 +312,12 @@ import {
   stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
-  PANEL_INSET,
-  topChromeBar,
   tryRouteRootCreation,
 } from '../../../../products/maka/workbench/app/chrome';
 import {
   performSessionAction,
+  sessionActionTarget,
+  showArchiveUndo,
   type SessionAction,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import {
@@ -1520,7 +1516,7 @@ export function createConversationUi(
     status.set('');
     browserFocus.set(true);
     if (previous?.kind === 'sessions') return;
-    if (shell()?.sidebarDocked() || isCompactViewport()) {
+    if (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()) {
       overlay.set(null);
       sidebarExpanded.set(true);
       return;
@@ -2295,7 +2291,7 @@ export function createConversationUi(
     if (!alive || switching() || isRevisionControlActive(action.session.id))
       throw new UiError('This conversation action is no longer current.');
     const owner = handle();
-    if (action.kind === 'remove') {
+    if (action.kind === 'remove' || action.kind === 'archive') {
       const surface = shell();
       const flushed = surface?.flushSessionDraft
         ? await surface.flushSessionDraft(action.session.id)
@@ -2304,9 +2300,10 @@ export function createConversationUi(
           : true;
       if (!flushed)
         throw new UiError(
-          'The draft is not ready to save. Return to the conversation before deleting it.',
+          'The draft is not ready to save. Return to the conversation to check its status.',
         );
-      if (!(await confirmRemoval(action.session.id, origin))) return false;
+      if (action.kind === 'remove' && !(await confirmRemoval(action.session.id, origin)))
+        return false;
     }
     if (!alive) throw new UiError('This conversation action is no longer current.');
     const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
@@ -2317,6 +2314,10 @@ export function createConversationUi(
       return false;
     }
     if (result.kind === 'updated') {
+      if (action.kind === 'archive')
+        showArchiveUndo([sessionActionTarget(result.session)], (restore) =>
+          changeBrowsedSession(restore, selected()),
+        );
       if (shell()?.sessionChanged) await shell()!.sessionChanged!(result.session.id);
       else if (alive && handle()?.sessionId === result.session.id) await handle()!.refresh();
       if (alive) await browsing.refresh();
@@ -2433,11 +2434,6 @@ export function createConversationUi(
       bakaWorkers.progress(),
       bakaWorkers.receipts(),
     );
-  });
-  const activeBakaWorkers = computed(() => {
-    const bakaId = bakaSession();
-    if (!bakaId || selected() !== bakaId) return [];
-    return allActiveBakaWorkers();
   });
   const localWaitingBakaWorkersCount = computed(
     () => allActiveBakaWorkers().filter((worker) => worker.activity === 'waiting').length,
@@ -2584,43 +2580,6 @@ export function createConversationUi(
     measureComposerCard()
       ? referenceTarget
       : null;
-  const openBakaWorker = (workerId: string) => {
-    const beside = shell()?.openBeside;
-    if (beside) {
-      beside(workerId);
-      return;
-    }
-    void shell()?.openSession(workerId).catch(report);
-  };
-  const referenceBakaWorker = (worker: ActiveWorker) => {
-    const bakaId = bakaSession();
-    const owner = handle();
-    if (!bakaId || !owner || owner.sessionId !== bakaId || !owner.editable() || holdingPrevious())
-      return;
-    if (hasWorkerReferenceInDraft(owner.draft(), worker.id)) {
-      owner.focus();
-      return;
-    }
-    const token = workerReferenceToken(worker);
-    const editor = composerEditor();
-    if (editor?.insertReference) {
-      void editor
-        .insertReference(token)
-        .then((result) => {
-          if (result === 'applied' || result === 'composing') return;
-          const latest = handle();
-          if (!latest || latest.sessionId !== bakaSession() || !latest.editable()) return;
-          const { next, inserted } = insertWorkerReferenceDraft(latest.draft(), worker);
-          if (inserted) latest.changeDraft(next);
-          latest.focus();
-        })
-        .catch(() => undefined);
-      return;
-    }
-    const { next, inserted } = insertWorkerReferenceDraft(owner.draft(), worker);
-    if (inserted) owner.changeDraft(next);
-    owner.focus();
-  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -3178,6 +3137,13 @@ export function createConversationUi(
   cleanup(() => {
     for (const unbind of [...unbindKeys.splice(0), ...unbindEditorKeys.splice(0)]) unbind();
   });
+  const backFromConversation = () => {
+    if (overlay() !== null) return;
+    const work = effectiveFleet()?.bakaWorkbench;
+    const ref = work?.selected();
+    if (!side && ref && work?.active() && work.managed(ref)) work.openBaka();
+    else handle()?.stepSibling?.(-1);
+  };
   const bindKeys = (input?: ComposerFocusHandle, into?: (() => void)[]) => {
     if (input) {
       if (terminalInterrupt) {
@@ -3187,7 +3153,7 @@ export function createConversationUi(
       }
       unbindEditorKeys.push(
         input.bindKey('mod+[', () => {
-          if (overlay() === null) handle()?.stepSibling?.(-1);
+          backFromConversation();
         }),
       );
       unbindEditorKeys.push(
@@ -3454,7 +3420,8 @@ export function createConversationUi(
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
-    (sidebarExpanded() && ((shell()?.sidebarDocked() ?? false) || isCompactViewport()));
+    (sidebarExpanded() &&
+      (platform.idiom !== 'terminal' || shell()?.sidebarDocked() || isCompactViewport()));
   const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
@@ -3466,14 +3433,8 @@ export function createConversationUi(
       return;
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
-    if (!current && platform.idiom !== 'terminal') {
-      if (shell()?.sidebarDocked() || isCompactViewport()) sidebarExpanded.set(!request.expanded);
-      else
-        overlay.set({
-          kind: 'sessions',
-          sessionId: request.sessionId,
-          instance: ++overlayInstance,
-        });
+    if (platform.idiom !== 'terminal') {
+      sidebarExpanded.set(!request.expanded);
       return;
     }
     if (!request.expanded) {
@@ -3906,6 +3867,20 @@ export function createConversationUi(
     runMarkRead(bakaRow ? [...summary.sessions, bakaRow] : summary.sessions, summary.baka);
   };
   let sidebarScrollY = 0;
+  const bakaSelfSession = computed(() => {
+    const bakaId = bakaSession();
+    if (!bakaId) return null;
+    const activeOrUnread = notificationSessionsSource() ?? bakaSelfCatalogSource();
+    if (activeOrUnread) {
+      return activeOrUnread.find((session) => session.id === bakaId) ?? null;
+    }
+    const fromFleet = effectiveFleet()?.catalog.bakaStates().get(host.rootId)?.session ?? null;
+    if (fromFleet) return fromFleet;
+    return browsing.filter() === 'all'
+      ? (browsing.sessions().find((session) => session.id === bakaId) ?? null)
+      : null;
+  });
+  const bakaOpenChoicesCount = () => bakaOpenChoices().length + localWaitingBakaWorkersCount();
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
@@ -3986,22 +3961,10 @@ export function createConversationUi(
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
     bakaSession,
-    bakaSelfSession: () => {
-      const bakaId = bakaSession();
-      if (!bakaId) return null;
-      const activeOrUnread = notificationSessionsSource() ?? bakaSelfCatalogSource();
-      if (activeOrUnread) {
-        return activeOrUnread.find((session) => session.id === bakaId) ?? null;
-      }
-      const fromFleet = effectiveFleet()?.catalog.bakaStates().get(host.rootId)?.session ?? null;
-      if (fromFleet) return fromFleet;
-      return browsing.filter() === 'all'
-        ? (browsing.sessions().find((session) => session.id === bakaId) ?? null)
-        : null;
-    },
+    bakaSelfSession,
     bakaActiveWorkers: bakaWorkers.activeSessions,
     bakaWorkerReceipts: bakaWorkers.receipts,
-    bakaOpenChoicesCount: () => bakaOpenChoices().length + localWaitingBakaWorkersCount(),
+    bakaOpenChoicesCount,
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
@@ -4389,6 +4352,7 @@ export function createConversationUi(
       if (meta) return meta.kind;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
+    newDiscovery: () => handle()?.newDiscovery?.() ?? false,
     activeBakaSessionId: () => notificationBakaHead()?.activeSessionId ?? null,
     async openBaka() {
       const result = await control('openBaka', {});
@@ -4628,9 +4592,6 @@ export function createConversationUi(
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
-          visible={() => shell()?.visible() ?? true}
-          openRooms={input.openRooms}
-          modeSwitch={input.modeSwitch}
           fleet={nextFleet}
           pinSidebar={input.pinSidebar}
         />
@@ -4687,6 +4648,24 @@ export function createConversationUi(
         });
       bind(input.shell);
       input.attach(sessionHandle);
+      const capsule = computed(() => {
+        const work = !side && !input.compact && effectiveFleet()?.bakaWorkbench;
+        return work ? bakaCapsuleLayout(work, host.rootId) : null;
+      });
+      const bakaChat = computed(() => {
+        if (!capsule() || !paneVisible() || automationsOpen() || holdingPrevious()) return null;
+        return handle()?.bakaChat() ?? null;
+      });
+      const notes = () => {
+        const stage = runtime.stageForScheme('note');
+        return stage && runtime.hasStageHandler()
+          ? () =>
+              runtime.openStage(
+                { path: stage.instance.path, id: stage.id },
+                { sessionId: selected() },
+              )
+          : undefined;
+      };
       // Route transient action feedback, fork banner, and recovered-fork CTA to Mode A Toasts.
       // Scope IDs per mounted pane so closing a split pane never dismisses the main pane's toast.
       const toastOwner = nextConversationToastOwner++;
@@ -4944,7 +4923,7 @@ export function createConversationUi(
             keymap.bind(
               'mod+[',
               () => {
-                if (overlay() === null) handle()?.stepSibling?.(-1);
+                backFromConversation();
               },
               { when: 'always' },
             ),
@@ -4994,9 +4973,21 @@ export function createConversationUi(
           for (const unbind of cleanups) unbind();
         };
       });
+      let pane: ViewRef | undefined;
+      let previousInset = untracked(() => capsule()?.inset);
+      effect(() => {
+        const inset = capsule()?.inset;
+        const before = previousInset;
+        previousInset = inset;
+        if (before && inset && before !== inset && bakaChat() && !reduceMotion())
+          pane?.animateLayout(inspectorLayoutTransition(inset > before));
+      });
       return (
         <viewRuntimeContext.Provider value={runtime}>
           <View
+            ref={(node) => {
+              pane = node;
+            }}
             onFocusIn={() => paneFocused.set(true)}
             onFocusOut={() => paneFocused.set(false)}
             onFileDrop={(event) => {
@@ -5038,6 +5029,21 @@ export function createConversationUi(
                 />
               </View>
             </If>
+            <If when={bakaChat()}>
+              <BakaCapsule
+                layout={capsule()!}
+                selfSession={bakaSelfSession()}
+                openChoiceCount={bakaOpenChoicesCount()}
+                rootId={host.rootId}
+                work={effectiveFleet()!.bakaWorkbench!}
+                fleet={effectiveFleet()!}
+                chat={bakaChat()!}
+                inspectorInset={handle()!.inspectorInset()}
+                memory={() => open({ kind: 'settings', sessionId: selected(), page: 'memory' })}
+                notes={notes()}
+                restart={restartBaka}
+              />
+            </If>
             <If when={input.compact?.side !== undefined}>
               <SideHeader
                 title={() => {
@@ -5058,16 +5064,14 @@ export function createConversationUi(
                   compactInput = node;
                 }}
               />
-              <If when={pinnedBakaTemplates().length > 0 || activeBakaWorkers().length > 0}>
+              <If when={pinnedBakaTemplates().length > 0}>
                 <View style={{ paddingHorizontal: 12 }}>
-                  <BakaWorkerPills
-                    workers={activeBakaWorkers}
+                  <BakaComposerActions
                     pinnedTemplates={pinnedBakaTemplates}
                     onActivatePinnedTemplate={activatePinnedPrompt}
                     canSendPinnedTemplate={canSendPinnedPrompt}
                     canInsertPinnedTemplate={canInsertPinnedPrompt}
                     pinnedSendBlockMessage={pinnedSendBlockMessage}
-                    open={openBakaWorker}
                   />
                 </View>
               </If>
@@ -5103,8 +5107,9 @@ export function createConversationUi(
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
+                    bakaCapsuleInset={capsule()?.inset}
                     bakaHeaderSlot={
-                      side || input.compact !== undefined
+                      side || input.compact !== undefined || capsule()
                         ? undefined
                         : () => {
                             const fleet = effectiveFleet();
@@ -5499,18 +5504,12 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <BakaWorkerPills
-                      workers={activeBakaWorkers}
+                    <BakaComposerActions
                       pinnedTemplates={pinnedBakaTemplates}
                       onActivatePinnedTemplate={activatePinnedPrompt}
                       canSendPinnedTemplate={canSendPinnedPrompt}
                       canInsertPinnedTemplate={canInsertPinnedPrompt}
                       pinnedSendBlockMessage={pinnedSendBlockMessage}
-                      open={openBakaWorker}
-                      reference={referenceBakaWorker}
-                      canReference={() => Boolean(handle()?.editable())}
-                      measureDropTarget={referenceTarget.measure}
-                      onDragOverTarget={referenceTarget.highlight}
                       choiceStrip={{
                         openChoices: activeBakaOpenChoices,
                         visibility: () =>
@@ -5860,7 +5859,7 @@ export function createConversationUi(
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>
-                        target.ref.rootId === host.rootId
+                        target.ref.rootId === host.rootId && target.ref.kind === 'agent'
                           ? openRecalled(current.instance, origin, target)
                           : effectiveFleet()!.recall!.open(target.ref, target.anchor)
                       }
@@ -5886,17 +5885,7 @@ export function createConversationUi(
                         backgroundColor: C.scrim,
                       }}
                     >
-                      <View
-                        style={
-                          platform.idiom === 'terminal'
-                            ? { backgroundColor: C.background }
-                            : // The panel's inset keeps the header on the window controls' center line.
-                              {
-                                backgroundColor: C.chrome,
-                                paddingTop: topChromeBar ? 0 : PANEL_INSET,
-                              }
-                        }
-                      >
+                      <View style={{ backgroundColor: C.background }}>
                         <Header
                           title={current.sessionId === null ? '' : tr('Sessions')}
                           commands={inputAction(invokeCommand, {

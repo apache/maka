@@ -755,6 +755,7 @@ async fn baka_appearance_preserves_custom_images_across_reopen_and_rejects_parti
         )
         .unwrap();
     let custom = json!({
+        "showCapsuleAvatar": false,
         "avatar": {
             "kind": "custom",
             "defaultAsset": still(ImageFormat::Png, 1),

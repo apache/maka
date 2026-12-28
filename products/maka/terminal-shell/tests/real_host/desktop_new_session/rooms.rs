@@ -44,7 +44,7 @@ async fn room_messages(desktop: &Desktop, room: &str, count: usize) -> Vec<Value
         .await
 }
 
-async fn focus_room(desktop: &Desktop) {
+pub(super) async fn focus_room(desktop: &Desktop) {
     desktop.control("Mention a session").await;
     desktop
         .retry(
@@ -100,7 +100,17 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
 
     let gate = ReplyGate::list(fixture.directory.path(), fixture.address.clone());
     let desktop = Desktop::open(&fixture, &gate.address).await;
-    desktop.press("More features").await;
+    desktop.control("Mention focus room").await;
+    desktop.press("Rooms").await;
+    desktop
+        .until("Room stayed visible after collapsing Rooms", || {
+            desktop
+                .controls("Mention focus room")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+    desktop.control("Open conversation Focus candidate A").await;
     desktop.press("Rooms").await;
     desktop.press("Mention focus room").await;
     focus_room(&desktop).await;
@@ -293,31 +303,14 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Open conversation Room reviewer").await;
     desktop.press("Focus message composer").await;
     desktop.type_text("PRIVATE_AGENT_DRAFT").await;
-    assert!(desktop.controls("Rooms").is_empty());
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
-    let before = desktop
-        .until("New room buttons missing", || {
-            let found = desktop.controls("New room");
-            (found.len() == 2).then_some(found)
-        })
-        .await;
-    let trigger = before
-        .iter()
-        .copied()
-        .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
-        .unwrap();
+    let trigger = desktop.control("Create or join a room").await;
+    let new_chat = desktop.control("New conversation").await;
+    assert!(trigger.bottom() <= new_chat.top());
     let previous = desktop.platform.text_input_target();
     desktop.press_at(trigger.center());
     let join = desktop.control("Join room").await;
-    let menu_item = desktop
-        .until("New room menu item missing", || {
-            desktop.controls("New room").into_iter().find(|bounds| {
-                (f32::from(bounds.left()) - f32::from(join.left())).abs() < 4.0
-                    && bounds.top() < join.top()
-            })
-        })
-        .await;
+    let menu_item = desktop.control("New room").await;
+    assert!(menu_item.bottom() <= join.top());
     desktop.press_at(menu_item.center());
     desktop.target_after(previous).await;
     desktop.type_text("Release review").await;
@@ -364,7 +357,7 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     );
     assert_eq!(fixture.request_count(), 0);
     desktop.artifact("room-default-profile");
-    desktop.press("Settings").await;
+    desktop.press("Open settings").await;
     desktop.press("Settings section General").await;
     desktop.press("Edit personalization").await;
     desktop.type_text("Ada").await;
@@ -391,16 +384,16 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     focus_room(&desktop).await;
     desktop.paste("Please review @").await;
     desktop.press("Room reviewer").await;
-    desktop.press("Conversations").await;
+    desktop.press("Open conversation Room reviewer").await;
     desktop.press("Focus message composer").await;
     desktop.expect_text("PRIVATE_AGENT_DRAFT").await;
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
+    desktop.right_click("Release review, unread").await;
+    desktop.press("Mark as read").await;
+    desktop.press("Release review").await;
+    desktop.control("Cancel reply").await;
     desktop = desktop
         .restart(&fixture, nsh_core::platform::Appearance::Dark)
         .await;
-    desktop.press("More features").await;
-    desktop.press("Rooms").await;
     desktop.press("Release review").await;
     desktop.control("Cancel reply").await;
     focus_room(&desktop).await;
@@ -544,7 +537,6 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.artifact("room-agent-side-split");
     desktop.press("Close side pane").await;
     desktop.control("Mention a session").await;
-    desktop.press("Conversations").await;
     desktop
         .press("Open conversation Room reviewer · Working")
         .await;

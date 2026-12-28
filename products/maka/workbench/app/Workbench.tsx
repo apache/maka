@@ -50,7 +50,15 @@ import {
 } from 'nsh/base';
 import { WorkbenchInput as BaseInput } from './WorkbenchInput';
 import brandMark from './assets/tray-bold.svg';
-import { C, dropdownMotionProps, lineWidth, motion, radius, SidebarToggle } from './ui';
+import {
+  C,
+  dropdownMotionProps,
+  insetPanelShadow,
+  lineWidth,
+  motion,
+  radius,
+  SidebarToggle,
+} from './ui';
 import { tr, isRtlLayout } from './locale';
 import {
   dialogTop,
@@ -65,6 +73,7 @@ import {
   windowDrag,
   controlsLeft,
   inlineToggleStart,
+  sidebarToggleSize,
   controlsRight,
   topChromeEdgePadding,
 } from './chrome';
@@ -102,8 +111,33 @@ import {
 const CELL = WORKBENCH_CELL;
 const terminal = platform.idiom === 'terminal';
 export { DEFAULT_SIDEBAR_WIDTH, MOBILE_BREAKPOINT, SIDE_CARD_WIDTH, isCompactViewport };
-export const inlineSidebarTitle = () => inlineTitleBar && !isCompactViewport();
-export const sidebarTopInset = () => (inlineSidebarTitle() ? 0 : terminal ? 12 : panelTopInset());
+const inlineSidebarTitle = () => inlineTitleBar && !isCompactViewport();
+export const sidebarTopInset = () => (terminal ? 12 : inlineTitleBar ? 0 : safeArea().top);
+const sidebarTitleHeight = () => windowTitleBarHeight() + sidebarTopInset();
+const titleButtonSize = 28;
+export const sidebarActionGap = 2;
+const brandWidth = 36;
+const titleGap = 8;
+export const sidebarTitleButtonStyle = () =>
+  ({
+    width: titleButtonSize,
+    height: titleButtonSize,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius(8),
+  }) as const;
+const titleStart = () =>
+  inlineSidebarTitle() ? inlineToggleStart() : topChromeEdgePadding(controlsLeft(true), 16);
+const sidebarMin = () => {
+  if (terminal) return BROWSER_MIN;
+  const leading =
+    titleStart() + (inlineSidebarTitle() ? 0 : brandWidth + titleGap) + sidebarToggleSize();
+  return Math.max(
+    BROWSER_MIN,
+    leading + titleGap + 3 * titleButtonSize + 2 * sidebarActionGap + PANEL_INSET,
+  );
+};
 const GAP = platform.idiom === 'terminal' ? CELL : 0;
 const inset = () => (terminal ? 0 : PANEL_INSET);
 const available = () => usableWidth() - 2 * inset();
@@ -113,7 +147,7 @@ export const sideCardWidth = () =>
 
 export function workbenchLayout(sidebar: number, sides: number, preview: boolean) {
   if (!terminal) {
-    return insetLayout(usableWidth(), sidebar, sides, preview);
+    return insetLayout(usableWidth(), sidebar, sides, preview, sidebarMin());
   }
   return terminalWorkbenchLayout(available(), sidebar, preview);
 }
@@ -310,30 +344,24 @@ export function WorkbenchTitleBar(props: {
       desktop={windowDrag}
       style={{
         direction: isRtlLayout() ? 'rtl' : 'inherit',
-        ...(inlineSidebarTitle()
-          ? {
-              position: 'absolute' as const,
-              start: inlineToggleStart(),
-              top: 0,
-              zIndex: 40,
-            }
-          : { paddingTop: safeArea().top }),
-        height: windowTitleBarHeight() + (inlineTitleBar ? 0 : safeArea().top),
+        ...(props.showToggle
+          ? { position: 'absolute' as const, start: 0, top: 0, zIndex: 40 }
+          : {}),
+        paddingTop: sidebarTopInset(),
+        height: sidebarTitleHeight(),
         flexShrink: 0,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: inlineSidebarTitle()
-          ? 0
-          : topChromeEdgePadding(controlsLeft(true), 16) + safeArea().left,
-        paddingRight: inlineSidebarTitle()
+        paddingStart: titleStart() + safeArea().left,
+        paddingEnd: props.showToggle
           ? 0
           : topChromeEdgePadding(controlsRight(true)) + safeArea().right,
-        gap: 8,
-        backgroundColor: inlineSidebarTitle() ? 'transparent' : C.chrome,
+        gap: titleGap,
+        backgroundColor: props.showToggle ? 'transparent' : C.chrome,
       }}
     >
       <If when={!inlineSidebarTitle()}>
-        <View style={{ width: 36, alignItems: 'center', justifyContent: 'center' }}>
+        <View style={{ width: brandWidth, alignItems: 'center', justifyContent: 'center' }}>
           <Image
             accessibilityElementsHidden
             src={brandMark}
@@ -349,35 +377,15 @@ export function WorkbenchTitleBar(props: {
         </View>
       </If>
       <If when={props.showToggle}>
-        <View
-          style={{
-            transform: [
-              {
-                translateX:
-                  props.expanded && !isCompactViewport() && !reduceMotion()
-                    ? isRtlLayout()
-                      ? -8
-                      : 8
-                    : 0,
-              },
-            ],
-            transition:
-              reduceMotion() || isCompactViewport()
-                ? undefined
-                : 'transform 580ms cubic-bezier(0.32,0.72,0,1)',
-          }}
-        >
-          <SidebarToggle
-            buttonRef={props.buttonRef}
-            menu={isCompactViewport()}
-            expanded={props.expanded}
-            toggle={props.toggle}
-            hover={props.hover}
-          />
-        </View>
+        <SidebarToggle
+          buttonRef={props.buttonRef}
+          menu={isCompactViewport()}
+          expanded={props.expanded}
+          toggle={props.toggle}
+          hover={props.hover}
+        />
       </If>
       {props.children}
-      <View style={{ flex: 1, minWidth: 0 }} />
     </View>
   );
 }
@@ -385,6 +393,7 @@ export function WorkbenchTitleBar(props: {
 export function Workbench(props: {
   sidebarHover?: SidebarHover | null;
   expanded(): boolean;
+  drawerOpen?(): boolean;
   sidebarWidth(): number;
   setSidebarWidth(width: number): void;
   closeDrawer?(): void;
@@ -452,6 +461,12 @@ export function Workbench(props: {
     );
   });
   const centerMin = () => Math.min(terminal ? CENTER_MIN : PAGE_MIN, Math.max(0, available()));
+  const drawer = () =>
+    !terminal &&
+    !!props.drawerOpen?.() &&
+    !isCompactViewport() &&
+    !layout().canDock &&
+    !fullscreen();
   const hoverPeekShown = () => Boolean(props.sidebarHover?.shown()) && !browser() && !fullscreen();
   const showFloatingComposer = () => fullscreen() && props.floatingComposer !== undefined;
   const displayedCard = signal<{
@@ -503,7 +518,8 @@ export function Workbench(props: {
           minHeight: 0,
           direction: contentDirection(),
           borderRadius: radius(PAGE_RADIUS),
-          borderWidth: lineWidth(),
+          borderWidth: 1,
+          boxShadow: insetPanelShadow(),
           borderColor: C.lineSoft,
           overflow: 'hidden' as const,
           backgroundColor: C.panel,
@@ -699,6 +715,7 @@ export function Workbench(props: {
               preferredSide(),
             )
           }
+          size={terminal || sideOverlay() ? undefined : SECOND_WIDTH}
           minSize={terminal ? CENTER_MIN : sideOverlay() ? 0 : SECOND_MIN}
           style={
             sideOverlay()
@@ -815,7 +832,7 @@ export function Workbench(props: {
         ? 'docked'
         : mobileDrawer()
           ? 'menu'
-          : hoverPeekShown()
+          : hoverPeekShown() || drawer()
             ? 'peek'
             : 'closed',
   );
@@ -918,9 +935,9 @@ export function Workbench(props: {
   const sidebarPanel = () => (
     <ResizablePanel
       visible={browser()}
-      size={props.sidebarWidth()}
-      minSize={BROWSER_MIN}
-      maxSize={Math.max(BROWSER_MIN, layout().maxSidebar)}
+      size={Math.max(sidebarMin(), props.sidebarWidth())}
+      minSize={sidebarMin()}
+      maxSize={Math.max(sidebarMin(), layout().maxSidebar)}
       onResize={({ size }) => props.setSidebarWidth(size)}
       style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
@@ -1012,6 +1029,26 @@ export function Workbench(props: {
         paddingBottom: bottomInset(),
       }}
     >
+      <If when={ownTitleBar && !inlineSidebarTitle()}>
+        <View
+          desktop={windowDrag}
+          style={{ position: 'absolute', top: 0, left: 0, right: 0, height: sidebarTitleHeight() }}
+        />
+      </If>
+      <If when={drawer()}>
+        <View
+          onPress={props.closeDrawer}
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            start: 0,
+            end: 0,
+            zIndex: 19,
+            backgroundColor: C.scrim,
+          }}
+        />
+      </If>
       <If when={presentation() !== 'closed'}>
         <View
           web={{ element: 'nav' }}
@@ -1072,6 +1109,7 @@ export function Workbench(props: {
           flex: 1,
           minWidth: 0,
           minHeight: 0,
+          marginTop: terminal || inlineSidebarTitle() ? 0 : sidebarTitleHeight(),
           visibility: menuSettled() ? 'hidden' : 'visible',
           pointerEvents: mobileDrawer() ? 'none' : 'box-none',
           opacity: motionless() ? menu.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }) : 1,

@@ -125,6 +125,7 @@ export interface ConversationSessionHandle {
   revealConversation?(): void;
   searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
+  newDiscovery?(): boolean;
   activeBakaSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
   openBaka(): Promise<string>;
@@ -393,9 +394,6 @@ export interface ConversationPreviewHandle {
 
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
-  openRooms?: (() => void) | undefined;
-  /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
-  modeSwitch?: (() => Element) | undefined;
   /** Multi-computer fleet source owned by the workbench shell. */
   fleet?: unknown;
   /** Present while the navigation floats on hover over a collapsed sidebar: docks the sidebar. */
@@ -450,7 +448,17 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
   'maka.conversations.preview',
 );
 
-export interface RoomWorkspaceHandle {
+export interface RoomWorkspaceHandle<Element = unknown> {
+  navigation(): Element;
+  sides(): readonly { render(): Element }[];
+  closeSide(): void;
+  preferredSide(): number;
+  previewShown(): boolean;
+  previewFullscreen(): boolean;
+  togglePreviewFullscreen(): void;
+  previewDialog(): boolean;
+  closePreview(): void;
+  preview(docked: () => boolean): Element;
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
@@ -475,13 +483,13 @@ export interface RoomWorkspaceInput<Element = unknown> {
   visible(): boolean;
   blocked(): boolean;
   sidebarExpanded(): boolean;
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   setSidebarExpanded(expanded: boolean): void;
   sidebarWidth(): number;
-  setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
   openSettings(model?: ModelSelection, page?: string): void;
-  modeSwitch(): Element;
-  attach(handle: RoomWorkspaceHandle): void;
+  openRoom(id: string): void;
+  attach(handle: RoomWorkspaceHandle<Element>): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   sessionRemoved?(sessionId: string): Promise<boolean>;
   sessionChanged?(sessionId: string): Promise<void>;
@@ -518,6 +526,8 @@ export interface SettingsViewInput {
   openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
+  /** Host-owned computer selector for the settings navigation. */
+  computerSwitcher?(): unknown;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */
   isLocalTarget?(): boolean;
   /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */

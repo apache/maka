@@ -17,108 +17,42 @@
  * under the License.
  */
 
-export type SidebarFeature = 'baka' | 'automations' | 'rooms';
 export type SidebarSortMode = 'project' | 'group' | 'time';
 
 export const SIDEBAR_PREFERENCES_STORAGE_KEY = 'sidebar-preferences';
-export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['baka', 'automations', 'rooms'];
-export const DEFAULT_PINNED_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['baka', 'automations'];
+export type SidebarPreferences = {
+  sortMode: SidebarSortMode;
+  conversationsCollapsed: boolean;
+};
 
-const VALID_FEATURES = new Set<string>(ALL_SIDEBAR_FEATURES);
-const VALID_SORT_MODES = new Set<string>(['project', 'group', 'time']);
+export const sidebarDefaults: SidebarPreferences = {
+  sortMode: 'project',
+  conversationsCollapsed: false,
+};
 
 export interface SidebarPreferenceStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
 }
 
-export function normalizePinnedSidebarFeatures(raw: unknown): SidebarFeature[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_PINNED_SIDEBAR_FEATURES];
-  const seen = new Set<SidebarFeature>();
-  for (const entry of raw) {
-    if (typeof entry === 'string' && VALID_FEATURES.has(entry)) {
-      seen.add(entry as SidebarFeature);
-    }
-  }
-  return ALL_SIDEBAR_FEATURES.filter((feature) => seen.has(feature));
-}
-
-export function migratePinnedSidebarFeatures(raw: unknown): {
-  value: SidebarFeature[];
-  migrated: boolean;
-} {
-  if (!Array.isArray(raw)) {
-    return { value: [...DEFAULT_PINNED_SIDEBAR_FEATURES], migrated: false };
-  }
-  let migrated = false;
-  const upgraded = raw.map((entry) => {
-    if (entry === 'bot') {
-      migrated = true;
-      return 'baka';
-    }
-    return entry;
-  });
-  return {
-    value: normalizePinnedSidebarFeatures(upgraded),
-    migrated,
-  };
-}
-
-export function normalizeSidebarSortMode(raw: unknown): SidebarSortMode {
-  return typeof raw === 'string' && VALID_SORT_MODES.has(raw)
-    ? (raw as SidebarSortMode)
-    : 'project';
-}
-
-export function toggleSidebarFeature(
-  current: readonly SidebarFeature[],
-  feature: SidebarFeature,
-): SidebarFeature[] {
-  const next = new Set(current);
-  if (!next.delete(feature)) next.add(feature);
-  return ALL_SIDEBAR_FEATURES.filter((item) => next.has(item));
-}
-
 export async function loadSidebarPreferencesFromStorage(
   store: SidebarPreferenceStorage,
-  defaults: { pinnedFeatures: SidebarFeature[]; sortMode: SidebarSortMode } = {
-    pinnedFeatures: [...DEFAULT_PINNED_SIDEBAR_FEATURES],
-    sortMode: 'project',
-  },
-): Promise<{
-  pinnedFeatures?: SidebarFeature[];
-  sortMode?: SidebarSortMode;
-  migrated: boolean;
-}> {
+): Promise<SidebarPreferences> {
   const raw = await store.getItem(SIDEBAR_PREFERENCES_STORAGE_KEY);
-  if (!raw) return { migrated: false };
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
-  if (!parsed || typeof parsed !== 'object') return { migrated: false };
-  let migrated = false;
-  let nextPinned: SidebarFeature[] | undefined;
-  let nextSort: SidebarSortMode | undefined;
-  if ('pinnedFeatures' in parsed) {
-    const res = migratePinnedSidebarFeatures(parsed.pinnedFeatures);
-    nextPinned = res.value;
-    migrated = res.migrated;
+  if (raw === null) return sidebarDefaults;
+  let saved: Partial<SidebarPreferences> | null;
+  try {
+    saved = JSON.parse(raw);
+  } catch (reason) {
+    if (!(reason instanceof SyntaxError)) throw reason;
+    saved = sidebarDefaults;
   }
-  if ('sortMode' in parsed) {
-    nextSort = normalizeSidebarSortMode(parsed.sortMode);
-  }
-  if (migrated) {
-    await store
-      .setItem(
-        SIDEBAR_PREFERENCES_STORAGE_KEY,
-        JSON.stringify({
-          pinnedFeatures: nextPinned ?? defaults.pinnedFeatures,
-          sortMode: nextSort ?? defaults.sortMode,
-        }),
-      )
-      .catch(() => undefined);
-  }
-  return {
-    ...(nextPinned !== undefined ? { pinnedFeatures: nextPinned } : {}),
-    ...(nextSort !== undefined ? { sortMode: nextSort } : {}),
-    migrated,
+  const mode = saved?.sortMode;
+  const preferences: SidebarPreferences = {
+    sortMode: mode === 'group' || mode === 'time' ? mode : 'project',
+    conversationsCollapsed: saved?.conversationsCollapsed === true,
   };
+  const current = JSON.stringify(preferences);
+  if (current !== raw) await store.setItem(SIDEBAR_PREFERENCES_STORAGE_KEY, current);
+  return preferences;
 }

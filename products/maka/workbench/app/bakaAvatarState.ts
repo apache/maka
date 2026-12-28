@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import type { BakaAvatar, BakaVisualState } from './bakaAppearance';
+import type { WorkItem } from './bakaWorkbenchCore';
 import type { ObservedState } from './bakaTranscriptCore';
 
 /**
@@ -24,6 +26,33 @@ import type { ObservedState } from './bakaTranscriptCore';
  * failed > waiting-for-you > thinking > has-news > idle.
  */
 export type BakaAvatarState = 'idle' | 'thinking' | 'waiting-for-you' | 'has-news' | 'failed';
+
+export function visualState(state: BakaAvatarState): BakaVisualState {
+  switch (state) {
+    case 'thinking':
+      return 'working';
+    case 'waiting-for-you':
+      return 'waiting';
+    case 'failed':
+      return 'error';
+    case 'has-news':
+    case 'idle':
+      return 'idle';
+  }
+}
+
+export function customAvatarImage(
+  avatar: Extract<BakaAvatar, { kind: 'custom' }>,
+  state: BakaVisualState,
+  reducedMotion: boolean,
+) {
+  const asset = state === 'idle' ? avatar.defaultAsset : avatar[`${state}Asset`];
+  return {
+    src: asset ?? avatar.defaultAsset,
+    showStatus: asset == null,
+    play: state !== 'idle' && !reducedMotion,
+  };
+}
 
 export type BakaSessionSnapshot = {
   readonly archived?: boolean;
@@ -278,6 +307,27 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
   if (hasThinking) return 'thinking';
   if (hasNews) return 'has-news';
   return 'idle';
+}
+
+export function workbenchAvatar(
+  items: readonly Pick<WorkItem, 'bucket'>[],
+  self: BakaSessionSnapshot | null | undefined,
+  outboxUnread: boolean,
+  openChoiceCount = 0,
+): BakaAvatarState {
+  if (isUnhandledBakaFailure(self)) return 'failed';
+  if (
+    openChoiceCount > 0 ||
+    isSessionWaiting(self) ||
+    items.some((item) => item.bucket === 'needs_you')
+  )
+    return 'waiting-for-you';
+  if (
+    (isLiveSession(self) && self.activity === 'working') ||
+    items.some((item) => item.bucket === 'in_progress')
+  )
+    return 'thinking';
+  return outboxUnread ? 'has-news' : 'idle';
 }
 
 export type BakaAvatarStatusKey =

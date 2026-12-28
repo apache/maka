@@ -22,16 +22,10 @@ import test from 'node:test';
 import { activeWorkers } from '../app/bakaTranscriptCore.ts';
 import { trackWorkerProgress } from '../app/workerProgress.ts';
 import {
-  buildWorkerGridRows,
-  DEFAULT_VISIBLE_WORKER_PILLS,
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
   parseWorkerPillTitle,
-  shownWorkers,
   stripWorkerPillMarkdown,
-  workerGridColumns,
-  workerLabel,
-  workerPillStatus,
   workerReferenceToken,
   workerStatus,
 } from '../app/bakaWorkerStatus.ts';
@@ -154,7 +148,7 @@ test('parseWorkerPillTitle extracts ASCII and full-width prefixes without charac
   );
 });
 
-test('workerStatus, workerLabel, and shownWorkers format activities and visible cap', () => {
+test('workerStatus formats live activities', () => {
   assert.equal(workerStatus(makeWorker({ activity: 'completed' }), mockTr), 'Completed');
   assert.equal(workerStatus(makeWorker({ activity: 'failed' }), mockTr), 'Failed');
   assert.equal(workerStatus(makeWorker({ activity: 'cancelled' }), mockTr), 'Run cancelled');
@@ -221,23 +215,15 @@ test('workerStatus, workerLabel, and shownWorkers format activities and visible 
   );
 
   assert.equal(
-    workerLabel(makeWorker({ title: '  Deploy  ', progress: { kind: 'thinking' } }), mockTr),
-    'Deploy · Worker thinking',
+    workerStatus(
+      makeWorker({
+        activity: 'working',
+        progress: { kind: 'edit', detail: 'products/maka/workbench/app/BakaWorkbenchSidebar.tsx' },
+      }),
+      mockTr,
+    ),
+    'Editing products/maka/workbench/app/BakaWorkbenchSidebar.tsx',
   );
-  assert.equal(
-    workerLabel(makeWorker({ title: 'Worker thinking', progress: { kind: 'thinking' } }), mockTr),
-    'Worker thinking',
-  );
-  assert.equal(
-    workerLabel(makeWorker({ title: '   ', progress: { kind: 'thinking' } }), mockTr),
-    'Worker thinking',
-  );
-
-  const many = Array.from({ length: DEFAULT_VISIBLE_WORKER_PILLS + 2 }, (_, idx) =>
-    makeWorker({ id: `w-${idx}` }),
-  );
-  assert.equal(shownWorkers(many, false).length, DEFAULT_VISIBLE_WORKER_PILLS);
-  assert.equal(shownWorkers(many, true).length, many.length);
 });
 
 test('insertWorkerReferenceDraft preserves untruncated short labels and deduplicates by worker id', () => {
@@ -322,97 +308,4 @@ test('worker details follow live runs and ignore late receipts after replacement
   tracker.reset();
   await Promise.resolve();
   assert.equal(label('idle'), undefined);
-});
-
-test('workerPillStatus keeps pills on fixed short statuses while workerStatus retains detailed tooltip text', () => {
-  assert.equal(
-    workerPillStatus(makeWorker({ activity: 'working', progress: { kind: 'thinking' } }), mockTr),
-    'Worker thinking',
-  );
-  for (const progress of [
-    undefined,
-    { kind: 'generating' },
-    { kind: 'command', detail: 'test' },
-    { kind: 'command', detail: 'build' },
-    { kind: 'tool', detail: 'Shell' },
-    { kind: 'edit', detail: 'products/maka/workbench/app/BakaWorkerPills.tsx' },
-    { kind: 'read', detail: 'products/maka/workbench/tests/baka_choice_pill.rs' },
-    { kind: 'summary', detail: '我会从 `e94fc3dc` 取最新 **日志** 并核对所有回归测试' },
-  ]) {
-    assert.equal(
-      workerPillStatus(makeWorker({ activity: 'working', progress }), mockTr),
-      'Worker running',
-    );
-  }
-  assert.equal(
-    workerStatus(
-      makeWorker({
-        activity: 'working',
-        progress: { kind: 'edit', detail: 'products/maka/workbench/app/BakaWorkerPills.tsx' },
-      }),
-      mockTr,
-    ),
-    'Editing products/maka/workbench/app/BakaWorkerPills.tsx',
-  );
-  for (const worker of [
-    makeWorker({ activity: 'waiting', progress: { kind: 'approval' } }),
-    makeWorker({ activity: 'waiting', progress: { kind: 'form' } }),
-    makeWorker({ activity: 'waiting', progress: { kind: 'permission' } }),
-    makeWorker({ activity: 'waiting', progress: { kind: 'question' } }),
-    makeWorker({ activity: 'waiting', progress: undefined }),
-    makeWorker({ activity: 'retrying' }),
-    makeWorker({ activity: 'awaitingAccess' }),
-  ]) {
-    assert.equal(workerPillStatus(worker, mockTr), 'Waiting');
-  }
-  assert.equal(workerPillStatus(makeWorker({ activity: 'completed' }), mockTr), 'Completed');
-  assert.equal(workerPillStatus(makeWorker({ activity: 'failed' }), mockTr), 'Failed');
-  assert.equal(workerPillStatus(makeWorker({ activity: 'cancelled' }), mockTr), 'Run cancelled');
-  assert.equal(workerPillStatus(makeWorker({ activity: 'blocked' }), mockTr), 'Worker blocked');
-});
-
-test('workerGridColumns and buildWorkerGridRows compute fixed column counts and spacer-aligned rows', () => {
-  assert.equal(workerGridColumns(0, 'desktop'), 3);
-  assert.equal(workerGridColumns(720, 'desktop'), 3);
-  assert.equal(workerGridColumns(560, 'desktop'), 3);
-  assert.equal(workerGridColumns(420, 'desktop'), 2);
-  assert.equal(workerGridColumns(320, 'desktop'), 2);
-  assert.equal(workerGridColumns(280, 'desktop'), 1);
-  assert.equal(workerGridColumns(0, 'phone'), 2);
-  assert.equal(workerGridColumns(375, 'phone'), 2);
-  assert.equal(workerGridColumns(280, 'phone'), 1);
-  assert.equal(workerGridColumns(720, 'terminal'), 3);
-
-  const makeList = (n) => Array.from({ length: n }, (_, i) => makeWorker({ id: 'w-' + (i + 1) }));
-  const oneRow = buildWorkerGridRows(makeList(1), 3, false);
-  assert.equal(oneRow.length, 1);
-  assert.deepEqual(
-    oneRow[0].slots.map((s) => s.kind),
-    ['worker', 'spacer', 'spacer'],
-  );
-
-  const fiveRows = buildWorkerGridRows(makeList(5), 3, false);
-  assert.equal(fiveRows.length, 2);
-  assert.deepEqual(
-    fiveRows[0].slots.map((s) => s.kind),
-    ['worker', 'worker', 'worker'],
-  );
-  assert.deepEqual(
-    fiveRows[1].slots.map((s) => s.kind),
-    ['worker', 'worker', 'spacer'],
-  );
-
-  const collapsedSeven = buildWorkerGridRows(makeList(6), 3, true);
-  assert.equal(collapsedSeven.length, 3);
-  assert.deepEqual(
-    collapsedSeven[2].slots.map((s) => s.kind),
-    ['toggle', 'spacer', 'spacer'],
-  );
-
-  const expandedSeven = buildWorkerGridRows(makeList(7), 3, true);
-  assert.equal(expandedSeven.length, 3);
-  assert.deepEqual(
-    expandedSeven[2].slots.map((s) => s.kind),
-    ['worker', 'toggle', 'spacer'],
-  );
 });

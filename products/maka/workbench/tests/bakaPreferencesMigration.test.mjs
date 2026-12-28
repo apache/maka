@@ -23,7 +23,6 @@ import test from 'node:test';
 import {
   SIDEBAR_PREFERENCES_STORAGE_KEY,
   loadSidebarPreferencesFromStorage,
-  migratePinnedSidebarFeatures,
 } from '../app/sidebarPreferencesCore.ts';
 import {
   COMPOSER_HINTS_STORAGE_KEY,
@@ -48,39 +47,67 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-test('sidebarPreferences migrates legacy bot pin to baka, deduplicates, writes back, and preserves explicit empty unpin', async () => {
-  const legacy = makeMemoryStorage({
+test('sidebar preferences retain grouping when retiring shortcuts and migrate only once', async () => {
+  const storage = makeMemoryStorage({
     [SIDEBAR_PREFERENCES_STORAGE_KEY]: JSON.stringify({
       pinnedFeatures: ['bot', 'rooms', 'baka'],
       sortMode: 'time',
     }),
   });
-  const loaded = await loadSidebarPreferencesFromStorage(legacy);
-  assert.equal(loaded.migrated, true);
-  assert.deepEqual(loaded.pinnedFeatures, ['baka', 'rooms']);
-  assert.equal(loaded.sortMode, 'time');
-  assert.equal(legacy.writes.length, 1);
-  assert.deepEqual(JSON.parse(legacy.data.get(SIDEBAR_PREFERENCES_STORAGE_KEY)), {
-    pinnedFeatures: ['baka', 'rooms'],
-    sortMode: 'time',
-  });
+  const expected = { sortMode: 'time', conversationsCollapsed: false };
+  assert.deepEqual(await loadSidebarPreferencesFromStorage(storage), expected);
+  assert.deepEqual(await loadSidebarPreferencesFromStorage(storage), expected);
+  assert.deepEqual(storage.writes, [[SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(expected)]]);
+});
 
-  // Explicit empty array (user unpinned all features) must stay empty and not re-pin baka.
-  const emptyUnpinned = makeMemoryStorage({
-    [SIDEBAR_PREFERENCES_STORAGE_KEY]: JSON.stringify({
-      pinnedFeatures: [],
-      sortMode: 'project',
+test('sidebar preferences restore a collapsed conversation section independently of grouping', async () => {
+  const storage = makeMemoryStorage({
+    [SIDEBAR_PREFERENCES_STORAGE_KEY]: '{"sortMode":"group","conversationsCollapsed":true}',
+  });
+  assert.deepEqual(await loadSidebarPreferencesFromStorage(storage), {
+    sortMode: 'group',
+    conversationsCollapsed: true,
+  });
+  assert.equal(storage.writes.length, 0);
+  assert.deepEqual(await loadSidebarPreferencesFromStorage(makeMemoryStorage()), {
+    sortMode: 'project',
+    conversationsCollapsed: false,
+  });
+});
+
+test('sidebar preferences repair empty or malformed JSON once', async () => {
+  const expected = { sortMode: 'project', conversationsCollapsed: false };
+  for (const raw of ['', '  ', '{"sortMode":"time"']) {
+    const storage = makeMemoryStorage({ [SIDEBAR_PREFERENCES_STORAGE_KEY]: raw });
+    assert.deepEqual(await loadSidebarPreferencesFromStorage(storage), expected);
+    assert.deepEqual(await loadSidebarPreferencesFromStorage(storage), expected);
+    assert.deepEqual(storage.writes, [[SIDEBAR_PREFERENCES_STORAGE_KEY, JSON.stringify(expected)]]);
+  }
+});
+
+test('sidebar preferences propagate storage failures without overwriting unread data', async () => {
+  const storage = makeMemoryStorage({ [SIDEBAR_PREFERENCES_STORAGE_KEY]: '{' });
+  const readError = new SyntaxError('Storage read failed');
+  await assert.rejects(
+    loadSidebarPreferencesFromStorage({
+      ...storage,
+      async getItem() {
+        throw readError;
+      },
     }),
-  });
-  const loadedEmpty = await loadSidebarPreferencesFromStorage(emptyUnpinned);
-  assert.equal(loadedEmpty.migrated, false);
-  assert.deepEqual(loadedEmpty.pinnedFeatures, []);
-  assert.equal(emptyUnpinned.writes.length, 0);
-
-  // Pure helper checks non-array falls back to default without claiming migration.
-  const invalid = migratePinnedSidebarFeatures(null);
-  assert.equal(invalid.migrated, false);
-  assert.deepEqual(invalid.value, ['baka', 'automations']);
+    (error) => error === readError,
+  );
+  assert.equal(storage.writes.length, 0);
+  const writeError = new Error('Storage write failed');
+  await assert.rejects(
+    loadSidebarPreferencesFromStorage({
+      ...storage,
+      async setItem() {
+        throw writeError;
+      },
+    }),
+    (error) => error === writeError,
+  );
 });
 
 test('composerCapabilityHints migrates legacy makabot.* dismissed IDs to makabaka.*, deduplicates, preserves workspace hints, and writes back once', async () => {

@@ -21,6 +21,7 @@ import type {
   AgentSession,
   AgentRecallPassage,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { sessionKey } from './scopedRoots.ts';
 import type { BrowserProject } from './browsing';
 import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
@@ -49,7 +50,7 @@ import { isBakaFamilySession, type UnreadSummary } from './unread.ts';
 const REMOTE_KEY_PREFIX = 'remote:';
 
 export function remoteRowKey(ref: Pick<ScopedSessionRef, 'rootId' | 'sessionId'>): string {
-  return `${REMOTE_KEY_PREFIX}${ref.rootId}:${ref.sessionId}`;
+  return REMOTE_KEY_PREFIX + sessionKey(ref);
 }
 
 export function isRemoteRowKey(key: string): boolean {
@@ -126,6 +127,17 @@ export type ProjectHeaderComputer = {
   rootKind: RootInfo['kind'];
   offline: boolean;
 };
+
+export function projectComputerPlacement(
+  projectName: string,
+  computer: ProjectHeaderComputer | null,
+): 'none' | 'inline' | 'subtitle' {
+  if (!computer) return 'none';
+  const normalize = (name: string) => name.replace(/\s+/g, '').toLowerCase();
+  return !computer.offline && normalize(computer.name) === normalize(projectName)
+    ? 'inline'
+    : 'subtitle';
+}
 
 /**
  * Returns the computer badge to show once on a project header when that project

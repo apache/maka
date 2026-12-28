@@ -54,7 +54,7 @@ impl QuickSettingsHost {
     }
 }
 
-fn fixture_app_with(
+pub(super) fn fixture_app_with(
     fixture: &str,
     viewport: Size<nsh_core::Points>,
     environment: Environment,
@@ -89,7 +89,7 @@ fn fixture_app_with(
     nsh_testing::Headless::start(config).unwrap()
 }
 
-fn fixture_app(fixture: &str) -> nsh_testing::Headless {
+pub(super) fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     fixture_app_with(
         fixture,
         Size::new(px(720.0), px(720.0)),
@@ -747,6 +747,7 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     let initial = divider_x(&app);
+    let navigation = app.screen().id("id:docked-navigation").unwrap();
     app.drag(handle, point(px(48.0), px(0.0)), Default::default())
         .unwrap();
     let wider = divider_x(&app);
@@ -754,8 +755,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
 
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
-    app.wait_for("text:Docked rooms").unwrap();
+    app.wait_for("text:Rooms pane").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), wider);
 
     app.drag(handle, point(px(-80.0), px(0.0)), Default::default())
@@ -764,7 +765,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     assert!(narrower < initial);
 
     app.press_key("f7").unwrap();
-    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    app.wait_for("text:mode:conversations").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), narrower);
 
     let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
@@ -872,13 +874,12 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Switching workspaceMode while the pointer rests on the top-chrome toggle must release the
-    // previous workspace's hover state so returning does not falsely arm waitForExit.
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+    app.wait_for_gone(SIDEBAR_FLOATING, Duration::from_secs(2))
+        .unwrap();
 
-    app.hover("role:button[Away from rooms]").unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:conversations").unwrap();
 
@@ -1545,7 +1546,6 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         floating_bounds
     );
 
-    // Expanding the sidebar docks the card inside Conversations above the fixed Settings footer.
     app.press("role:button[Toggle Sidebar]").unwrap();
     app.wait_until(
         "card docks in conversations sidebar",
@@ -1575,35 +1575,22 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         conv_settings
     );
 
-    // Switching to Rooms keeps the card docked above the Rooms Settings footer without jumping.
+    let mounted = app.screen().id(card).unwrap();
     app.press("role:button[Toggle Mode]").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.wait_for("role:button[Rooms Settings]").unwrap();
-    app.wait_until(
-        "card docks in rooms sidebar",
-        Duration::from_secs(2),
-        |screen| {
-            screen
-                .layout(card)
-                .ok()
-                .flatten()
-                .is_some_and(|l| l.bounds.origin.x < px(220.0))
-        },
-    )
-    .unwrap();
     assert_eq!(app.screen().count(card), Ok(1));
-    let rooms_card = app.screen().layout(card).unwrap().unwrap().bounds;
-    let rooms_settings = app
-        .screen()
-        .layout("role:button[Rooms Settings]")
-        .unwrap()
-        .unwrap()
-        .bounds;
-    assert!(
-        rooms_card.origin.y + rooms_card.size.height <= rooms_settings.origin.y,
-        "expected Rooms docked card above Settings footer: card={:?} footer={:?}",
-        rooms_card,
-        rooms_settings
+    assert_eq!(app.screen().id(card).unwrap(), mounted);
+    assert_eq!(
+        app.screen().layout(card).unwrap().unwrap().bounds,
+        conv_card
+    );
+    assert_eq!(
+        app.screen()
+            .layout("role:button[Sidebar Settings]")
+            .unwrap()
+            .unwrap()
+            .bounds,
+        conv_settings
     );
 
     // Collapsing moves the single card back to top-right without re-triggering updater.state IPC.
@@ -2319,7 +2306,7 @@ fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
 }
 
 #[test]
-fn pinned_section_header_aligns_left_with_projects_header() {
+fn pinned_section_header_aligns_left_with_chats_header() {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-add-project.tsx",
         Size::new(px(640.0), px(720.0)),
@@ -2334,8 +2321,10 @@ fn pinned_section_header_aligns_left_with_projects_header() {
     app.wait_for("role:button[Seed sessions]").unwrap();
     app.press("role:button[Seed sessions]").unwrap();
     app.wait_for("text:Pinned").unwrap();
-    app.wait_for("text:Projects").unwrap();
+    app.wait_for("text:Chats").unwrap();
 
+    app.wait_for("role:button[Add project]").unwrap();
+    assert!(!app.screen().matches("text:Projects").unwrap());
     let pinned_button_x = f32::from(
         app.screen()
             .layout("role:button[Collapse Pinned]")
@@ -2354,70 +2343,23 @@ fn pinned_section_header_aligns_left_with_projects_header() {
             .origin
             .x,
     );
-    let projects_x = f32::from(
+    let chats_x = f32::from(
         app.screen()
-            .layout("text:Projects")
+            .layout("text:Chats")
             .unwrap()
             .unwrap()
             .bounds
             .origin
             .x,
     );
+    let label_inset = 8.0 + 12.0 + 6.0;
     assert!(
-        (pinned_button_x + 8.0 - projects_x).abs() <= 0.5,
-        "Pinned button content origin ({}) should align with Projects header ({projects_x})",
-        pinned_button_x + 8.0
+        (pinned_button_x + label_inset - chats_x).abs() <= 0.5,
+        "Chats label ({chats_x}) should follow the same inset, chevron and gap as Pinned"
     );
     assert!(
-        (pinned_x - (projects_x + 18.0)).abs() <= 0.5,
-        "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
-    );
-}
-
-#[test]
-fn sidebar_baka_entry_does_not_render_baka_worker_rows() {
-    let mut app = fixture_app_with(
-        "tests/fixtures/sidebar-baka-no-children.tsx",
-        Size::new(px(360.0), px(640.0)),
-        Environment {
-            os: Os::MacOs,
-            idiom: Idiom::Desktop,
-            ..Environment::default()
-        },
-        false,
-    );
-
-    // Baka entry stays visible with its live status and open-choice badge.
-    app.wait_for("role:button[Baka · Waiting for you]").unwrap();
-    app.wait_for("text:Baka").unwrap();
-    app.wait_for("text:2").unwrap();
-
-    // Regular conversations and their nested waiting child remain unaffected.
-    app.wait_for("role:button[Open conversation Main task]")
-        .unwrap();
-    app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
-        .unwrap();
-
-    // Baka worker sub-sessions and overflow rows must NOT render under sidebar Baka.
-    for title in [
-        "Review #8702",
-        "Approve #8703",
-        "Worker three",
-        "Worker six",
-    ] {
-        assert!(
-            !app.screen().shows(title),
-            "sidebar must not render Baka worker row {title:?}; texts={:?}",
-            app.screen().texts()
-        );
-    }
-    assert!(
-        !app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("more")),
-        "sidebar must not render a Baka worker overflow row; texts={:?}",
-        app.screen().texts()
+        (pinned_x - chats_x).abs() <= 0.5,
+        "Pinned ({pinned_x}) and Chats ({chats_x}) labels should align"
     );
 }
 

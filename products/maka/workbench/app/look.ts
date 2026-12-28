@@ -225,10 +225,10 @@ export const defaultRuntimePalette = {
     accentText: '#2563eb',
   },
   dark: {
-    background: '#11151d',
-    surface: '#1e232e',
-    raised: '#242a37',
-    sidebar: '#171b24',
+    background: '#141922',
+    surface: '#1c222e',
+    raised: '#242b38',
+    sidebar: '#0b0e14',
     text: '#eceff5',
     secondary: '#c0c8d4',
     muted: '#939eb0',
@@ -263,7 +263,13 @@ export const presetLooks: Record<LookId, Look> = {
   mono: look(
     'mono',
     { background: '#ffffff', foreground: '#0a0a0a', primary: '#0a0a0a', border: '#e5e5e5' },
-    { background: '#0a0a0a', foreground: '#ededed', primary: '#ededed', border: '#2a2a2a' },
+    {
+      background: '#0a0a0a',
+      card: '#000000',
+      foreground: '#ededed',
+      primary: '#ededed',
+      border: '#2a2a2a',
+    },
     undefined,
     { radius: 6, depth: 'flat' },
   ),
@@ -737,7 +743,7 @@ function deriveTokens(colors: LookColors, high: boolean, fill: ButtonFill): Look
   const surface = dark ? whiteOverlay(0.055) : mix(content, text, 0.04);
   return {
     background: content,
-    sidebar: colors.card ?? (dark ? whiteOverlay(0.04) : surface),
+    sidebar: colors.card ?? (dark ? mix(content, '#000000', 0.3) : surface),
     surface,
     raised: dark ? whiteOverlay(0.08) : mix(content, text, 0.08),
     // The ink at an opacity, as the default's lines are, unless a border was picked.

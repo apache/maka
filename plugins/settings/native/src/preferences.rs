@@ -502,7 +502,7 @@ mod watch_tests {
         assert_eq!(first["resolvedLanguage"], "en");
         assert_eq!(
             first["bakaAppearance"],
-            serde_json::json!({"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
+            serde_json::json!({"showCapsuleAvatar":true,"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
         );
 
         let mut next = writer.runtime_policy().await.unwrap().policy;
@@ -528,7 +528,7 @@ mod watch_tests {
                 "expectedRevision": 1,
                 "mutation": {
                     "kind": "baka_appearance",
-                    "bakaAppearance": { "displayName": "  Luna  ", "avatar": avatar }
+                    "bakaAppearance": { "displayName": "  Luna  ", "showCapsuleAvatar": false, "avatar": avatar }
                 }
             })
         };
@@ -555,7 +555,7 @@ mod watch_tests {
         assert_eq!(updated["displayName"], "Maka");
         assert_eq!(
             updated["bakaAppearance"],
-            serde_json::json!({"displayName":"Luna","avatar":avatar})
+            serde_json::json!({"displayName":"Luna","showCapsuleAvatar":false,"avatar":avatar})
         );
 
         cancel.cancel();

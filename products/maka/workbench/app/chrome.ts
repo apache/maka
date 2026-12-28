@@ -42,7 +42,7 @@ export const sidebarRowHeight = () =>
     ? 44
     : platform.idiom === 'phone' || platform.idiom === 'pad'
       ? 36
-      : 30;
+      : 32;
 export const sidebarIconSize = () =>
   platform.idiom === 'terminal'
     ? 16

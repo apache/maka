@@ -34,6 +34,7 @@ import {
   buildTurnNavigationItems,
   createLandmarkRefreshState,
   failLandmarkRequest,
+  historyEndZone,
   navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
@@ -100,6 +101,15 @@ function makeLandmark({ sequence, turnId, label, origin }) {
     ...(origin !== undefined ? { origin } : {}),
   };
 }
+
+test('Latest hides before scrolling back into the automatic follow range', () => {
+  assert.equal(historyEndZone(240), 'showLatest');
+  assert.equal(historyEndZone(140), 'showLatest');
+  assert.equal(historyEndZone(139.5), 'away');
+  assert.equal(historyEndZone(25), 'away');
+  assert.equal(historyEndZone(24), 'near');
+  assert.equal(historyEndZone(0), 'near');
+});
 
 test('only contiguous, complete UTF-8 history windows can supply a whole message', () => {
   const fragments = [

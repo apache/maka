@@ -61,7 +61,10 @@ import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
-import { BakaStaticAvatar } from './BakaSidebarAvatar';
+import { useBakaNavigation } from './ui';
+import { useHost } from './host';
+import { defaultBakaAppearance } from './bakaAppearance';
+import { BakaAvatarView } from './BakaSidebarAvatar';
 export { BakaWorking } from './BakaWorking';
 import { splitSpecMarkdown, type SpecRetryControl } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
@@ -184,6 +187,9 @@ export function BakaReplyHeader(
     trailing?: (options: { iconOnly: () => boolean }) => JSX.Element;
   },
 ) {
+  const host = useHost();
+  const work = useBakaNavigation()?.work;
+  const appearance = () => work?.appearance(host.rootId) ?? defaultBakaAppearance;
   const measuredWidth = signal<number | null>(null);
   const effectiveWidth = () => {
     const pane = props.paneWidth?.();
@@ -273,7 +279,11 @@ export function BakaReplyHeader(
             flexShrink: 0,
           }}
         >
-          <BakaStaticAvatar size={18} />
+          <BakaAvatarView
+            appearance={appearance()}
+            state={work?.visualState(host.rootId) ?? 'idle'}
+            size={20}
+          />
           <Text
             style={{
               fontSize: fontSizes.secondary,
@@ -282,7 +292,7 @@ export function BakaReplyHeader(
               color: C.text,
             }}
           >
-            {tr('Baka')}
+            {appearance().displayName ?? tr('Baka')}
           </Text>
         </View>
         <If when={props.showRecord() && !headerLayout().stackRecord}>{recordButton()}</If>
