@@ -1148,5 +1148,6 @@
   "Update goal status": "Zielstatus aktualisieren",
   "Read skill": "Fähigkeit lesen",
   "Find available models": "Verfügbare Modelle suchen",
-  "Manage agent roles": "Agenten-Rollen verwalten"
+  "Manage agent roles": "Agenten-Rollen verwalten",
+  "Image generation": "Bilderzeugung"
 }

@@ -1148,5 +1148,6 @@
   "Update goal status": "更新目標狀態",
   "Read skill": "讀取技能",
   "Find available models": "尋找可用模型",
-  "Manage agent roles": "管理角色"
+  "Manage agent roles": "管理角色",
+  "Image generation": "影像生成"
 }
