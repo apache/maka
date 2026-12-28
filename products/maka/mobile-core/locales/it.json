@@ -43,6 +43,7 @@
   "Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.": "Consenti a Maka di usare la fotocamera nelle Impostazioni iOS oppure incolla un link di abbinamento.",
   "Allow additional permissions · Scope: {scope}": "Concedi autorizzazioni aggiuntive · Ambito: {scope}",
   "Allow client capability?": "Consentire la funzionalità client?",
+  "Allow for this conversation": "Consenti per questa conversazione",
   "Allow once": "Consenti una volta",
   "Allow service call {name}?": "Consentire la chiamata al servizio {name}?",
   "Allowed": "Consentito",
