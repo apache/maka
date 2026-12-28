@@ -47,6 +47,7 @@ mod replay;
 mod runtime;
 mod steering;
 mod tools;
+pub(crate) const TURN_ENDED: &str = "Turn ended. No further tools can be called.";
 const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;

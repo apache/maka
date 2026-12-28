@@ -19,7 +19,7 @@
 
 //! Actual external Host effects: original capability, one admission, immutable evidence.
 use super::{Owner, RunAccess, now};
-use crate::executor::external::HostEffects;
+use crate::executor::external::{HostEffects, TURN_ENDED};
 use futures_util::{FutureExt, future::BoxFuture};
 use maka_agent_engine::{RunError, cleanup::Evidence};
 use maka_agent_facts::{
@@ -81,6 +81,7 @@ pub(super) struct NativeExternalEffects {
     calls: Arc<Mutex<Vec<Arc<tokio::sync::Mutex<OwnedCall>>>>>,
     active: Option<Arc<tokio::sync::Mutex<OwnedCall>>>,
     finish: CancellationToken,
+    finish_claim: Arc<tokio::sync::Mutex<()>>,
     finishes_turn: bool,
 }
 
@@ -157,6 +158,7 @@ impl NativeExternalEffects {
             calls: Arc::default(),
             active: None,
             finish: CancellationToken::new(),
+            finish_claim: Arc::default(),
             finishes_turn: false,
         })
     }
@@ -239,6 +241,9 @@ impl NativeExternalEffects {
             .external
             .as_ref()
             .ok_or_else(|| ToolError::Failed("External task is missing".into()))?;
+        if view.finish_requested() {
+            return Err(ToolError::Failed(TURN_ENDED.into()));
+        }
         if task.task != key.task
             || !task.admitted
             || task.closed.is_some()
@@ -337,6 +342,17 @@ impl NativeExternalEffects {
                 "Original prepared Host effect is unavailable".into(),
             ));
         }
+        // The outbox write precedes the durable finish fence. Only one finish
+        // tool may cross that gap, including when its MCP client disconnects.
+        let _finish_claim = if self.finishes_turn {
+            Some(
+                self.finish_claim
+                    .try_lock()
+                    .map_err(|_| ToolError::Failed(TURN_ENDED.into()))?,
+            )
+        } else {
+            None
+        };
         let progress_hint = self
             .access
             .worker_progress()
@@ -2602,6 +2618,41 @@ mod tests {
         }
     }
 
+    struct FinishRace {
+        preparing: Notify,
+        finished: CancellationToken,
+    }
+
+    impl ToolPreparer for FinishRace {
+        fn names(&self) -> Vec<String> {
+            vec!["parallel_probe".into(), "finish_probe".into()]
+        }
+
+        fn prepare(
+            &self,
+            name: String,
+            _input: Value,
+            _context: ToolCallContext,
+            _cancellation: CancellationToken,
+        ) -> PreparationFuture {
+            if name == "parallel_probe" {
+                self.preparing.notify_one();
+                let finished = self.finished.clone();
+                return Box::pin(async move {
+                    finished.cancelled().await;
+                    Ok(PreparedEffect::new(|_| {
+                        unreachable!("executed after finish")
+                    }))
+                });
+            }
+            Box::pin(async {
+                Ok(PreparedEffect::new(|_| {
+                    Box::pin(async { Ok(json!("done").into()) })
+                }))
+            })
+        }
+    }
+
     struct ReadEffectRowPending(RunId, ExternalEffectKey);
     impl Query for ReadEffectRowPending {
         type Output = Option<bool>;
@@ -2913,6 +2964,62 @@ mod tests {
                 .expect("query pending"),
             Some(false)
         );
+
+        let race = Arc::new(FinishRace {
+            preparing: Notify::new(),
+            finished: effects.finish_signal(),
+        });
+        let catalog = ToolCatalog::new(
+            [
+                ("parallel_probe", ToolSemantics::Parallel),
+                ("finish_probe", ToolSemantics::FinishTurn),
+            ]
+            .into_iter()
+            .map(|(name, semantics)| maka_tools::ToolRegistration {
+                definition: make_def(name),
+                nesting: ToolNesting::DirectOnly,
+                semantics,
+                handler: ToolHandler::Prepared(race.clone()),
+            }),
+        )
+        .unwrap();
+        let parallel = Uuid::new_v4();
+        let pending = effects.invoke(
+            catalog.clone(),
+            make_context(parallel),
+            make_def("parallel_probe"),
+            json!({}),
+            CancellationToken::new(),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("parallel tool ended before preparation: {result:?}"),
+            () = race.preparing.notified() => {}
+        }
+        effects
+            .invoke(
+                catalog,
+                make_context(Uuid::new_v4()),
+                make_def("finish_probe"),
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("finish succeeds during preparation");
+        assert!(matches!(pending.await, Err(ToolError::Failed(message)) if message == TURN_ENDED));
+        let rejected = host
+            .state
+            .external_effect(
+                run,
+                ExternalEffectKey {
+                    task,
+                    operation: parallel,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!rejected.admitted && !rejected.pending() && rejected.rejected.is_some());
 
         workers.close();
         workers.wait().await;

@@ -225,6 +225,7 @@ impl ToolPreparer for Goals {
                                         if selection.executor == "external" =>
                                     {
                                         BackgroundGrant::Executor(ExecutorApproval {
+                                            allow_baka_memory: false,
                                             target,
                                             selection: selection.clone(),
                                             sandbox_ceiling: Some(
