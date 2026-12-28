@@ -34,8 +34,10 @@ use maka_agent_state::{
         ContextWindow, ExcludedTail, Field, FieldSpan, Message, RecallStore, Role, SearchQuery,
     },
     turso_amax::{
-        AmaxJournalMode, AmaxRecallRecord, AmaxRecallStore, AmaxStoreConfig, AmaxTierMode,
-        HybridRecallStore, RecallRoute,
+        AmaxEnvConfig, AmaxJournalMode, AmaxRecallRecord, AmaxRecallStore, AmaxStoreConfig,
+        AmaxTierMode, EXPERIMENTAL_TURSO_AMAX_ENV, EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV,
+        EXPERIMENTAL_TURSO_AMAX_MODE_ENV, EXPERIMENTAL_TURSO_AMAX_PATH_ENV, HybridRecallStore,
+        RecallRoute,
     },
 };
 use maka_event_log::{StoreError, connection::Query};
@@ -864,6 +866,139 @@ async fn hybrid_recall_gradual_session_migration_and_lossless_rollback() {
         .unwrap();
     assert_eq!(after_rollback.hits.len(), 1);
     assert_eq!(after_rollback.hits[0].session.metadata.id, "ma_migrate_1");
+
+    fixture.root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_recall_experimental_env_gate_defaults_off_and_respects_overrides() {
+    let fixture = Fixture::open().await;
+    seed_session_turn(
+        &fixture,
+        "ma_env_legacy",
+        "turn_env",
+        "Experimental feature gate verification env_gate_token",
+        "Default path stays 100% on SQLite.",
+        5_000,
+    )
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let default_amax_path = dir.path().join("should_not_exist.db");
+
+    // 1. Unset env var: defaults OFF, never creates sidecar DB, legacy reads still work,
+    //    and AMAX write/migration calls fail closed.
+    let disabled_cfg = AmaxEnvConfig::from_lookup(|_| None).unwrap();
+    assert!(!disabled_cfg.enabled);
+    let legacy = RecallStore::new(
+        fixture.root.data_writer().unwrap(),
+        fixture.owner.clone(),
+        PREFIX.into(),
+    )
+    .unwrap();
+    let disabled_store =
+        HybridRecallStore::from_env_config(legacy.clone(), &default_amax_path, disabled_cfg)
+            .unwrap();
+    assert!(!disabled_store.is_amax_enabled());
+    assert!(disabled_store.amax().is_none());
+    assert!(
+        !default_amax_path.exists(),
+        "disabled experimental backend must not create sidecar files"
+    );
+    assert_eq!(
+        disabled_store.route_for("ma_env_legacy").unwrap(),
+        RecallRoute::LegacySqlite
+    );
+    assert!(
+        disabled_store
+            .enable_session_on_amax("ma_env_new", 5_100)
+            .is_err(),
+        "enabling a session on AMAX must fail closed when env gate is off"
+    );
+
+    let stop = CancellationToken::new();
+    let legacy_hits = disabled_store
+        .search(
+            SearchQuery {
+                terms: vec!["env_gate_token".into()],
+                session_id: None,
+                since: None,
+                until: None,
+                exclude: None,
+                limit: Some(10),
+                transcript_only: false,
+                tool_before: None,
+            },
+            0,
+            0,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_hits.hits.len(), 1);
+
+    // 2. Explicit falsey values stay off; invalid values fail closed.
+    for off_val in ["0", "false", "OFF", "no", ""] {
+        let cfg = AmaxEnvConfig::from_lookup(|k| {
+            (k == EXPERIMENTAL_TURSO_AMAX_ENV).then(|| off_val.to_owned())
+        })
+        .unwrap();
+        assert!(
+            !cfg.enabled,
+            "expected {off_val:?} to keep backend disabled"
+        );
+    }
+    assert!(
+        AmaxEnvConfig::from_lookup(|k| {
+            (k == EXPERIMENTAL_TURSO_AMAX_ENV).then(|| "maybe".to_owned())
+        })
+        .is_err()
+    );
+    assert!(
+        AmaxEnvConfig::from_lookup(|k| match k {
+            EXPERIMENTAL_TURSO_AMAX_ENV => Some("1".into()),
+            EXPERIMENTAL_TURSO_AMAX_MODE_ENV => Some("unknown_tier".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+    assert!(
+        AmaxEnvConfig::from_lookup(|k| match k {
+            EXPERIMENTAL_TURSO_AMAX_ENV => Some("1".into()),
+            EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV => Some("unknown_journal".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    // 3. Explicit opt-in (`MAKA_EXPERIMENTAL_TURSO_AMAX=1`) honors tier, journal, and path overrides.
+    let custom_path = dir.path().join("custom/experimental_amax.db");
+    let custom_path_str = custom_path.to_str().unwrap().to_owned();
+    let enabled_cfg = AmaxEnvConfig::from_lookup(|k| match k {
+        EXPERIMENTAL_TURSO_AMAX_ENV => Some("1".into()),
+        EXPERIMENTAL_TURSO_AMAX_MODE_ENV => Some("cold".into()),
+        EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV => Some("wal".into()),
+        EXPERIMENTAL_TURSO_AMAX_PATH_ENV => Some(custom_path_str.clone()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(enabled_cfg.enabled);
+    assert_eq!(enabled_cfg.store.tier, AmaxTierMode::Cold);
+    assert_eq!(enabled_cfg.store.journal, AmaxJournalMode::WalTier0);
+
+    let enabled_store =
+        HybridRecallStore::from_env_config(legacy, &default_amax_path, enabled_cfg).unwrap();
+    assert!(enabled_store.is_amax_enabled());
+    assert!(custom_path.exists());
+    assert!(!default_amax_path.exists());
+    assert_eq!(
+        enabled_store.amax().unwrap().config().tier,
+        AmaxTierMode::Cold
+    );
+    assert_eq!(
+        enabled_store.amax().unwrap().config().journal,
+        AmaxJournalMode::WalTier0
+    );
 
     fixture.root.shutdown().await.unwrap();
 }

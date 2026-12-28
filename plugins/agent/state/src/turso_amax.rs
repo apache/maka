@@ -17,8 +17,14 @@
  * under the License.
  */
 
-//! Opt-in Turso + AMAX (`ASTRSC07`) storage backend for Maka Agent Recall and
-//! schemaless session trajectories (see apache/maka#8874).
+//! Experimental opt-in Turso + AMAX (`ASTRSC07`) storage backend for Maka Agent Recall
+//! and schemaless session trajectories (see apache/maka#8874).
+//!
+//! This backend is **double-gated** and **off by default**:
+//! 1. Compile-time opt-in via `--features turso-amax` (not in `default`).
+//! 2. Runtime opt-in via `MAKA_EXPERIMENTAL_TURSO_AMAX=1` when using
+//!    [`HybridRecallStore::from_env`]; when unset, Maka stays 100% on stock SQLite
+//!    and never opens or creates any AMAX sidecar files.
 //!
 //! Stores canonical recall records in a single `USING amax` table with:
 //! - adaptive tiered columnar string compression (`warm` / `cold` Zstd-Dict),
@@ -65,6 +71,105 @@ use crate::store::invalid;
 
 const TABLE_NAME: &str = "maka_recall_messages";
 const ROUTING_TABLE_NAME: &str = "maka_amax_sessions";
+
+/// Master runtime opt-in switch (off by default; set to `1`/`true`/`on`/`yes` to enable).
+pub const EXPERIMENTAL_TURSO_AMAX_ENV: &str = "MAKA_EXPERIMENTAL_TURSO_AMAX";
+/// Optional storage tier override when enabled (`warm` | `cold`, default `warm`).
+pub const EXPERIMENTAL_TURSO_AMAX_MODE_ENV: &str = "MAKA_EXPERIMENTAL_TURSO_AMAX_MODE";
+/// Optional journal mode override when enabled (`mvcc` | `wal`, default `mvcc`).
+pub const EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV: &str = "MAKA_EXPERIMENTAL_TURSO_AMAX_JOURNAL";
+/// Optional database file path override when enabled.
+pub const EXPERIMENTAL_TURSO_AMAX_PATH_ENV: &str = "MAKA_EXPERIMENTAL_TURSO_AMAX_PATH";
+
+/// Runtime configuration parsed from `MAKA_EXPERIMENTAL_TURSO_AMAX*` environment variables.
+///
+/// Defaults to `enabled = false` so builds compiled with `--features turso-amax` remain
+/// completely on stock SQLite unless explicitly opted in at runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmaxEnvConfig {
+    pub enabled: bool,
+    pub store: AmaxStoreConfig,
+    pub path_override: Option<PathBuf>,
+}
+
+impl Default for AmaxEnvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            store: AmaxStoreConfig {
+                journal: AmaxJournalMode::Mvcc,
+                ..AmaxStoreConfig::default()
+            },
+            path_override: None,
+        }
+    }
+}
+
+impl AmaxEnvConfig {
+    /// Read runtime experimental opt-in settings from the current process environment.
+    pub fn from_env() -> Result<Self, StoreError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Deterministic parser for `MAKA_EXPERIMENTAL_TURSO_AMAX*` variables (fail-closed on typos).
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, StoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        let enabled = match lookup(EXPERIMENTAL_TURSO_AMAX_ENV) {
+            None => false,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "false" | "off" | "no" => false,
+                "1" | "true" | "on" | "yes" => true,
+                other => {
+                    return Err(invalid(format!(
+                        "invalid {EXPERIMENTAL_TURSO_AMAX_ENV} value '{other}' (expected 0/1/false/true/off/on)"
+                    )));
+                }
+            },
+        };
+        cfg.enabled = enabled;
+        if !enabled {
+            return Ok(cfg);
+        }
+        if let Some(raw_mode) = lookup(EXPERIMENTAL_TURSO_AMAX_MODE_ENV) {
+            let trimmed = raw_mode.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                cfg.store.tier = match trimmed.as_str() {
+                    "warm" => AmaxTierMode::Warm,
+                    "cold" => AmaxTierMode::Cold,
+                    other => {
+                        return Err(invalid(format!(
+                            "invalid {EXPERIMENTAL_TURSO_AMAX_MODE_ENV} value '{other}' (expected warm|cold)"
+                        )));
+                    }
+                };
+            }
+        }
+        if let Some(raw_journal) = lookup(EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV) {
+            let trimmed = raw_journal.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                cfg.store.journal = match trimmed.as_str() {
+                    "mvcc" => AmaxJournalMode::Mvcc,
+                    "wal" | "wal_tier0" => AmaxJournalMode::WalTier0,
+                    other => {
+                        return Err(invalid(format!(
+                            "invalid {EXPERIMENTAL_TURSO_AMAX_JOURNAL_ENV} value '{other}' (expected mvcc|wal)"
+                        )));
+                    }
+                };
+            }
+        }
+        if let Some(raw_path) = lookup(EXPERIMENTAL_TURSO_AMAX_PATH_ENV) {
+            let trimmed = raw_path.trim();
+            if !trimmed.is_empty() {
+                cfg.path_override = Some(PathBuf::from(trimmed));
+            }
+        }
+        Ok(cfg)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AmaxTierMode {
@@ -957,6 +1062,8 @@ pub enum RecallRoute {
 }
 
 /// Dual-engine Recall router enabling zero-migration compatibility:
+/// - **Experimental opt-in**: [`HybridRecallStore::from_env`] keeps AMAX disabled unless
+///   `MAKA_EXPERIMENTAL_TURSO_AMAX=1` is explicitly set (zero sidecar files created when off).
 /// - **Legacy sessions** stay on stock SQLite [`RecallStore`] untouched.
 /// - **New sessions** (and explicitly migrated sessions) route to [`AmaxRecallStore`].
 /// - **Cross-session `search()`** transparently queries both engines, deduplicates by
@@ -967,7 +1074,7 @@ pub enum RecallRoute {
 #[derive(Clone)]
 pub struct HybridRecallStore {
     legacy: RecallStore,
-    amax: Arc<AmaxRecallStore>,
+    amax: Option<Arc<AmaxRecallStore>>,
     owner_key: String,
 }
 
@@ -1002,30 +1109,83 @@ impl WriteStatement for PruneSessionDerivedRecall {
 }
 
 impl HybridRecallStore {
+    /// Construct a legacy-only router that keeps all sessions on stock SQLite without
+    /// opening or creating any Turso AMAX database files.
+    pub fn legacy_only(legacy: RecallStore) -> Result<Self, StoreError> {
+        let owner_key = legacy.owner_key()?;
+        Ok(Self {
+            legacy,
+            amax: None,
+            owner_key,
+        })
+    }
+
+    /// Construct a hybrid router explicitly backed by an opened [`AmaxRecallStore`].
     pub fn new(legacy: RecallStore, amax: Arc<AmaxRecallStore>) -> Result<Self, StoreError> {
         let owner_key = legacy.owner_key()?;
         Ok(Self {
             legacy,
-            amax,
+            amax: Some(amax),
             owner_key,
         })
+    }
+
+    /// Construct a hybrid router gated by `MAKA_EXPERIMENTAL_TURSO_AMAX*` environment variables.
+    ///
+    /// When `MAKA_EXPERIMENTAL_TURSO_AMAX` is unset or false, this returns a legacy-only router
+    /// and never opens or creates `default_amax_path`.
+    pub fn from_env(
+        legacy: RecallStore,
+        default_amax_path: impl AsRef<Path>,
+    ) -> Result<Self, StoreError> {
+        let env_cfg = AmaxEnvConfig::from_env()?;
+        Self::from_env_config(legacy, default_amax_path, env_cfg)
+    }
+
+    /// Construct a hybrid router from a pre-parsed [`AmaxEnvConfig`].
+    pub fn from_env_config(
+        legacy: RecallStore,
+        default_amax_path: impl AsRef<Path>,
+        env_cfg: AmaxEnvConfig,
+    ) -> Result<Self, StoreError> {
+        if !env_cfg.enabled {
+            return Self::legacy_only(legacy);
+        }
+        let path = env_cfg
+            .path_override
+            .unwrap_or_else(|| default_amax_path.as_ref().to_path_buf());
+        let amax = AmaxRecallStore::open(path, env_cfg.store)?;
+        Self::new(legacy, Arc::new(amax))
+    }
+
+    /// Returns `true` when the experimental Turso AMAX backend is active for this router.
+    pub fn is_amax_enabled(&self) -> bool {
+        self.amax.is_some()
     }
 
     pub fn legacy(&self) -> &RecallStore {
         &self.legacy
     }
 
-    pub fn amax(&self) -> &Arc<AmaxRecallStore> {
-        &self.amax
+    pub fn amax(&self) -> Option<&Arc<AmaxRecallStore>> {
+        self.amax.as_ref()
+    }
+
+    fn require_amax(&self) -> Result<&Arc<AmaxRecallStore>, StoreError> {
+        self.amax.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "experimental Turso AMAX backend is disabled; set {EXPERIMENTAL_TURSO_AMAX_ENV}=1 to enable"
+            ))
+        })
     }
 
     /// Return which backend currently serves `session_id`.
     pub fn route_for(&self, session_id: &str) -> Result<RecallRoute, StoreError> {
         self.legacy.validate_session(session_id)?;
-        if self
-            .amax
-            .is_session_registered(&self.owner_key, session_id)?
-        {
+        let Some(amax) = &self.amax else {
+            return Ok(RecallRoute::LegacySqlite);
+        };
+        if amax.is_session_registered(&self.owner_key, session_id)? {
             Ok(RecallRoute::TursoAmax)
         } else {
             Ok(RecallRoute::LegacySqlite)
@@ -1035,7 +1195,7 @@ impl HybridRecallStore {
     /// Route a newly created session to Turso AMAX without writing heavy SQLite recall rows.
     pub fn enable_session_on_amax(&self, session_id: &str, now_ms: u64) -> Result<(), StoreError> {
         self.legacy.validate_session(session_id)?;
-        self.amax
+        self.require_amax()?
             .register_session(&self.owner_key, session_id, false, now_ms)
     }
 
@@ -1047,6 +1207,7 @@ impl HybridRecallStore {
         now_ms: u64,
     ) -> Result<usize, StoreError> {
         self.legacy.validate_session(session_id)?;
+        let amax = self.require_amax()?;
         let normalized: Vec<_> = records
             .iter()
             .cloned()
@@ -1056,9 +1217,8 @@ impl HybridRecallStore {
                 rec
             })
             .collect();
-        let count = self.amax.upsert_records(&normalized)?;
-        self.amax
-            .register_session(&self.owner_key, session_id, false, now_ms)?;
+        let count = amax.upsert_records(&normalized)?;
+        amax.register_session(&self.owner_key, session_id, false, now_ms)?;
         Ok(count)
     }
 
@@ -1077,6 +1237,7 @@ impl HybridRecallStore {
         stop: CancellationToken,
     ) -> Result<usize, StoreError> {
         self.legacy.validate_session(session_id)?;
+        let amax = self.require_amax()?;
         // Ensure legacy SQLite recall has caught up through the latest authoritative history cut.
         let cut = self.legacy.capture(session_id.to_owned(), None).await?;
         if cut.through_sequence > 0 {
@@ -1115,9 +1276,8 @@ impl HybridRecallStore {
                 session: session_id.to_owned(),
             })
             .await?;
-        let count = self.amax.upsert_records(&records)?;
-        self.amax
-            .register_session(&self.owner_key, session_id, true, now_ms)?;
+        let count = amax.upsert_records(&records)?;
+        amax.register_session(&self.owner_key, session_id, true, now_ms)?;
         if prune_sqlite_recall {
             self.legacy
                 .data_writer()
@@ -1134,8 +1294,9 @@ impl HybridRecallStore {
     /// directly from authoritative `agent_facts`.
     pub async fn rollback_session_to_legacy(&self, session_id: &str) -> Result<(), StoreError> {
         self.legacy.validate_session(session_id)?;
-        self.amax.unregister_session(&self.owner_key, session_id)?;
-        let _ = self.amax.delete_session(&self.owner_key, session_id)?;
+        let amax = self.require_amax()?;
+        amax.unregister_session(&self.owner_key, session_id)?;
+        let _ = amax.delete_session(&self.owner_key, session_id)?;
         self.legacy.rebuild(session_id.to_owned()).await
     }
 
@@ -1147,14 +1308,17 @@ impl HybridRecallStore {
         after: usize,
         stop: CancellationToken,
     ) -> Result<Batch, StoreError> {
+        let Some(amax) = &self.amax else {
+            return self.legacy.search(query, before, after, stop).await;
+        };
         if let Some(session_id) = query.session_id.as_deref() {
             if self.route_for(session_id)? == RecallRoute::LegacySqlite {
                 return self.legacy.search(query, before, after, stop).await;
             }
-            return self.search_amax_only(&query, before, after).await;
+            return self.search_amax_only(amax, &query, before, after).await;
         }
 
-        let registered = self.amax.registered_sessions(&self.owner_key)?;
+        let registered = amax.registered_sessions(&self.owner_key)?;
         if registered.is_empty() {
             return self.legacy.search(query, before, after, stop).await;
         }
@@ -1172,7 +1336,7 @@ impl HybridRecallStore {
             .retain(|hit| !registered.contains(&hit.session.metadata.id));
 
         // Query Turso AMAX for all new/migrated sessions under this store's prefix.
-        let amax_batch = self.search_amax_only(&query, before, after).await?;
+        let amax_batch = self.search_amax_only(amax, &query, before, after).await?;
 
         let mut seen_titles: BTreeSet<String> =
             batch.titles.iter().map(|r| r.metadata.id.clone()).collect();
@@ -1219,6 +1383,12 @@ impl HybridRecallStore {
         exclude: Option<ExcludedTail>,
         stop: CancellationToken,
     ) -> Result<Context, StoreError> {
+        let Some(amax) = &self.amax else {
+            return self
+                .legacy
+                .context(session, anchor, window, cut, exclude, stop)
+                .await;
+        };
         if self.route_for(&session)? == RecallRoute::LegacySqlite {
             return self
                 .legacy
@@ -1239,7 +1409,7 @@ impl HybridRecallStore {
             }
             None => self.legacy.capture(session.clone(), None).await?,
         };
-        let win = self.amax.context_window(
+        let win = amax.context_window(
             &self.owner_key,
             &session,
             &anchor,
@@ -1259,13 +1429,14 @@ impl HybridRecallStore {
 
     async fn search_amax_only(
         &self,
+        amax: &AmaxRecallStore,
         query: &SearchQuery,
         before: usize,
         after: usize,
     ) -> Result<Batch, StoreError> {
         let prefix = self.legacy.session_prefix();
-        let registered = self.amax.registered_sessions(&self.owner_key)?;
-        let raw_hits = self.amax.search(query)?;
+        let registered = amax.registered_sessions(&self.owner_key)?;
+        let raw_hits = amax.search(query)?;
         let catalog = self.legacy.catalog_store()?;
         let folded_terms: Vec<String> = query.terms.iter().map(|t| fold_term(t.trim())).collect();
 
@@ -1292,7 +1463,7 @@ impl HybridRecallStore {
                 cuts_cache.insert(raw.session_id.clone(), cut);
             }
             let cut = cuts_cache[&raw.session_id].clone();
-            let win = self.amax.context_window(
+            let win = amax.context_window(
                 &self.owner_key,
                 &raw.session_id,
                 &raw.message.message_id,
