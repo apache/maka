@@ -73,34 +73,41 @@ export function ComputerTitle(props: { rootId: string; title: string }) {
   );
 }
 
-export function OfflineComputer(props: { rootId: string }) {
+export function OfflineComputer(props: { rootId: string; source?: string }) {
   const host = () => hostById(props.rootId);
   const pending = signal(false);
-  const connecting = () => pending() || !!hostConnectionProgress(props.rootId);
-  const detail = () => {
+  const progress = () => {
     if (pending()) return tr('Connecting…');
     if (hostConnectionProgress(props.rootId)) return hostStatusText(props.rootId);
+  };
+  const retryable = () => {
+    const computer = host();
+    return computer && !computer.ephemeral && !progress() ? computer : undefined;
+  };
+  const detail = () => {
     const state = hostConnectionState(props.rootId);
     return state.status === 'error'
       ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
       : undefined;
   };
   const reconnect = async () => {
-    if (connecting()) return;
-    if (host()?.mirrored && !manualHostConnection(props.rootId))
-      return retryDisconnectedHosts(props.rootId);
+    const computer = retryable();
+    if (!computer) return;
+    if (computer.mirrored && !manualHostConnection(computer.rootId))
+      return retryDisconnectedHosts(computer.rootId);
     pending.set(true);
     try {
-      await connectSavedHost(props.rootId);
+      await connectSavedHost(computer.rootId);
     } finally {
       pending.set(false);
     }
   };
   return (
     <BannerNotice
+      source={props.source}
       title={tr('Connection is unavailable')}
-      detail={detail()}
-      actionLabel={host() && !host()?.ephemeral && !connecting() ? tr('Reconnect') : undefined}
+      detail={progress() ?? detail()}
+      actionLabel={retryable() ? tr('Reconnect') : undefined}
       onAction={() => void reconnect()}
     />
   );

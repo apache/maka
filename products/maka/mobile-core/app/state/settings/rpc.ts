@@ -50,7 +50,11 @@ type Output<E extends Endpoint, M extends keyof ServiceMethods[E]> = ServiceMeth
   ? O
   : never;
 
-export function settingsRpc(rootId: string, writeGeneration?: () => number | undefined) {
+export function settingsRpc(
+  rootId: string,
+  writeGeneration?: () => number | undefined,
+  readGeneration?: () => number | undefined,
+) {
   const endpoint = (name: Endpoint) => service[name as keyof typeof service] ?? name;
   return {
     query<E extends Endpoint, M extends Method<E, 'query'>>(
@@ -58,11 +62,14 @@ export function settingsRpc(rootId: string, writeGeneration?: () => number | und
       method: M,
       input: Input<E, M>,
     ) {
+      const generation = readGeneration?.();
+      if (readGeneration && generation === undefined) throw new Error(tr('Computer is offline'));
       return hostQuery<Output<E, M>>(
         endpoint(name),
         method,
         input as Record<string, unknown>,
         rootId,
+        generation,
       );
     },
     mutate<E extends Endpoint, M extends Method<E, 'mutation'>>(

@@ -81,6 +81,7 @@ import {
   controlStyle,
   dropdownMotionProps,
   floatingStyle,
+  hoverRevealClass,
   inputTextStyle,
   isTouchIdiom,
   lineWidth,
@@ -962,11 +963,7 @@ export function RoomMessageRow(props: {
                       </View>
                       <If when={!props.isEditing()}>
                         <View
-                          class={
-                            platform.idiom === 'terminal' || isTouchIdiom() || props.sending
-                              ? undefined
-                              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                          }
+                          class={hoverRevealClass({ keepVisible: props.sending })}
                           style={{
                             flexDirection: 'row',
                             flexWrap: 'wrap',

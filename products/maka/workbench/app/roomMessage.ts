@@ -866,3 +866,24 @@ export function normalizeRestoredRoomDraft(input: {
       : null;
   return { extraMentions, replyAutoMention };
 }
+
+export type RoomSearchState<T> =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly query: string }
+  | { readonly kind: 'error'; readonly query: string; readonly message: string }
+  | { readonly kind: 'empty'; readonly query: string }
+  | { readonly kind: 'results'; readonly query: string; readonly items: readonly T[] };
+
+export function beginRoomSearch<T>(rawQuery: string): RoomSearchState<T> {
+  const query = rawQuery.trim();
+  if (!query) return { kind: 'idle' };
+  return { kind: 'loading', query };
+}
+
+export function resolveRoomSearchSuccess<T>(
+  query: string,
+  items: readonly T[],
+): RoomSearchState<T> {
+  if (items.length === 0) return { kind: 'empty', query };
+  return { kind: 'results', query, items };
+}

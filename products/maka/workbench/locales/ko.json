@@ -5203,6 +5203,7 @@
   "Return to previous position": "이전 위치로 돌아가기",
   "Clear search to clear finished automations": "완료된 자동화를 지우려면 검색어를 지우세요",
   "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요.",
+  "Single-file mode": "단일 파일 모드",
   "Active · On device · {size}": "사용 중 · 기기 내 · {size}",
   "Cancel download of {model}": "{model} 다운로드 취소",
   "Delete {model}": "{model} 삭제",

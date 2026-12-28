@@ -5203,6 +5203,7 @@
   "Return to previous position": "Return to previous position",
   "Clear search to clear finished automations": "Clear search to clear finished automations",
   "Could not copy to the clipboard. Select the link manually.": "Could not copy to the clipboard. Select the link manually.",
+  "Single-file mode": "Single-file mode",
   "Active · On device · {size}": "Active · On device · {size}",
   "Cancel download of {model}": "Cancel download of {model}",
   "Delete {model}": "Delete {model}",

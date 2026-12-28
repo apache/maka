@@ -28,6 +28,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
+import type { ReplyArtifact } from './replyAttachment';
 import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
@@ -35,7 +36,10 @@ export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-
 
 type Local = { location: { kind: 'local'; url: string } };
 type WorkspaceFile = { kind: 'workspace'; path: string };
-type PreviewSource = AgentAttachmentImageSource | WorkspaceFile;
+type PreviewSource =
+  | Exclude<AgentAttachmentImageSource, { kind: 'artifact' }>
+  | ReplyArtifact
+  | WorkspaceFile;
 type Page = Omit<AgentAttachmentImagePage, 'source'> & { source: PreviewSource };
 type Remote = { location: { kind: 'remote'; source: PreviewSource } };
 type Attachment = (Local | Remote) & { info: AttachmentInfo };
@@ -43,7 +47,7 @@ type Gallery = { items: readonly Attachment[]; index: number };
 type Unresolved = {
   location: {
     kind: 'remote';
-    source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> | WorkspaceFile;
+    source: ReplyArtifact | WorkspaceFile;
   };
   info?: never;
 };
@@ -341,8 +345,10 @@ export function createAttachmentPreview(
   const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
+  const ownerOf = (source: PreviewSource) =>
+    source.kind === 'artifact' ? (source.sessionId ?? sessionId) : sessionId;
   const keyFor = (source: PreviewSource) =>
-    JSON.stringify([rootId, sessionId, ...sourceKey(source, false)]);
+    JSON.stringify([rootId, ownerOf(source), ...sourceKey(source, false)]);
 
   const evict = (key: string) => {
     const entry = cache.get(key)!;
@@ -423,14 +429,16 @@ export function createAttachmentPreview(
     }
   }
 
-  function inlineImage(id: Accessor<string>) {
+  function inlineImage(artifact: Accessor<ReplyArtifact>) {
     const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
       undefined,
     );
     effect(() => {
       const epoch = syncEpoch();
       if (epoch == null) return;
-      const source = { kind: 'artifact', id: id() } as const;
+      const source = artifact();
+      // Cross-session reads require a tap, even for Markdown image nodes.
+      if (source.sessionId) return;
       const key = keyFor(source);
       let row = rows.get(key);
       if (row?.epoch !== epoch) {
@@ -477,12 +485,15 @@ export function createAttachmentPreview(
     return job.done;
   }
 
-  async function load(job: Read, source: PreviewSource, epoch: number) {
+  async function load(job: Read, address: PreviewSource, epoch: number) {
+    const owner = ownerOf(address);
+    const source =
+      address.kind === 'artifact' ? { kind: 'artifact' as const, id: address.id } : address;
     const { key } = job;
     const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
     const expectedSource = JSON.stringify(sourceKey(source));
     try {
-      const input = await queryPage(rootId, sessionId, source, epoch, 0, job.preview?.info);
+      const input = await queryPage(rootId, owner, source, epoch, 0, job.preview?.info);
       if (!current()) return;
       const info =
         source.kind === 'workspace'
@@ -534,16 +545,7 @@ export function createAttachmentPreview(
         // A tap outranks thumbnails. Displaced rows resume when space returns.
         if (!job.preview && full()) return;
         while (full()) evict(cache.keys().next().value!);
-        const blob = await readAttachment(
-          rootId,
-          sessionId,
-          source,
-          info,
-          page,
-          job,
-          epoch,
-          current,
-        );
+        const blob = await readAttachment(rootId, owner, source, info, page, job, epoch, current);
         if (!blob || !current()) return;
         entry = {
           url: URL.createObjectURL(blob),
@@ -747,7 +749,11 @@ export function createAttachmentPreview(
       const preview = state();
       if (preview?.kind !== 'ready') return;
       const { location } = preview.request;
-      if (location.kind === 'remote' && location.source.kind === 'artifact')
+      if (
+        location.kind === 'remote' &&
+        location.source.kind === 'artifact' &&
+        !location.source.sessionId
+      )
         return cachedReplyImage(location.source.id, preview.url);
     },
     duration(source: AgentAttachmentImageSource) {

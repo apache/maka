@@ -73,7 +73,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
-import { parseRoomInviteUri } from '../../state/roomInvite';
+import { parseRoomInviteUri, type RoomComputer } from '../../state/roomInvite';
 import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
@@ -1284,7 +1284,7 @@ export function ChatListScreen(props: {
   covered: boolean;
   registerRows(rows: () => Iterable<ScopedSession>): () => void;
   onOpenMirror(rootId?: string): void;
-  onOpenJoinedRoom(room: JoinedRoom): void;
+  onOpenJoinedRoom(room: JoinedRoom, computer: RoomComputer, generation: number): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const confirmingDelete = signal(false);
@@ -1567,7 +1567,13 @@ export function ChatListScreen(props: {
       'rooms' in group
         ? group.rooms
             .filter((room) => room.title.toLowerCase().includes(query))
-            .map((room) => ({ ...room, rootId: group.rootId, guestHostName: group.hostName }))
+            .map((room) => ({
+              ...room,
+              rootId: group.rootId,
+              guestHostName: group.hostName,
+              computer: group.computer,
+              generation: group.generation,
+            }))
         : [],
     );
   });
@@ -2310,7 +2316,17 @@ export function ChatListScreen(props: {
           </Each>
           <If when={joinedRows().length}>
             <InsetGroup header={tr('Joined Rooms')}>
-              <Each of={joinedRows()} key={(room) => room.rootId + ':' + room.membershipId}>
+              <Each
+                of={joinedRows()}
+                key={(room) =>
+                  JSON.stringify([
+                    room.rootId,
+                    room.membershipId,
+                    room.generation,
+                    room.computer.scope,
+                  ])
+                }
+              >
                 {(room, i) => (
                   <GroupRow
                     title={room().title}
@@ -2320,7 +2336,9 @@ export function ChatListScreen(props: {
                     chevron
                     divider={i() + 1 < joinedRows().length}
                     disabled={selection.editing()}
-                    onPress={() => props.onOpenJoinedRoom(room())}
+                    onPress={() =>
+                      props.onOpenJoinedRoom(room(), room().computer, room().generation)
+                    }
                   />
                 )}
               </Each>

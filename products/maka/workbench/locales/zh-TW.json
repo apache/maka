@@ -5203,6 +5203,7 @@
   "Return to previous position": "返回剛才位置",
   "Clear search to clear finished automations": "清除搜尋後再清除已完成自動化",
   "Could not copy to the clipboard. Select the link manually.": "未能複製到剪貼簿，請手動選擇連結。",
+  "Single-file mode": "單一檔案模式",
   "Active · On device · {size}": "使用中 · 僅限本機 · {size}",
   "Cancel download of {model}": "取消下載 {model}",
   "Delete {model}": "刪除 {model}",

@@ -31,3 +31,20 @@ export function workingFileEntries(entries: readonly GitStatusEntry[]): GitStatu
   }
   return [...rows.values()];
 }
+
+/**
+ * Merges a bulk collapse/expand action for the currently visible diff paths without
+ * clobbering collapse states for hidden paths or wiping state when zero rows match.
+ */
+export function mergeCollapsedDiffPaths(
+  existing: Readonly<Record<string, boolean>>,
+  visibleDiffPaths: readonly string[],
+  collapse: boolean,
+): Record<string, boolean> | null {
+  if (visibleDiffPaths.length === 0) return null;
+  const next: Record<string, boolean> = { ...existing };
+  for (const path of visibleDiffPaths) {
+    next[path] = collapse;
+  }
+  return next;
+}

@@ -76,6 +76,10 @@ import {
   sidebarSelectedRowStyle,
   sidebarSelectedUsesSheet,
   stateLayer,
+  SWITCH_THUMB_CLASS,
+  SWITCH_TRACK_CLASS,
+  switchThumbStyle,
+  switchTrackStyle,
 } from './ui';
 import {
   duplicateProjectNameCounts,
@@ -2113,20 +2117,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       justifyContent: 'center',
                       borderRadius: radius(8),
                     }}
-                    trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
-                    trackStyle={{
-                      borderRadius: radius(PILL),
-                      backgroundColor: sidebarPreferences.isPinned(item().id)
-                        ? C.accent
-                        : C.pressed,
-                    }}
-                    thumbClass="size-[10px]"
-                    thumbStyle={{
-                      borderRadius: Math.max(0, radius(PILL) - 3),
-                      backgroundColor: sidebarPreferences.isPinned(item().id)
-                        ? C.onAccent
-                        : C.secondary,
-                    }}
+                    trackClass={SWITCH_TRACK_CLASS}
+                    trackStyle={switchTrackStyle(sidebarPreferences.isPinned(item().id))}
+                    thumbClass={SWITCH_THUMB_CLASS}
+                    thumbStyle={switchThumbStyle(sidebarPreferences.isPinned(item().id))}
                     hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={{ backgroundColor: stateLayer('hover') }}
                   />
@@ -4219,6 +4213,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   alignItems: 'center',
                                   justifyContent: 'center',
                                   borderRadius: radius(8),
+                                  ...(platform.idiom === 'terminal'
+                                    ? {}
+                                    : {
+                                        borderTopEndRadius: radius(CONTROL_RADIUS),
+                                        ...(isTwoLine()
+                                          ? {}
+                                          : { borderBottomEndRadius: radius(CONTROL_RADIUS) }),
+                                      }),
                                   opacity: actionsShown() ? 1 : 0,
                                 },
                                 { pointerEvents: actionsShown() ? 'auto' : 'none' },

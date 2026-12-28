@@ -5203,6 +5203,7 @@
   "Return to previous position": "Voltar à posição anterior",
   "Clear search to clear finished automations": "Limpe a busca para remover as automações concluídas",
   "Could not copy to the clipboard. Select the link manually.": "Não foi possível copiar para a área de transferência. Selecione o link manualmente.",
+  "Single-file mode": "Modo de arquivo único",
   "Active · On device · {size}": "Ativo · No dispositivo · {size}",
   "Cancel download of {model}": "Cancelar o download de {model}",
   "Delete {model}": "Excluir {model}",
