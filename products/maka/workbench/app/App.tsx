@@ -26,6 +26,7 @@ import {
   effect,
   host as nativeShell,
   keymap,
+  lifecycle,
   platform,
   reduceMotion,
   signal,
@@ -1192,6 +1193,14 @@ function App(
       if (alive && Boolean(mainWindow.state()?.focused)) {
         inputSourcePreferences.onMainWindowFocus();
       }
+    });
+    let wasActive = lifecycle() === 'active';
+    effect(() => {
+      const active = lifecycle() === 'active';
+      if (!active && wasActive) {
+        inputSourcePreferences.onApplicationDeactivate();
+      }
+      wasActive = active;
     });
     let wasFocused = Boolean(mainWindow.state()?.focused);
     effect(() => {

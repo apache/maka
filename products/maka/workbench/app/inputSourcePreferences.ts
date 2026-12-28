@@ -60,7 +60,6 @@ type NativeInputSourceHost = {
   listInputSources?: () => Promise<InputSourceInfo[]>;
   currentInputSource?: () => Promise<string | null>;
   selectInputSource?: (id: string) => Promise<boolean>;
-  frontmostApplication?: () => Promise<string | null>;
 };
 
 const hostTarget = nativeHost as NativeInputSourceHost;
@@ -73,10 +72,6 @@ export const inputSourcePreferences = (shared[STORE_KEY] ??= createInputSourceSt
     listInputSources: () => hostTarget.listInputSources?.() ?? Promise.resolve([]),
     currentInputSource: () => hostTarget.currentInputSource?.() ?? Promise.resolve(null),
     selectInputSource: (id) => hostTarget.selectInputSource?.(id) ?? Promise.resolve(false),
-    isApplicationActive: async () => {
-      if (!hostTarget.frontmostApplication) return false;
-      return (await hostTarget.frontmostApplication()) === null;
-    },
   },
   onQuickLauncherLocalChange: () => notifyQuickToolsLocalChange('defaultInputSource'),
 }));

@@ -818,6 +818,48 @@ test('external apply forwards changedFields so unrelated updates do not overwrit
     assert.equal(res2.status, 'applied');
     assert.deepEqual(observedFields, ['defaultInputSource']);
     assert.equal(localQuickInputSource, 'com.tencent.inputmethod.wetype.pinyin');
+
+    // Only null clears defaultInputSource; literal strings such as "keep" persist verbatim so receipt and storage agree.
+    const afterSecond = await readQuickToolsPreferences(storage, 'macos');
+    const res3 = await applyQuickToolsSettingsLocally({
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 3,
+      expectedBefore: afterSecond,
+      changes: [
+        {
+          field: 'defaultInputSource',
+          before: 'com.tencent.inputmethod.wetype.pinyin',
+          after: 'keep',
+        },
+      ],
+      onApplied: (next, _rev, changedFields) => {
+        publishQuickToolsExternalApply(next, changedFields);
+      },
+    });
+    assert.equal(res3.status, 'applied');
+    assert.equal(res3.settings.defaultInputSource, 'keep');
+    assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource), 'keep');
+
+    const afterThird = await readQuickToolsPreferences(storage, 'macos');
+    const res4 = await applyQuickToolsSettingsLocally({
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 4,
+      expectedBefore: afterThird,
+      changes: [{ field: 'defaultInputSource', before: 'keep', after: null }],
+      onApplied: (next, _rev, changedFields) => {
+        publishQuickToolsExternalApply(next, changedFields);
+      },
+    });
+    assert.equal(res4.status, 'applied');
+    assert.equal(res4.settings.defaultInputSource, undefined);
+    assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource), '');
+    assert.equal(localQuickInputSource, null);
   } finally {
     stopExternal();
   }

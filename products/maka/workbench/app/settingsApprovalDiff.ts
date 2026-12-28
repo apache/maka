@@ -207,7 +207,7 @@ function formatQuickToolsValue(
 ): { text: string; swatch?: string } {
   const { translate, formatShortcut, formatInputSource } = formatters;
   if (field === 'defaultInputSource') {
-    if (value === null || value === undefined || value === '' || value === 'keep') {
+    if (value === null || value === undefined || value === '') {
       return { text: translate('Keep current') };
     }
     const raw = String(value);

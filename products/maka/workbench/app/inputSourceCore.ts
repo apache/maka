@@ -41,7 +41,6 @@ export interface InputSourceHost {
   listInputSources(): Promise<readonly InputSourceInfo[]>;
   currentInputSource(): Promise<string | null>;
   selectInputSource(id: string): Promise<boolean>;
-  isApplicationActive?(): Promise<boolean>;
 }
 
 export const INPUT_SOURCE_STORAGE_KEYS = {
@@ -57,7 +56,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 export function normalizeInputSourceId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === 'keep') return null;
+  if (!trimmed) return null;
   if (trimmed.length > MAX_INPUT_SOURCE_ID_LENGTH || CONTROL_CHAR_RE.test(trimmed)) return null;
   return trimmed;
 }
@@ -161,15 +160,6 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
     }
   };
 
-  const safeIsApplicationActive = async (): Promise<boolean> => {
-    if (!options.host.isApplicationActive) return false;
-    try {
-      return Boolean(await options.host.isApplicationActive());
-    } catch {
-      return false;
-    }
-  };
-
   const refreshSources = async (): Promise<readonly InputSourceInfo[]> => {
     if (!options.supported) {
       sourcesCell.set([]);
@@ -265,13 +255,11 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
     if (!options.supported) return;
     mainWindowGeneration += 1;
     mainWindowFocused = false;
-    enqueue(async () => {
-      if (mainWindowFocused) return;
-      const active = await safeIsApplicationActive();
-      if (!active && !mainWindowFocused) {
-        mainWindowNeedsSwitch = true;
-      }
-    });
+  };
+
+  const onApplicationDeactivate = (): void => {
+    if (!options.supported) return;
+    mainWindowNeedsSwitch = true;
   };
 
   const onQuickLauncherFocus = (): void => {
@@ -297,13 +285,7 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
 
   const onQuickLauncherBlur = (): void => {
     if (!options.supported) return;
-    enqueue(async () => {
-      if (mainWindowFocused) return;
-      const active = await safeIsApplicationActive();
-      if (!active && !mainWindowFocused) {
-        mainWindowNeedsSwitch = true;
-      }
-    });
+    launcherGeneration += 1;
   };
 
   const onQuickLauncherClose = (): void => {
@@ -318,12 +300,6 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
         const current = await safeCurrentInputSource();
         if (current === saved.appliedId) {
           await safeSelectInputSource(saved.previousId);
-        }
-      }
-      if (!mainWindowFocused) {
-        const active = await safeIsApplicationActive();
-        if (!active && !mainWindowFocused) {
-          mainWindowNeedsSwitch = true;
         }
       }
     });
@@ -341,6 +317,7 @@ export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
     syncQuickLauncherFromExternal,
     onMainWindowFocus,
     onMainWindowBlur,
+    onApplicationDeactivate,
     onQuickLauncherFocus,
     onQuickLauncherBlur,
     onQuickLauncherClose,
