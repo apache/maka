@@ -3002,6 +3002,94 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
 }
 
 #[tokio::test]
+async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_codex_chat(
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Run async exec"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "exec_1",
+                "name": "exec",
+                "input": "await Promise.all([a(), b()])"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "call_id": "exec_1",
+                "output": "{\"status\":\"running\",\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call",
+                "call_id": "wait_1",
+                "name": "wait",
+                "arguments": "{\"cell_id\":101}"
+            })),
+            item(json!({
+                "type": "function_call_output",
+                "call_id": "wait_1",
+                "output": "waiting"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_2",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10001,\"exit\":0,\"out\":\"\"}"
+            })),
+            item(json!({
+                "type": "custom_tool_call_output",
+                "id": "ctco_3",
+                "call_id": "exec_1",
+                "name": "exec",
+                "output": "{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
+            })),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let input = request["input"].as_array().unwrap();
+    let call_items: Vec<Value> = input
+        .iter()
+        .filter(|entry| entry.get("call_id").is_some())
+        .map(|entry| json!([entry["type"], entry["call_id"]]))
+        .collect();
+    assert_eq!(
+        json!(call_items),
+        json!([
+            ["custom_tool_call", "exec_1"],
+            ["custom_tool_call_output", "exec_1"],
+            ["function_call", "wait_1"],
+            ["function_call_output", "wait_1"],
+        ])
+    );
+    let wait_output_pos = input
+        .iter()
+        .position(|entry| entry["type"] == "function_call_output" && entry["call_id"] == "wait_1")
+        .expect("wait_1 output must be present");
+    let trailing_user_texts: Vec<&str> = input[wait_output_pos + 1..]
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10001,\"exit\":0,\"out\":\"\"}"),
+        "expected first follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+    assert!(
+        trailing_user_texts.contains(&"{\"id\":10002,\"exit\":0,\"out\":\"done\"}"),
+        "expected second follow-up output after wait_1 as user/context message, got {trailing_user_texts:?}"
+    );
+}
+
+#[tokio::test]
 async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
     let turns = Arc::new(AtomicUsize::new(0));
     let count = turns.clone();

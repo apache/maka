@@ -208,6 +208,7 @@ mount(() => {
         <Text>Toggle sender menu</Text>
       </Button>
       <ReplyActions
+        sender="Maka"
         drag={() => {}}
         menuEnabled={senderMenuEnabled()}
         enabled={replyActionsEnabled()}

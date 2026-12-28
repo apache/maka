@@ -227,6 +227,7 @@ pub async fn read(
     let mut turn_ordinals = BTreeMap::new();
     let mut last_ordinal = None;
     let mut calls = BTreeMap::new();
+    let mut completed_calls = BTreeMap::new();
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
     let mut first_input: Option<(TurnKey, String)> = None;
@@ -432,31 +433,57 @@ pub async fn read(
                         "tool" => match content::string(item, "type")? {
                             "function_call" | "custom_tool_call" => {
                                 if let Some(part) = content::assistant(item, &mut calls, "codex")? {
+                                    if let Some(call_id) = item
+                                        .get("call_id")
+                                        .or_else(|| item.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        completed_calls.remove(call_id);
+                                    }
                                     parts.push((HistoricalRole::Assistant, part));
                                 }
                             }
                             "function_call_output" | "custom_tool_call_output" => {
                                 let call = content::string(item, "call_id")?;
-                                let name = calls.remove(call).ok_or_else(|| {
-                                    Error::Unsupported(format!(
+                                if let Some(name) = calls.remove(call) {
+                                    let output = item
+                                        .get("output")
+                                        .ok_or(Error::Invalid("Codex tool output is absent"))?;
+                                    parts.push((
+                                        HistoricalRole::Tool,
+                                        content::tool_result(
+                                            views,
+                                            call,
+                                            name.clone(),
+                                            output,
+                                            item.get("is_error")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                            cwd.as_deref(),
+                                        )
+                                        .await?,
+                                    ));
+                                    completed_calls.insert(call.to_owned(), name);
+                                } else if completed_calls.contains_key(call) {
+                                    // Codex Code Mode `exec` may emit follow-up async outputs
+                                    // reusing the original `call_id` after the initial tool
+                                    // return. Preserve them in-place as Context input so every
+                                    // provider still sees 1:1 tool call/result pairing.
+                                    let output = item
+                                        .get("output")
+                                        .filter(|value| !value.is_null())
+                                        .ok_or(Error::Invalid("Codex tool output is absent"))?;
+                                    for part in
+                                        delegated_output_parts(views, output, cwd.as_deref())
+                                            .await?
+                                    {
+                                        parts.push((HistoricalRole::Context, part));
+                                    }
+                                } else {
+                                    return Err(Error::Unsupported(format!(
                                         "Codex tool result has no original call {call}"
-                                    ))
-                                })?;
-                                parts.push((
-                                    HistoricalRole::Tool,
-                                    content::tool_result(
-                                        views,
-                                        call,
-                                        name,
-                                        item.get("output")
-                                            .ok_or(Error::Invalid("Codex tool output is absent"))?,
-                                        item.get("is_error")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(false),
-                                        cwd.as_deref(),
-                                    )
-                                    .await?,
-                                ));
+                                    )));
+                                }
                             }
                             _ => unreachable!(),
                         },

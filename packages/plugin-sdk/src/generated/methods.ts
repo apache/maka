@@ -7191,6 +7191,7 @@ export interface ServiceMethods {
         view: unknown;
         legalActions: unknown[];
         events?: unknown[];
+        droppedEventCount?: number | null;
       };
     };
     roomSpaceSend: {

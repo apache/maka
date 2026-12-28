@@ -68,6 +68,7 @@ declare module 'maka/host' {
         index: number,
         count: number,
         request: (index: number | null) => void,
+        loading: string,
       ): Promise<void>;
       supply(index: number, blobUrl: string, mimeType: string, name: string): Promise<void>;
       dispose(): void;

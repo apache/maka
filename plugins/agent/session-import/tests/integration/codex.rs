@@ -1116,3 +1116,125 @@ async fn codex_accepts_forked_from_id_ancestor_session_meta_and_rejects_unrelate
         Err(Error::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn codex_handles_follow_up_async_tool_outputs_for_completed_call_id() {
+    use maka_agent_facts::history_snapshot::HistoricalRole;
+    use maka_session_import::ExactPart;
+
+    let rollout = lines(vec![
+        meta(),
+        json!({"type":"turn_context","payload":{"turn_id":"turn-exec","model":"gpt-6"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Run batch check"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run batch check"}]}}),
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call",
+            "id":"ctc_exec",
+            "status":"completed",
+            "call_id":"call_exec_1",
+            "name":"exec",
+            "input":"await Promise.all([a(), b()])"
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call_output",
+            "id":"ctco_1",
+            "call_id":"call_exec_1",
+            "output":"{\"status\":\"running\",\"cell_id\":101}"
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call",
+            "id":"fc_wait",
+            "call_id":"call_wait_1",
+            "name":"wait",
+            "arguments":"{\"cell_id\":101}"
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call_output",
+            "id":"fco_wait",
+            "call_id":"call_wait_1",
+            "output":"waiting"
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call_output",
+            "id":"ctco_2",
+            "call_id":"call_exec_1",
+            "name":"exec",
+            "output":"{\"id\":10001,\"exit\":0,\"out\":\"\"}"
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call_output",
+            "id":"ctco_3",
+            "call_id":"call_exec_1",
+            "name":"exec",
+            "output":"{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
+        }}),
+    ]);
+
+    let (transcript, sink) = read_exact(&rollout, "source").await.unwrap();
+    assert_eq!(transcript.title, "Run batch check");
+
+    let tool_returns: Vec<_> = sink
+        .messages
+        .iter()
+        .filter(|m| m.role == HistoricalRole::Tool)
+        .collect();
+    assert_eq!(tool_returns.len(), 2);
+    assert!(matches!(
+        &tool_returns[0].parts[0],
+        ExactPart::ToolReturn { call_id, name, .. } if call_id == "call_exec_1" && name == "exec"
+    ));
+    assert!(matches!(
+        &tool_returns[1].parts[0],
+        ExactPart::ToolReturn { call_id, name, .. } if call_id == "call_wait_1" && name == "wait"
+    ));
+
+    let follow_ups: Vec<_> = sink
+        .messages
+        .iter()
+        .filter(|m| m.role == HistoricalRole::Context)
+        .collect();
+    assert_eq!(follow_ups.len(), 2);
+    assert!(matches!(
+        &follow_ups[0].parts[0],
+        ExactPart::Input { content, .. } if content.text == "{\"id\":10001,\"exit\":0,\"out\":\"\"}"
+    ));
+    assert!(matches!(
+        &follow_ups[1].parts[0],
+        ExactPart::Input { content, .. } if content.text == "{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
+    ));
+    assert_eq!(follow_ups[0].turn_ordinal, tool_returns[0].turn_ordinal);
+    assert_eq!(follow_ups[1].turn_ordinal, tool_returns[0].turn_ordinal);
+
+    let legacy = read(&rollout, "source").await.unwrap();
+    let note_texts: Vec<&str> = legacy
+        .records
+        .iter()
+        .filter_map(|r| match &r.content {
+            Content::Note { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        note_texts,
+        vec![
+            "{\"id\":10001,\"exit\":0,\"out\":\"\"}",
+            "{\"id\":10002,\"exit\":0,\"out\":\"done\"}",
+        ]
+    );
+
+    // An orphaned custom_tool_call_output with an unseen call_id must still fail closed.
+    let orphan = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call_output",
+            "id":"ctco_orphan",
+            "call_id":"call_never_seen",
+            "name":"exec",
+            "output":"{\"id\":99999,\"exit\":0,\"out\":\"\"}"
+        }}),
+    ]);
+    assert!(matches!(
+        read_exact(&orphan, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+}

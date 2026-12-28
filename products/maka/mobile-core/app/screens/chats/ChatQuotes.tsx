@@ -448,6 +448,7 @@ export function createReplyActions(
 }
 
 export function ReplyActions(props: {
+  sender: string;
   enabled: boolean;
   menuEnabled?: boolean;
   senderInset?: number;
@@ -519,7 +520,9 @@ export function ReplyActions(props: {
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {props.sender}
+            </Text>
           </View>
         }
       >
@@ -536,7 +539,9 @@ export function ReplyActions(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
               </View>
             }
             preview={
@@ -548,7 +553,9 @@ export function ReplyActions(props: {
                   backgroundColor: token('surface'),
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
                 <Text
                   style={{
                     ...type.body,
