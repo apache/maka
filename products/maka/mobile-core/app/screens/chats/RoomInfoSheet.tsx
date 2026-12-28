@@ -31,7 +31,7 @@ import {
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
-import { type createConversationController, setDraft } from '../../state/chat';
+import type { createConversationController } from '../../state/chat';
 import { activeHostInfo } from '../../state/hostPool';
 import { roomReply } from '../../state/roomDraft';
 import {
@@ -103,6 +103,7 @@ export function RoomInfoSheet(props: {
   const disabled = () => busy() || generation() == null || session().archived;
   const ownerDisplayName = () => state()?.ownerDisplayName?.trim() || undefined;
   const members = () => state()?.members ?? [];
+  const activeMembers = () => members().filter((m) => !m.unavailable && !m.archived);
   const membersById = computed(
     () => new Map(members().map((member) => [roomMemberId(member), member])),
   );
@@ -444,7 +445,7 @@ export function RoomInfoSheet(props: {
                     </MenuButton>
                   }
                 />
-                <Each of={members()} key={roomMemberId}>
+                <Each of={activeMembers()} key={roomMemberId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
                     const canRename = () => !member().unavailable;
@@ -792,14 +793,16 @@ function RoomInvites(props: {
 
 export function JoinedRoomInfoSheet(props: {
   room: JoinedRoom;
+  generation: () => number | undefined;
+  avatarScope: string;
   link?: () => RoomLink | null;
   onClose(): void;
   onLeave(): void;
 }) {
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
-  const work = settingsWork(rootId);
-  const rpc = settingsRpc(rootId, work.writeGeneration);
-  const generation = () => activeHostInfo(rootId)?.generation;
+  const work = settingsWork(rootId, () => props.generation() !== undefined);
+  const rpc = settingsRpc(rootId, work.writeGeneration, props.generation);
+  const generation = props.generation;
   const state = resource(generation, () => rpc.query('agent', 'roomState', { sessionId }));
   const liveRoom = computed(() => {
     for (const group of scopedJoinedRooms()) {
@@ -811,23 +814,26 @@ export function JoinedRoomInfoSheet(props: {
   });
   const canManageAgent = () => liveRoom().mode === 'collaborate';
   const canMutate = () => !work.busy() && generation() !== undefined && !state.error();
-  const bot = resource(
+  const baka = resource(
     () => (canManageAgent() ? generation() : undefined),
     async () => {
-      const head = await rpc.query('agent', 'botOutbox', { limit: 0 });
+      const head = await rpc.query('agent', 'bakaOutbox', { limit: 0 });
       if (!head.sessionId) return null;
-      let botTitle = tr('Local Baka');
+      let bakaTitle = tr('Local Baka');
       try {
         const observed = await rpc.query('agent', 'observe', { sessionId: head.sessionId });
-        if (observed.session.title) botTitle = observed.session.title;
+        if (observed.session.title) bakaTitle = observed.session.title;
       } catch {
         // Keep fallback label.
       }
-      return { id: head.sessionId, title: botTitle };
+      return { id: head.sessionId, title: bakaTitle };
     },
   );
   const membersById = computed(
     () => new Map((state()?.members ?? []).map((member) => [roomMemberId(member), member])),
+  );
+  const activeMembers = computed(() =>
+    (state()?.members ?? []).filter((member) => !member.unavailable && !member.archived),
   );
   const ownGuestAgent = computed(() =>
     (state()?.members ?? []).find((member) => {
@@ -837,13 +843,13 @@ export function JoinedRoomInfoSheet(props: {
   );
   const agentChoices = computed((): MenuButtonItem[] => {
     const boundId = liveRoom().localSessionId;
-    const localBot = bot();
+    const localBaka = baka();
     const items: MenuButtonItem[] = [];
-    if (localBot) {
+    if (localBaka) {
       items.push({
-        id: localBot.id,
+        id: localBaka.id,
         label: tr('Local Baka'),
-        icon: boundId === localBot.id ? 'checkmark' : 'sparkles',
+        icon: boundId === localBaka.id ? 'checkmark' : 'sparkles',
       });
     }
     for (const item of hostSessions(rootId)) {
@@ -852,7 +858,7 @@ export function JoinedRoomInfoSheet(props: {
         candidate.archived ||
         candidate.incognito ||
         candidate.kind === 'room' ||
-        candidate.id === localBot?.id
+        candidate.id === localBaka?.id
       ) {
         continue;
       }
@@ -867,10 +873,10 @@ export function JoinedRoomInfoSheet(props: {
   const bindAgent = (targetSessionId: string) => {
     if (!canManageAgent() || !canMutate()) return;
     return work.run(async () => {
-      const localBot = bot();
+      const localBaka = baka();
       const sessionTitle =
-        localBot?.id === targetSessionId
-          ? localBot.title
+        localBaka?.id === targetSessionId
+          ? localBaka.title
           : hostSessions(rootId).find((s) => s.session.id === targetSessionId)?.session.title ||
             targetSessionId;
       const currentAgentTitle = ownGuestAgent()?.title;
@@ -893,6 +899,7 @@ export function JoinedRoomInfoSheet(props: {
           ...(customTitle ? { agentTitle: customTitle } : {}),
         },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -916,6 +923,7 @@ export function JoinedRoomInfoSheet(props: {
           localSessionId: null,
         },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -942,6 +950,7 @@ export function JoinedRoomInfoSheet(props: {
             ? { kind: 'rename_guest_member', membershipId, agentTitle: next }
             : { kind: 'rename_guest_member', membershipId, humanDisplayName: next },
       });
+      if (!work.canWrite()) return;
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
@@ -955,6 +964,7 @@ export function JoinedRoomInfoSheet(props: {
         sessionId,
         action: { kind: 'set_member_avatar', target, dataBase64 },
       });
+      if (!work.canWrite()) return;
       state.refetch();
     });
   const clearAvatar = (member: RoomMember) =>
@@ -965,6 +975,7 @@ export function JoinedRoomInfoSheet(props: {
         sessionId,
         action: { kind: 'clear_member_avatar', target },
       });
+      if (!work.canWrite()) return;
       state.refetch();
     });
   const leave = () =>
@@ -978,9 +989,8 @@ export function JoinedRoomInfoSheet(props: {
       });
       if (action !== 'leave' || !work.canWrite()) return;
       await rpc.mutate('agent', 'leaveRoom', { sessionId });
-      void refreshJoinedRooms(rootId);
       if (!work.canWrite()) return;
-      setDraft(rootId, sessionId, '');
+      void refreshJoinedRooms(rootId);
       props.onLeave();
     });
   return (
@@ -1009,9 +1019,9 @@ export function JoinedRoomInfoSheet(props: {
           <BannerNotice tone="destructive" title={work.error() || String(state.error())} />
         </If>
         <If when={state()}>
-          {(room) => (
+          {() => (
             <InsetGroup elevated header={tr('Room members')}>
-              <Each of={room().members} key={roomMemberId}>
+              <Each of={activeMembers()} key={roomMemberId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
                   const displayTitle = () =>
@@ -1043,6 +1053,8 @@ export function JoinedRoomInfoSheet(props: {
                           name={displayTitle()}
                           rootId={rootId}
                           sessionId={sessionId}
+                          scope={props.avatarScope}
+                          generation={props.generation}
                           avatarId={member().avatarId}
                         />
                       }
@@ -1076,7 +1088,7 @@ export function JoinedRoomInfoSheet(props: {
                           </MenuButton>
                         )
                       }
-                      divider={canManageAgent() || index() + 1 < room().members.length}
+                      divider={canManageAgent() || index() + 1 < activeMembers().length}
                     />
                   );
                 }}

@@ -69,6 +69,34 @@ pub(crate) fn rooms_containing_member(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// Rooms referencing a session as a member, advancing agent_rooms.revision
+/// inside the caller's transaction so remote Stream::View watermarks observe
+/// member archive/restore transitions.
+pub(crate) fn bump_rooms_containing_member(
+    connection: &rusqlite::Connection,
+    session: &str,
+) -> Result<Vec<String>, StoreError> {
+    let rooms = rooms_containing_member(connection, session)?;
+    if rooms.is_empty() {
+        return Ok(rooms);
+    }
+    let has_rooms: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_rooms')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_rooms {
+        let mut stmt = connection.prepare_cached(
+            "UPDATE agent_rooms SET revision = revision + 1
+             WHERE session IN (
+                 SELECT session FROM agent_room_members WHERE member_session = ?1
+             )",
+        )?;
+        stmt.execute(params![session])?;
+    }
+    Ok(rooms)
+}
+
 /// A durable admission fence, not a ban on settling already accepted effects.
 pub(crate) fn require_accepting(
     connection: &rusqlite::Connection,

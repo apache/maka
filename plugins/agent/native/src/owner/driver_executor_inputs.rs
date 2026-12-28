@@ -300,6 +300,8 @@ impl Inputs for NativeInputs {
                 &self.history,
                 cut,
                 last_delivered,
+                self.access.spec().memory_admission
+                    == maka_agent_facts::memory::MemoryAdmission::Excluded,
                 writer,
                 &self.owner.stop,
             )
@@ -326,6 +328,8 @@ impl Inputs for NativeInputs {
                 &self.history,
                 cut,
                 last_delivered,
+                self.access.spec().memory_admission
+                    == maka_agent_facts::memory::MemoryAdmission::Excluded,
                 max_bytes,
                 &self.owner.stop,
             )

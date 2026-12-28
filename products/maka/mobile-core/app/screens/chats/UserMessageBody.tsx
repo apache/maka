@@ -22,11 +22,38 @@ import {
   userMessagePreview,
   userMessagePreviewLines,
 } from '../../../../../../plugins/shared/userMessagePreview';
+import { TextView } from 'nsh/base';
+import { mentionContent, sessionMentions } from '../../state/sessionMentions';
 import { tr } from '../../locale';
 import { hapticSelection } from '../../state/preferences';
 import { type } from '../../theme/tokens';
 import { Button } from '../../ui';
 import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
+
+export function UserText(props: {
+  text: string;
+  plain?: string;
+  onLink: (url: string) => void;
+  source?: { id: string; offset: number };
+}) {
+  const display = computed(() => sessionMentions(props.text));
+  return (
+    <If
+      when={display().links.length}
+      else={
+        <Text textSource={props.source} style={{ ...type.body, color: token('foreground') }}>
+          {props.plain ?? props.text}
+        </Text>
+      }
+    >
+      <TextView
+        document={{ blocks: [{ type: 'paragraph', content: mentionContent(display()) }] }}
+        styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+        onLinkPress={({ url }) => props.onLink(url)}
+      />
+    </If>
+  );
+}
 
 export function UserMessageBody(props: {
   text(): string;

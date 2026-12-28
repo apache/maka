@@ -227,8 +227,12 @@ pub async fn read(
     let mut turn_ordinals = BTreeMap::new();
     let mut last_ordinal = None;
     let mut calls = BTreeMap::new();
+    let mut completed_calls = BTreeMap::new();
     let mut rows = Rows::new_zstd(file);
     let mut title = None;
+    let mut first_input: Option<(TurnKey, String)> = None;
+    // The prompt of another chat names this one only if the user wrote nothing in it.
+    let mut first_context: Option<String> = None;
     let mut readable = false;
     while let Some(raw) = rows.next().await {
         let mut messages = Vec::new();
@@ -236,6 +240,16 @@ pub async fn read(
             let turn = turns.observe(row, raw.number)?;
             if let Some((priority, category, item)) = category(row) {
                 let retained = plan.active.contains(&turn);
+                // A question without its event still comes before the events of later turns.
+                let first = first_input.as_ref().is_none_or(|(first, _)| *first == turn);
+                if title.is_none()
+                    && first
+                    && retained
+                    && category == "user"
+                    && row["type"] == "event_msg"
+                {
+                    title = typed(item).map(|text| crate::transcript::title(&text));
+                }
                 let preferred = matches!(category, "tool" | "context")
                     || preferred
                         .get(&(turn.clone(), category.into()))
@@ -291,11 +305,17 @@ pub async fn read(
                                 }
                             }
                             for (_, part) in &parts {
-                                if title.is_none()
+                                if category == "user"
+                                    && first_input.is_none()
                                     && let ExactPart::Input { content, .. } = part
                                     && !content.text.trim().is_empty()
+                                    && !added(&content.text)
+                                    && !crate::synthetic::instructions(&content.text)
                                 {
-                                    title = Some(crate::transcript::title(&content.text));
+                                    first_input = Some((
+                                        turn.clone(),
+                                        crate::transcript::title(&content.text),
+                                    ));
                                 }
                             }
                         }
@@ -401,11 +421,11 @@ pub async fn read(
                             for part in
                                 delegated_output_parts(views, output, cwd.as_deref()).await?
                             {
-                                if title.is_none()
+                                if first_context.is_none()
                                     && let ExactPart::Input { content, .. } = &part
                                     && !content.text.trim().is_empty()
                                 {
-                                    title = Some(crate::transcript::title(&content.text));
+                                    first_context = Some(crate::transcript::title(&content.text));
                                 }
                                 parts.push((HistoricalRole::Context, part));
                             }
@@ -413,31 +433,57 @@ pub async fn read(
                         "tool" => match content::string(item, "type")? {
                             "function_call" | "custom_tool_call" => {
                                 if let Some(part) = content::assistant(item, &mut calls, "codex")? {
+                                    if let Some(call_id) = item
+                                        .get("call_id")
+                                        .or_else(|| item.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        completed_calls.remove(call_id);
+                                    }
                                     parts.push((HistoricalRole::Assistant, part));
                                 }
                             }
                             "function_call_output" | "custom_tool_call_output" => {
                                 let call = content::string(item, "call_id")?;
-                                let name = calls.remove(call).ok_or_else(|| {
-                                    Error::Unsupported(format!(
+                                if let Some(name) = calls.remove(call) {
+                                    let output = item
+                                        .get("output")
+                                        .ok_or(Error::Invalid("Codex tool output is absent"))?;
+                                    parts.push((
+                                        HistoricalRole::Tool,
+                                        content::tool_result(
+                                            views,
+                                            call,
+                                            name.clone(),
+                                            output,
+                                            item.get("is_error")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                            cwd.as_deref(),
+                                        )
+                                        .await?,
+                                    ));
+                                    completed_calls.insert(call.to_owned(), name);
+                                } else if completed_calls.contains_key(call) {
+                                    // Codex Code Mode `exec` may emit follow-up async outputs
+                                    // reusing the original `call_id` after the initial tool
+                                    // return. Preserve them in-place as Context input so every
+                                    // provider still sees 1:1 tool call/result pairing.
+                                    let output = item
+                                        .get("output")
+                                        .filter(|value| !value.is_null())
+                                        .ok_or(Error::Invalid("Codex tool output is absent"))?;
+                                    for part in
+                                        delegated_output_parts(views, output, cwd.as_deref())
+                                            .await?
+                                    {
+                                        parts.push((HistoricalRole::Context, part));
+                                    }
+                                } else {
+                                    return Err(Error::Unsupported(format!(
                                         "Codex tool result has no original call {call}"
-                                    ))
-                                })?;
-                                parts.push((
-                                    HistoricalRole::Tool,
-                                    content::tool_result(
-                                        views,
-                                        call,
-                                        name,
-                                        item.get("output")
-                                            .ok_or(Error::Invalid("Codex tool output is absent"))?,
-                                        item.get("is_error")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(false),
-                                        cwd.as_deref(),
-                                    )
-                                    .await?,
-                                ));
+                                    )));
+                                }
                             }
                             _ => unreachable!(),
                         },
@@ -503,7 +549,10 @@ pub async fn read(
             session_id: expected.into(),
         },
         cwd,
-        title: title.unwrap_or_else(|| expected.into()),
+        title: title
+            .or(first_input.map(|(_, text)| text))
+            .or(first_context)
+            .unwrap_or_else(|| expected.into()),
         fingerprint,
     })
 }
@@ -575,6 +624,30 @@ async fn delegated_output_parts(
             media: vec![],
         }]),
     }
+}
+
+/// What the user typed. Codex keeps it in its own event, because the messages for the model also
+/// carry the instructions and the environment that Codex adds.
+fn typed(item: &Value) -> Option<String> {
+    let text: String = blocks(item.get("message").or(item.get("content"))?)
+        .into_iter()
+        .filter_map(|block| block.as_str().or(block.get("text").and_then(Value::as_str)))
+        .collect();
+    (!text.trim().is_empty() && !crate::synthetic::instructions(&text)).then_some(text)
+}
+
+/// Codex writes these in the user's name in front of the first question. A question can begin
+/// with the same words, so the text must also end like them.
+fn added(text: &str) -> bool {
+    let text = text.trim();
+    [
+        ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+        ("<environment_context>", "</environment_context>"),
+        ("<recommended_plugins>", "</recommended_plugins>"),
+        ("<user_instructions>", "</user_instructions>"),
+    ]
+    .iter()
+    .any(|(start, end)| text.starts_with(start) && text.ends_with(end))
 }
 
 fn blocks(value: &Value) -> Vec<&Value> {

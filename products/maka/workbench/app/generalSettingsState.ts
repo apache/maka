@@ -25,7 +25,7 @@ import { errorText, isObservationCancelled, message, UiError } from './text';
 import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   AgentGlobalInstructionsView,
-  BotChoiceAutoExpire,
+  BakaChoiceAutoExpire,
   LanguagePreference,
   MessagePredictionSettings,
   ModelSelection,
@@ -909,15 +909,15 @@ export function createGeneralSettings(
       if (request.kind !== 'root' || facts()?.defaultSandboxMode === mode) return;
       return mutate(request, { kind: 'default_sandbox', mode });
     },
-    botChoiceAutoExpire({
+    bakaChoiceAutoExpire({
       request,
       value,
     }: {
       request: GeneralAction;
-      value: BotChoiceAutoExpire;
+      value: BakaChoiceAutoExpire;
     }) {
-      if (request.kind !== 'root' || (facts()?.botChoiceAutoExpire ?? 'off') === value) return;
-      return mutate(request, { kind: 'bot_choice_auto_expire', value });
+      if (request.kind !== 'root' || (facts()?.bakaChoiceAutoExpire ?? 'off') === value) return;
+      return mutate(request, { kind: 'baka_choice_auto_expire', value });
     },
     editShell({
       request,

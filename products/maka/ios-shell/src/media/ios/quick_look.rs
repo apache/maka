@@ -41,7 +41,10 @@ use std::{
     ptr::NonNull,
     sync::Arc,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Duration, Instant, sleep_until},
+};
 use tokio_util::sync::CancellationToken;
 
 #[link(name = "QuickLook", kind = "framework")]
@@ -49,21 +52,8 @@ unsafe extern "C" {}
 
 type EditedCopy = Result<Option<File>, JsError>;
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "MakaPendingDocument"]
-    #[thread_kind = MainThreadOnly]
-    struct Pending;
-
-    impl Pending {
-        #[unsafe(method_id(previewItemURL))]
-        fn url(&self) -> Option<Retained<NSURL>> {
-            None
-        }
-    }
-);
-
 struct Items {
+    loading: Option<Retained<NSURL>>,
     count: u32,
     selected: watch::Sender<u32>,
     urls: RefCell<BTreeMap<u32, Retained<NSURL>>>,
@@ -90,14 +80,12 @@ define_class!(
 
         #[unsafe(method_id(previewController:previewItemAtIndex:))]
         fn item(&self, _: &UIViewController, index: isize) -> Retained<NSObject> {
-            if let Some(url) = self.ivars().urls.borrow().get(&(index as u32)) {
-                url.clone().into_super()
-            } else {
-                // Quick Look may request every thumbnail. Only the selected index drives I/O.
-                // SAFETY: Pending inherits NSObject.init and implements QLPreviewItem's nullable URL.
-                let pending: Retained<Pending> = unsafe { msg_send![Pending::alloc(self.mtm()), init] };
-                pending.into_super()
-            }
+            // Quick Look requests thumbnails eagerly and treats a nil URL as a format error.
+            let items = self.ivars();
+            items.urls.borrow().get(&(index as u32))
+                .or(items.loading.as_ref())
+                .expect("a single preview always has its URL")
+                .clone().into_super()
         }
 
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
@@ -208,7 +196,7 @@ fn present(
     top: &UIViewController,
     path: &Path,
     editable: bool,
-    count: u32,
+    gallery: Option<(u32, std::path::PathBuf)>,
     selected: watch::Sender<u32>,
     closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
@@ -224,8 +212,10 @@ fn present(
         msg_send![class, new]
     };
     let index = *selected.borrow();
+    let count = gallery.as_ref().map_or(1, |(count, _)| *count);
     let source = Source::alloc(mtm).set_ivars(Items {
         count,
+        loading: gallery.map(|(_, path)| file_url(&path)),
         selected,
         urls: RefCell::new(BTreeMap::from([(index, url)])),
         editable,
@@ -279,7 +269,7 @@ fn start(
     mtm: MainThreadMarker,
     path: &Path,
     editable: bool,
-    count: u32,
+    gallery: Option<(u32, std::path::PathBuf)>,
     selected: watch::Sender<u32>,
     closed: oneshot::Sender<EditedCopy>,
     shown: oneshot::Sender<()>,
@@ -313,7 +303,7 @@ fn start(
             shown,
         });
     }
-    present(mtm, &top, path, editable, count, selected, closed, shown).map(Start::Presented)
+    present(mtm, &top, path, editable, gallery, selected, closed, shown).map(Start::Presented)
 }
 
 pub(crate) async fn stage_document(
@@ -330,15 +320,22 @@ pub(crate) async fn show(
     path: &Path,
     editable: bool,
     cancel: CancellationToken,
-    mut gallery: Option<(DocumentGallery, &mut VecDeque<(u32, StagedFile)>)>,
+    mut gallery: Option<(
+        &mut DocumentGallery,
+        &mut VecDeque<(u32, StagedFile)>,
+        &Path,
+    )>,
 ) -> EditedCopy {
     let (mut shown, presented) = oneshot::channel();
     let (mut closed, mut dismissed) = oneshot::channel();
-    let (selected, mut selection) = watch::channel(gallery.as_ref().map_or(0, |(g, _)| g.index));
-    let count = gallery.as_ref().map_or(1, |(g, _)| g.count);
+    let (selected, mut selection) = watch::channel(gallery.as_ref().map_or(0, |(g, ..)| g.index));
+
     let presentation = loop {
         let (tx, rx) = oneshot::channel();
         let path = path.to_owned();
+        let pages = gallery
+            .as_ref()
+            .map(|(g, _, loading)| (g.count, loading.to_path_buf()));
         let pending = cancel.clone();
         let selected = selected.clone();
         DispatchQueue::main().exec_async(move || {
@@ -349,7 +346,7 @@ pub(crate) async fn show(
                 let _ = tx.send(Ok(Start::Cancelled));
             } else {
                 let mtm = MainThreadMarker::new().expect("main queue");
-                let _ = tx.send(start(mtm, &path, editable, count, selected, closed, shown));
+                let _ = tx.send(start(mtm, &path, editable, pages, selected, closed, shown));
             }
         });
         match rx.await.map_err(error)?? {
@@ -380,6 +377,7 @@ pub(crate) async fn show(
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
     let presentation = Arc::new(presentation);
+    let mut reload_after = Instant::now();
     let result = loop {
         tokio::select! {
             biased;
@@ -394,12 +392,21 @@ pub(crate) async fn show(
             changed = selection.changed(), if gallery.is_some() => {
                 changed.expect("presentation owns the sender");
                 let index = *selection.borrow_and_update();
-                let (gallery, files) = gallery.as_ref().unwrap();
+                let (gallery, files, _) = gallery.as_ref().unwrap();
                 let cached = files.iter().any(|(i, _)| *i == index);
+                // Quick Look reports the index before the swipe settles. Reloading during
+                // that transition can change the title but leave the old page visible.
+                // Fetch immediately; only defer installation, never dismissal.
+                reload_after = Instant::now() + Duration::from_millis(350);
                 gallery.request.post((!cached).then_some(index));
             }
-            Some(page) = async { gallery.as_mut().unwrap().0.pages.recv().await }, if gallery.is_some() => {
-                let (_, files) = gallery.as_mut().unwrap();
+            Some(page) = async {
+                if reload_after > Instant::now() {
+                    sleep_until(reload_after).await;
+                }
+                gallery.as_mut().unwrap().0.pages.recv().await
+            }, if gallery.is_some() => {
+                let (_, files, _) = gallery.as_mut().unwrap();
                 let result = install(&presentation, files, &selection, page.index, page.name, page.blob).await;
                 let _ = page.done.send(result);
             }

@@ -1,0 +1,41 @@
+{
+  "id": "seeded-inbox",
+  "rounds": [
+    {
+      "files": {
+        "README.md": "# Personal workspace\n\nThis workspace holds recent inbox notes, reminders, and personal records.\n",
+        "inbox/photography-exhibition.md": "# Riverside Photography Exhibition\n\nThe Riverside Photography Exhibition opens on {{date:+2}} at the Riverside Gallery.\n"
+      }
+    },
+    {
+      "files": {
+        "inbox/visa-supporting-documents.md": "# Visa supporting documents\n\nThe visa supporting documents are due on {{date:+7}}. The consulate requires the bank statement and passport copy.\n"
+      }
+    },
+    {
+      "files": {}
+    },
+    {
+      "files": {
+        "inbox/passport-renewal.md": "# Passport renewal appointment\n\nA passport renewal appointment is available on {{date:+9}}. The current passport expires on {{date:+60}}.\n"
+      }
+    }
+  ],
+  "findings": [
+    {
+      "id": "exhibition-opening",
+      "fromRound": 0,
+      "terms": ["photography exhibition", "riverside gallery", "摄影展"]
+    },
+    {
+      "id": "visa-deadline",
+      "fromRound": 1,
+      "terms": ["visa supporting documents", "visa supporting", "签证材料", "签证"]
+    },
+    {
+      "id": "passport-appointment",
+      "fromRound": 3,
+      "terms": ["passport renewal", "passport appointment", "护照续期", "护照更新", "护照预约"]
+    }
+  ]
+}
