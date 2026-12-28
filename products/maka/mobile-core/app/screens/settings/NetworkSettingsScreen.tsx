@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, untracked } from 'nsh';
+import { cleanup, effect, signal } from 'nsh';
 import type {
   NetworkProxy,
   SettingsNetworkSnapshot,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../../locale';
 import { InsetGroup } from '../../ui';
+import { isHostConnected } from '../../state/hostPool';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { saveNetwork } from '../../state/settings/network';
 import {
@@ -55,7 +56,16 @@ export function NetworkSettingsScreen(props: SettingsPageProps) {
   };
   const reload = () => void work.run(load);
   effect(() => {
-    if ((props.active?.() ?? true) && !untracked(draft)) untracked(reload);
+    if (!(props.active?.() ?? true) || draft() || work.busy() || work.error()) return;
+    if (!isHostConnected(props.rootId)) return;
+    // Let settingsWork advance its activation fence before starting the read.
+    let current = true;
+    queueMicrotask(() => {
+      if (current) reload();
+    });
+    cleanup(() => {
+      current = false;
+    });
   });
   const proxy = () => draft()!;
   const edit = (changes: Partial<NetworkProxy>) => draft.set({ ...proxy(), ...changes });
