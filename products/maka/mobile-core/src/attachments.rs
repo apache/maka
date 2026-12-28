@@ -444,6 +444,10 @@ impl IosAttachments {
         Ok(Later::new(attachment_platform().copy_png(blob.0)))
     }
 
+    pub fn workspace_export(&self, name: String) -> Later<Instance<media::WorkspaceExport>> {
+        media::workspace_export(name)
+    }
+
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
     }

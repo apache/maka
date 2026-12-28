@@ -364,7 +364,8 @@ export async function attachmentRange(
     page.kind !== 'ready' ||
     page.offset !== input.offset ||
     !Number.isSafeInteger(page.bytesRead) ||
-    page.bytesRead <= 0 ||
+    page.bytesRead < 0 ||
+    (page.bytesRead === 0 && page.totalBytes !== 0) ||
     page.bytesRead > input.limit ||
     !Number.isSafeInteger(page.totalBytes) ||
     page.offset + page.bytesRead > page.totalBytes ||

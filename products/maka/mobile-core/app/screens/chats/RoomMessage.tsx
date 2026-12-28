@@ -346,6 +346,7 @@ export function RoomTranscriptItem(
     sessionId?: string;
     ownerAvatarId?: string | null;
     motionKey?: string;
+    onShareFile?: (path: string) => void;
     onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
@@ -568,6 +569,7 @@ export function RoomTranscriptItem(
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                          onShareFile={props.onShareFile}
                           onLinkPress={({ url }) => props.onLink(url)}
                         />
                       }

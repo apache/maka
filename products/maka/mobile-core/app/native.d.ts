@@ -73,6 +73,11 @@ declare module 'maka/host' {
       supply(index: number, blobUrl: string, mimeType: string, name: string): Promise<void>;
       dispose(): void;
     } | null;
+    workspaceExport(name: string): Promise<{
+      append(dataBase64: string, length: number): Promise<void>;
+      share(): Promise<void>;
+      dispose(): void;
+    }>;
     copyPng(blobUrl: string): Promise<void>;
     share(blobUrl: string, name: string): Promise<void>;
     scanTextAvailable(): Promise<boolean>;

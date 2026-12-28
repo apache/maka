@@ -19,6 +19,7 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
+import { iosAttachments } from 'maka/host';
 import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
@@ -26,7 +27,8 @@ import type {
   AgentAttachmentImageSource,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
-import { isPreviewableImage, type AttachmentInfo } from './attachments';
+import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
+import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
@@ -53,6 +55,7 @@ type Preview = (Attachment | Unresolved) & {
 };
 type PreviewState =
   | { kind: 'loading' | 'failed'; request: Preview }
+  | { kind: 'file'; request: Preview & Attachment; path: string; version: string }
   | { kind: 'ready'; request: Preview & Attachment; url: string };
 
 function isRemote(preview: Preview): preview is Preview & Remote {
@@ -111,8 +114,6 @@ export function conversationImage(
   if (index < 0) return;
   return { ...items[index], gallery: { items, index } };
 }
-
-const pageWindow = 4;
 
 type Download = {
   data?: {
@@ -202,7 +203,9 @@ async function queryPage(
           ? { bytesBase64: Buffer.from(source.path).toString('base64') }
           : { attachment: source },
       offset,
-      limit: pageLimit(source, info),
+      // readFileRange also returns the MIME type, size and version. Request only
+      // its minimum range until we know whether the file has a preview.
+      limit: source.kind === 'workspace' && offset === 0 ? 1 : pageLimit(source, info),
       expectedVersion,
     });
     return {
@@ -242,41 +245,21 @@ async function readAttachment(
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
-  let offset = 0;
   const pageBytes = pageLimit(source, info);
-  let pages = 0;
-  let shortened = false;
-  let batch = [first];
-  while (current()) {
-    for (const page of batch) {
-      const before = offset;
-      offset = acceptPage(download, page, expectedSource, offset, info);
-      const { bytes, digest, mimeType, hash } = download.data!;
-      if (offset === bytes.length) {
-        if (hash && 'sha256:' + hash.digest('hex') !== digest)
-          throw new Error('Attachment digest mismatch');
-        return new Blob([bytes], { type: mimeType });
-      }
-      if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
-        throw new Error('Attachment exceeded its page budget');
-      // The Host may shorten a page to fit the envelope. Restart at the
-      // actual end, not the next speculative offset; never hash across a gap.
-      if (offset - before !== pageBytes) {
-        shortened = true;
-        break;
-      }
-    }
-    const start = offset;
-    const count = Math.min(
-      shortened ? 1 : pageWindow,
-      Math.ceil((first.totalBytes - start) / pageBytes),
-    );
-    batch = await Promise.all(
-      Array.from({ length: count }, (_, i) =>
-        queryPage(rootId, sessionId, source, epoch, start + i * pageBytes, info, first.digest),
-      ),
-    );
-  }
+  const complete = await readPages(
+    first,
+    first.totalBytes,
+    source.kind === 'workspace' ? 1 : pageBytes,
+    pageBytes,
+    current,
+    (offset) => queryPage(rootId, sessionId, source, epoch, offset, info, first.digest),
+    (page, offset) => acceptPage(download, page, expectedSource, offset, info),
+  );
+  if (!complete || !current()) return;
+  const { bytes, digest, mimeType, hash } = download.data!;
+  if (hash && 'sha256:' + hash.digest('hex') !== digest)
+    throw new Error('Attachment digest mismatch');
+  return new Blob([bytes], { type: mimeType });
 }
 
 // History has no duration. Read just the movie header, skipping mdat by its
@@ -509,6 +492,23 @@ export function createAttachmentPreview(
               bytes: input.totalBytes,
             }
           : (job.preview?.info ?? replyImageInfo(input));
+      if (
+        source.kind === 'workspace' &&
+        job.preview &&
+        (!info.bytes ||
+          info.bytes > maxPreviewBytes ||
+          (!isPreviewableImage(info.mimeType) &&
+            !isVideo(info.mimeType) &&
+            !iosAttachments.supportsDocument(info.mimeType)))
+      ) {
+        state.set({
+          kind: 'file',
+          request: { ...job.preview, info },
+          path: source.path,
+          version: input.digest,
+        });
+        return;
+      }
       const { page } = decodePage(input, expectedSource, 0, info);
       const row = rows.get(key);
       if (row) row.bytes = info.bytes;
