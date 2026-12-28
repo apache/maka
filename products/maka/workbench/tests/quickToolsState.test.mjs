@@ -20,7 +20,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  collectSharedSwitchFootnotes,
   disabledQuickToolPrefixes,
+  formatQuickToolSummary,
   groupQuickTools,
   isPureQuickToolUiInstance,
   LEGACY_DISABLED_PLUGINS_KEY,
@@ -552,4 +554,126 @@ test('migrateChoices and migrateUsage upgrade legacy bot quick-launcher keys to 
     'maka.quick-chat/baka': { uses: 1, lastUsed: 150 },
   });
   assert.equal(migrateUsage(usage.value).migrated, false);
+});
+
+test('formatQuickToolSummary emits at most one core dimension in priority order and excludes shared-switch prose', () => {
+  const commandsLabel = (count) => `${count} commands`;
+
+  // Disabled plugin shows no summary.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: false,
+      commandCount: 3,
+      shortcuts: ['⌘⇧A'],
+      aliases: ['ss'],
+      commandsLabel,
+    }),
+    undefined,
+  );
+
+  // Shortcut takes priority over alias and command count.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 3,
+      shortcuts: ['⌘⇧A', '⌘⇧B'],
+      aliases: ['ss'],
+      commandsLabel,
+    }),
+    '⌘⇧A',
+  );
+
+  // Alias takes priority over command count when no shortcut is bound.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 2,
+      shortcuts: [],
+      aliases: ['note'],
+      commandsLabel,
+    }),
+    'note',
+  );
+
+  // Command count appears when more than one command exists without shortcut/alias.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 2,
+      shortcuts: [],
+      aliases: [],
+      commandsLabel,
+    }),
+    '2 commands',
+  );
+
+  // Single command without shortcut or alias stays clean.
+  assert.equal(
+    formatQuickToolSummary({
+      enabled: true,
+      commandCount: 1,
+      shortcuts: [],
+      aliases: [],
+      commandsLabel,
+    }),
+    undefined,
+  );
+
+  assert.deepEqual(
+    collectSharedSwitchFootnotes([
+      {
+        key: 'screenshot-ui/tool',
+        title: 'Screenshot',
+        group: { id: 'g-shot' },
+        sharesSwitchWith: [],
+      },
+      {
+        key: 'quick-library-ui/links',
+        title: 'Quick Links',
+        group: { id: 'g-library' },
+        sharesSwitchWith: ['Text Snippets'],
+      },
+      {
+        key: 'quick-library-ui/snippets',
+        title: 'Text Snippets',
+        group: { id: 'g-library' },
+        sharesSwitchWith: ['Quick Links'],
+      },
+      // Three-tool shared group also collapses to a single combined footnote.
+      {
+        key: 'suite-ui/a',
+        title: 'Alpha',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Beta', 'Gamma'],
+      },
+      {
+        key: 'suite-ui/b',
+        title: 'Beta',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Alpha', 'Gamma'],
+      },
+      {
+        key: 'suite-ui/c',
+        title: 'Gamma',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Alpha', 'Beta'],
+      },
+      // Separate group with overlapping title retains its own distinct group key.
+      {
+        key: 'community-links/tool',
+        title: 'Quick Links',
+        group: { id: 'g-community' },
+        sharesSwitchWith: ['Extra'],
+      },
+      // Entries without a group object deduplicate by sorted member names.
+      { key: 'ungrouped/one', title: 'One', group: null, sharesSwitchWith: ['Two'] },
+      { key: 'ungrouped/two', title: 'Two', group: null, sharesSwitchWith: ['One'] },
+    ]),
+    [
+      { key: 'g-library', names: ['Quick Links', 'Text Snippets'] },
+      { key: 'g-suite', names: ['Alpha', 'Beta', 'Gamma'] },
+      { key: 'g-community', names: ['Quick Links', 'Extra'] },
+      { key: 'members:One\0Two', names: ['One', 'Two'] },
+    ],
+  );
 });
