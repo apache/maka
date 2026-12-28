@@ -1209,7 +1209,7 @@ export const switchTrackStyle = (checked: boolean, disabled = false) => ({
 export const switchThumbStyle = (checked: boolean, disabled = false) => ({
   // Inside the track's 3pt padding, so the two corners stay concentric.
   borderRadius: Math.max(0, radius(PILL) - 3),
-  backgroundColor: checked && !disabled ? C.onAccent : isDark() ? C.secondary : C.background,
+  backgroundColor: checked && !disabled ? C.onAccent : C.secondary,
 });
 
 /**

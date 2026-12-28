@@ -19,8 +19,6 @@
 
 import {
   Button,
-  actionFocusStyle,
-  actionPressColor,
   composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
@@ -30,7 +28,6 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
-  motion,
   PILL,
   radius,
   controlShadow,
@@ -51,7 +48,7 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
-import { platform, reduceMotion, windowSize } from 'nsh';
+import { platform, windowSize } from 'nsh';
 import { keymap } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
@@ -588,9 +585,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </Button>
     );
   const primaryButton = () => (
-    <View
-      role="button"
-      focusable
+    <Button
+      surface="action"
+      pressScale="icon"
       accessibilityLabel={
         stopPrimary()
           ? props.session()!.stopping()
@@ -608,6 +605,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             : `${tr('Send message')} · Enter`,
       )}
       disabled={primaryDisabled()}
+      busy={showPrimaryLoading()}
       onPress={
         stopPrimary()
           ? inputAction(props.session()!.stop, props.session()!.run())
@@ -639,44 +637,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         backgroundColor: C.action,
         borderRadius: radius(PILL),
         ...controlShadow(),
-        ...(platform.idiom === 'terminal'
-          ? {}
-          : {
-              transition: reduceMotion()
-                ? `colors ${motion.hoverOut}ms ${motion.easeOut}`
-                : `colors ${motion.hoverOut}ms ${motion.easeOut}, transform ${motion.release}ms ${motion.ease}`,
-            }),
       }}
-      hoverStyle={
-        primaryDisabled()
-          ? undefined
-          : {
-              backgroundColor: C.actionHover,
-              ...(platform.idiom === 'terminal'
-                ? {}
-                : {
-                    transition: reduceMotion()
-                      ? `colors ${motion.hoverIn}ms ${motion.easeOut}`
-                      : `colors ${motion.hoverIn}ms ${motion.easeOut}, transform ${motion.release}ms ${motion.ease}`,
-                  }),
-            }
-      }
-      focusVisibleStyle={actionFocusStyle()}
-      activeStyle={
-        primaryDisabled()
-          ? undefined
-          : {
-              backgroundColor: actionPressColor(),
-              ...(platform.idiom === 'terminal'
-                ? {}
-                : {
-                    transition: reduceMotion()
-                      ? `colors ${motion.press}ms ${motion.ease}`
-                      : `colors ${motion.press}ms ${motion.ease}, transform ${motion.press}ms ${motion.ease}`,
-                    ...(!reduceMotion() ? { scale: motion.pressScaleIcon } : {}),
-                  }),
-            }
-      }
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
@@ -692,7 +653,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       >
         <LoadingIndicator size={composerToolbarIconSize} color={C.muted} />
       </If>
-    </View>
+    </Button>
   );
   const noticeToastId = `composer.${nextComposerToastOwner++}.notice`;
   let lastNoticeKey = '';
