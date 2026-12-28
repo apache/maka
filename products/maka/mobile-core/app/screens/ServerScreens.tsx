@@ -47,6 +47,7 @@ import { readMirror } from '../bridge';
 import { tr } from '../locale';
 import {
   configureServer,
+  isHostConnected,
   connectSavedHost,
   directoryStatus,
   joinedServer,
@@ -577,6 +578,7 @@ export function ServerMirror(props: {
         read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
+        isConnected={isHostConnected}
         open={props.open}
         onTitle={props.onTitle}
         hideHeaderTitle

@@ -155,7 +155,14 @@ export function ProjectFilesScreen(props: {
     selected.set(next);
     hapticSelection();
   };
-  const stroke = fileStroke(() => available() && !full(), editing, add);
+  const stroke = fileStroke(
+    () => available() && !full(),
+    (paths) => {
+      const starting = !editing();
+      add(paths);
+      if (starting && editing()) return () => selected.set(null);
+    },
+  );
   const cancel = () => {
     stroke.cancel();
     selected.set(null);
@@ -345,9 +352,9 @@ export function ProjectFilesScreen(props: {
     effect(() => {
       const view = mounted();
       const path = row.path;
-      if (!view || !row.selectable || !path) return;
+      if (!view) return;
       const index = row.index;
-      stroke.rows.set(index, { view, path });
+      stroke.rows.set(index, { view, path: row.selectable && path ? path : undefined });
       cleanup(() => {
         if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
       });
@@ -359,17 +366,16 @@ export function ProjectFilesScreen(props: {
           row.drag?.(view);
           mounted.set(view);
         }}
-        onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
-        onTouchEndCapture={stroke.touchEnd}
-        onTouchCancelCapture={stroke.cancel}
-        onMoveShouldSetResponderCapture={stroke.move}
-        onResponderGrant={stroke.grant}
-        onResponderMove={stroke.extend}
-        onResponderStart={stroke.cancel}
+        onStartShouldSetResponderCapture={(event) => stroke.capture(row.index, event)}
+        onResponderGrant={() => true}
+        onResponderMove={stroke.move}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) stroke.cancel();
+        }}
         onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
         onResponderTerminate={stroke.cancel}
-        onResponderTerminationRequest={stroke.canTerminate}
+        onResponderTerminationRequest={() => false}
       >
         <ContextMenu
           disabled={editing()}
@@ -406,9 +412,22 @@ export function ProjectFilesScreen(props: {
 
   function ProjectContent() {
     const insets = safeAreaInsets();
+    const strokeInsets = computed(() => ({
+      top: insets().top,
+      bottom: editing() ? 0 : insets().bottom,
+    }));
+    effect(() => {
+      strokeInsets();
+      if (segment() === 1) dirEntries();
+      stroke.layout();
+    });
+    cleanup(stroke.cancel);
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(view) => stroke.attach(view, strokeInsets)}
+          onLayout={stroke.layout}
+          onScroll={({ offset }) => stroke.scroll(offset.y)}
           onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}
           contentStyle={{

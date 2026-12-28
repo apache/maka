@@ -308,6 +308,7 @@ export function peerSessionMentions(
     const seen = new Set(sessions.map((session) => session.id));
     for (const session of mounted) {
       if (seen.has(session.id) || !matches(session)) continue;
+      seen.add(session.id);
       found.push(session);
       if (found.length === PEER_MENTION_LIMIT) break;
     }
