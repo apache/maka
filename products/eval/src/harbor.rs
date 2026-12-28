@@ -314,15 +314,15 @@ pub(crate) struct HarborRunOptions<'a> {
     pub verifier_env: &'a [String],
 }
 
-fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
+pub(crate) fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
     serde_json::from_value(Value::String(raw.to_owned())).map_err(|e| e.to_string())
 }
 
-fn parse_sandbox_mode(raw: &str) -> Result<maka_sandbox::Mode, String> {
+pub(crate) fn parse_sandbox_mode(raw: &str) -> Result<maka_sandbox::Mode, String> {
     serde_json::from_value(Value::String(raw.to_owned())).map_err(|e| e.to_string())
 }
 
-fn validate_api_key_env(api_key_env: &str) -> Result<(), String> {
+pub(crate) fn validate_api_key_env(api_key_env: &str) -> Result<(), String> {
     if api_key_env.trim().is_empty() {
         return Err("api-key-env must not be empty".into());
     }
@@ -436,7 +436,7 @@ pub(crate) fn validate_subject(subject: &mut SubjectConfig) -> Result<(), String
     }
 }
 
-fn validate_base_url(value: Option<&str>) -> Result<(), String> {
+pub(crate) fn validate_base_url(value: Option<&str>) -> Result<(), String> {
     let Some(url) = value else { return Ok(()) };
     if url.contains(['@', '?', '#']) {
         return Err("baseUrl cannot contain userinfo, a query, or a fragment".into());

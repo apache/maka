@@ -1159,7 +1159,10 @@ impl Engine {
                             Action::Compact(attempt) => (SummaryOrigin { run, attempt }, None),
                             _ => unreachable!(),
                         };
-                        let material = match self.compaction_checkpoint(&view, origin).await {
+                        let material = match self
+                            .compaction_checkpoint(&view, origin, ports.as_ref())
+                            .await
+                        {
                             Ok(Some(material)) => material,
                             Ok(None) => return Ok::<_, RunError>(true),
                             Err(RunError::CompactionFailed(diagnostic)) => {
@@ -1753,7 +1756,7 @@ impl Engine {
                             });
                         let checkpoint =
                             if matches!(terminal, Terminal::Completed | Terminal::Cancelled) {
-                                self.checkpoint_for_next_run(&view).await?
+                                self.checkpoint_for_next_run(&view, ports.as_ref()).await?
                             } else {
                                 None
                             };

@@ -201,7 +201,7 @@ export function RunningChatsSheet(props: {
       presentation="pageSheet"
       detents={[{ height: compactHeight() }, 'large']}
       grabber
-      ios={{ zoomTransition: reduceMotion() ? undefined : 'running-chats-pill' }}
+      ios={reduceMotion() ? undefined : { zoomTransition: 'running-chats-pill' }}
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Running')}
       onOpenChange={({ open }) => {

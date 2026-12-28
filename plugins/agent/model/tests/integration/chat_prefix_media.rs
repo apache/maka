@@ -633,3 +633,342 @@ async fn openai_chat_ephemeral_tail_matches_reference_and_reuses_committed_prefi
     assert_eq!(next_prefix.reused_messages(), 2);
     assert_eq!(next_prefix.messages(), 3);
 }
+
+fn responses_encoding(options: serde_json::Value) -> WireEncoding {
+    let provider = ProviderConfig {
+        remote: None,
+        image_input: None,
+        adapter: None,
+        connection_id: None,
+        capabilities: Default::default(),
+        kind: ProviderKind::OpenaiResponses,
+        model: "gpt-6.1-sol".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        auth: ProviderAuth::ApiKey("test".into()),
+        headers: Default::default(),
+        network: Default::default(),
+        body_overlay: None,
+        request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+    };
+    WireEncoding::new(Language::EN, &provider, &options, &[]).unwrap()
+}
+
+fn anthropic_encoding(options: serde_json::Value) -> WireEncoding {
+    let provider = ProviderConfig {
+        remote: None,
+        image_input: None,
+        adapter: None,
+        connection_id: None,
+        capabilities: Default::default(),
+        kind: ProviderKind::Anthropic,
+        model: "claude-opus-4-6".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        auth: ProviderAuth::ApiKey("test".into()),
+        headers: Default::default(),
+        network: Default::default(),
+        body_overlay: None,
+        request_compression: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+    };
+    WireEncoding::new(Language::EN, &provider, &options, &[]).unwrap()
+}
+
+#[tokio::test]
+async fn responses_configuration_update_and_cache_breakpoints_stream_cleanly() {
+    let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+    let encoding = responses_encoding(options.clone());
+    let res = resources();
+
+    let mut tool_msg = Message::tool("call_1", "Shell", ToolOutput::Text("clean".into()));
+    if let Message::Tool {
+        provider_options, ..
+    } = &mut tool_msg
+    {
+        *provider_options = Some(json!({
+            "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+        }));
+    }
+
+    let messages = vec![
+        Message::System {
+            content: "Base instructions".into(),
+            provider_options: None,
+        },
+        Message::User {
+            content: vec![
+                ContentPart::Text {
+                    text: "part-1".into(),
+                    provider_options: None,
+                },
+                ContentPart::Text {
+                    text: "part-2".into(),
+                    provider_options: None,
+                },
+            ],
+            provider_options: Some(json!({
+                "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+            })),
+        },
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checking status.".into(),
+                provider_options: Some(json!({
+                    "openai": { "promptCacheBreakpoint": { "mode": "explicit" } }
+                })),
+            }],
+            provider_options: None,
+        },
+        tool_msg,
+        Message::System {
+            content: String::new(),
+            provider_options: Some(json!({ "openai": { "reasoningEffort": "low" } })),
+        },
+    ];
+
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let wire = encoding
+        .prepare_source(recipes, res)
+        .await
+        .expect("streaming responses wire");
+    let (wire_items, _) = collect_wire_items(wire.source.as_ref()).await;
+    let streamed_values: Vec<serde_json::Value> = wire_items
+        .into_iter()
+        .map(|(_, bytes)| serde_json::from_slice(&bytes).expect("valid JSON wire item"))
+        .collect();
+
+    assert_eq!(streamed_values.len(), 5);
+    assert_eq!(
+        streamed_values[1]["content"][0].get("prompt_cache_breakpoint"),
+        None,
+        "message-level breakpoint applies only to the trailing part"
+    );
+    assert_eq!(
+        streamed_values[1]["content"][1]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
+    );
+    assert_eq!(
+        streamed_values[2]["content"][0]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
+    );
+    assert_eq!(
+        streamed_values[3]["prompt_cache_breakpoint"],
+        json!({ "mode": "explicit" })
+    );
+    assert_eq!(
+        streamed_values[4],
+        json!({ "type": "configuration_update", "reasoning": { "effort": "low" } })
+    );
+}
+
+#[tokio::test]
+async fn responses_ephemeral_configuration_update_reuses_committed_prefix() {
+    let options = json!({ "openai": { "store": false, "reasoningEffort": "high" } });
+    let encoding = responses_encoding(options.clone());
+    let res = resources();
+
+    let effort_low = maka_model::reasoning::ephemeral_effort_directive(
+        &ProviderKind::OpenaiResponses,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Low,
+    )
+    .expect("low directive differs from high anchor");
+
+    // Step 1: canonical prefix (2 msgs) + ephemeral open-choices note + ephemeral configuration_update.
+    let step1 = vec![
+        Message::System {
+            content: "You are Baka.".into(),
+            provider_options: None,
+        },
+        Message::user("What is my next meeting?"),
+        Message::user("[Open user action cards]\n- id=D1"),
+        effort_low,
+    ];
+    let step1_recipes = Arc::new(GeneratedMessages::new(&step1));
+    let (prefix1, wire1) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step1_recipes.clone(),
+        res.clone(),
+        None,
+        2,
+    )
+    .await
+    .unwrap()
+    .expect("step1 responses prefix");
+    assert_eq!(prefix1.messages(), 2);
+
+    let ref1 = encoding
+        .prepare_source(step1_recipes, res.clone())
+        .await
+        .unwrap();
+    assert_eq!(wire1.identity, ref1.identity);
+    let (step1_items, _) = collect_wire_items(wire1.source.as_ref()).await;
+    let step1_json: Vec<serde_json::Value> = step1_items
+        .into_iter()
+        .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+        .collect();
+    assert_eq!(
+        step1_json.last().unwrap(),
+        &json!({ "type": "configuration_update", "reasoning": { "effort": "low" } })
+    );
+
+    // Step 2: continuation switches effort to medium without invalidating the 2 committed messages.
+    let effort_med = maka_model::reasoning::ephemeral_effort_directive(
+        &ProviderKind::OpenaiResponses,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Medium,
+    )
+    .expect("medium directive differs from high anchor");
+    let step2 = vec![
+        Message::System {
+            content: "You are Baka.".into(),
+            provider_options: None,
+        },
+        Message::user("What is my next meeting?"),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checking calendar.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+        effort_med,
+    ];
+    let step2_recipes = Arc::new(GeneratedMessages::new(&step2));
+    let (prefix2, wire2) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step2_recipes,
+        res.clone(),
+        Some(prefix1),
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("step2 should reuse responses prefix");
+    assert_eq!(prefix2.reused_messages(), 2);
+    assert_eq!(prefix2.messages(), 3);
+    let (step2_items, _) = collect_wire_items(wire2.source.as_ref()).await;
+    let step2_json: Vec<serde_json::Value> = step2_items
+        .into_iter()
+        .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+        .collect();
+    assert_eq!(step2_json.len(), 4);
+    assert!(
+        !step2_json[..3]
+            .iter()
+            .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("configuration_update")),
+        "prior ephemeral configuration_update must never leak into committed prefix"
+    );
+    assert_eq!(
+        step2_json[3],
+        json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
+    );
+
+    // Step 3: returns to top-level high anchor (0 ephemeral messages) and reuses all 3 committed messages.
+    assert!(
+        maka_model::reasoning::ephemeral_effort_directive(
+            &ProviderKind::OpenaiResponses,
+            &options,
+            maka_agent_facts::execution::ThinkingLevel::High,
+        )
+        .is_none()
+    );
+    let step3 = vec![
+        Message::System {
+            content: "You are Baka.".into(),
+            provider_options: None,
+        },
+        Message::user("What is my next meeting?"),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Checking calendar.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+        Message::user("Now debug the race condition in worker wake."),
+    ];
+    let step3_recipes = Arc::new(GeneratedMessages::new(&step3));
+    let (prefix3, _wire3) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step3_recipes,
+        res,
+        Some(prefix2),
+        0,
+    )
+    .await
+    .unwrap()
+    .expect("step3 should reuse all 3 committed messages");
+    assert_eq!(prefix3.reused_messages(), 3);
+    assert_eq!(prefix3.messages(), 4);
+}
+
+#[tokio::test]
+async fn anthropic_ephemeral_effort_directive_reuses_committed_prefix() {
+    let options = json!({ "anthropic": { "effort": "high" } });
+    let encoding = anthropic_encoding(options.clone());
+    let res = resources();
+
+    let effort_low = maka_model::reasoning::ephemeral_effort_directive(
+        &ProviderKind::Anthropic,
+        &options,
+        maka_agent_facts::execution::ThinkingLevel::Low,
+    )
+    .expect("anthropic low directive");
+
+    let step1 = vec![
+        Message::System {
+            content: "You are Maka.".into(),
+            provider_options: None,
+        },
+        Message::user("Rename variable foo to bar."),
+        effort_low,
+    ];
+    let step1_recipes = Arc::new(GeneratedMessages::new(&step1));
+    let (prefix1, wire1) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step1_recipes.clone(),
+        res.clone(),
+        None,
+        1,
+    )
+    .await
+    .unwrap()
+    .expect("step1 anthropic prefix");
+    assert_eq!(prefix1.messages(), 2);
+    let ref1 = encoding
+        .prepare_source(step1_recipes, res.clone())
+        .await
+        .unwrap();
+    assert_eq!(wire1.identity, ref1.identity);
+
+    let step2 = vec![
+        Message::System {
+            content: "You are Maka.".into(),
+            provider_options: None,
+        },
+        Message::user("Rename variable foo to bar."),
+        Message::Assistant {
+            content: vec![AssistantPart::Text {
+                text: "Done.".into(),
+                provider_options: None,
+            }],
+            provider_options: None,
+        },
+    ];
+    let step2_recipes = Arc::new(GeneratedMessages::new(&step2));
+    let (prefix2, _wire2) = ChatWirePrefix::prepare_with_ephemeral_tail(
+        &encoding,
+        step2_recipes,
+        res,
+        Some(prefix1),
+        0,
+    )
+    .await
+    .unwrap()
+    .expect("step2 should reuse anthropic prefix");
+    assert_eq!(prefix2.reused_messages(), 2);
+    assert_eq!(prefix2.messages(), 3);
+}

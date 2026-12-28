@@ -578,16 +578,16 @@ async fn journal_closes_shared_handles_and_rejects_a_newer_schema() {
         let version = db
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(version, 1);
-        db.pragma_update(None, "user_version", 2).unwrap();
+        assert_eq!(version, 2);
+        db.pragma_update(None, "user_version", 3).unwrap();
     })
     .await
     .unwrap();
     assert!(matches!(
         PendingOperationJournal::open(path).await,
         Err(RemoteClientError::UnsupportedJournalSchema {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         })
     ));
 }
