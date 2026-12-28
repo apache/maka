@@ -9797,6 +9797,15 @@ export function Conversation(props: ConversationProps) {
   // Show "Latest" only when the reader paused following or content sits genuinely
   // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
   const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
+  let historyContentHeight = 0;
+  // A resize can bring the end into view without moving the offset, so no scroll
+  // event reports it. Only clears: while text streams in, growth arrives before
+  // the scroll that follows it.
+  const settleHistoryEnd = () => {
+    const distance = historyContentHeight - untracked(readingSize).height - historyOffset;
+    if (distance <= 1) historyBelow.set(false);
+    if (distance <= historyFollowThreshold) historyAwayFromEnd.set(false);
+  };
   // At the end of a paused group there is nothing below to reach, only
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
@@ -11361,6 +11370,7 @@ export function Conversation(props: ConversationProps) {
               onLayout={({ bounds: frame }) => {
                 readingSize.set(frame.size);
                 readingSizeMeasured.set(true);
+                settleHistoryEnd();
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
@@ -11369,6 +11379,10 @@ export function Conversation(props: ConversationProps) {
                 flushPendingChatChoiceJump();
                 changedReadExposure();
                 turnToc.onViewportChange();
+              }}
+              onContentSizeChange={({ size }) => {
+                historyContentHeight = size.height;
+                settleHistoryEnd();
               }}
               each={historyList()}
               initialScrollAtEnd={!opensAwayFromTail}
@@ -11463,6 +11477,7 @@ export function Conversation(props: ConversationProps) {
                 const scrolled = historyScrollInput !== 'idle';
                 historyOffset = offset;
                 historyMaxOffset = end;
+                historyContentHeight = event.contentSize.height;
                 if (event.size.height > 0) historyLayoutMeasured = true;
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
