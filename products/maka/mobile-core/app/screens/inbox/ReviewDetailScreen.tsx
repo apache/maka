@@ -50,7 +50,7 @@ import {
   type AgentInteractionRecord,
 } from '../../bridge';
 import { ApprovalActions, ApprovalOutcome, stackApprovalActions } from '../../ui/ApprovalCard';
-import { QuestionFields, questionDraft } from '../../ui/QuestionForm';
+import { QuestionFields, QuestionSubmit, questionDraft } from '../../ui/QuestionForm';
 import { tr } from '../../locale';
 import {
   activeHostInfo,
@@ -68,7 +68,7 @@ import {
   type InboxItem,
 } from '../../state/inbox';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
 import { BannerNotice } from '../../ui/BannerNotice';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
@@ -207,14 +207,7 @@ export function ReviewDetailScreen(props: {
   const controls = () => approvalControls(req());
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
-    if (
-      !props.active() ||
-      lifecycle() !== 'active' ||
-      !ready() ||
-      busy() ||
-      (questions() && !draft.canSubmit())
-    )
-      return;
+    if (!props.active() || lifecycle() !== 'active' || !ready() || busy()) return;
     const result = await respondInboxItem(props.item, payload, props.active);
     if (disposed) return;
     if (!result) {
@@ -270,26 +263,22 @@ export function ReviewDetailScreen(props: {
         }
       />
     );
-    const actionsHeight = signal(0);
     effect(() => {
       if (resolved() || sync().kind === 'missing' || sync().kind === 'failed')
         untracked(() => detailsRef()?.scrollTo({ y: 0, animated: !reduceMotion() }));
     });
-    const keyboardHeight = () => keyboardFrame().height;
-    const bottom = () => (keyboardHeight() || insets().bottom) + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           ref={(ref) => detailsRef.set(ref)}
           testID="review-details"
-          style={{ flex: 1 }}
+          style={{ flex: 1, minHeight: 0 }}
           keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 12,
             paddingLeft: Math.max(0, insets().left - spacing.pageX),
             paddingRight: Math.max(0, insets().right - spacing.pageX),
-            paddingBottom:
-              bottom() + (showActions() && !inlineActions() ? actionsHeight() + 8 : 12),
+            paddingBottom: showActions() && !inlineActions() ? 8 : insets().bottom + 20,
           }}
         >
           <If when={resolved()}>
@@ -433,30 +422,25 @@ export function ReviewDetailScreen(props: {
         <If when={showActions() && !inlineActions()}>
           <View
             testID="review-actions"
-            ios={{
-              scrollEdgeElement: detailsRef()
-                ? { scrollView: detailsRef()!, edge: 'bottom' }
-                : undefined,
-            }}
-            onLayout={({ bounds }) => actionsHeight.set(Math.ceil(bounds.size.height))}
             style={{
               ...glassSurfaceStyle(20),
-              position: 'absolute',
-              left: Math.max(spacing.pageX, insets().left),
-              right: Math.max(spacing.pageX, insets().right),
-              bottom: 8,
-              marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+              flexShrink: 0,
+              marginLeft: Math.max(spacing.pageX, insets().left),
+              marginRight: Math.max(spacing.pageX, insets().right),
+              marginBottom:
+                keyboardFrame().height > 0
+                  ? 'calc(env(keyboard-inset-height) + 8px)'
+                  : insets().bottom + 8,
               padding: 6,
             }}
           >
             <If when={questions()} else={decisions()}>
-              <ActionButton
-                title={tr('Submit Answer')}
-                variant="glassPrimary"
+              <QuestionSubmit
                 compact
-                minHeight={spacing.rowMinHeight}
-                disabled={busy() || !draft.canSubmit()}
-                onPress={() => void submitAnswer(draft.answer(questions()!.length))}
+                draft={draft}
+                count={questions()!.length}
+                busy={busy()}
+                submit={submitAnswer}
               />
             </If>
           </View>

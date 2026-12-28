@@ -44,11 +44,14 @@ import {
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { formatCount, tr } from '../../locale';
-import { hasAgentEndpoint } from '../../bridge';
+import { hasAgentEndpoint, type AgentQuestionItem } from '../../bridge';
+import { questionDraft, QuestionForm } from '../../ui/QuestionForm';
 import { BannerNotice } from '../../ui/BannerNotice';
 import {
   activeHostInfo,
   connectSavedHost,
+  hasOfflineMirror,
+  hostById,
   hostConnectionProgress,
   hostStatusText,
   manualHostConnection,
@@ -58,6 +61,7 @@ import {
 import {
   allInboxItems,
   hostInboxSync,
+  inboxSnapshot,
   isInboxItemBusy,
   refreshAllInboxes,
   refreshHostInbox,
@@ -67,8 +71,10 @@ import {
 import { hapticSelection } from '../../state/preferences';
 import { spacing } from '../../theme/tokens';
 import {
+  ActionButton,
   ApprovalCard,
   EmptyState,
+  GroupRow,
   InsetGroup,
   ScopePills,
   ScreenHeader,
@@ -87,8 +93,37 @@ export function InboxScreen(props: {
   active: () => boolean;
   bottomPadding: number;
   onOpenItem: (item: InboxItem) => void;
+  onOpenConversation: (rootId: string, sessionId: string, hostName: string) => void;
 }) {
   const category = signal<CategoryFilter>('all');
+  const drafts = new Map<string, { rootId: string; draft: ReturnType<typeof questionDraft> }>();
+  const draftFor = (item: InboxItem) => {
+    let entry = drafts.get(item.key);
+    if (!entry) {
+      entry = { rootId: item.rootId, draft: questionDraft() };
+      drafts.set(item.key, entry);
+    }
+    return entry.draft;
+  };
+  effect(() => {
+    const hosts = new Set(savedHosts().map(({ rootId }) => rootId));
+    const snapshot = inboxSnapshot();
+    const pendingByHost = new Map<string, Set<string>>();
+    for (const [key, entry] of drafts) {
+      if (!hosts.has(entry.rootId)) {
+        drafts.delete(key);
+        continue;
+      }
+      const items = snapshot[entry.rootId];
+      if (!items) continue;
+      let pending = pendingByHost.get(entry.rootId);
+      if (!pending) {
+        pending = new Set(items.map((item) => item.key));
+        pendingByHost.set(entry.rootId, pending);
+      }
+      if (!pending.has(key)) drafts.delete(key);
+    }
+  });
   const selectCategory = (id: string) => {
     hapticSelection(category(), id);
     category.set(id as CategoryFilter);
@@ -205,6 +240,7 @@ export function InboxScreen(props: {
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          keyboardShouldPersistTaps="handled"
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
@@ -305,6 +341,7 @@ export function InboxScreen(props: {
             <InsetGroup>
               <Each of={visibleItems()} key={(item) => item.key}>
                 {(item, index) => {
+                  const expanded = signal(false);
                   const key = item().key;
                   cleanup(() => headings.delete(key));
                   const detail = () =>
@@ -313,39 +350,73 @@ export function InboxScreen(props: {
                   const allow = () => controls().primary;
                   const allowSession = () => controls().session;
                   const deny = () => controls().deny;
-                  const source = () =>
-                    [item().hostName, item().sessionTitle, item().workspaceName]
-                      .filter(Boolean)
-                      .join(' · ');
+                  const busy = () => !canRespond(item()) || isInboxItemBusy(key);
+                  const questions = () => {
+                    const request = item().record?.request;
+                    return request?.kind === 'question' ? request.questions : undefined;
+                  };
+                  const openSource = () => {
+                    const { rootId, sessionId, hostName } = item();
+                    props.onOpenConversation(rootId, sessionId, hostName);
+                  };
                   return (
-                    <ApprovalCard
-                      headingRef={(node) => headings.set(key, node)}
-                      focusOutcome={props.active}
-                      badge={interactionBadge(item().summary.kind)}
-                      sourceLine={source()}
-                      title={interactionTitle(item().record?.request, tr('Review on Desktop'))}
-                      detail={[detail().command, detail().permissions].filter(Boolean).join('\n')}
-                      monospaceDetail={!detail().permissions}
-                      busy={!canRespond(item()) || isInboxItemBusy(item().key)}
-                      allowLabel={allow()?.label}
-                      accepted={
-                        feedback.outcome()?.item.key === item().key
-                          ? feedback.outcome()?.accepted
-                          : undefined
-                      }
-                      onAllowSession={
-                        allowSession() ? () => void respond(item(), allowSession()!) : undefined
-                      }
-                      denyLabel={deny() ? tr('Deny') : undefined}
-                      onAllow={allow() ? () => void respond(item(), allow()!.answer) : undefined}
-                      onDeny={deny() ? () => void respond(item(), deny()!) : undefined}
-                      onPress={
-                        feedback.outcome()?.item.key === item().key
-                          ? undefined
-                          : () => props.onOpenItem(item())
-                      }
-                      divider={index() < visibleItems().length - 1}
-                    />
+                    <View>
+                      <GroupRow
+                        title={item().sessionTitle}
+                        subtitle={[item().hostName, item().workspaceName]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        accessibilityLabel={tr('Open Conversation') + ' · ' + item().sessionTitle}
+                        chevron
+                        disabled={
+                          !(network().online && hasAgentEndpoint(activeHostInfo(item().rootId))) &&
+                          !hasOfflineMirror(hostById(item().rootId))
+                        }
+                        onPress={openSource}
+                      />
+                      <ApprovalCard
+                        headingRef={(node) => headings.set(key, node)}
+                        focusOutcome={props.active}
+                        badge={interactionBadge(item().summary.kind)}
+                        title={
+                          expanded() && questions()
+                            ? ''
+                            : interactionTitle(item().record?.request, tr('Review on Desktop'))
+                        }
+                        detail={[detail().command, detail().permissions].filter(Boolean).join('\n')}
+                        monospaceDetail={!detail().permissions}
+                        busy={busy()}
+                        allowLabel={allow()?.label}
+                        accepted={
+                          feedback.outcome()?.item.key === item().key
+                            ? feedback.outcome()?.accepted
+                            : undefined
+                        }
+                        onAllowSession={
+                          allowSession() ? () => void respond(item(), allowSession()!) : undefined
+                        }
+                        denyLabel={deny() ? tr('Deny') : undefined}
+                        onAllow={allow() ? () => void respond(item(), allow()!.answer) : undefined}
+                        onDeny={deny() ? () => void respond(item(), deny()!) : undefined}
+                        onPress={
+                          feedback.outcome()?.item.key === item().key
+                            ? undefined
+                            : () => props.onOpenItem(item())
+                        }
+                        divider={index() < visibleItems().length - 1}
+                      >
+                        <If when={questions()}>
+                          <InboxQuestion
+                            expanded={expanded()}
+                            toggle={() => expanded.update((value) => !value)}
+                            questions={questions()!}
+                            draft={draftFor(item())}
+                            busy={busy()}
+                            submit={(answer) => void respond(item(), answer)}
+                          />
+                        </If>
+                      </ApprovalCard>
+                    </View>
                   );
                 }}
               </Each>
@@ -354,5 +425,36 @@ export function InboxScreen(props: {
         </Scroll>
       </View>
     </NavPage>
+  );
+}
+
+function InboxQuestion(props: {
+  expanded: boolean;
+  toggle: () => void;
+  questions: AgentQuestionItem[];
+  draft: ReturnType<typeof questionDraft>;
+  busy: boolean;
+  submit: (answer: Record<string, unknown>) => void;
+}) {
+  return (
+    <View style={{ gap: 10 }}>
+      <ActionButton
+        title={props.expanded ? tr('Hide') : tr('Reply')}
+        variant="secondary"
+        onPress={props.toggle}
+      />
+      <If when={props.expanded}>
+        <QuestionForm
+          headingRef={(node) => {
+            if (screenReaderEnabled()) setAccessibilityFocus(node);
+          }}
+          insetSubmit={false}
+          draft={props.draft}
+          questions={props.questions}
+          busy={props.busy}
+          submit={props.submit}
+        />
+      </If>
+    </View>
   );
 }
