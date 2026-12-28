@@ -53664,6 +53664,11 @@ export const contracts: {
                 items: true,
                 default: [],
               },
+              droppedEventCount: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
             },
             additionalProperties: false,
             required: ['roomId', 'spaceId', 'seatId', 'turn', 'view', 'legalActions'],

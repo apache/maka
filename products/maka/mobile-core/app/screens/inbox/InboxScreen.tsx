@@ -61,6 +61,7 @@ import {
 import {
   allInboxItems,
   hostInboxSync,
+  inboxSnapshot,
   isInboxItemBusy,
   refreshAllInboxes,
   refreshHostInbox,
@@ -95,6 +96,34 @@ export function InboxScreen(props: {
   onOpenConversation: (rootId: string, sessionId: string, hostName: string) => void;
 }) {
   const category = signal<CategoryFilter>('all');
+  const drafts = new Map<string, { rootId: string; draft: ReturnType<typeof questionDraft> }>();
+  const draftFor = (item: InboxItem) => {
+    let entry = drafts.get(item.key);
+    if (!entry) {
+      entry = { rootId: item.rootId, draft: questionDraft() };
+      drafts.set(item.key, entry);
+    }
+    return entry.draft;
+  };
+  effect(() => {
+    const hosts = new Set(savedHosts().map(({ rootId }) => rootId));
+    const snapshot = inboxSnapshot();
+    const pendingByHost = new Map<string, Set<string>>();
+    for (const [key, entry] of drafts) {
+      if (!hosts.has(entry.rootId)) {
+        drafts.delete(key);
+        continue;
+      }
+      const items = snapshot[entry.rootId];
+      if (!items) continue;
+      let pending = pendingByHost.get(entry.rootId);
+      if (!pending) {
+        pending = new Set(items.map((item) => item.key));
+        pendingByHost.set(entry.rootId, pending);
+      }
+      if (!pending.has(key)) drafts.delete(key);
+    }
+  });
   const selectCategory = (id: string) => {
     hapticSelection(category(), id);
     category.set(id as CategoryFilter);
@@ -381,6 +410,7 @@ export function InboxScreen(props: {
                             expanded={expanded()}
                             toggle={() => expanded.update((value) => !value)}
                             questions={questions()!}
+                            draft={draftFor(item())}
                             busy={busy()}
                             submit={(answer) => void respond(item(), answer)}
                           />
@@ -402,10 +432,10 @@ function InboxQuestion(props: {
   expanded: boolean;
   toggle: () => void;
   questions: AgentQuestionItem[];
+  draft: ReturnType<typeof questionDraft>;
   busy: boolean;
   submit: (answer: Record<string, unknown>) => void;
 }) {
-  const draft = questionDraft();
   return (
     <View style={{ gap: 10 }}>
       <ActionButton
@@ -419,7 +449,7 @@ function InboxQuestion(props: {
             if (screenReaderEnabled()) setAccessibilityFocus(node);
           }}
           insetSubmit={false}
-          draft={draft}
+          draft={props.draft}
           questions={props.questions}
           busy={props.busy}
           submit={props.submit}

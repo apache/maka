@@ -35,7 +35,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
-import { indexSteers } from './steerQueue';
+import { copySteerIfCurrent, indexSteers } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -84,7 +84,13 @@ import { currentObservation, templateDelivery, type TemplateSource } from './cha
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
-import { dismissInboxRequest, refreshHostInbox } from './inbox';
+import {
+  dismissInboxRequest,
+  inboxRequestKey,
+  isInboxItemBusy,
+  refreshHostInbox,
+  withInboxResponse,
+} from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   isHostBakaSession,
@@ -895,6 +901,7 @@ export function createConversationController(
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
   };
   const error = signal<string | null>(null);
+  const pageEpoch = signal(0);
   const queueSnapshot = signal<QueueSnapshot | null>(null);
   const queue = () => {
     const snapshot = queueSnapshot();
@@ -904,7 +911,9 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
-  const queuedSteers = computed(() => indexSteers(queue(), activeHostInfo(rootId)?.generation));
+  const queuedSteers = computed(() =>
+    indexSteers(queue(), activeHostInfo(rootId)?.generation, rootId, sessionId, pageEpoch()),
+  );
   const editableMessage = (id: string) =>
     queuedSteers().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
@@ -1057,7 +1066,12 @@ export function createConversationController(
   });
   const pendingInteractions = computed(() => interactions().rows);
   const models = signal<ModelChoice[]>([]);
-  const responding = () => interactions().responding;
+  const responding = () =>
+    interactions().responding ??
+    interactions().rows.find((record) =>
+      isInboxItemBusy(inboxRequestKey(rootId, sessionId, record.requestId)),
+    ) ??
+    null;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {
     const state = interactionSync();
@@ -1079,10 +1093,9 @@ export function createConversationController(
     }
   };
   const historyFence = signal<HistoryFence>();
-  let pageEpoch = 0;
   effect(() => {
     if (active()) return;
-    pageEpoch++;
+    pageEpoch.update((epoch) => epoch + 1);
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let stopSubscription: ReturnType<typeof watchConversation> | undefined;
@@ -1181,11 +1194,11 @@ export function createConversationController(
     fence: HistoryFence,
     wanted: () => boolean,
   ) => {
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       activeHostInfo(rootId)?.generation === fence.generation &&
       wanted();
     let position: HistoryPosition = { kind: 'row', position: anchor.position, field: anchor.field };
@@ -1372,8 +1385,8 @@ export function createConversationController(
           // earlier rows survived projection. Re-read that boundary at its
           // new fence; only splice untouched history beyond the Run.
           const boundaryRun = projectionKey(tail[0]);
-          const epoch = pageEpoch;
-          const reading = () => current() && active() && epoch === pageEpoch;
+          const epoch = pageEpoch();
+          const reading = () => current() && active() && epoch === pageEpoch();
           preserve = false;
           if (generation !== undefined && before != null && reading()) {
             const flight = { kind: 'loading', generation } as const;
@@ -1947,11 +1960,11 @@ export function createConversationController(
       if (!disposed && earlierState() === flight) earlierState.set(null);
     };
     signal?.addEventListener('abort', release);
-    const epoch = pageEpoch;
+    const epoch = pageEpoch();
     const current = () =>
       !disposed &&
       active() &&
-      pageEpoch === epoch &&
+      pageEpoch() === epoch &&
       earlierState() === flight &&
       (!seek || seek.current()) &&
       visibleEarlier() === edge &&
@@ -2735,9 +2748,15 @@ export function createConversationController(
     answer: Record<string, unknown>,
   ) => {
     const generation = activeGeneration;
-    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+    if (
+      !active() ||
+      !isCurrent(generation) ||
+      responding() ||
+      !canSubmitInteraction(interactions(), record)
+    )
       return null;
     const { requestId } = record;
+    const key = inboxRequestKey(rootId, sessionId, requestId);
     interactions.update((queue) => ({ ...queue, responding: record }));
     const remove = () => {
       interactions.update((queue) => ({
@@ -2747,41 +2766,46 @@ export function createConversationController(
       dismissInboxRequest(rootId, sessionId, requestId);
     };
     try {
-      const result = await hostMutate<AgentInteractionResult>(
-        'agent',
-        'respond',
-        { sessionId, requestId, answer },
-        { rootId, generation },
-      );
-      if (!isCurrent(generation)) return null;
-      if (result.kind === 'rejected') {
-        if (result.reason === 'closed') remove();
-        throw approvalRejectionError(result.reason);
-      }
-      const outcome = matchingOutcome(record, result.record);
-      if (!outcome) throw new Error(tr('Request is unavailable'));
-      remove();
-      refreshHostInbox(rootId);
-      void loadInteractions();
-      void loadObserve();
-      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
-      if (!active()) return null;
-      const accepted = approvalOutcome(outcome);
+      const receipt = await withInboxResponse(key, async () => {
+        try {
+          const result = await hostMutate<AgentInteractionResult>(
+            'agent',
+            'respond',
+            { sessionId, requestId, answer },
+            { rootId, generation },
+          );
+          if (!isCurrent(generation)) return null;
+          if (result.kind === 'rejected') {
+            if (result.reason === 'closed') remove();
+            throw approvalRejectionError(result.reason);
+          }
+          const outcome = matchingOutcome(record, result.record);
+          if (!outcome) throw new Error(tr('Request is unavailable'));
+          remove();
+          refreshHostInbox(rootId);
+          void loadInteractions();
+          void loadObserve();
+          void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+          return result.record;
+        } catch (cause) {
+          if (isCurrent(generation)) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+            if (active()) {
+              hapticNotification('error');
+              showToast(message);
+            }
+            void loadInteractions();
+          }
+          return null;
+        }
+      });
+      if (!receipt || !active()) return null;
+      const accepted = approvalOutcome(receipt.outcome);
       hapticNotification(accepted === false ? 'warning' : 'success');
       return accepted;
-    } catch (cause) {
-      if (isCurrent(generation)) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
-        if (active()) {
-          hapticNotification('error');
-          showToast(message);
-        }
-        void loadInteractions();
-      }
-      return null;
     } finally {
-      if (!disposed && responding() === record)
+      if (!disposed && interactions().responding === record)
         interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
@@ -3103,6 +3127,13 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    copyQueuedSteer: (messageId: string, key: string, copy: (message: string) => void) =>
+      copySteerIfCurrent(
+        key,
+        () => (!disposed && active() ? queuedSteers().get(messageId)?.menuKey : undefined),
+        () => readQueuedMessage(messageId),
+        copy,
+      ),
     canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
     moveQueuedMessage: (request: QueueMove) => {
       if (disposed || queueBusy()) return;
