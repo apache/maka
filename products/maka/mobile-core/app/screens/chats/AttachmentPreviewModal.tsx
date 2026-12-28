@@ -141,6 +141,7 @@ function createPreviewActions(props: PreviewProps) {
     return state?.kind === 'ready' ? state.url : null;
   };
   type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
+  let activeGallery: ReturnType<AttachmentPreview['documentGallery']>;
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
   const document = signal<Session | null>(null);
   const action = signal<
@@ -151,11 +152,25 @@ function createPreviewActions(props: PreviewProps) {
     action.set('preview');
     const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
     let failure: { cause: unknown } | undefined;
+    let gallery: ReturnType<AttachmentPreview['documentGallery']>;
     try {
+      const state = preview.state();
+      gallery =
+        !image && state?.kind === 'ready' && state.request.messageItems
+          ? preview.documentGallery(
+              (mime) => iosAttachments.supportsDocument(mime),
+              (index, url, mime, name) => session.handle.supply(index, url, mime, name),
+            )
+          : undefined;
+      activeGallery = gallery;
       const result = await session.present(
         source,
         url,
-        session.handle.present(source),
+        gallery
+          ? session.handle
+              .presentGallery(source, gallery.index, gallery.count, gallery.request, tr('Loading…'))
+              .then(() => null)
+          : session.handle.present(source),
         props.markup,
       );
       if (result === undefined || document() !== session) return;
@@ -165,6 +180,11 @@ function createPreviewActions(props: PreviewProps) {
       }
     } catch (cause) {
       failure = { cause };
+    } finally {
+      if (activeGallery === gallery) {
+        gallery?.dispose();
+        activeGallery = undefined;
+      }
     }
     const next = documentResult(
       document(),
@@ -207,11 +227,13 @@ function createPreviewActions(props: PreviewProps) {
       document.set(session);
       cleanup(() => {
         document.set(null);
+        activeGallery?.dispose();
+        activeGallery = undefined;
         session.dispose();
       });
-    }
-    route.set(next.kind);
-    if (session && next.kind === 'native') void present(session, next.url);
+      route.set(next.kind);
+      if (next.kind === 'native') void present(session, next.url);
+    } else route.set(next.kind);
   });
   return { route, document, action, sharing, quickLook };
 }
