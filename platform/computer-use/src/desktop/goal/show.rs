@@ -96,6 +96,13 @@ impl Show {
         });
     }
 
+    /// The model has no room for a request, which the goal then makes again.
+    pub(super) fn model_busy(&self) {
+        self.tell(|language| Activity::Think {
+            text: words::model_busy(language).into(),
+        });
+    }
+
     /// A check is up that only the person can pass.
     pub(super) fn hand_over(&self) {
         self.tell(|language| Activity::Think {

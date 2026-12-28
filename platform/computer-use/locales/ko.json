@@ -3,6 +3,7 @@
     "working": "bakadive가 컴퓨터를 조작하는 중",
     "working_in": "bakadive가 {app} 조작 중",
     "thinking": "다음 단계를 생각하는 중…",
+    "model_busy": "모델이 혼잡합니다. 기다리는 중…",
     "your_turn": "인증을 완료해 주세요",
     "how_to_stop": "Esc를 두 번 누르면 중지",
     "open": "열기",

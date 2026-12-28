@@ -33,10 +33,13 @@ use crate::runner::{Runner, Step};
 use crate::script::{Command, LineSplitter, parse_line};
 
 /// How long the driver waits before each new request to a server that had no room for the last.
-const BUSY_PAUSES: [Duration; 3] = [
+const BUSY_PAUSES: [Duration; 6] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
     Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
 ];
 
 const MAX_ROUNDS: usize = 10;
@@ -100,6 +103,12 @@ pub enum GaveUp {
     /// The goal was not done after the last round.
     OutOfRounds,
     Model(ModelError),
+    /// The model server had no room for a request, also after every pause. `ran` are the lines that
+    /// ran before it.
+    Busy {
+        error: ModelError,
+        ran: Vec<String>,
+    },
     /// A line would have committed something that the person did not ask for.
     Withheld {
         line: String,
@@ -138,6 +147,26 @@ impl std::fmt::Display for GaveUp {
                 )
             }
             Self::Model(error) => write!(f, "gave up: {error}"),
+            Self::Busy { error, ran } => {
+                write!(
+                    f,
+                    "the model server is busy, and still was after {} seconds. That passes by itself: nothing is wrong with this tool or with the apps. ",
+                    BUSY_PAUSES.iter().sum::<Duration>().as_secs()
+                )?;
+                match ran.is_empty() {
+                    true => write!(
+                        f,
+                        "Nothing ran. Call it again in a minute with the same goal."
+                    )?,
+                    false => write!(
+                        f,
+                        "{} lines ran before it ({}). Call it again in a minute, and only for what is still to do.",
+                        ran.len(),
+                        ran.join("; ")
+                    )?,
+                }
+                write!(f, " ({error})")
+            }
             Self::Declined { reason, ran } if ran.is_empty() => {
                 write!(f, "stopped, the goal is not done: {reason}")
             }
@@ -178,7 +207,7 @@ impl std::error::Error for GaveUp {
             | Self::Declined { .. }
             | Self::Stopped { .. }
             | Self::Verification { .. } => None,
-            Self::Model(error) => Some(error),
+            Self::Model(error) | Self::Busy { error, .. } => Some(error),
         }
     }
 }
@@ -520,6 +549,12 @@ impl<'a> Driver<'a> {
                     ));
                     Some("Your reply broke off before it was complete.")
                 }
+                Err(error) if error.is_busy() => {
+                    return Err(GaveUp::Busy {
+                        error,
+                        ran: self.ran(),
+                    });
+                }
                 Err(error) => return Err(GaveUp::Model(error)),
             };
             let written: Vec<&str> = self.lines[reported..]
@@ -584,15 +619,19 @@ impl<'a> Driver<'a> {
                     waited,
                     passed: false,
                 });
-                let ran = self
-                    .lines
-                    .iter()
-                    .filter(|line| !matches!(line.step, Step::Failed { .. }))
-                    .map(|line| line.text.clone())
-                    .collect();
+                let ran = self.ran();
                 Err(GaveUp::Verification { wall, waited, ran })
             }
         }
+    }
+
+    /// The lines that ran so far.
+    fn ran(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|line| !matches!(line.step, Step::Failed { .. }))
+            .map(|line| line.text.clone())
+            .collect()
     }
 
     /// Tells the person something while the goal runs. It is no line of the script.
@@ -721,7 +760,7 @@ impl<'a> Driver<'a> {
                     self.rounds.pop();
                     self.warnings
                         .push(format!("{error}; asked again after {} s", pause.as_secs()));
-                    self.desktop.pause(pause);
+                    self.desktop.wait_for_model(pause);
                 }
                 result => return result,
             }
@@ -1183,12 +1222,7 @@ impl<'a> Driver<'a> {
                 reason,
             });
         } else if let Some(reason) = self.runner.take_declined() {
-            let ran = self
-                .lines
-                .iter()
-                .filter(|line| !matches!(line.step, Step::Failed { .. }))
-                .map(|line| line.text.clone())
-                .collect();
+            let ran = self.ran();
             self.withheld = Some(GaveUp::Declined { reason, ran });
         }
         match &step {
@@ -1499,8 +1533,12 @@ mod tests {
         assert_eq!(run(2, 429), (Ok("It is 46".into()), Some(1), vec![1, 3]));
         assert_eq!(run(1, 503), (Ok("It is 46".into()), Some(1), vec![1]));
         let (outcome, _, paused) = run(99, 429);
-        assert!(outcome.unwrap_err().contains("429"));
-        assert_eq!(paused, [1, 3, 8]);
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains("429") && error.contains("again in a minute"),
+            "{error}"
+        );
+        assert_eq!(paused, [1, 3, 8, 15, 30, 30]);
         // A request that the server rejects is not made again.
         assert_eq!(run(1, 401).2, Vec::<u64>::new());
     }

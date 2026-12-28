@@ -3,6 +3,7 @@
     "working": "bakadive sta usando il computer",
     "working_in": "bakadive sta usando {app}",
     "thinking": "Penso al prossimo passo…",
+    "model_busy": "Il modello è occupato, in attesa…",
     "your_turn": "In attesa che completi la verifica",
     "how_to_stop": "Premi Esc due volte per fermare",
     "open": "Apri",

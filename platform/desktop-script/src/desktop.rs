@@ -308,6 +308,11 @@ pub trait Desktop {
         std::thread::sleep(time);
     }
 
+    /// Lets this much time pass before the model, which had no room for a request, is asked again.
+    fn wait_for_model(&mut self, time: Duration) {
+        self.pause(time);
+    }
+
     /// Whether this desktop itself withholds a click that commits what the goal does not ask for.
     /// It knows the control that a click reaches; the words of the line may name anything.
     fn checks_clicks(&self) -> bool {

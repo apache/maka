@@ -3,6 +3,7 @@
     "working": "bakadive 正在操作電腦",
     "working_in": "bakadive 正在操作 {app}",
     "thinking": "正在想下一步…",
+    "model_busy": "模型限流，等待中…",
     "your_turn": "等你完成驗證",
     "how_to_stop": "連按兩次 Esc 停止",
     "open": "開啟",

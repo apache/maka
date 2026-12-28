@@ -412,6 +412,10 @@ impl Desktop for Halting<'_> {
             self.desktop.pause(left.min(POLL));
         }
     }
+    fn wait_for_model(&mut self, time: Duration) {
+        self.show.model_busy();
+        self.pause(time);
+    }
     fn personal(&mut self) -> Vec<String> {
         self.desktop.personal()
     }
@@ -575,9 +579,9 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
         Ok(_) => None,
         Err(GaveUp::Withheld { .. }) => Some("denied"),
         Err(GaveUp::Stopped { .. } | GaveUp::Verification { .. }) => Some("user_input"),
-        Err(GaveUp::OutOfRounds | GaveUp::Model(_) | GaveUp::Declined { .. }) => {
-            Some("step_failed")
-        }
+        Err(
+            GaveUp::OutOfRounds | GaveUp::Model(_) | GaveUp::Busy { .. } | GaveUp::Declined { .. },
+        ) => Some("step_failed"),
     });
     Ok(json!({
         "executed": executed,

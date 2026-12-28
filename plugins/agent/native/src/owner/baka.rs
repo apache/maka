@@ -3193,6 +3193,10 @@ pub(super) fn baka_prompt(
         text.push_str(if notes { "\n" } else { "\n\n" });
         text.push_str(baka_i18n::prompt_scheduled_task(language));
     }
+    if cfg!(target_os = "macos") && can_send && has("SessionCreate") {
+        text.push_str("\n\n");
+        text.push_str(baka_i18n::prompt_apps(language));
+    }
     text
 }
 

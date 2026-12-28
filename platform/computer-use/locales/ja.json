@@ -3,6 +3,7 @@
     "working": "bakadive がパソコンを操作中",
     "working_in": "bakadive が {app} を操作中",
     "thinking": "次の手順を考えています…",
+    "model_busy": "モデルが混み合っています。待機中…",
     "your_turn": "確認の完了をお待ちしています",
     "how_to_stop": "Esc を 2 回押すと停止",
     "open": "開く",

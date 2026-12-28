@@ -113,7 +113,7 @@ export function installation(
     'computer',
     'bakadive',
     'Bakadive',
-    'Do a whole task in the apps of this Mac: open an app, read, click and type in it as the user would, also where the user is signed in. Pass their whole request unchanged as goal. One call runs it to its end: results[0].answer has the answer, results[0].lines the steps that ran, and error what went wrong.',
+    'Do a whole task in the apps of this Mac: open an app, read, click and type in it as the user would, also where the user is signed in. Pass their whole request unchanged as goal. One call runs it to its end: results[0].answer has the answer, results[0].lines the steps that ran, and error what went wrong. It has no screen recorder of its own, and needs no setup or command line.',
     'computer',
   );
   add(
