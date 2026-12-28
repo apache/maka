@@ -73,30 +73,40 @@ Example for a worker whose surrounding environment supplies isolation:
 }
 ```
 
-For a standalone Git project, add `"includeGit": true` to the initial request
-and every successor. A successor that omits this option for a Git checkpoint
-stops before populating the target workspace or sending the stimulus. Direct
-Host callers set `includeGit` on both `publishCheckpoint` and `prepareCheckpoint`.
-File capture skips Git metadata by default.
+For a standalone Git project on Unix, add `"includeGit": true` to the initial
+request and every successor. File capture skips Git metadata by default.
+The first inventory read during handoff compares the request with the actual
+checkpoint. Either mismatch stops preparation before reading Git packs,
+populating the target workspace or sending the stimulus. The CLI reports
+`git_checkpoint_requires_include_git` or `checkpoint_does_not_include_git`.
+
+Direct Host callers set `includeGit` on `publishCheckpoint`, `prepareCheckpoint`
+and `restoreSessionCheckpoint` for Git workspaces. For portable checkpoints,
+supply `--include-git` separately to `maka checkpoint export` and
+`maka checkpoint open`. Treat archives containing repository history as sensitive.
 
 Opt in only for a trusted repository whose complete local branch and tag
 histories, detached HEAD and staged content may be stored in the checkpoint
 repository. Previously committed secrets remain part of Git history even when
 the working copy excludes them. Pause other writers, including background Git
-maintenance. The worker needs Git on PATH and enough time and space for a
-self-contained pack. Restore does not contact a remote.
+maintenance. Capture requires Git on PATH, enough scratch space for a full pack,
+and up to 180 seconds per Git command within the activation budget. A cancellation
+or timeout stops the Git child. Restore does not contact a remote.
 
-This mode accepts a complete SHA-1 clone with a committed HEAD and a regular
-stage-zero index. A shallow or partial clone, linked worktree, submodule,
-nested repository in the selected tree, unresolved merge, in-progress rebase
-or unsupported index entry prevents publication. Symbolic branch and tag refs,
-replacement refs and active bisection are also unsupported.
+Use a complete SHA-1 clone with a committed HEAD and a regular stage-zero index.
+A shallow or partial clone, linked worktree, submodule, nested repository in the
+selected tree, unresolved merge, in-progress rebase or unsupported index entry
+prevents publication. Symbolic branch and tag refs, replacement refs and active
+bisection are also unsupported.
 
+The sanitized config keeps supported repository-local values of `core.filemode`,
+`core.autocrlf` and `core.eol`, defaulting to `true`, `false` and `native`.
+Check for reliance on global configuration or custom filters before capture.
 Only supported HTTPS and SSH fetch addresses are retained. Relative
 `git@host:path` addresses keep their SSH home-relative meaning. Review remote
-names and paths before publishing. Source credentials, author identity and
-signing policy must be supplied independently on the target. Reflogs, stashes,
-remote tracking branches, hooks and repository-specific filters are omitted.
+names and paths before publishing. Supply credentials, author identity and
+signing policy independently on the target. Reflogs, stashes, remote tracking
+branches, hooks and repository-specific filters are omitted.
 
 `disabled` does not establish OS isolation. The trusted launcher can instead
 supply a restricted `managed` sandbox ceiling. Requested base permissions and

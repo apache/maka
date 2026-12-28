@@ -71,15 +71,24 @@ pub(crate) struct GitSnapshot {
     pub head: ObjectRef,
     pub refs: ObjectRef,
     pub index: ObjectRef,
+    pub config: ObjectRef,
+    pub packs: Vec<GitPack>,
+    pub staged: Option<GitPack>,
+}
+
+pub(crate) const MAX_HISTORY_PACKS: usize = 32;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GitPack {
     pub pack_id: String,
     pub pack: ObjectRef,
     pub pack_index: ObjectRef,
-    pub remotes: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) fn remote_url(value: &str) -> Option<String> {
     if let Some(scp) = value.strip_prefix("git@") {
-        // A relative scp path is relative to the SSH home, not the filesystem root.
+        // Converting scp syntax to an absolute URL changes SSH home-relative paths.
         let (host, path) = scp.split_once(':')?;
         if host.is_empty()
             || host.starts_with('-')
@@ -114,59 +123,98 @@ pub(crate) fn remote_url(value: &str) -> Option<String> {
         .then_some(address)
 }
 
-pub(crate) fn git_config(
-    remotes: &std::collections::BTreeMap<String, String>,
-) -> Result<String, StoreError> {
-    let mut config =
-        String::from("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfilemode = true\n");
-    for (name, url) in remotes {
-        if name.is_empty()
-            || name.starts_with(['-', '.'])
-            || name.ends_with(['.', '/'])
-            || name.ends_with(".lock")
-            || name.contains("..")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || remote_url(url).as_ref() != Some(url)
-        {
-            return Err(invalid("invalid checkpoint Git remote"));
-        }
-        config.push_str(&format!(
-            "[remote \"{name}\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n"
-        ));
+pub(crate) fn remote_name(name: &str) -> bool {
+    !name.starts_with('-')
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+pub(crate) const CONFIG_LIMIT: u64 = 1024 * 1024;
+
+// Validate the stored bytes independently of the current writer's formatting.
+// A Git config from a portable archive can otherwise run commands on first use.
+pub(crate) fn validate_config(mut file: impl Read) -> Result<(), StoreError> {
+    let mut text = String::new();
+    file.by_ref()
+        .take(CONFIG_LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > CONFIG_LIMIT || text.contains(['\r', '\0', '\\']) {
+        return Err(invalid("invalid checkpoint Git config"));
     }
-    Ok(config)
+    let mut remote = None;
+    let mut lines = text.lines().map(|line| line.trim_matches([' ', '\t']));
+    if lines.next() != Some("[core]") {
+        return Err(invalid("missing checkpoint Git core settings"));
+    }
+    for line in lines {
+        if let Some(name) = line
+            .strip_prefix("[remote \"")
+            .and_then(|s| s.strip_suffix("\"]"))
+        {
+            if !remote_name(name) {
+                return Err(invalid("invalid checkpoint Git remote name"));
+            }
+            remote = Some(name);
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid("invalid checkpoint Git setting"))?;
+        let value = value.trim_matches([' ', '\t']);
+        let valid = match (remote, key.trim_end_matches([' ', '\t'])) {
+            (None, "repositoryformatversion") => value == "0",
+            (None, "bare") => value == "false",
+            (None, "filemode") => matches!(value, "true" | "false"),
+            (None, "autocrlf") => matches!(value, "true" | "false" | "input"),
+            (None, "eol") => matches!(value, "crlf" | "lf" | "native"),
+            (Some(_), "url") => remote_url(value).as_deref() == Some(value),
+            (Some(name), "fetch") => value == format!("+refs/heads/*:refs/remotes/{name}/*"),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid("unsafe checkpoint Git setting"));
+        }
+    }
+    Ok(())
 }
 
 impl GitSnapshot {
     fn expand(self, entries: &mut Vec<WorkspaceEntry>) -> Result<(), StoreError> {
-        use sha2::{Digest, Sha256};
-        if self.pack_id.len() != 40 || !self.pack_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid("invalid checkpoint Git pack"));
+        if self.packs.is_empty()
+            || self.packs.len() > MAX_HISTORY_PACKS
+            || self.config.bytes > CONFIG_LIMIT
+        {
+            return Err(invalid("invalid checkpoint Git inventory"));
         }
-        let config = git_config(&self.remotes)?;
-        let config = ObjectRef {
-            digest: hex::encode(Sha256::digest(config.as_bytes())),
-            bytes: config.len() as u64,
-        };
         for path in [".git", ".git/refs", ".git/objects", ".git/objects/pack"] {
             entries.push(WorkspaceEntry::Directory { path: path.into() });
         }
-        let pack = format!("objects/pack/pack-{}", self.pack_id);
-        for (path, object) in [
-            ("HEAD".into(), self.head),
-            ("packed-refs".into(), self.refs),
-            ("config".into(), config),
-            ("index".into(), self.index),
-            (format!("{pack}.pack"), self.pack),
-            (format!("{pack}.idx"), self.pack_index),
-        ] {
+        let mut push = |path: String, object| {
             entries.push(WorkspaceEntry::File {
                 path: format!(".git/{path}"),
                 object,
                 executable: false,
-            });
+            })
+        };
+        push("HEAD".into(), self.head);
+        push("packed-refs".into(), self.refs);
+        push("config".into(), self.config);
+        push("index".into(), self.index);
+        for pack in self.packs.into_iter().chain(self.staged) {
+            if pack.pack_id.len() != 40 || !pack.pack_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid("invalid checkpoint Git pack"));
+            }
+            let path = format!("objects/pack/pack-{}", pack.pack_id);
+            push(format!("{path}.pack"), pack.pack);
+            push(format!("{path}.idx"), pack.pack_index);
         }
         Ok(())
     }
@@ -187,18 +235,31 @@ pub(crate) fn relative(path: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(crate) fn read_inventory(source: impl Read) -> Result<Vec<WorkspaceEntry>, StoreError> {
-    read_inventory_with_git(source, true)
+#[derive(Clone, Copy)]
+pub(crate) enum InventoryUse {
+    Verify,
+    Workspace { include_git: bool },
+}
+impl InventoryUse {
+    pub(crate) fn check(self, has_git: bool) -> Result<(), StoreError> {
+        match self {
+            Self::Workspace { include_git: false } if has_git => {
+                Err(StoreError::CheckpointGitNotRequested)
+            }
+            Self::Workspace { include_git: true } if !has_git => {
+                Err(StoreError::CheckpointGitMissing)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
-pub(crate) fn read_inventory_with_git(
+pub(crate) fn read_inventory(
     source: impl Read,
-    include_git: bool,
+    usage: InventoryUse,
 ) -> Result<Vec<WorkspaceEntry>, StoreError> {
     let mut inventory: Inventory = serde_json::from_reader(source)?;
-    if inventory.git.is_some() && !include_git {
-        return Err(StoreError::CheckpointGitNotRequested);
-    }
+    usage.check(inventory.git.is_some())?;
     let ordinary = inventory.entries.len();
     if let Some(git) = inventory.git {
         git.expand(&mut inventory.entries)?;

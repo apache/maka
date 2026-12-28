@@ -1254,6 +1254,32 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
         );
         fs::remove_file(flag).unwrap();
     }
+    fs::create_dir(source.join("excluded")).unwrap();
+    fs::write(source.join(".gitignore"), "excluded/\n").unwrap();
+    fs::write(source.join("excluded/proof"), "tracked").unwrap();
+    git(&["add", "-f", "excluded/proof"]);
+    fs::write(source.join("excluded/.git"), "gitdir: unrelated").unwrap();
+    {
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        assert!(
+            history
+                .publish_fenced(publish(), material(), &fence)
+                .await
+                .is_err()
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        assert!(
+            history
+                .publish_fenced_cancellable(publish(), material(), &fence, token)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    }
+    fs::remove_file(source.join("excluded/.git")).unwrap();
+    fs::remove_file(source.join("excluded/proof")).unwrap();
     git(&["update-index", "--skip-worktree", "proof"]);
     {
         let fence = store.fence_workspace(&workspace).await.unwrap();
@@ -1314,7 +1340,7 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
         .unwrap();
     let inventory: serde_json::Value = serde_json::from_reader(
         repo.objects()
-            .read(&checked.manifest.workspace.unwrap().inventory)
+            .read(&checked.manifest.workspace.as_ref().unwrap().inventory)
             .unwrap(),
     )
     .unwrap();
@@ -1324,7 +1350,34 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
             .next()
             .is_none()
     );
-    let pack: ObjectRef = serde_json::from_value(inventory["git"]["pack"].clone()).unwrap();
+    assert!(
+        !inventory["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "excluded")
+    );
+    let objects = repo.objects();
+    for (config, allowed) in [
+        ("[core]\nfilemode=false\nbare=false\n", true),
+        ("[core]\nfilemode=false\nhooksPath = outside\n", false),
+    ] {
+        let mut changed = inventory.clone();
+        changed["git"]["config"] = json!(objects.put(&mut config.as_bytes()).unwrap());
+        let mut manifest = checked.manifest.clone();
+        manifest.workspace.as_mut().unwrap().inventory = objects
+            .put(&mut serde_json::to_vec(&changed).unwrap().as_slice())
+            .unwrap();
+        let reference = objects
+            .put(&mut serde_json::to_vec(&manifest).unwrap().as_slice())
+            .unwrap();
+        assert_eq!(
+            VerifiedCheckpoint::verify(objects.as_ref(), reference).is_ok(),
+            allowed
+        );
+    }
+    let pack: ObjectRef =
+        serde_json::from_value(inventory["git"]["packs"][0]["pack"].clone()).unwrap();
     fs::remove_file(external.path().join("objects").join(pack.digest)).unwrap();
     assert!(
         storage
@@ -1332,4 +1385,151 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn git_history_reuses_reachable_packs_and_drops_superseded_content() {
+    use maka_event_log::{
+        checkpoints::{WorkspaceCapture, WorkspaceConsistency},
+        root_store::portable,
+    };
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("root");
+    let store = open(base.path(), true, None).await;
+    session(&store).await;
+    let history = store.history_checkpoints("session", scope()).await.unwrap();
+    let source = base.path().join("work");
+    fs::create_dir(&source).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    git(&source, &["init", "--template=", "-b", "main"]);
+    let workspace = store
+        .workspace(
+            cap_std::fs::Dir::open_ambient_dir(&source, cap_std::ambient_authority()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut revision = None;
+    let mut prior = Vec::new();
+    let mut staged = String::new();
+    fs::write(source.join("unchanged"), "outside the staged diff").unwrap();
+    git(&source, &["add", "unchanged"]);
+    let objects = root.join("history-checkpoints/objects");
+    for step in 0..4 {
+        if step == 3 {
+            git(&source, &["reset", "--hard", "HEAD~2"]);
+            git(&source, &["reflog", "expire", "--expire=now", "--all"]);
+            git(&source, &["prune", "--expire=now"]);
+        } else {
+            fs::write(source.join("version"), format!("v{step}")).unwrap();
+            git(&source, &["add", "version"]);
+            git(&source, &["commit", "-m", &format!("revision {step}")]);
+        }
+        if step == 0 {
+            fs::write(source.join("version"), "withdrawn").unwrap();
+            git(&source, &["add", "version"]);
+            staged = git(&source, &["rev-parse", ":version"]);
+        }
+        let mut publication = request();
+        publication.expected_revision = revision;
+        publication.workspace = Some(WorkspaceCapture {
+            root: source.clone(),
+            include_git: true,
+            consistency: WorkspaceConsistency::CallerConfirmedQuiescent,
+        });
+        let fence = store.fence_workspace(&workspace).await.unwrap();
+        let saved = head(
+            history
+                .publish_fenced(publication, material(), &fence)
+                .await
+                .unwrap()
+                .state,
+        );
+        drop(fence);
+        revision = Some(saved.revision);
+        let snapshot = history
+            .checkout_exact(saved.revision)
+            .await
+            .unwrap()
+            .manifest
+            .workspace
+            .unwrap();
+        let inventory: serde_json::Value = serde_json::from_reader(
+            fs::File::open(objects.join(snapshot.inventory.digest)).unwrap(),
+        )
+        .unwrap();
+        let repo = &inventory["git"];
+        let packs = repo["packs"].as_array().unwrap();
+        assert_eq!(packs.len(), if step == 3 { 1 } else { step + 1 });
+        if step != 3 {
+            assert!(packs.starts_with(&prior));
+        }
+        prior = packs.clone();
+        assert_eq!(repo["staged"].is_object(), step == 0);
+        if step == 0 {
+            let index: ObjectRef =
+                serde_json::from_value(repo["staged"]["pack_index"].clone()).unwrap();
+            let listing = std::process::Command::new("git")
+                .arg("show-index")
+                .current_dir(&source)
+                .stdin(fs::File::open(objects.join(index.digest)).unwrap())
+                .output()
+                .unwrap();
+            assert!(listing.status.success());
+            let listed = String::from_utf8(listing.stdout).unwrap();
+            assert!(listed.contains(staged.trim()));
+            assert!(!listed.contains(git(&source, &["rev-parse", "HEAD:unchanged"]).trim()));
+        }
+        if step != 2 {
+            continue;
+        }
+        let mut archive = Vec::new();
+        assert!(matches!(
+            portable::export(&root, "session", saved.revision, false, &mut archive),
+            Err(StoreError::CheckpointGitNotRequested)
+        ));
+        assert!(archive.is_empty());
+        portable::export(&root, "session", saved.revision, true, &mut archive).unwrap();
+        let file = base.path().join("portable.tar.gz");
+        fs::write(&file, archive).unwrap();
+        for allow in [false, true] {
+            let out = tempfile::tempdir().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let result = portable::open(
+                fs::File::open(&file).unwrap(),
+                out.path(),
+                scratch.path(),
+                1 << 30,
+                allow,
+            );
+            let path = out.path().join("workspace");
+            if !allow {
+                assert!(matches!(result, Err(StoreError::CheckpointGitNotRequested)));
+                assert!(!path.exists());
+                continue;
+            }
+            result.unwrap();
+            git(&path, &["fsck", "--full"]);
+            assert_eq!(git(&path, &["show", "HEAD:version"]), "v2");
+            assert_eq!(git(&path, &["show", "HEAD~2:version"]), "v0");
+            assert!(
+                !std::process::Command::new("git")
+                    .current_dir(&path)
+                    .args(["cat-file", "-e", staged.trim()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
 }

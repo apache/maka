@@ -300,6 +300,28 @@ async fn activation_continues_after_tools_without_source_roots_or_repeating_work
         );
         assert_eq!(events(&output)[0]["publication"]["head"], expected);
     }
+    let mut git_request = input.clone();
+    git_request["activationId"] = json!(Uuid::new_v4());
+    git_request["includeGit"] = json!(true);
+    let parent = env.base_dir().join("git-required");
+    std::fs::create_dir(&parent).unwrap();
+    let rejected = run(
+        command(
+            &env,
+            &env.base_dir().join("git-required-state"),
+            &parent,
+            &config,
+            &repository,
+        ),
+        &git_request,
+    )
+    .await;
+    assert_eq!(
+        terminal(&rejected),
+        json!({"status":"fatal_failure","reason":"checkpoint_does_not_include_git"})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
     input["tools"] = json!(["MissingTool"]);
     input["ceiling"]["tools"] = input["tools"].clone();
     let workspace = env.base_dir().join("missing-tool-parent");
@@ -1228,6 +1250,10 @@ async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
         String::from_utf8(result.stdout).unwrap()
     };
     git(&source, &["init", "--template=", "-b", "main"]);
+    git(&source, &["config", "core.filemode", "false"]);
+    git(&source, &["config", "core.autocrlf", "true"]);
+    fs::write(source.join("clean-crlf"), b"unchanged\r\n").unwrap();
+    git(&source, &["add", "clean-crlf"]);
     let file = "lib.rs";
     fs::write(source.join(file), "fn original() {}\n").unwrap();
     fs::write(source.join("deleted"), "remove me").unwrap();
@@ -1262,7 +1288,7 @@ async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
         &source,
         &[
             "config",
-            "remote.secondary.url",
+            "remote.team/origin.url",
             "git@example.org:relative/project.git",
         ],
     );
@@ -1339,11 +1365,19 @@ async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
                 fs::read_to_string(path.join("notes.txt")).unwrap(),
                 "untouched"
             );
+            assert_eq!(
+                git(&path, &["config", "--local", "core.filemode"]),
+                "false\n"
+            );
+            assert_eq!(
+                git(&path, &["config", "--local", "core.autocrlf"]),
+                "true\n"
+            );
             assert!(!path.join(".git/hooks/pre-commit").exists());
             let settings = fs::read_to_string(path.join(".git/config")).unwrap();
             assert!(settings.contains("https://example.org/team/project.git"));
             assert_eq!(
-                git(&path, &["remote", "get-url", "secondary"]),
+                git(&path, &["remote", "get-url", "team/origin"]),
                 "git@example.org:relative/project.git\n"
             );
             assert!(!settings.contains("fixture") && !settings.contains("private-identity"));

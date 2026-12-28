@@ -193,6 +193,7 @@ impl Owner {
                         admission
                             .as_ref()
                             .and_then(|guard| guard.physical.as_deref()),
+                        scope.cancellation.child_token(),
                     )
                     .await
                     .map(|value| response(value, mode, continuation))

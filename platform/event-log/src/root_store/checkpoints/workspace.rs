@@ -20,8 +20,8 @@
 //! Bounded directory capture. Caller attestations never become filesystem fencing.
 mod git;
 use super::*;
-pub(crate) use crate::checkpoints::workspace::read_inventory;
 use crate::checkpoints::workspace::{Inventory, relative};
+pub(crate) use crate::checkpoints::workspace::{InventoryUse, read_inventory, validate_config};
 use crate::checkpoints::{WorkspaceCapture, WorkspaceEntry, WorkspaceSnapshot};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -79,6 +79,14 @@ fn stamp(meta: &cap_std::fs::Metadata) -> Result<String, StoreError> {
     }
 }
 
+fn reject_nested(dir: &Dir) -> Result<(), StoreError> {
+    match dir.symlink_metadata(".git") {
+        Ok(_) => Err(invalid("nested checkpoint Git repository")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn scan(
     dir: &Dir,
     root: &Path,
@@ -131,12 +139,7 @@ fn scan(
             ));
         }
         if metadata.is_dir() && git.is_some() {
-            let child = parent.open_dir_nofollow(&name)?;
-            match child.symlink_metadata(".git") {
-                Ok(_) => return Err(invalid("nested checkpoint Git repository")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
+            reject_nested(&parent.open_dir_nofollow(&name)?)?;
         }
         output.insert(path.to_owned(), stamp(&metadata)?);
     }
@@ -148,6 +151,7 @@ fn scan(
             }
             let mut current = dir.try_clone()?;
             let mut prefix = String::new();
+            let mut pending = Vec::new();
             for part in file.split('/') {
                 if !prefix.is_empty() {
                     prefix.push('/');
@@ -162,15 +166,21 @@ fn scan(
                     return Err(invalid("unsupported tracked checkpoint file"));
                 }
                 if !output.contains_key(&prefix) {
-                    if !folded.insert(prefix.to_lowercase()) {
-                        return Err(invalid("checkpoint workspace path collision"));
-                    }
-                    output.insert(prefix.clone(), stamp(&meta)?);
+                    pending.push((prefix.clone(), stamp(&meta)?));
                 }
-                if !meta.is_dir() {
+                if meta.is_dir() {
+                    current = current.open_dir_nofollow(part)?;
+                    reject_nested(&current)?;
+                }
+                if prefix == *file || !meta.is_dir() {
+                    for (path, stamp) in pending {
+                        if !folded.insert(path.to_lowercase()) {
+                            return Err(invalid("checkpoint workspace path collision"));
+                        }
+                        output.insert(path, stamp);
+                    }
                     break;
                 }
-                current = current.open_dir_nofollow(part)?;
             }
         }
     }
@@ -225,6 +235,8 @@ pub(super) fn capture(
     request: &Request,
     source: &WorkspaceCapture,
     dir: &Dir,
+    base: Option<&Head>,
+    cancel: &CancellationToken,
 ) -> Result<WorkspaceSnapshot, StoreError> {
     if !source.root.is_absolute() {
         return Err(invalid("invalid checkpoint workspace binding"));
@@ -241,17 +253,20 @@ pub(super) fn capture(
     }
     validate_alias(dir, &source_path)?;
     let before_root = stamp(&dir.dir_metadata()?)?;
-    let mut git = source
+    let git = source
         .include_git
-        .then(|| git::Capture::open(dir, &source_path, objects.staging(request, "git")?))
+        .then(|| git::Capture::open(dir, &source_path, objects.staging(request, "git")?, cancel))
         .transpose()?;
     let before = scan(dir, &source_path, git.as_ref())?;
     let repository = git
-        .as_mut()
-        .map(|capture| capture.publish(&source_path, objects))
+        .as_ref()
+        .map(|capture| capture.publish(&source_path, objects, base))
         .transpose()?;
     let mut entries = Vec::new();
     for (path, expected) in &before {
+        if cancel.is_cancelled() {
+            return Err(invalid("checkpoint capture cancelled"));
+        }
         objects.owner.validate_current()?;
         let (parent, name) = parent(dir, path)?;
         let metadata = parent.symlink_metadata(&name)?;
@@ -394,33 +409,29 @@ pub(super) fn inventory(
     objects: &Objects,
     snapshot: &WorkspaceSnapshot,
 ) -> Result<Vec<WorkspaceEntry>, StoreError> {
-    read_inventory(objects.read(&snapshot.inventory)?)
+    read_inventory(
+        std::io::BufReader::new(objects.read(&snapshot.inventory)?),
+        InventoryUse::Verify,
+    )
 }
 
 pub(super) fn verify(objects: &Objects, snapshot: &WorkspaceSnapshot) -> Result<(), StoreError> {
     for entry in inventory(objects, snapshot)? {
-        if let WorkspaceEntry::File { object, .. } = entry {
-            objects.read(&object)?;
+        if let WorkspaceEntry::File { object, path, .. } = entry {
+            let file = objects.read(&object)?;
+            if path == ".git/config" {
+                validate_config(file)?;
+            }
         }
     }
     Ok(())
 }
 
 /// The caller supplies an exclusively owned, empty destination.
-pub(super) fn materialize_in(
-    objects: &Objects,
-    snapshot: &WorkspaceSnapshot,
-    dir: &Dir,
-) -> Result<(), StoreError> {
-    materialize_entries(inventory(objects, snapshot)?, dir, |object| {
-        objects.read(object)
-    })
-}
-
 pub(super) fn materialize_entries(
     entries: Vec<WorkspaceEntry>,
     dir: &Dir,
-    open: impl Fn(&ObjectRef) -> Result<std::fs::File, StoreError>,
+    mut open: impl FnMut(&ObjectRef) -> Result<std::fs::File, StoreError>,
 ) -> Result<(), StoreError> {
     if dir.entries()?.next().is_some() {
         return Err(invalid("checkpoint workspace destination is occupied"));
@@ -438,6 +449,11 @@ pub(super) fn materialize_entries(
             } => {
                 let (parent, name) = parent(dir, path)?;
                 let mut source = open(object)?;
+                if path == ".git/config" {
+                    use std::io::Seek;
+                    validate_config(&mut source)?;
+                    source.rewind()?;
+                }
                 let mut options = OpenOptions::new();
                 options
                     .write(true)

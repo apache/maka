@@ -317,6 +317,10 @@ impl HistoryCheckpoints {
             let (head, manifest) = selected_checkpoint(&log, &objects, &request.scope, &request.session, request.operation.revision).await?;
             let Manifest { workspace, history, .. } = manifest;
             let workspace = workspace.ok_or_else(|| invalid("checkpoint has no workspace"))?;
+            let entries = workspace::read_inventory(
+                std::io::BufReader::new(objects.read(&workspace.inventory)?),
+                workspace::InventoryUse::Workspace { include_git: request.operation.include_git },
+            )?;
             let current = log.get_session::<Value>(&request.session).await?.ok_or(StoreError::SessionNotFound)?;
             if current.archived { return Err(invalid("archived Session cannot be restored")); }
             let prepared = PreparedRestore { head, history, workspace, path: parent_path.join(&name) };
@@ -334,7 +338,7 @@ impl HistoryCheckpoints {
             slot.create(&gates)?;
             let destination = fence.directory()?;
             let identity = directory_identity(destination)?;
-            workspace::materialize_in(&objects, &prepared.workspace, destination)?;
+            workspace::materialize_entries(entries, destination, |object| objects.read(object))?;
             directory.open(".")?.sync_all()?;
             let key = request.key()?;
             let identity = serde_json::to_string(&identity)?;

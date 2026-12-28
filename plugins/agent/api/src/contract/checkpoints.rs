@@ -356,6 +356,8 @@ pub struct CheckpointArtifactChunk {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCheckpointRestore")]
 pub struct SessionCheckpointRestore {
+    #[serde(default)]
+    pub include_git: bool,
     pub checkpoint: HistoryCheckpointRead,
     /// Absolute parent path. The Host captures and validates its directory identity.
     #[schemars(length(min = 1))]

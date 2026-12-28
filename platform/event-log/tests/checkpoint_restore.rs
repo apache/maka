@@ -130,6 +130,7 @@ async fn prepare_in_child(base: &Path) {
     fs::create_dir(&parent).unwrap();
     let directory = open_directory(&parent);
     let operation = RestoreOperation {
+        include_git: false,
         operation: Uuid::from_u128(4),
         fingerprint: "d".repeat(64),
         revision: head.revision,

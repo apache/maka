@@ -183,6 +183,7 @@ impl Owner {
                 .map_err(|_| "agent_directory_unavailable")?
                 .map_err(|_| "agent_directory_unavailable")?;
                 let request = storage::RestoreOperation {
+                    include_git: input.include_git,
                     operation: operation.operation,
                     fingerprint,
                     revision: storage::Revision(input.checkpoint.revision),

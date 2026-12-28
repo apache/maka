@@ -112,6 +112,7 @@ pub struct HandoffStart {
     manifest: Manifest,
     snapshot: Option<std::fs::File>,
     prior: Option<Record>,
+    workspace: crate::checkpoints::repository::VerifiedWorkspace,
 }
 impl HandoffStart {
     pub fn manifest(&self) -> &Manifest {
@@ -195,7 +196,7 @@ impl RootStore {
                 read_record(db, operation)
             })
             .await?;
-        let (head, manifest, snapshot) = if let Some(record) = &prior {
+        let (head, manifest, snapshot, workspace) = if let Some(record) = &prior {
             if record.identity != identity || record.directory.is_none() {
                 return Err(invalid(
                     "handoff preparation incomplete or identity conflict",
@@ -205,12 +206,24 @@ impl RootStore {
                 record.prepared.head.clone(),
                 record.prepared.manifest.clone(),
                 None,
+                Default::default(),
             )
         } else {
-            let checkout = storage
-                .checkout_exact(grant.binding.identity.clone(), revision)
+            let (checkout, entries) = storage
+                .checkout(
+                    grant.binding.identity.clone(),
+                    revision,
+                    workspace::InventoryUse::Workspace {
+                        include_git: request.include_git,
+                    },
+                )
                 .await?;
-            (checkout.head, checkout.manifest, Some(checkout.snapshot))
+            (
+                checkout.head,
+                checkout.manifest,
+                Some(checkout.snapshot),
+                entries,
+            )
         };
         validate_source(grant, &manifest)?;
         Ok(HandoffStart {
@@ -219,6 +232,7 @@ impl RootStore {
             head,
             manifest,
             snapshot,
+            workspace,
             prior,
         })
     }
@@ -371,17 +385,6 @@ async fn materialize_handoff(
             .canonicalize()?
             .join(handoff_name(request.operation)),
     };
-    let entries = prepared
-        .manifest
-        .workspace
-        .as_ref()
-        .map(|snapshot| {
-            crate::checkpoints::workspace::read_inventory_with_git(
-                objects.read(&snapshot.inventory)?,
-                request.include_git,
-            )
-        })
-        .transpose()?;
     let expected = serde_json::to_string(&start.identity)?;
     let data = serde_json::to_string(&prepared)?;
     let operation = request.operation.to_string();
@@ -397,9 +400,13 @@ async fn materialize_handoff(
     slot.create(gates)?;
     let fence = slot.fence();
     let destination = fence.directory()?;
-    if let Some(entries) = entries {
-        workspace::materialize_entries(entries, destination, |object| objects.read(object))?;
-    }
+    let mut packs = start.workspace.packs;
+    workspace::materialize_entries(start.workspace.entries, destination, |object| {
+        match packs.remove(&object.digest) {
+            Some(file) => Ok(file),
+            None => objects.read(object),
+        }
+    })?;
     parent.directory().open(".")?.sync_all()?;
     let inode = serde_json::to_string(&DirectoryIdentity::capture(destination)?)?;
     log.connection.run(move |db| {

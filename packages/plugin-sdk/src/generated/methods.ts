@@ -6969,6 +6969,7 @@ export interface ServiceMethods {
        * unchanged local Session. It never starts a model/tool call or rewinds history.
        */
       input: {
+        includeGit?: boolean;
         checkpoint: AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead;
         /**
          * Absolute parent path. The Host captures and validates its directory identity.
@@ -11997,6 +11998,7 @@ export interface AgentSessionCheckpointRestoreReceiptInput_RecoveryContract {
  * unchanged local Session. It never starts a model/tool call or rewinds history.
  */
 export interface AgentSessionCheckpointRestoreReceiptInput_AgentSessionCheckpointRestore {
+  includeGit?: boolean;
   checkpoint: AgentSessionCheckpointRestoreReceiptInput_AgentHistoryCheckpointRead;
   /**
    * Absolute parent path. The Host captures and validates its directory identity.

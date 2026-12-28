@@ -18,7 +18,11 @@
  */
 
 use super::*;
-use crate::checkpoints::workspace::{GitSnapshot, git_config, remote_url};
+use crate::checkpoints::workspace::{
+    GitPack, GitSnapshot, MAX_HISTORY_PACKS, remote_name, remote_url,
+};
+use std::io::{BufReader, Seek};
+use std::time::{Duration, Instant};
 use std::{
     fs::{self, File},
     process::{Command, Stdio},
@@ -26,12 +30,15 @@ use std::{
 
 type Stamps = BTreeMap<String, String>;
 
-pub(super) struct Capture {
+pub(super) struct Capture<'a> {
     source: Dir,
     before: Stamps,
     pub tracked: BTreeSet<String>,
     scratch: std::path::PathBuf,
-    remotes: BTreeMap<String, String>,
+    head: String,
+    roots: BTreeSet<String>,
+    staged_tree: String,
+    cancel: &'a CancellationToken,
 }
 
 fn inspect(dir: &Dir, prefix: &str, stamps: &mut Stamps) -> Result<(), StoreError> {
@@ -99,9 +106,12 @@ fn inspect(dir: &Dir, prefix: &str, stamps: &mut Stamps) -> Result<(), StoreErro
 
 fn git(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
+    command.env_clear();
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmp);
+    }
     command
         .current_dir(dir)
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_DIR", dir.join(".git"))
         .env("GIT_WORK_TREE", dir)
@@ -121,16 +131,56 @@ fn git(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn run(cmd: &mut Command) -> Result<String, StoreError> {
-    let result = cmd.output()?;
-    if !result.status.success() || !result.stderr.is_empty() {
-        let action = cmd.get_args().next().unwrap_or_default().to_string_lossy();
+fn run(cmd: &mut Command, cancel: &CancellationToken) -> Result<String, StoreError> {
+    let mut output = tempfile::tempfile()?;
+    execute(cmd.stdout(output.try_clone()?), cancel)?;
+    output.rewind()?;
+    let mut text = String::new();
+    output.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn execute(cmd: &mut Command, cancel: &CancellationToken) -> Result<(), StoreError> {
+    let action = cmd
+        .get_args()
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if cancel.is_cancelled() {
+        return Err(invalid("checkpoint Git cancelled"));
+    }
+    // Keep pipe capacity out of the wait loop, even for a large index or pack.
+    let mut errors = tempfile::tempfile()?;
+    let mut child = cmd.stderr(errors.try_clone()?).spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.is_cancelled() || started.elapsed() >= Duration::from_secs(180) {
+            let killed = child.kill();
+            child.wait()?;
+            killed?;
+            let reason = if cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "timed out"
+            };
+            return Err(invalid(format!("checkpoint Git {action} {reason}")));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
+        errors.rewind()?;
+        let mut snippet = Vec::new();
+        errors.take(512).read_to_end(&mut snippet)?;
+        let reason = String::from_utf8_lossy(&snippet).replace(char::is_control, " ");
         return Err(invalid(format!(
-            "checkpoint Git {action} rejected repository ({})",
-            result.status
+            "checkpoint Git {action} failed ({status}): {reason}"
         )));
     }
-    String::from_utf8(result.stdout).map_err(|_| invalid("non-UTF8 Git metadata"))
+    Ok(())
 }
 
 fn oid(text: &str) -> Result<&str, StoreError> {
@@ -140,13 +190,17 @@ fn oid(text: &str) -> Result<&str, StoreError> {
     Ok(text)
 }
 
-fn remotes(dir: &Path, config: File) -> Result<BTreeMap<String, String>, StoreError> {
-    let mut remotes = BTreeMap::new();
-    let settings = run(git(
-        dir,
-        &["config", "--file", "-", "--no-includes", "--null", "--list"],
-    )
-    .stdin(config))?;
+fn safe_config(dir: &Path, config: File, cancel: &CancellationToken) -> Result<String, StoreError> {
+    let (mut filemode, mut autocrlf, mut eol) = ("true", "false", "native");
+    let mut remotes = BTreeMap::<String, String>::new();
+    let settings = run(
+        git(
+            dir,
+            &["config", "--file", "-", "--no-includes", "--null", "--list"],
+        )
+        .stdin(config),
+        cancel,
+    )?;
     for record in settings.split_terminator('\0') {
         let (key, value) = record.split_once('\n').unwrap_or((record, ""));
         if key.starts_with("extensions.")
@@ -161,23 +215,46 @@ fn remotes(dir: &Path, config: File) -> Result<BTreeMap<String, String>, StoreEr
                 "unsupported checkpoint Git repository configuration",
             ));
         }
+        match key {
+            "core.filemode" => filemode = value,
+            "core.autocrlf" => autocrlf = value,
+            "core.eol" => eol = value,
+            _ => {}
+        }
         if let Some(name) = key
             .strip_prefix("remote.")
             .and_then(|n| n.strip_suffix(".url"))
+            && remote_name(name)
             && let Some(address) = remote_url(value)
             && remotes.insert(name.into(), address).is_some()
         {
             return Err(invalid("multiple checkpoint Git fetch URLs"));
         }
     }
-    Ok(remotes)
+    if !matches!(filemode, "true" | "false")
+        || !matches!(autocrlf, "true" | "false" | "input")
+        || !matches!(eol, "lf" | "crlf" | "native")
+    {
+        return Err(invalid("unsupported checkpoint Git working tree settings"));
+    }
+    let mut config = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfilemode = {filemode}\n\tautocrlf = {autocrlf}\n\teol = {eol}\n"
+    );
+    for (name, url) in remotes {
+        config.push_str(&format!(
+            "[remote \"{name}\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/{name}/*\n"
+        ));
+    }
+    validate_config(config.as_bytes())?;
+    Ok(config)
 }
 
 fn stage_metadata(
     source: &Dir,
     before: &Stamps,
     temp: &Path,
-) -> Result<BTreeMap<String, String>, StoreError> {
+    cancel: &CancellationToken,
+) -> Result<(), StoreError> {
     let metadata = temp.join(".git");
     fs::create_dir_all(metadata.join("objects"))?;
     fs::create_dir(metadata.join("refs"))?;
@@ -210,19 +287,21 @@ fn stage_metadata(
             }
         }
     }
-    let remotes = remotes(
+    let config = safe_config(
         temp,
         config.ok_or_else(|| invalid("missing checkpoint Git config"))?,
+        cancel,
     )?;
-    fs::write(temp.join("config"), git_config(&remotes)?)?;
-    Ok(remotes)
+    fs::write(temp.join("config"), config)?;
+    Ok(())
 }
 
-impl Capture {
+impl<'a> Capture<'a> {
     pub(super) fn open(
         dir: &Dir,
         root: &Path,
         scratch: std::path::PathBuf,
+        cancel: &'a CancellationToken,
     ) -> Result<Self, StoreError> {
         let source = dir.open_dir_nofollow(".git").map_err(|e| {
             invalid(format!(
@@ -239,7 +318,7 @@ impl Capture {
         }
         fs::create_dir(&scratch)?;
         let temp = scratch.as_path();
-        let remotes = stage_metadata(&source, &before, temp)?;
+        stage_metadata(&source, &before, temp, cancel)?;
         let objects = root.join(".git/objects");
         let separator = if cfg!(windows) { b';' } else { b':' };
         if objects.as_os_str().as_encoded_bytes().contains(&separator) {
@@ -250,13 +329,14 @@ impl Capture {
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects);
             command
         };
+        let run = |cmd: &mut Command| run(cmd, cancel);
         let head = run(&mut from_source(&[
             "rev-parse",
             "--verify",
             "HEAD^{commit}",
         ]))?;
         let head = oid(head.trim())?;
-        let mut roots = vec![head.to_owned()];
+        let mut roots = BTreeSet::from([head.to_owned()]);
         let reference = fs::read_to_string(temp.join(".git/HEAD"))?;
         let mut refs = String::new();
         let reference = reference.trim_end();
@@ -280,7 +360,7 @@ impl Capture {
             if !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") {
                 return Err(invalid("unsupported checkpoint Git reference"));
             }
-            roots.push(oid(id)?.to_owned());
+            roots.insert(oid(id)?.to_owned());
             if reference.strip_prefix("ref: ") == Some(name)
                 && name.starts_with("refs/heads/")
                 && id == head
@@ -318,19 +398,21 @@ impl Capture {
             tracked.insert(path.to_owned());
         }
         let tree = run(&mut from_source(&["write-tree"]))?;
-        roots.push(oid(tree.trim())?.to_owned());
+        let staged_tree = oid(tree.trim())?.to_owned();
         let index = temp.join("index");
         run(from_source(&["read-tree", tree.trim()]).env("GIT_INDEX_FILE", &index))?;
         if run(from_source(&list).env("GIT_INDEX_FILE", &index))? != staged {
             return Err(invalid("checkpoint cannot represent Git index flags"));
         }
-        fs::write(temp.join("roots"), roots.join("\n") + "\n")?;
         Ok(Self {
             source,
             before,
             tracked,
             scratch,
-            remotes,
+            head: head.to_owned(),
+            roots,
+            staged_tree,
+            cancel,
         })
     }
 
@@ -345,33 +427,126 @@ impl Capture {
         Ok(())
     }
 
+    fn previous(
+        &self,
+        objects: &Objects,
+        base: Option<&Head>,
+        source: &Path,
+    ) -> Result<(Vec<GitPack>, BTreeSet<String>), StoreError> {
+        let Some(base) = base else {
+            return Ok(Default::default());
+        };
+        let Some(workspace) = objects.manifest(&base.manifest)?.workspace else {
+            return Ok(Default::default());
+        };
+        let inventory: Inventory =
+            serde_json::from_reader(BufReader::new(objects.read(&workspace.inventory)?))?;
+        let Some(repo) = inventory.git else {
+            return Ok(Default::default());
+        };
+        if repo.packs.len() >= MAX_HISTORY_PACKS {
+            return Ok(Default::default());
+        }
+        let mut head = String::new();
+        objects.read(&repo.head)?.read_to_string(&mut head)?;
+        let mut refs = String::new();
+        objects.read(&repo.refs)?.read_to_string(&mut refs)?;
+        let mut old = BTreeSet::new();
+        let mut tip = head.trim_end();
+        for line in refs.lines() {
+            let (id, name) = line
+                .split_once(' ')
+                .ok_or_else(|| invalid("invalid retained Git refs"))?;
+            if tip.strip_prefix("ref: ") == Some(name) {
+                tip = id;
+            }
+            old.insert(oid(id)?.to_owned());
+        }
+        old.insert(oid(tip)?.to_owned());
+        // Reuse only history still reachable after a ref deletion or rewrite.
+        // Never carry an old index pack into a later publication.
+        for missing in old.difference(&self.roots) {
+            if missing != tip {
+                return Ok(Default::default());
+            }
+            // After a reset and prune the old tip may no longer exist locally.
+            let mut input = tempfile::tempfile()?;
+            writeln!(input, "{tip}")?;
+            input.rewind()?;
+            let kind = run(
+                git(&self.scratch, &["cat-file", "--batch-check=%(objecttype)"])
+                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", source)
+                    .stdin(input),
+                self.cancel,
+            )?;
+            if kind.trim() != "commit" {
+                return Ok(Default::default());
+            }
+            let mut cmd = git(
+                &self.scratch,
+                &["rev-list", "--max-count=1", tip, "--not", &self.head, "--"],
+            );
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", source);
+            if !run(&mut cmd, self.cancel)?.is_empty() {
+                return Ok(Default::default());
+            }
+        }
+        if objects.is_local() {
+            for pack in &repo.packs {
+                objects.read(&pack.pack)?;
+                objects.read(&pack.pack_index)?;
+            }
+        }
+        Ok((repo.packs, old))
+    }
+
+    fn staged_objects(&self, source: &Path) -> Result<BTreeSet<String>, StoreError> {
+        // Passing a bare index tree to pack-objects --revs can include the
+        // entire tree. List just the changed subtrees and blobs, plus its root.
+        let diff = run(
+            git(
+                &self.scratch,
+                &[
+                    "diff-tree",
+                    "--raw",
+                    "--no-renames",
+                    "--no-abbrev",
+                    "-r",
+                    "-t",
+                    "HEAD^{tree}",
+                    &self.staged_tree,
+                    "--",
+                ],
+            )
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", source),
+            self.cancel,
+        )?;
+        let mut changed = BTreeSet::new();
+        for line in diff.lines() {
+            let id = line
+                .split_whitespace()
+                .nth(3)
+                .ok_or_else(|| invalid("missing Git diff object"))?;
+            let id = oid(id)?;
+            if id != "0000000000000000000000000000000000000000" {
+                changed.insert(id.to_owned());
+            }
+        }
+        if !diff.is_empty() {
+            changed.insert(self.staged_tree.clone());
+        }
+        Ok(changed)
+    }
+
     pub(super) fn publish(
-        &mut self,
+        &self,
         root: &Path,
         objects: &Objects,
+        base: Option<&Head>,
     ) -> Result<GitSnapshot, StoreError> {
-        let temp = self.scratch.as_path();
-        run(git(
-            temp,
-            &[
-                "pack-objects",
-                "--stdout",
-                "--revs",
-                "--quiet",
-                "--threads=2",
-            ],
-        )
-        .env(
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            root.join(".git/objects"),
-        )
-        .stdin(File::open(temp.join("roots"))?)
-        .stdout(File::create_new(temp.join("data.pack"))?))?;
-        let id = run(&mut git(
-            temp,
-            &["index-pack", "--strict", "--threads=2", "data.pack"],
-        ))?;
-        let pack_id = oid(id.trim())?.to_owned();
+        let temp = &self.scratch;
+        let source = root.join(".git/objects");
+        let (mut packs, previous) = self.previous(objects, base, &source)?;
         let publish = |name: &str| {
             let path = temp.join(name);
             let mut file = File::open(&path)?;
@@ -384,15 +559,72 @@ impl Capture {
             }
             Ok::<_, StoreError>(reference)
         };
-        publish("config")?;
+        let pack = |name: &str,
+                    roots: &BTreeSet<String>,
+                    exclude: Option<&BTreeSet<String>>|
+         -> Result<Option<GitPack>, StoreError> {
+            let mut cmd = git(
+                temp,
+                &[
+                    "pack-objects",
+                    "--stdout",
+                    "--non-empty",
+                    "--quiet",
+                    "--threads=2",
+                ],
+            );
+            if exclude.is_some() {
+                cmd.arg("--revs");
+            }
+            let empty = BTreeSet::new();
+            let exclude = exclude.unwrap_or(&empty);
+            if roots.is_subset(exclude) {
+                return Ok(None);
+            }
+            let mut revisions = tempfile::tempfile()?;
+            for id in roots.difference(exclude) {
+                writeln!(revisions, "{id}")?;
+            }
+            for id in exclude {
+                writeln!(revisions, "^{id}")?;
+            }
+            revisions.rewind()?;
+            let data = format!("{name}.pack");
+            let path = temp.join(&data);
+            execute(
+                cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &source)
+                    .stdin(revisions)
+                    .stdout(File::create_new(&path)?),
+                self.cancel,
+            )?;
+            if fs::metadata(path)?.len() == 0 {
+                return Ok(None);
+            }
+            let id = run(
+                git(temp, &["index-pack", "--strict", "--threads=2", &data])
+                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &source),
+                self.cancel,
+            )?;
+            Ok(Some(GitPack {
+                pack_id: oid(id.trim())?.to_owned(),
+                pack: publish(&data)?,
+                pack_index: publish(&format!("{name}.idx"))?,
+            }))
+        };
+        if let Some(delta) = pack("history", &self.roots, Some(&previous))? {
+            packs.push(delta);
+        }
+        if packs.is_empty() {
+            return Err(invalid("missing Git history pack"));
+        }
+        let staged = pack("staged", &self.staged_objects(&source)?, None)?;
         Ok(GitSnapshot {
             head: publish("HEAD")?,
             refs: publish("packed-refs")?,
             index: publish("index")?,
-            pack_id,
-            pack: publish("data.pack")?,
-            pack_index: publish("data.idx")?,
-            remotes: std::mem::take(&mut self.remotes),
+            config: publish("config")?,
+            packs,
+            staged,
         })
     }
 }

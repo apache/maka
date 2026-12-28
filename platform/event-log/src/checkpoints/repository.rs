@@ -19,6 +19,7 @@
 
 //! Checkpoint authority independent of worker Roots. Implementations are trusted
 //! assembly capabilities, not grants to execute a Session.
+use super::workspace::{InventoryUse, WorkspaceEntry, read_inventory, validate_config};
 use super::{Head, Manifest, ObjectRef, Revision, Scope, invalid, valid_digest};
 use crate::{StoreError, connection::BoxFuture};
 use serde::{Deserialize, Serialize};
@@ -120,17 +121,25 @@ pub struct VerifiedCheckpoint {
     reference: ObjectRef,
     manifest: Manifest,
 }
+#[derive(Default)]
+pub(crate) struct VerifiedWorkspace {
+    pub entries: Vec<WorkspaceEntry>,
+    pub packs: std::collections::BTreeMap<String, File>,
+}
+type VerifiedFiles = (VerifiedCheckpoint, File, VerifiedWorkspace);
+
 impl VerifiedCheckpoint {
     pub fn verify(
         objects: &dyn ImmutableObjectStore,
         reference: ObjectRef,
     ) -> Result<Self, StoreError> {
-        Self::read_verified(objects, reference).map(|(verified, _)| verified)
+        Self::read_verified(objects, reference, InventoryUse::Verify).map(|(verified, ..)| verified)
     }
     fn read_verified(
         objects: &dyn ImmutableObjectStore,
         reference: ObjectRef,
-    ) -> Result<(Self, File), StoreError> {
+        usage: InventoryUse,
+    ) -> Result<VerifiedFiles, StoreError> {
         let manifest: Manifest = serde_json::from_reader(objects.read(&reference)?)?;
         Source {
             root_id: manifest.root_id.clone(),
@@ -141,17 +150,30 @@ impl VerifiedCheckpoint {
         if manifest.history.object.bytes == 0 {
             return Err(invalid("checkpoint history is empty"));
         }
+        let entries = if let Some(ws) = &manifest.workspace {
+            read_inventory(std::io::BufReader::new(objects.read(&ws.inventory)?), usage)?
+        } else {
+            usage.check(false)?;
+            Vec::new()
+        };
         let snapshot = objects.read(&manifest.history.object)?;
-        if let Some(workspace) = &manifest.workspace {
-            for entry in super::workspace::read_inventory(objects.read(&workspace.inventory)?)? {
-                if let super::WorkspaceEntry::File { object, .. } = entry {
-                    objects.read(&object)?;
+        let mut packs = std::collections::BTreeMap::new();
+        for entry in &entries {
+            if let WorkspaceEntry::File { object, path, .. } = entry {
+                let file = objects.read(object)?;
+                if path == ".git/config" {
+                    validate_config(file)?;
+                } else if matches!(usage, InventoryUse::Workspace { .. })
+                    && path.starts_with(".git/objects/pack/")
+                {
+                    packs.insert(object.digest.clone(), file);
                 }
             }
         }
         Ok((
             Self::captured(objects.identity(), reference, manifest),
             snapshot,
+            VerifiedWorkspace { entries, packs },
         ))
     }
     // Only the Root capture pipeline can attest newly written, durable local material.
@@ -255,6 +277,16 @@ impl Storage {
         identity: SessionIdentity,
         revision: Revision,
     ) -> Result<super::Checkout, StoreError> {
+        self.checkout(identity, revision, InventoryUse::Verify)
+            .await
+            .map(|(checkout, _)| checkout)
+    }
+    pub(crate) async fn checkout(
+        &self,
+        identity: SessionIdentity,
+        revision: Revision,
+        usage: InventoryUse,
+    ) -> Result<(super::Checkout, VerifiedWorkspace), StoreError> {
         if identity.agent != self.agent {
             return Err(invalid("checkpoint agent binding differs"));
         }
@@ -270,21 +302,24 @@ impl Storage {
         let source = head.binding.source.clone();
         let objects = self.objects.clone();
         let reference = head.head.manifest.clone();
-        let (manifest, snapshot) = tokio::task::spawn_blocking(move || {
-            let (verified, snapshot) =
-                VerifiedCheckpoint::read_verified(objects.as_ref(), reference)?;
+        let (manifest, snapshot, entries) = tokio::task::spawn_blocking(move || {
+            let (verified, snapshot, entries) =
+                VerifiedCheckpoint::read_verified(objects.as_ref(), reference, usage)?;
             verified.validate_source(&source)?;
-            Ok::<_, StoreError>((verified.manifest, snapshot))
+            Ok::<_, StoreError>((verified.manifest, snapshot, entries))
         })
         .await
         .map_err(|_| StoreError::OperationUnknown)??;
         if self.sessions.read_head(identity).await?.as_ref() != Some(&head) {
             return Err(invalid("checkpoint revision unavailable"));
         }
-        Ok(super::Checkout {
-            head: head.head,
-            manifest,
-            snapshot,
-        })
+        Ok((
+            super::Checkout {
+                head: head.head,
+                manifest,
+                snapshot,
+            },
+            entries,
+        ))
     }
 }
