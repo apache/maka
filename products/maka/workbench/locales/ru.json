@@ -5202,5 +5202,6 @@
   "Original message is unavailable": "Исходное сообщение недоступно",
   "Return to previous position": "Вернуться к предыдущей позиции",
   "Clear search to clear finished automations": "Очистите поиск, чтобы удалить завершённые автоматизации",
-  "Could not copy to the clipboard. Select the link manually.": "Не удалось скопировать в буфер обмена. Выделите ссылку вручную."
+  "Could not copy to the clipboard. Select the link manually.": "Не удалось скопировать в буфер обмена. Выделите ссылку вручную.",
+  "Single-file mode": "Режим одного файла"
 }

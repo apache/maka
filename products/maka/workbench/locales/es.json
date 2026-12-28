@@ -5202,5 +5202,6 @@
   "Original message is unavailable": "El mensaje original no está disponible",
   "Return to previous position": "Volver a la posición anterior",
   "Clear search to clear finished automations": "Borra la búsqueda para eliminar las automatizaciones finalizadas",
-  "Could not copy to the clipboard. Select the link manually.": "No se pudo copiar al portapapeles. Selecciona el enlace manualmente."
+  "Could not copy to the clipboard. Select the link manually.": "No se pudo copiar al portapapeles. Selecciona el enlace manualmente.",
+  "Single-file mode": "Modo de un solo archivo"
 }
