@@ -621,32 +621,59 @@ test('formatQuickToolSummary emits at most one core dimension in priority order 
 
   assert.deepEqual(
     collectSharedSwitchFootnotes([
-      { key: 'screenshot-ui/tool', title: 'Screenshot', sharesSwitchWith: [] },
-      { key: 'quick-library-ui/links', title: 'Quick Links', sharesSwitchWith: ['Text Snippets'] },
       {
-        key: 'quick-library-ui/snippets',
-        title: 'Text Snippets',
-        sharesSwitchWith: ['Quick Links'],
+        key: 'screenshot-ui/tool',
+        title: 'Screenshot',
+        group: { id: 'g-shot' },
+        sharesSwitchWith: [],
       },
-      // Duplicate titles still retain distinct keys so <Each> keys never collide.
-      { key: 'community-links/tool', title: 'Quick Links', sharesSwitchWith: ['Extra'] },
-    ]),
-    [
       {
         key: 'quick-library-ui/links',
         title: 'Quick Links',
-        sharedWith: ['Text Snippets'],
+        group: { id: 'g-library' },
+        sharesSwitchWith: ['Text Snippets'],
       },
       {
         key: 'quick-library-ui/snippets',
         title: 'Text Snippets',
-        sharedWith: ['Quick Links'],
+        group: { id: 'g-library' },
+        sharesSwitchWith: ['Quick Links'],
       },
+      // Three-tool shared group also collapses to a single combined footnote.
+      {
+        key: 'suite-ui/a',
+        title: 'Alpha',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Beta', 'Gamma'],
+      },
+      {
+        key: 'suite-ui/b',
+        title: 'Beta',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Alpha', 'Gamma'],
+      },
+      {
+        key: 'suite-ui/c',
+        title: 'Gamma',
+        group: { id: 'g-suite' },
+        sharesSwitchWith: ['Alpha', 'Beta'],
+      },
+      // Separate group with overlapping title retains its own distinct group key.
       {
         key: 'community-links/tool',
         title: 'Quick Links',
-        sharedWith: ['Extra'],
+        group: { id: 'g-community' },
+        sharesSwitchWith: ['Extra'],
       },
+      // Entries without a group object deduplicate by sorted member names.
+      { key: 'ungrouped/one', title: 'One', group: null, sharesSwitchWith: ['Two'] },
+      { key: 'ungrouped/two', title: 'Two', group: null, sharesSwitchWith: ['One'] },
+    ]),
+    [
+      { key: 'g-library', names: ['Quick Links', 'Text Snippets'] },
+      { key: 'g-suite', names: ['Alpha', 'Beta', 'Gamma'] },
+      { key: 'g-community', names: ['Quick Links', 'Extra'] },
+      { key: 'members:One\0Two', names: ['One', 'Two'] },
     ],
   );
 });

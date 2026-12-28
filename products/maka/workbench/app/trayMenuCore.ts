@@ -21,6 +21,7 @@ export const TRAY_MENU_CONFIG_VERSION = 1 as const;
 export const TRAY_MENU_STORAGE_KEY = 'tray-menu-preferences';
 export const MAX_INLINE_TRAY_TOOLS = 5;
 export const MORE_TRAY_TOOLS_SYMBOL = 'ellipsis.circle';
+export const DEFAULT_TRAY_TOOL_SYMBOL = 'bolt';
 
 export type TrayClickMode = 'menu' | 'focus' | 'quick-launcher';
 
@@ -50,8 +51,30 @@ export const TRAY_SYSTEM_ACTION_SYMBOLS: Readonly<Record<TraySystemActionId, str
   quit: 'power',
 };
 
+export const TRAY_TOOL_SYMBOLS: Readonly<Record<string, string>> = {
+  'screenshot-ui/tool/capture': 'camera.viewfinder',
+  'clipboard-history-ui/tool/history': 'doc.on.clipboard',
+  'quick-notes-ui/tool/notes': 'note.text',
+  'quick-notes-ui/todos/todos': 'checklist',
+  'calculator-ui/tool/calc': 'plus.forwardslash.minus',
+  'quick-library-ui/links/links': 'link',
+  'quick-library-ui/snippets/snippets': 'chevron.left.forwardslash.chevron.right',
+  'quick-chat-ui/tool/baka': 'sparkles',
+  'quick-chat-ui/tool/sessions': 'bubble.left.and.bubble.right',
+  'quick-qa-ui/tool/history': 'questionmark.circle',
+  'dictation-ui/tool/start': 'mic',
+  'applications-ui/tool/search': 'square.grid.2x2',
+  'file-search-ui/tool/search': 'doc.text.magnifyingglass',
+  'symbols-ui/tool/symbols': 'number',
+};
+
 export function traySystemActionSymbol(id: TraySystemActionId, os = 'macos'): string | undefined {
   return os === 'macos' ? TRAY_SYSTEM_ACTION_SYMBOLS[id] : undefined;
+}
+
+export function trayToolSymbol(key: string, os = 'macos'): string | undefined {
+  if (os !== 'macos') return undefined;
+  return TRAY_TOOL_SYMBOLS[key] ?? DEFAULT_TRAY_TOOL_SYMBOL;
 }
 
 const PROTECTED_TRAY_SYSTEM_ACTION: TraySystemActionId = 'quit';
@@ -775,8 +798,10 @@ export function buildNativeTrayMenu(
     const tool = toolsByKey.get(entry.key);
     if (!tool) continue;
     const shortcut = sanitizeTrayMenuShortcut(tool.shortcut, os);
+    const symbol = trayToolSymbol(tool.key, os);
     const toolItem: NativeTrayMenuItem = {
       label: tool.title,
+      ...(symbol ? { symbol } : {}),
       ...(shortcut ? { shortcut } : {}),
       onSelect: () => context.runTool(tool.key),
     };

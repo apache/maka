@@ -4609,8 +4609,6 @@
   "Remove separator": "Remove separator",
   "Always kept in the menu": "Always kept in the menu",
   "Quit cannot be removed": "Quit cannot be removed",
-  "Hidden while quick tools are off": "Hidden while quick tools are off",
-  "Hidden while tool is unavailable": "Hidden while tool is unavailable",
   "System items": "System items",
   "Quick tools are turned off": "Quick tools are turned off",
   "Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.": "Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.",
@@ -4618,8 +4616,6 @@
   "All available quick tools are in the menu.": "All available quick tools are in the menu.",
   "Shown when icon is visible": "Shown when icon is visible",
   "{count} items": "{count} items",
-  "Hidden while restart is unavailable": "Hidden while restart is unavailable",
-  "Hidden while updates are unavailable": "Hidden while updates are unavailable",
   "Idea": "Idea",
   "Filters": "Filters",
   "Clear filters": "Clear filters",
@@ -5218,5 +5214,6 @@
   "Add items to menu": "Add items to menu",
   "All available items are in the menu.": "All available items are in the menu.",
   "{count} available": "{count} available",
-  "{count} commands": "{count} commands"
+  "{count} commands": "{count} commands",
+  "{names} share one switch.": "{names} share one switch."
 }

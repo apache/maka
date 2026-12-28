@@ -4609,8 +4609,6 @@
   "Remove separator": "Remover separador",
   "Always kept in the menu": "Sempre mantido no menu",
   "Quit cannot be removed": "Sair não pode ser removido",
-  "Hidden while quick tools are off": "Oculto enquanto as ferramentas rápidas estão desativadas",
-  "Hidden while tool is unavailable": "Oculto enquanto a ferramenta está indisponível",
   "System items": "Itens do sistema",
   "Quick tools are turned off": "As ferramentas rápidas estão desativadas",
   "Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.": "Ative as ferramentas rápidas para adicionar ações como Captura de tela, Histórico da área de transferência ou Notas.",
@@ -4618,8 +4616,6 @@
   "All available quick tools are in the menu.": "Todas as ferramentas rápidas disponíveis já estão no menu.",
   "Shown when icon is visible": "Ativo quando o ícone está visível",
   "{count} items": "{count} itens",
-  "Hidden while restart is unavailable": "Oculto enquanto o reinício está indisponível",
-  "Hidden while updates are unavailable": "Oculto enquanto as atualizações estão indisponíveis",
   "Idea": "Ideia",
   "Filters": "Filtros",
   "Clear filters": "Limpar filtros",
@@ -5218,5 +5214,6 @@
   "Add items to menu": "Adicionar itens ao menu",
   "All available items are in the menu.": "Todos os itens disponíveis já estão no menu.",
   "{count} available": "{count} disponíveis",
-  "{count} commands": "{count} comandos"
+  "{count} commands": "{count} comandos",
+  "{names} share one switch.": "{names} compartilham a mesma chave."
 }

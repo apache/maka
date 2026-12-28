@@ -33,7 +33,6 @@ import {
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
-import { resolveRowPluginName } from './quick-results';
 import {
   Button,
   bodyTextStyle,
@@ -138,7 +137,6 @@ export function QuickRow(props: {
   selected: boolean;
   onPress(): void;
 }) {
-  const shownPluginName = () => resolveRowPluginName(props.title, props.pluginName);
   return (
     <Button
       accessibilityLabel={props.label}
@@ -185,7 +183,7 @@ export function QuickRow(props: {
           ...bodyTextStyle,
           flexShrink: 1,
           minWidth: 0,
-          maxWidth: shownPluginName() ? '50%' : props.previewRow ? '86%' : '60%',
+          maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
           fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
           color: C.text,
           numberOfLines: 1,
@@ -194,7 +192,7 @@ export function QuickRow(props: {
       >
         {props.title}
       </Text>
-      <If when={shownPluginName() !== undefined}>
+      <If when={props.pluginName !== undefined}>
         <Text
           style={{
             fontSize: fontSizes.small,
@@ -207,7 +205,7 @@ export function QuickRow(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {shownPluginName()}
+          {props.pluginName}
         </Text>
       </If>
       <Text
@@ -252,11 +250,11 @@ export function QuickRow(props: {
               style={{
                 fontSize: fontSizes.caption,
                 lineHeight: 16,
-                color: C.muted,
+                color: props.selected ? C.secondary : C.muted,
                 paddingHorizontal: 5,
                 paddingVertical: 1,
                 borderRadius: radius(4),
-                backgroundColor: C.raised,
+                backgroundColor: props.selected ? C.card : C.raised,
                 flexShrink: 0,
               }}
             >
@@ -287,7 +285,7 @@ export function QuickRow(props: {
 export function QuickFooter(props: {
   action: string;
   title: string;
-  menu: JSX.Element;
+  menu?: JSX.Element | undefined;
   menuOpen?: boolean;
   onAction?: (() => void) | undefined;
 }) {

@@ -27,6 +27,7 @@ import {
   canMoveTrayMenuItem,
   countVisibleTrayTools,
   createTrayMenuStore,
+  DEFAULT_TRAY_TOOL_SYMBOL,
   defaultTrayClickMode,
   defaultTrayMenuConfig,
   describeTraySystemRow,
@@ -44,7 +45,9 @@ import {
   TRAY_MENU_CONFIG_VERSION,
   TRAY_MENU_STORAGE_KEY,
   TRAY_SYSTEM_ACTION_SYMBOLS,
+  TRAY_TOOL_SYMBOLS,
   traySystemActionSymbol,
+  trayToolSymbol,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
 
@@ -777,10 +780,22 @@ test('buildNativeTrayMenu collapses visible quick tools beyond 5 into More quick
     ['Tool 1', 'Tool 2'],
   );
 
-  // Non-macOS omits SF Symbols on system items and submenu.
+  // macOS attaches consistent monochrome SF Symbols to inline and overflow quick tools too.
+  assert.equal(sevenMenu[2].symbol, DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(more.submenu[0].symbol, DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(
+    trayToolSymbol('screenshot-ui/tool/capture', 'macos'),
+    TRAY_TOOL_SYMBOLS['screenshot-ui/tool/capture'],
+  );
+  assert.equal(trayToolSymbol('community/tool/custom', 'macos'), DEFAULT_TRAY_TOOL_SYMBOL);
+  assert.equal(trayToolSymbol('screenshot-ui/tool/capture', 'windows'), undefined);
+
+  // Non-macOS omits SF Symbols on system items, tools, and submenu.
   const winMenu = buildNativeTrayMenu(items, makeContext({ os: 'windows', tools: sevenTools }).ctx);
   assert.equal(winMenu[0].symbol, undefined);
+  assert.equal(winMenu[2].symbol, undefined);
   assert.equal(winMenu[7].symbol, undefined);
+  assert.equal(winMenu[7].submenu[0].symbol, undefined);
   assert.equal(traySystemActionSymbol('settings', 'macos'), 'gearshape');
   assert.equal(traySystemActionSymbol('settings', 'windows'), undefined);
 });

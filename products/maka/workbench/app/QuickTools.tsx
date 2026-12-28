@@ -1385,6 +1385,15 @@ export function QuickToolsSettings(props: {
     });
   };
   const sharedSwitchFootnotes = () => collectSharedSwitchFootnotes(plugins());
+  const sectionNote = () =>
+    [
+      tr('In the quick launcher, {shortcut} on a selected tool opens these same settings.', {
+        shortcut: keymap.label('mod+,'),
+      }),
+      ...sharedSwitchFootnotes().map((entry) =>
+        tr('{names} share one switch.', { names: entry.names.join(' · ') }),
+      ),
+    ].join('\n');
   const terminal = platform.idiom === 'terminal';
   const problemMessage = () => {
     const reason = quick.failure() ?? quick.commands.failure() ?? quick.fallbacks.failure();
@@ -1451,12 +1460,7 @@ export function QuickToolsSettings(props: {
           <SettingsProblem message={problemMessage()} />
         </If>
         <If when={quick.enabled()}>
-          <SettingsSection
-            note={tr(
-              'In the quick launcher, {shortcut} on a selected tool opens these same settings.',
-              { shortcut: keymap.label('mod+,') },
-            )}
-          >
+          <SettingsSection note={sectionNote()}>
             <View ref={list.root} {...list.focusProps} focusable>
               <Each of={plugins()} key={(item: QuickToolPlugin) => item.key}>
                 {(item) => (
@@ -1546,44 +1550,6 @@ export function QuickToolsSettings(props: {
               <SettingsRow label={tr('No quick tools to set up.')} tone="muted" />
             </If>
           </SettingsSection>
-          <If when={sharedSwitchFootnotes().length > 0}>
-            <View
-              style={{
-                paddingHorizontal: settingsHeaderInset,
-                gap: terminal ? 0 : 2,
-                marginTop: terminal ? 0 : -14,
-              }}
-            >
-              <Each of={sharedSwitchFootnotes()} key={(entry) => entry.key}>
-                {(entry) => (
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
-                    <Text
-                      style={{
-                        ...(terminal
-                          ? { fontSize: fontSizes.secondary, lineHeight: 16 }
-                          : menuDetailTextStyle),
-                        color: C.muted,
-                      }}
-                    >
-                      {`${entry().title}:`}
-                    </Text>
-                    <Text
-                      style={{
-                        ...(terminal
-                          ? { fontSize: fontSizes.secondary, lineHeight: 16 }
-                          : menuDetailTextStyle),
-                        color: C.muted,
-                      }}
-                    >
-                      {tr('Shares one switch with {names}', {
-                        names: entry().sharedWith.join(' · '),
-                      })}
-                    </Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
         </If>
         <If when={quick.enabled()}>
           <FallbackCommandsSection quick={quick} />

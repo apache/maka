@@ -4609,8 +4609,6 @@
   "Remove separator": "Удалить разделитель",
   "Always kept in the menu": "Всегда остаётся в меню",
   "Quit cannot be removed": "Пункт выхода нельзя удалить",
-  "Hidden while quick tools are off": "Скрыто, пока быстрые инструменты выключены",
-  "Hidden while tool is unavailable": "Скрыто, пока инструмент недоступен",
   "System items": "Системные пункты",
   "Quick tools are turned off": "Быстрые инструменты выключены",
   "Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.": "Включите быстрые инструменты, чтобы добавить такие действия, как снимок экрана, история буфера обмена или заметки.",
@@ -4618,8 +4616,6 @@
   "All available quick tools are in the menu.": "Все доступные быстрые инструменты уже добавлены в меню.",
   "Shown when icon is visible": "Доступно при видимом значке",
   "{count} items": "{count} пунктов",
-  "Hidden while restart is unavailable": "Скрыто, пока перезапуск недоступен",
-  "Hidden while updates are unavailable": "Скрыто, пока обновления недоступны",
   "Idea": "Идея",
   "Filters": "Фильтры",
   "Clear filters": "Сбросить фильтры",
@@ -5218,5 +5214,6 @@
   "Add items to menu": "Добавить пункты в меню",
   "All available items are in the menu.": "Все доступные пункты уже добавлены в меню.",
   "{count} available": "Доступно: {count}",
-  "{count} commands": "Команд: {count}"
+  "{count} commands": "Команд: {count}",
+  "{names} share one switch.": "{names} используют общий переключатель."
 }

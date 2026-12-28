@@ -4609,8 +4609,6 @@
   "Remove separator": "区切り線を削除",
   "Always kept in the menu": "メニューに常に表示",
   "Quit cannot be removed": "終了は削除できません",
-  "Hidden while quick tools are off": "クイックツールがオフの間は非表示",
-  "Hidden while tool is unavailable": "ツールが利用できない間は非表示",
   "System items": "システム項目",
   "Quick tools are turned off": "クイックツールはオフです",
   "Turn on quick tools to add actions such as Screenshot, Clipboard history, or Notes.": "クイックツールをオンにすると、スクリーンショット、クリップボード履歴、メモなどを追加できます。",
@@ -4618,8 +4616,6 @@
   "All available quick tools are in the menu.": "利用可能なクイックツールはすべてメニューに追加されています。",
   "Shown when icon is visible": "アイコン表示時に有効",
   "{count} items": "{count} 項目",
-  "Hidden while restart is unavailable": "再起動が利用できない間は非表示",
-  "Hidden while updates are unavailable": "アップデートが利用できない間は非表示",
   "Idea": "アイデア",
   "Filters": "フィルター",
   "Clear filters": "フィルターを解除",
@@ -5218,5 +5214,6 @@
   "Add items to menu": "メニューに項目を追加",
   "All available items are in the menu.": "利用可能な項目はすべてメニューに追加されています。",
   "{count} available": "{count} 件利用可能",
-  "{count} commands": "{count} 個のコマンド"
+  "{count} commands": "{count} 個のコマンド",
+  "{names} share one switch.": "{names} は共通のスイッチを使用します。"
 }

@@ -61,6 +61,7 @@ import {
   isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -132,12 +133,10 @@ function TrayStatusPill(props: { label: string }) {
   return (
     <View
       style={{
-        paddingHorizontal: 6,
-        paddingVertical: 1,
-        borderRadius: radius(4),
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: radius(PILL),
         backgroundColor: C.raised,
-        borderWidth: lineWidth(),
-        borderColor: C.lineSoft,
         flexShrink: 0,
       }}
     >
@@ -395,6 +394,8 @@ export function TrayMenuSettings() {
   const availableAddCount = computed(
     () => unaddedSystem().length + (quickToolsEnabled() ? unaddedTools().length : 0),
   );
+  const canExpandAddItems = computed(() => availableAddCount() > 0 || !quickToolsEnabled());
+  const addItemsExpanded = () => canExpandAddItems() && addItemsOpen();
 
   const clickDescription = () => {
     const mode = trayMenuPreferences.clickMode();
@@ -563,21 +564,28 @@ export function TrayMenuSettings() {
         <SettingsRow
           label={tr('Add items to menu')}
           description={
-            !addItemsOpen() && availableAddCount() === 0 && quickToolsEnabled()
-              ? tr('All available items are in the menu.')
+            availableAddCount() === 0
+              ? quickToolsEnabled()
+                ? tr('All available items are in the menu.')
+                : !addItemsExpanded()
+                  ? tr('Quick tools are turned off')
+                  : undefined
               : undefined
           }
-          leading={<Icon name={addItemsOpen() ? 'down' : 'right'} size={14} color={C.muted} />}
+          tone={availableAddCount() === 0 && quickToolsEnabled() ? 'muted' : undefined}
+          leading={
+            canExpandAddItems() ? (
+              <Icon name={addItemsExpanded() ? 'down' : 'right'} size={14} color={C.muted} />
+            ) : undefined
+          }
           trailing={
             availableAddCount() > 0 ? (
               <TrayStatusPill label={tr('{count} available', { count: availableAddCount() })} />
-            ) : !quickToolsEnabled() ? (
-              <TrayStatusPill label={tr('Quick tools are turned off')} />
             ) : undefined
           }
-          onPress={() => addItemsOpen.set(!addItemsOpen())}
+          onPress={canExpandAddItems() ? () => addItemsOpen.set(!addItemsOpen()) : undefined}
         />
-        <If when={addItemsOpen()}>
+        <If when={addItemsExpanded()}>
           <If when={unaddedSystem().length > 0}>
             <TrayAddSubheader title={tr('System items')} />
             <Each of={unaddedSystem()} key={(id) => id}>

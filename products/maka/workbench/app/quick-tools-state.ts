@@ -374,22 +374,32 @@ export function formatQuickToolSummary(options: {
 
 export interface SharedSwitchFootnote {
   readonly key: string;
-  readonly title: string;
-  readonly sharedWith: readonly string[];
+  readonly names: readonly string[];
 }
 
 export function collectSharedSwitchFootnotes(
   plugins: readonly {
     readonly key: string;
     readonly title: string;
+    readonly group?: { readonly id: string } | null;
     readonly sharesSwitchWith: readonly string[];
   }[],
 ): readonly SharedSwitchFootnote[] {
-  return plugins
-    .filter((plugin) => plugin.sharesSwitchWith.length > 0)
-    .map((plugin) => ({
-      key: plugin.key,
-      title: plugin.title,
-      sharedWith: plugin.sharesSwitchWith,
-    }));
+  const byGroup = new Map<string, { key: string; names: string[] }>();
+  for (const plugin of plugins) {
+    if (plugin.sharesSwitchWith.length === 0) continue;
+    const allNames = [plugin.title, ...plugin.sharesSwitchWith];
+    const groupKey =
+      plugin.group?.id ??
+      `members:${[...new Set(allNames)].sort((left, right) => left.localeCompare(right)).join('\0')}`;
+    let entry = byGroup.get(groupKey);
+    if (!entry) {
+      entry = { key: groupKey, names: [] };
+      byGroup.set(groupKey, entry);
+    }
+    for (const name of allNames) {
+      if (!entry.names.includes(name)) entry.names.push(name);
+    }
+  }
+  return [...byGroup.values()];
 }
