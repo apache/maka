@@ -103,7 +103,7 @@ import {
   windowDrag,
   windowTitle,
 } from './chrome';
-import { CONTROL_RADIUS, promoteSidePane } from './sideCardLayout';
+import { CONTROL_RADIUS, planExistingSideReveal } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -1492,25 +1492,92 @@ function App(
     const card = sideCard();
     if (card !== null && card.parent !== selected()) void closeSideCard();
   });
+  const previewOverlay = () =>
+    platform.idiom !== 'terminal' &&
+    previewShown() &&
+    !previewFullscreen() &&
+    !conversationLayout().previewDocked;
+  const effectivePreviewShown = () => previewShown() || Boolean(preview()?.stageShown?.());
+  const effectivePreviewOverlay = (sideCount: number) =>
+    platform.idiom !== 'terminal' &&
+    effectivePreviewShown() &&
+    !workbenchLayout(sidebarWidth(), sideCount, effectivePreviewShown()).previewDocked;
+  const sideCurrentlyVisible = (index: number) =>
+    !previewFullscreen() && !previewOverlay() && sideVisible(index);
   const revealExistingSide = (id: string): boolean => {
+    const fullscreen = previewFullscreen();
+    const targetLayout = fullscreen
+      ? workbenchLayout(sidebarWidth(), sides().length, previewShown())
+      : conversationLayout();
+    const targetPreviewOverlay =
+      platform.idiom !== 'terminal' && previewShown() && !targetLayout.previewDocked;
+    if (targetPreviewOverlay) return false;
+
     const existing = sideFor(id);
     if (existing) {
       const existingIndex = sides().indexOf(existing);
       if (existingIndex < 0) return false;
-      if (!sideVisible(existingIndex)) {
-        const promoted = promoteSidePane(sides(), existingIndex, visibleSides(), preferredSide());
-        if (!promoted) return false;
-        sides.set(promoted);
-      }
+      const targetSlots = targetLayout.sideOverlay ? 1 : targetLayout.slots;
+      const targetPreferred = targetLayout.previewDocked ? preferredSide() : -1;
+      const plan = planExistingSideReveal(sides(), existingIndex, {
+        visibleSlots: targetSlots,
+        preferred: targetPreferred,
+        previewFullscreen: fullscreen,
+        previewOverlay: targetPreviewOverlay,
+      });
+      if (plan.kind !== 'reveal') return false;
+      batch(() => {
+        if (plan.exitPreviewFullscreen) preview()?.setFullscreen?.(false);
+        if (plan.promoted) sides.set(plan.promoted);
+      });
       existing.handle()?.revealConversation?.();
       return true;
     }
     if (sideCard()?.pane()?.id() === id) {
-      if (conversationLayout().sideOverlay) return false;
+      if (targetLayout.sideOverlay) return false;
+      if (fullscreen) preview()?.setFullscreen?.(false);
       sideCard()?.pane()?.handle()?.revealConversation?.();
       return true;
     }
     return false;
+  };
+  const leavePrimaryAutomations = async (): Promise<boolean> => {
+    const guard = preview()?.leaveAutomations;
+    if (guard) return guard();
+    return !session()?.automationsOpen?.();
+  };
+  const revealPrimaryConversation = async (current = () => true): Promise<boolean> => {
+    if (!alive || blocked() || !current()) return false;
+    const targetId = selected();
+    if (previewOverlay() || effectivePreviewOverlay(0)) return false;
+    const overlayPanes = workbenchLayout(sidebarWidth(), sides().length, effectivePreviewShown())
+      .sideOverlay
+      ? [...sides()]
+      : [];
+    for (const overlayPane of overlayPanes) {
+      const overlayHandle = overlayPane.handle();
+      if (overlayHandle && !(await overlayHandle.leave(current))) return false;
+      if (!alive || blocked() || !current() || selected() !== targetId) return false;
+    }
+    if (effectivePreviewOverlay(0)) return false;
+    if (!(await leavePrimaryAutomations())) return false;
+    if (!alive || blocked() || !current() || selected() !== targetId || previewOverlay()) {
+      return false;
+    }
+    const closed = new Set(overlayPanes);
+    const remaining = sides().filter((side) => !closed.has(side));
+    if (
+      remaining.length > 0 &&
+      workbenchLayout(sidebarWidth(), remaining.length, previewShown()).sideOverlay
+    ) {
+      return false;
+    }
+    batch(() => {
+      if (overlayPanes.length > 0) sides.set(remaining);
+      if (previewFullscreen()) preview()?.setFullscreen?.(false);
+    });
+    session()?.revealConversation?.();
+    return true;
   };
   const openSide = async (
     pane: SidePane,
@@ -1524,7 +1591,7 @@ function App(
     if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     if (id !== null && id !== original) {
       const currentIndex = sides().indexOf(pane);
-      if (currentIndex < 0 || !sideVisible(currentIndex)) return false;
+      if (currentIndex < 0 || !sideCurrentlyVisible(currentIndex)) return false;
       if (sideFor(id) || sideCard()?.pane()?.id() === id) {
         return revealExistingSide(id);
       }
@@ -1536,9 +1603,55 @@ function App(
       const index = sides().indexOf(pane);
       if (!alive || !current() || blocked() || index < 0 || pane.id() !== original) return false;
       if (id !== null && id !== original) {
-        if (!sideVisible(index)) return false;
+        if (!sideCurrentlyVisible(index)) return false;
         if (id === selected()) {
-          sides.set(sides().filter((side) => side !== pane));
+          if (effectivePreviewOverlay(0)) return false;
+          const remainingIfOnlyThis = sides().filter((side) => side !== pane);
+          const stillCoveredByOverlay =
+            remainingIfOnlyThis.length > 0 &&
+            workbenchLayout(sidebarWidth(), remainingIfOnlyThis.length, effectivePreviewShown())
+              .sideOverlay;
+          const extraPanesToClose = stillCoveredByOverlay ? remainingIfOnlyThis : [];
+          for (const extraPane of extraPanesToClose) {
+            const extraHandle = extraPane.handle();
+            if (extraHandle && !(await extraHandle.leave(current))) return false;
+            if (
+              !alive ||
+              !current() ||
+              blocked() ||
+              sides().indexOf(pane) < 0 ||
+              pane.id() !== original ||
+              selected() !== id
+            ) {
+              return false;
+            }
+          }
+          if (effectivePreviewOverlay(0)) return false;
+          if (!(await leavePrimaryAutomations())) return false;
+          const postIndex = sides().indexOf(pane);
+          if (
+            !alive ||
+            !current() ||
+            blocked() ||
+            postIndex < 0 ||
+            pane.id() !== original ||
+            selected() !== id ||
+            previewOverlay()
+          ) {
+            return false;
+          }
+          const panesToClose = new Set<SidePane>([pane, ...extraPanesToClose]);
+          const nextSides = sides().filter((side) => !panesToClose.has(side));
+          if (
+            nextSides.length > 0 &&
+            workbenchLayout(sidebarWidth(), nextSides.length, previewShown()).sideOverlay
+          ) {
+            return false;
+          }
+          batch(() => {
+            sides.set(nextSides);
+            if (previewFullscreen()) preview()?.setFullscreen?.(false);
+          });
           session()?.revealConversation?.();
           return true;
         }
@@ -2831,7 +2944,7 @@ function App(
   function openBeside(id: string) {
     if (!alive || blocked()) return;
     if (id === selected()) {
-      session()?.revealConversation?.();
+      void revealPrimaryConversation();
       return;
     }
     if (sideFor(id) || sideCard()?.pane()?.id() === id) {

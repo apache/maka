@@ -17,66 +17,52 @@
  * under the License.
  */
 
-export interface PullRequestRepoRef {
-  readonly host: string;
-  readonly owner: string;
-  readonly repo: string;
-}
+import type {
+  StageRoute,
+  UiContributionRef,
+} from '../../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspacePullRequestTarget } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
+import type { CurrentDiffTarget } from '../currentDiffState';
+import type { WorkspaceFileTarget } from '../workspaceFileState';
 
-export interface PullRequestIdentityTarget {
-  readonly repo?: PullRequestRepoRef;
-  readonly number: number;
-}
+export type StageNavStep =
+  | { readonly kind: 'section'; readonly section: 'launchpad' | 'files' | 'changes' }
+  | { readonly kind: 'file'; readonly target: WorkspaceFileTarget; readonly rawSource?: boolean }
+  | { readonly kind: 'diff'; readonly target: CurrentDiffTarget }
+  | { readonly kind: 'pr'; readonly target: WorkspacePullRequestTarget }
+  | { readonly kind: 'stage'; readonly route: StageRoute };
 
-export function pullRequestIdentity(target: PullRequestIdentityTarget): string {
+export type SelectableStageTab =
+  | { readonly kind: 'file'; readonly model: { readonly target: WorkspaceFileTarget } }
+  | { readonly kind: 'diff'; readonly model: { readonly target: CurrentDiffTarget } }
+  | {
+      readonly kind: 'pr';
+      readonly sessionId: string;
+      readonly repo?: WorkspacePullRequestTarget['repo'];
+      readonly number: number;
+      readonly title: string;
+    }
+  | {
+      readonly kind: 'stage';
+      readonly contribution: Pick<UiContributionRef, 'id' | 'instance'>;
+      readonly tabKey: string;
+      readonly params: () => unknown;
+    }
+  | { readonly kind: 'image' | 'media' };
+
+export function pullRequestIdentity(
+  target: Pick<WorkspacePullRequestTarget, 'repo' | 'number'>,
+): string {
   const repoKey = target.repo
     ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
     : 'default';
   return `pr:${repoKey}#${target.number}`;
 }
 
-export type StageNavStepLike<
-  FileTarget extends {
-    readonly sessionId: string;
-    readonly path: unknown;
-    readonly anchor?: { readonly line?: number };
-  } = {
-    readonly sessionId: string;
-    readonly path: unknown;
-    readonly anchor?: { readonly line?: number };
-  },
-  DiffTarget extends {
-    readonly area?: string;
-    readonly path: { readonly bytesBase64: string };
-  } = {
-    readonly area?: string;
-    readonly path: { readonly bytesBase64: string };
-  },
-  PrTarget extends PullRequestIdentityTarget & {
-    readonly sessionId: string;
-  } = PullRequestIdentityTarget & {
-    readonly sessionId: string;
-  },
-  StageRouteLike extends {
-    readonly target: { readonly path: readonly string[]; readonly id: string };
-    readonly tabKey?: string;
-    readonly params?: unknown;
-  } = {
-    readonly target: { readonly path: readonly string[]; readonly id: string };
-    readonly tabKey?: string;
-    readonly params?: unknown;
-  },
-> =
-  | { readonly kind: 'section'; readonly section: 'launchpad' | 'files' | 'changes' }
-  | { readonly kind: 'file'; readonly target: FileTarget; readonly rawSource?: boolean }
-  | { readonly kind: 'diff'; readonly target: DiffTarget }
-  | { readonly kind: 'pr'; readonly target: PrTarget }
-  | { readonly kind: 'stage'; readonly route: StageRouteLike };
-
-export function areNavStepsEqual<T extends StageNavStepLike>(
-  last: T,
-  step: T,
-  filePathKey: (path: any) => string,
+export function areNavStepsEqual(
+  last: StageNavStep,
+  step: StageNavStep,
+  filePathKey: (path: WorkspaceFileTarget['path']) => string,
 ): boolean {
   if (last.kind !== step.kind) return false;
   if (last.kind === 'section' && step.kind === 'section') {
@@ -92,7 +78,8 @@ export function areNavStepsEqual<T extends StageNavStepLike>(
     return (
       last.target.sessionId === step.target.sessionId &&
       filePathKey(last.target.path) === filePathKey(step.target.path) &&
-      last.target.anchor?.line === step.target.anchor?.line
+      last.target.anchor?.line === step.target.anchor?.line &&
+      Boolean(last.rawSource) === Boolean(step.rawSource)
     );
   }
   if (last.kind === 'diff' && step.kind === 'diff') {
@@ -112,13 +99,13 @@ export function areNavStepsEqual<T extends StageNavStepLike>(
   return false;
 }
 
-export function appendNavStep<T extends StageNavStepLike>(
-  stack: readonly T[],
+export function appendNavStep(
+  stack: readonly StageNavStep[],
   index: number,
-  step: T,
-  filePathKey: (path: any) => string,
+  step: StageNavStep,
+  filePathKey: (path: WorkspaceFileTarget['path']) => string,
   limit = 32,
-): { stack: T[]; index: number } | null {
+): { stack: StageNavStep[]; index: number } | null {
   const truncated = stack.slice(0, Math.max(0, index + 1));
   const last = truncated.at(-1);
   if (last && areNavStepsEqual(last, step, filePathKey)) {
@@ -128,64 +115,15 @@ export function appendNavStep<T extends StageNavStepLike>(
   return { stack: next, index: next.length - 1 };
 }
 
-export type SelectableStageTabLike<FileTarget, DiffTarget> =
-  | { readonly kind: 'file'; readonly model: { readonly target: FileTarget } }
-  | { readonly kind: 'diff'; readonly model: { readonly target: DiffTarget } }
-  | {
-      readonly kind: 'pr';
-      readonly sessionId: string;
-      readonly repo?: PullRequestRepoRef;
-      readonly number: number;
-      readonly title: string;
-    }
-  | {
-      readonly kind: 'stage';
-      readonly contribution: {
-        readonly id: string;
-        readonly instance: { readonly path: readonly string[] };
-      };
-      readonly tabKey: string;
-      readonly params: () => unknown;
-    }
-  | { readonly kind: 'image' | 'media' };
-
-export function navStepForSelectedTab<
-  FileTarget extends {
-    readonly sessionId: string;
-    readonly path: unknown;
-    readonly anchor?: { readonly line?: number };
-  },
-  DiffTarget extends {
-    readonly area?: string;
-    readonly path: { readonly bytesBase64: string };
-  },
->(
-  chosen: SelectableStageTabLike<FileTarget, DiffTarget> | undefined,
+export function navStepForSelectedTab(
+  chosen: SelectableStageTab | undefined,
   readParams: (read: () => unknown) => unknown = (read) => read(),
-):
-  | { kind: 'file'; target: FileTarget }
-  | { kind: 'diff'; target: DiffTarget }
-  | {
-      kind: 'pr';
-      target: {
-        sessionId: string;
-        repo?: PullRequestRepoRef;
-        number: number;
-        title: string;
-      };
-    }
-  | {
-      kind: 'stage';
-      route: {
-        target: { path: string[]; id: string };
-        tabKey: string;
-        params: unknown;
-      };
-    }
-  | null {
+): StageNavStep | null {
   if (!chosen) return null;
   if (chosen.kind === 'file') {
-    return { kind: 'file', target: chosen.model.target };
+    // Every `kind: 'file'` tab is opened via `openFileRaw`, so re-selecting it
+    // preserves `rawSource: true` and Back/Forward will not re-dispatch to a plugin stage.
+    return { kind: 'file', target: chosen.model.target, rawSource: true };
   }
   if (chosen.kind === 'diff') {
     return { kind: 'diff', target: chosen.model.target };

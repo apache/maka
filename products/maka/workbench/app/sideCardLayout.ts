@@ -117,6 +117,50 @@ export function promoteSidePane<T>(
   return next;
 }
 
+export type ExistingSideRevealPlan<T> =
+  | { readonly kind: 'blocked' }
+  | {
+      readonly kind: 'reveal';
+      readonly promoted: T[] | null;
+      readonly exitPreviewFullscreen: boolean;
+    };
+
+/**
+ * Computes whether an already-open side pane at `targetIndex` can actually be
+ * shown in the target (post-fullscreen) workbench layout without mutating hidden
+ * state or exiting fullscreen preview when another surface would still cover it.
+ */
+export function planExistingSideReveal<T>(
+  sides: readonly T[],
+  targetIndex: number,
+  options: {
+    readonly visibleSlots: number;
+    readonly preferred: number;
+    readonly previewFullscreen: boolean;
+    readonly previewOverlay: boolean;
+  },
+): ExistingSideRevealPlan<T> {
+  if (options.previewOverlay || targetIndex < 0 || targetIndex >= sides.length) {
+    return { kind: 'blocked' };
+  }
+  if (sidePaneVisible(targetIndex, options.visibleSlots, options.preferred)) {
+    return {
+      kind: 'reveal',
+      promoted: null,
+      exitPreviewFullscreen: options.previewFullscreen,
+    };
+  }
+  const promoted = promoteSidePane(sides, targetIndex, options.visibleSlots, options.preferred);
+  if (!promoted) {
+    return { kind: 'blocked' };
+  }
+  return {
+    kind: 'reveal',
+    promoted,
+    exitPreviewFullscreen: options.previewFullscreen,
+  };
+}
+
 export function terminalWorkbenchLayout(width: number, sidebar: number, preview: boolean) {
   const canDock = canDockBrowserWidth(width, preview, WORKBENCH_CELL);
   const previewDocked = preview && canDockPreviewWidth(width, WORKBENCH_CELL);

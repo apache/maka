@@ -103,6 +103,8 @@ test('navStepForSelectedTab records plugin stage tabs so P -> F -> P -> Back ret
 
   const stepF = navStepForSelectedTab(fileTab);
   assert.ok(stepF);
+  assert.equal(stepF.kind, 'file');
+  assert.equal(stepF.rawSource, true);
   state = appendNavStep(state.stack, state.index, stepF, pathKey);
   assert.ok(state);
 
@@ -115,7 +117,32 @@ test('navStepForSelectedTab records plugin stage tabs so P -> F -> P -> Back ret
   assert.equal(state.stack.length, 3);
   assert.equal(state.index, 2);
   assert.equal(state.stack[state.index - 1]?.kind, 'file');
+  assert.equal(state.stack[state.index - 1]?.rawSource, true);
   assert.deepEqual(state.stack[2]?.route.params, { view: 'board', filter: 'closed' });
+
+  // Manually re-selecting a raw Markdown file tab preserves rawSource so Back returns to raw source, not Notes.
+  const rawMdTab = {
+    kind: 'file',
+    model: { target: { sessionId: 'sess-1', path: 'docs/plan.md', title: 'plan.md' } },
+  };
+  const stepMd = navStepForSelectedTab(rawMdTab);
+  assert.deepEqual(stepMd, {
+    kind: 'file',
+    target: { sessionId: 'sess-1', path: 'docs/plan.md', title: 'plan.md' },
+    rawSource: true,
+  });
+  // History deduplication distinguishes rawSource: true from rawSource: false/undefined.
+  const rawStepState = appendNavStep([], -1, stepMd, pathKey);
+  assert.ok(rawStepState);
+  assert.equal(appendNavStep(rawStepState.stack, rawStepState.index, stepMd, pathKey), null);
+  const nonRawStepState = appendNavStep(
+    rawStepState.stack,
+    rawStepState.index,
+    { kind: 'file', target: rawMdTab.model.target },
+    pathKey,
+  );
+  assert.ok(nonRawStepState);
+  assert.equal(nonRawStepState.stack.length, 2);
 
   // Selecting the same plugin tab while sitting mid-history returns null so forward history stays intact.
   assert.equal(appendNavStep(state.stack, 0, stepP1, pathKey), null);

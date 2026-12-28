@@ -377,6 +377,8 @@ export interface QuickToolInput {
 
 export interface ConversationPreviewHandle {
   shown(): boolean;
+  /** True when the underlying workspace stage is open, even while masked by Automations. */
+  stageShown?(): boolean;
   confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
   selectionConversation?(): SelectionConversation | null;
   fullscreen?(): boolean;

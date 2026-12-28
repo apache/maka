@@ -71,7 +71,12 @@ import {
   resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
-import { appendNavStep, navStepForSelectedTab, pullRequestIdentity } from './stageHistoryCore';
+import {
+  appendNavStep,
+  navStepForSelectedTab,
+  pullRequestIdentity,
+  type StageNavStep,
+} from './stageHistoryCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -154,12 +159,7 @@ type StageOverlayEntry = {
 
 type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
 
-type NavStep =
-  | { kind: 'section'; section: 'launchpad' | 'files' | 'changes' }
-  | { kind: 'file'; target: WorkspaceFileTarget; rawSource?: boolean }
-  | { kind: 'diff'; target: CurrentDiffTarget }
-  | { kind: 'pr'; target: WorkspacePullRequestTarget }
-  | { kind: 'stage'; route: StageRoute };
+type NavStep = StageNavStep;
 
 const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
 

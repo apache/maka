@@ -168,6 +168,7 @@ import {
   normalizeRoomLayout,
   planRoomMessageReveal,
   primarySpaceBinding,
+  shouldClearRoomAtEndForJump,
   switchPrimarySpace,
   type InstalledRoomSpaceOption,
   type RoomLayout,
@@ -2178,9 +2179,20 @@ export function RoomTimeline(props: {
 
   const scrollToMessage = (messageId: string): boolean => {
     const y = rowOffsets.get(messageId);
-    if (y === undefined || !scroll) return false;
+    if (y === undefined || !scroll || viewportHeight <= 0 || contentHeight <= y) return false;
     pendingScrollId = null;
-    scroll.scrollTo({ y: Math.max(0, y - 80), animated: !reduceMotion() });
+    const targetY = Math.max(0, y - 80);
+    atEnd.set(
+      after() === null &&
+        !shouldClearRoomAtEndForJump({
+          targetY,
+          contentHeight,
+          viewportHeight,
+          padding: ROOM_CONTENT_PADDING_VERTICAL,
+          threshold: ROOM_AT_END_THRESHOLD,
+        }),
+    );
+    scroll.scrollTo({ y: targetY, animated: !reduceMotion() });
     return true;
   };
 
@@ -2394,6 +2406,7 @@ export function RoomTimeline(props: {
   const latest = async () => {
     cancelRoomRestore();
     cancelRoomScrollSave();
+    pendingScrollId = null;
     clearSessionReadingPosition(props.sessionId);
     try {
       await runTimeline(async () => {
@@ -2460,20 +2473,31 @@ export function RoomTimeline(props: {
     });
     if (revealAction === 'open-drawer') {
       rowOffsets.clear();
+      contentHeight = 0;
+      pendingScrollId = messageId;
       chatDrawerOpen.set(true);
     } else if (revealAction === 'escape-to-chat') {
       rowOffsets.clear();
+      contentHeight = 0;
+      pendingScrollId = messageId;
       localEscapedToChat.set(true);
     }
     try {
       await runTimeline(async () => {
         if (!alive) return;
-        atEnd.set(false);
         if (!map().has(messageId)) {
-          rowOffsets.clear();
           const page = await read({ kind: 'around_message', messageId });
           if (!alive) return;
-          pendingScrollId = messageId;
+          const hasTarget = page.items.some((item) => item.id === messageId);
+          rowOffsets.clear();
+          contentHeight = 0;
+          if (hasTarget) {
+            pendingScrollId = messageId;
+            if (page.after !== null) atEnd.set(false);
+          } else {
+            if (pendingScrollId === messageId) pendingScrollId = null;
+            if (page.after !== null) atEnd.set(false);
+          }
           publish(page, 'replace');
         } else if (!scrollToMessage(messageId)) {
           pendingScrollId = messageId;
@@ -3055,14 +3079,17 @@ export function RoomTimeline(props: {
               style={{ flex: 1, minHeight: 0 }}
               onLayout={({ bounds }) => {
                 viewportHeight = bounds.size.height;
+                if (pendingScrollId) scrollToMessage(pendingScrollId);
                 tryPlace();
               }}
               onScrollDragStart={() => {
                 cancelRoomRestore();
+                pendingScrollId = null;
                 stopPlacing();
               }}
               onScrollIntent={() => {
                 cancelRoomRestore();
+                pendingScrollId = null;
                 stopPlacing();
               }}
               onScroll={(event) => {
@@ -3093,10 +3120,11 @@ export function RoomTimeline(props: {
                     prependAnchor = null;
                   } else if (pendingRestore) {
                     tryApplyRestore();
+                  } else if (pendingScrollId) {
+                    scrollToMessage(pendingScrollId);
                   } else if (holdTail()) {
                     tryPlace();
-                  } else if (pendingScrollId === null && atEnd() && after() === null)
-                    scroll?.scrollToEnd({ animated: false });
+                  } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
                 }}
               >
                 <If when={before()}>
