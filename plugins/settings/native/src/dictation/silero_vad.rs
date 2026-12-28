@@ -424,11 +424,19 @@ fn resolve_ort_dylib_path(assets: &VoiceAssetManager) -> Result<PathBuf, String>
                     "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' failed integrity check: {reason}"
                 ));
             }
-            Ok(AssetInstallStatus::NotInstalled)
-            | Ok(AssetInstallStatus::Installed {
+            Ok(AssetInstallStatus::Installed {
                 verified: false, ..
-            })
-            | Err(_) => {}
+            }) => {
+                return Err(format!(
+                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' could not be verified"
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "ONNX Runtime asset '{ONNX_RUNTIME_ASSET_ID}' status check failed: {err}"
+                ));
+            }
+            Ok(AssetInstallStatus::NotInstalled) => {}
         }
     }
 
@@ -870,6 +878,49 @@ mod tests {
                 .unwrap_or_default()
                 .contains("integrity check")
         );
+
+        // 4b. Runtime asset status error (e.g. symlink / I/O failure) must preserve the real error
+        //     instead of reporting "not installed" in both AutoPreferSilero and RequireSilero modes.
+        fs::write(&model_path, &model_bytes).unwrap();
+        let ort_path = manager
+            .installed_path(ONNX_RUNTIME_ASSET_ID)
+            .unwrap()
+            .unwrap();
+        fs::remove_file(&ort_path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&model_path, &ort_path).unwrap();
+            let degraded_rt = resolve_vad_detector(
+                &vad_cfg,
+                None,
+                VadSelectionPolicy::AutoPreferSilero,
+                Some(&manager),
+            )
+            .unwrap();
+            let reason = degraded_rt
+                .info
+                .fallback_reason
+                .as_deref()
+                .unwrap_or_default();
+            assert!(
+                reason.contains("status check failed") && reason.contains("symlink"),
+                "expected preserved runtime status error, got: {reason}"
+            );
+
+            let req_err = resolve_vad_detector(
+                &vad_cfg,
+                None,
+                VadSelectionPolicy::RequireSilero,
+                Some(&manager),
+            )
+            .err()
+            .expect("RequireSilero must surface runtime status error");
+            assert!(
+                req_err.to_string().contains("status check failed")
+                    && req_err.to_string().contains("symlink"),
+                "expected preserved RequireSilero error, got: {req_err}"
+            );
+        }
 
         // 5. ForceEnergy never reports a fallback_reason.
         let forced = resolve_vad_detector(

@@ -41,7 +41,7 @@ use futures_util::future::BoxFuture;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -561,6 +561,7 @@ pub struct VoiceAssetsDiskUsage {
 pub struct StagingWriter {
     asset_id: String,
     file: File,
+    temp_guard: StagingTempGuard,
     hasher: Sha256,
     written_bytes: u64,
     max_bytes: u64,
@@ -572,12 +573,14 @@ impl StagingWriter {
     fn new(
         asset_id: String,
         file: File,
+        temp_guard: StagingTempGuard,
         expected_bytes: u64,
         on_progress: Option<ProgressCallback>,
     ) -> Self {
         Self {
             asset_id,
             file,
+            temp_guard,
             hasher: Sha256::new(),
             written_bytes: 0,
             max_bytes: expected_bytes,
@@ -622,13 +625,14 @@ impl StagingWriter {
         }
     }
 
-    fn finish(self) -> Result<(u64, String), AssetError> {
+    fn finish(self) -> Result<(u64, String, StagingTempGuard), AssetError> {
         self.emit_progress(DownloadPhase::Verifying);
         self.file
             .sync_all()
             .map_err(|err| AssetError::Io(format!("Failed syncing staging file: {err}")))?;
+        drop(self.file);
         let digest = hex::encode(self.hasher.finalize());
-        Ok((self.written_bytes, digest))
+        Ok((self.written_bytes, digest, self.temp_guard))
     }
 }
 
@@ -863,13 +867,14 @@ impl AssetSource for LocalFileAssetSource {
 
 /// Manages installation, SHA-256 verification, status lookup, removal, and disk accounting
 /// of on-demand voice assets under a single root directory.
+#[derive(Clone)]
 pub struct VoiceAssetManager {
     root_dir: PathBuf,
     catalog: VoiceAssetCatalog,
     source: Arc<dyn AssetSource>,
-    /// Tracks active asset operations and their live `.staging/` file paths so
-    /// `cleanup_staging()` never deletes an in-progress download.
-    in_flight: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
+    /// Tracks active asset operations and their pre-reserved `.staging/` filenames
+    /// so `cleanup_staging()` never deletes an in-progress download.
+    in_flight: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl VoiceAssetManager {
@@ -947,12 +952,26 @@ impl VoiceAssetManager {
         // Re-validate core manifest invariants (URL trust boundary is also enforced by AssetSource).
         spec.validate_with_loopback_allowed()?;
 
-        let in_flight_guard = self.acquire_in_flight(&spec.id)?;
+        if cancel.is_cancelled() {
+            return Err(AssetError::Cancelled);
+        }
+
+        // Pre-reserve the unique staging filename in `in_flight` BEFORE creating any file
+        // on disk so concurrent `cleanup_staging()` can never race and delete it.
+        let temp_name = format!("{}-{}.part", spec.id, Uuid::new_v4());
+        let _in_flight_guard = self.acquire_in_flight(&spec.id, Some(temp_name.clone()))?;
+
         let root_dir = self.root_dir.clone();
         let spec_id_for_stage = spec.id.clone();
         let rel_path_for_stage = spec.relative_path.clone();
+        let expected_bytes = spec.expected_bytes;
+        let progress_for_stage = on_progress.clone();
+        let cancel_for_stage = cancel.clone();
 
-        let (canonical_root, staging_path, temp_file) = tokio::task::spawn_blocking(move || {
+        let (canonical_root, writer) = tokio::task::spawn_blocking(move || {
+            if cancel_for_stage.is_cancelled() {
+                return Err(AssetError::Cancelled);
+            }
             fs::create_dir_all(&root_dir).map_err(|err| {
                 AssetError::Io(format!("Failed creating voice asset root: {err}"))
             })?;
@@ -967,28 +986,34 @@ impl VoiceAssetManager {
             fs::create_dir_all(&staging_dir)
                 .map_err(|err| AssetError::Io(format!("Failed creating staging dir: {err}")))?;
 
-            let temp_name = format!("{spec_id_for_stage}-{}.part", Uuid::new_v4());
             let staging_path = staging_dir.join(temp_name);
             let temp_file = create_staging_file_exclusive(&staging_path)?;
-            Ok::<_, AssetError>((canonical_root, staging_path, temp_file))
+            // Bind cleanup ownership immediately inside the blocking task so even dropping
+            // the outer future before returning cleans up the created staging file.
+            let temp_guard = StagingTempGuard::new(staging_path);
+            let writer = StagingWriter::new(
+                spec_id_for_stage,
+                temp_file,
+                temp_guard,
+                expected_bytes,
+                progress_for_stage,
+            );
+            Ok::<_, AssetError>((canonical_root, writer))
         })
         .await
         .map_err(|_| AssetError::Io("Staging setup task panicked".into()))??;
 
-        in_flight_guard.set_staging_path(staging_path.clone());
-        let mut temp_guard = StagingTempGuard::new(staging_path.clone());
+        let writer = self.source.fetch(&spec, writer, cancel.clone()).await?;
 
-        let writer = StagingWriter::new(
-            spec.id.clone(),
-            temp_file,
-            spec.expected_bytes,
-            on_progress.clone(),
-        );
-        let writer = self.source.fetch(&spec, writer, cancel).await?;
+        let (actual_bytes, actual_sha256, mut temp_guard) =
+            tokio::task::spawn_blocking(move || writer.finish())
+                .await
+                .map_err(|_| AssetError::Io("Staging finalize task panicked".into()))??;
 
-        let (actual_bytes, actual_sha256) = tokio::task::spawn_blocking(move || writer.finish())
-            .await
-            .map_err(|_| AssetError::Io("Staging finalize task panicked".into()))??;
+        // Honor cancellation triggered during the Verifying callback or sync_all() before publishing.
+        if cancel.is_cancelled() {
+            return Err(AssetError::Cancelled);
+        }
 
         if actual_bytes != spec.expected_bytes {
             return Err(AssetError::SizeMismatch {
@@ -1004,8 +1029,11 @@ impl VoiceAssetManager {
         }
 
         let rel_path_for_commit = spec.relative_path.clone();
-        let staging_path_for_commit = staging_path.clone();
+        let cancel_for_commit = cancel.clone();
         let final_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, AssetError> {
+            if cancel_for_commit.is_cancelled() {
+                return Err(AssetError::Cancelled);
+            }
             // Re-verify target directory chain right before atomic rename.
             let final_path =
                 ensure_descendant_without_symlinks(&canonical_root, &rel_path_for_commit, false)?;
@@ -1014,12 +1042,12 @@ impl VoiceAssetManager {
                     AssetError::Io(format!("Failed creating asset parent directory: {err}"))
                 })?;
             }
-            atomic_replace_file(&staging_path_for_commit, &final_path)?;
+            atomic_replace_file(temp_guard.path(), &final_path)?;
+            temp_guard.disarm();
             Ok(final_path)
         })
         .await
         .map_err(|_| AssetError::Io("Staging commit task panicked".into()))??;
-        temp_guard.disarm();
 
         if let Some(cb) = &on_progress {
             cb(DownloadProgress {
@@ -1108,7 +1136,7 @@ impl VoiceAssetManager {
     /// Remove an installed asset and prune empty intermediate subdirectories under `root_dir`.
     pub fn remove(&self, asset_id: &str) -> Result<RemovedAsset, AssetError> {
         let spec = self.spec(asset_id)?;
-        let _in_flight_guard = self.acquire_in_flight(&spec.id)?;
+        let _in_flight_guard = self.acquire_in_flight(&spec.id, None)?;
         if !self.root_dir.exists() {
             return Ok(RemovedAsset {
                 asset_id: spec.id.clone(),
@@ -1164,29 +1192,43 @@ impl VoiceAssetManager {
         }
         ensure_no_symlink_dir(&staging_dir)?;
 
-        let active_staging_paths: HashSet<PathBuf> = {
-            let guard = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.values().flatten().cloned().collect()
-        };
+        let entries: Vec<PathBuf> = fs::read_dir(&staging_dir)
+            .map_err(|err| AssetError::Io(format!("Failed listing staging dir: {err}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| AssetError::Io(format!("Failed reading staging entry: {err}")))?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
 
         let mut reclaimed = 0u64;
-        for entry in fs::read_dir(&staging_dir)
-            .map_err(|err| AssetError::Io(format!("Failed listing staging dir: {err}")))?
-        {
-            let entry = entry
-                .map_err(|err| AssetError::Io(format!("Failed reading staging entry: {err}")))?;
-            let path = entry.path();
-            if active_staging_paths.contains(&path) {
+        for path in entries {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Check live ownership AFTER listing so installs that started after read_dir()
+            // (and pre-registered their unique filename before creation) are never deleted.
+            let is_active = {
+                let guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .values()
+                    .flatten()
+                    .any(|active_name| active_name == file_name)
+            };
+            if is_active {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|err| AssetError::Io(format!("Failed stat staging entry: {err}")))?;
-            if meta.is_file() && !meta.file_type().is_symlink() {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(AssetError::Io(format!("Failed stat staging entry: {err}")));
+                }
+            };
+            if meta.is_file() && !meta.file_type().is_symlink() && fs::remove_file(&path).is_ok() {
                 reclaimed = reclaimed.saturating_add(meta.len());
-                let _ = fs::remove_file(&path);
             }
         }
         Ok(reclaimed)
@@ -1243,7 +1285,11 @@ impl VoiceAssetManager {
             .map_err(|err| AssetError::Io(format!("Failed resolving voice asset root: {err}")))
     }
 
-    fn acquire_in_flight(&self, asset_id: &str) -> Result<InFlightGuard, AssetError> {
+    fn acquire_in_flight(
+        &self,
+        asset_id: &str,
+        staging_file_name: Option<String>,
+    ) -> Result<InFlightGuard, AssetError> {
         let mut guard = self
             .in_flight
             .lock()
@@ -1251,7 +1297,7 @@ impl VoiceAssetManager {
         if guard.contains_key(asset_id) {
             return Err(AssetError::AlreadyInProgress(asset_id.to_owned()));
         }
-        guard.insert(asset_id.to_owned(), None);
+        guard.insert(asset_id.to_owned(), staging_file_name);
         Ok(InFlightGuard {
             asset_id: asset_id.to_owned(),
             in_flight: Arc::clone(&self.in_flight),
@@ -1261,19 +1307,7 @@ impl VoiceAssetManager {
 
 struct InFlightGuard {
     asset_id: String,
-    in_flight: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
-}
-
-impl InFlightGuard {
-    fn set_staging_path(&self, path: PathBuf) {
-        let mut guard = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(slot) = guard.get_mut(&self.asset_id) {
-            *slot = Some(path);
-        }
-    }
+    in_flight: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl Drop for InFlightGuard {
@@ -1294,6 +1328,10 @@ struct StagingTempGuard {
 impl StagingTempGuard {
     fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
     }
 
     fn disarm(&mut self) {
@@ -1651,50 +1689,12 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File, AssetError> {
     Ok(file)
 }
 
-#[cfg(any(windows, test))]
-fn replace_file_with_backup(staging_path: &Path, final_path: &Path) -> Result<(), AssetError> {
-    let file_name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("asset");
-    let backup_path = final_path.with_file_name(format!(".{file_name}.{}.bak", Uuid::new_v4()));
-
-    fs::rename(final_path, &backup_path).map_err(|err| {
-        AssetError::Io(format!(
-            "Failed moving existing asset aside for atomic swap: {err}"
-        ))
-    })?;
-
-    match fs::rename(staging_path, final_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&backup_path);
-            Ok(())
-        }
-        Err(err) => {
-            // Roll back the original asset so replacement failure never destroys a valid file.
-            let _ = fs::rename(&backup_path, final_path);
-            Err(AssetError::Io(format!(
-                "Failed moving staged asset into place (rolled back): {err}"
-            )))
-        }
-    }
-}
-
 fn atomic_replace_file(staging_path: &Path, final_path: &Path) -> Result<(), AssetError> {
-    match fs::rename(staging_path, final_path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            #[cfg(windows)]
-            {
-                if final_path.exists() {
-                    return replace_file_with_backup(staging_path, final_path);
-                }
-            }
-            Err(AssetError::Io(format!(
-                "Failed moving staged asset into place: {err}"
-            )))
-        }
-    }
+    // Rust's std::fs::rename already requests replacement on both Unix and Windows
+    // (MoveFileExW with MOVEFILE_REPLACE_EXISTING). On failure, leave the existing
+    // destination file untouched and surface the original I/O error directly.
+    fs::rename(staging_path, final_path)
+        .map_err(|err| AssetError::Io(format!("Failed moving staged asset into place: {err}")))
 }
 
 fn hash_file_streaming(path: &Path, max_bytes: u64) -> Result<(u64, String), AssetError> {
@@ -2283,25 +2283,134 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn replace_file_with_backup_swaps_atomically_and_rolls_back_on_error() {
-        let dir = TempDir::new().unwrap();
-        let existing = dir.path().join("model.onnx");
-        let staged = dir.path().join("staged.part");
-        fs::write(&existing, b"old-valid-model").unwrap();
-        fs::write(&staged, b"new-valid-model").unwrap();
+    #[tokio::test]
+    async fn cancel_during_verifying_preserves_existing_file_and_never_emits_completed() {
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+        let rel = "vad/verify-cancel/model.onnx";
+        fs::create_dir_all(mirror.path().join("vad/verify-cancel")).unwrap();
 
-        // Successful swap replaces content and leaves no .bak residue.
-        replace_file_with_backup(&staged, &existing).unwrap();
-        assert_eq!(fs::read(&existing).unwrap(), b"new-valid-model");
-        assert!(!staged.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let v1_bytes = b"installed-version-1-valid-bytes!".repeat(16);
+        let v2_bytes = b"replacement-version-2-new-bytes!".repeat(16);
 
-        // Failed swap (missing staged path) rolls back existing file intact and leaves no .bak.
-        let missing_staged = dir.path().join("does-not-exist.part");
-        assert!(replace_file_with_backup(&missing_staged, &existing).is_err());
-        assert_eq!(fs::read(&existing).unwrap(), b"new-valid-model");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // 1. Install valid v1 first.
+        fs::write(mirror.path().join(rel), &v1_bytes).unwrap();
+        let spec_v1 = test_spec(
+            "verify-cancel",
+            rel,
+            "https://example.invalid/v1.onnx".into(),
+            &v1_bytes,
+        );
+        let mgr_v1 = VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs([spec_v1]).unwrap(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+        let installed_v1 = mgr_v1
+            .install("verify-cancel", CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&installed_v1.path).unwrap(), v1_bytes);
+
+        // 2. Attempt to upgrade to valid v2, but cancel inside the Verifying callback.
+        fs::write(mirror.path().join(rel), &v2_bytes).unwrap();
+        let spec_v2 = test_spec(
+            "verify-cancel",
+            rel,
+            "https://example.invalid/v2.onnx".into(),
+            &v2_bytes,
+        );
+        let mgr_v2 = VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs([spec_v2]).unwrap(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_on_verify = cancel.clone();
+        let phases = Arc::new(Mutex::new(Vec::<DownloadPhase>::new()));
+        let phases_cb = Arc::clone(&phases);
+
+        let err = mgr_v2
+            .install(
+                "verify-cancel",
+                cancel,
+                Some(Arc::new(move |progress| {
+                    phases_cb.lock().unwrap().push(progress.phase);
+                    if progress.phase == DownloadPhase::Verifying {
+                        cancel_on_verify.cancel();
+                    }
+                })),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, AssetError::Cancelled);
+        let seen_phases = phases.lock().unwrap();
+        assert!(seen_phases.contains(&DownloadPhase::Verifying));
+        assert!(
+            !seen_phases.contains(&DownloadPhase::Completed),
+            "cancelled install must never emit Completed"
+        );
+        drop(seen_phases);
+
+        // Previous v1 file must remain completely intact and staging must be empty.
+        assert_eq!(fs::read(&installed_v1.path).unwrap(), v1_bytes);
+        assert!(mgr_v1.verify("verify-cancel").unwrap().valid);
+        assert_eq!(mgr_v2.disk_usage().unwrap().staging_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_install_future_leaves_zero_orphan_staging_files() {
+        struct HangingAfterWriteSource {
+            started: Arc<tokio::sync::Notify>,
+        }
+
+        impl AssetSource for HangingAfterWriteSource {
+            fn fetch<'a>(
+                &'a self,
+                _spec: &'a VoiceAssetSpec,
+                mut writer: StagingWriter,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<StagingWriter, AssetError>> {
+                Box::pin(async move {
+                    writer.write_chunk(b"partial-bytes")?;
+                    self.started.notify_one();
+                    futures_util::future::pending::<()>().await;
+                    Ok(writer)
+                })
+            }
+        }
+
+        let root = TempDir::new().unwrap();
+        let payload = vec![0x11u8; 512];
+        let spec = test_spec(
+            "drop-test",
+            "vad/drop/model.onnx",
+            "https://example.invalid/drop.onnx".into(),
+            &payload,
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let manager = Arc::new(VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs([spec]).unwrap(),
+            Arc::new(HangingAfterWriteSource {
+                started: Arc::clone(&started),
+            }),
+        ));
+
+        let mgr_task = Arc::clone(&manager);
+        let handle = tokio::spawn(async move {
+            let _ = mgr_task
+                .install("drop-test", CancellationToken::new(), None)
+                .await;
+        });
+        started.notified().await;
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+        assert_eq!(manager.installed_path("drop-test").unwrap(), None);
     }
 
     #[tokio::test]
