@@ -176,15 +176,15 @@ export default function App() {
   const isAdmin = () => webHostRuntime.whoami()?.role === 'admin';
   const signedIn = () => webHostRuntime.whoami() !== null;
 
-  const navigate = (next: AppSurface) => {
+  const navigate = (next: AppSurface, options?: { history?: 'push' }) => {
     const resolved: AppSurface =
       (next === 'config' || next === 'storage') && !isAdmin() ? 'fleet' : next;
     surface.set(resolved);
-    void replaceBrowserHash(cleanHashForSurface(resolved));
+    void replaceBrowserHash(cleanHashForSurface(resolved), options);
   };
 
   webHostRuntime.setServerConsoleOpener((section) => {
-    navigate(section ?? 'fleet');
+    navigate(section ?? 'fleet', { history: 'push' });
   });
   cleanup(() => {
     alive = false;
