@@ -24,7 +24,51 @@ use maka_agent_facts::{
     language::Language,
 };
 use maka_agent_state::{artifacts::SessionScope, session_history::snapshot::Snapshot};
-use std::io::BufReader;
+use maka_model::prompt::{AssistantPart, ToolOutput};
+use std::{collections::BTreeSet, io::BufReader};
+
+/// The calls of a custom tool in an imported chat.
+///
+/// Codex keeps the kind of a call in the original item. The request to the provider is
+/// built from Maka's own `toolKind`, for the call and for its result.
+#[derive(Default)]
+struct CustomCalls(BTreeSet<String>);
+
+impl CustomCalls {
+    fn mark(&mut self, part: &mut AssistantPart) {
+        let AssistantPart::ToolCall {
+            tool_call_id,
+            provider_options,
+            ..
+        } = part
+        else {
+            return;
+        };
+        match provider_options {
+            Some(options)
+                if options["openai"]["responsesReplay"]["fields"]["type"] == "custom_tool_call" =>
+            {
+                options["openai"]["toolKind"] = json!("custom");
+                self.0.insert(tool_call_id.clone());
+            }
+            // Some providers use their ids again.
+            _ => {
+                self.0.remove(tool_call_id);
+            }
+        }
+    }
+
+    fn result(&self, call_id: String, name: String, output: ToolOutput) -> Message {
+        let custom = self.0.contains(&call_id);
+        let mut message = Message::tool(call_id, name, output);
+        if let Message::Tool { content, .. } = &mut message
+            && custom
+        {
+            content[0].provider_options = Some(json!({"openai": {"toolKind": "custom"}}));
+        }
+        message
+    }
+}
 
 impl DriverModel {
     pub(super) async fn imported_messages(
@@ -36,6 +80,7 @@ impl DriverModel {
         language: Language,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
+        let mut custom = CustomCalls::default();
         let mut after = None;
         loop {
             let page = snapshot.model_messages(after, 256).await?;
@@ -85,7 +130,7 @@ impl DriverModel {
                     {
                         flush_assistant(messages, &mut assistant).await?;
                         messages
-                            .append(Message::tool(call_id, name, output))
+                            .append(custom.result(call_id, name, output))
                             .await?;
                         continue;
                     }
@@ -149,7 +194,8 @@ impl DriverModel {
                                     "imported model part requires assistant historical role".into(),
                                 ));
                             }
-                            if let Some(part) = target.part(&part, "", None)? {
+                            if let Some(mut part) = target.part(&part, "", None)? {
+                                custom.mark(&mut part);
                                 assistant.push(part);
                             }
                         }
@@ -182,7 +228,7 @@ impl DriverModel {
                             )
                             .await?;
                             messages
-                                .append(Message::tool(call_id, name, output))
+                                .append(custom.result(call_id, name, output))
                                 .await?;
                         }
                     }
