@@ -1429,7 +1429,7 @@ enum DocumentRowKey {
 impl DocumentRowKey {
     fn block(projection: ProjectionKind, index: usize, block: &Block) -> Self {
         match projection {
-            ProjectionKind::LiteralWholeDocument => Self::LiteralWholeDocument,
+            ProjectionKind::Unparsed => Self::LiteralWholeDocument,
             ProjectionKind::Parsed => Self::Block(index, row_kind(block)),
         }
     }
