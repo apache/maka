@@ -86,6 +86,7 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
+  appendCommentedQuote,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -258,6 +259,8 @@ import {
   type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet, ConversationSheet } from './ChatSheet';
+import { QuoteNoteEditor } from './QuoteNoteEditor';
+import { findDraftQuote, updateQuoteNote } from '../../state/draftQuotes';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
@@ -894,6 +897,9 @@ export function ChatScreen(
   const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
+  const quoteNote = signal<
+    { kind: 'new'; quote: Omit<DraftQuote, 'id'> } | { kind: 'edit'; quote: DraftQuote } | null
+  >(null);
   const queueEditor = signal<QueueEdit | null>(null);
   const pendingSheet = computed(() => composerSheet() === 'pending' || !!queueEditor());
   const followLatest = signal(!ctrl.isRoom());
@@ -1135,7 +1141,8 @@ export function ChatScreen(
     if (inserted) insertComposer({ start: end, end }, next.slice(source.length));
   };
   const quoteLimitReached = () => quotes().length >= quoteLimit;
-  const canQuote = () => props.active() && mainDraft() && !ctrl.sending() && !quoteLimitReached();
+  const canComment = () => props.active() && mainDraft() && !ctrl.sending();
+  const canQuote = () => canComment() && !quoteLimitReached();
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   effect(() => {
@@ -1625,6 +1632,17 @@ export function ChatScreen(
   };
   const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
     !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
+  const commentMessage = (row: HistoryRow, text: string) => {
+    if (!canComment()) return;
+    const quote = messageQuote(row, text);
+    const existing = findDraftQuote(quotes(), quote);
+    if (!existing && quoteLimitReached()) {
+      showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+      return;
+    }
+    inputRef?.blur();
+    quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
+  };
   const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
     if (!appendQuote(...args)) return false;
     hapticSelection();
@@ -2571,6 +2589,7 @@ export function ChatScreen(
         selecting={editingLayout()}
         canQuote={canQuote()}
         onQuote={quoteMessage}
+        onComment={canComment() ? commentMessage : undefined}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
       <If when={detailsKey(props.turn, props.row) !== props.turn.key}>
@@ -2969,6 +2988,7 @@ export function ChatScreen(
                   onSelectMessages={props.onSelectMessages}
                   canQuote={canQuote()}
                   onQuote={quoteMessage}
+                  onComment={canComment() ? commentMessage : undefined}
                 />
               </UserMessageBody>
             )}
@@ -4142,6 +4162,15 @@ export function ChatScreen(
         requireQuote={pending?.request.source.kind === 'tray'}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
+        }
+        onEditQuote={
+          !ctrl.isRoom()
+            ? (quote) => {
+                const current = quotes().find((item) => item.id === quote.id);
+                if (!current) return;
+                quoteNote.set({ kind: 'edit', quote: current });
+              }
+            : undefined
         }
         onRemoveQuote={(id) =>
           sideDraft
@@ -6061,7 +6090,26 @@ export function ChatScreen(
           <GoalSheet goal={ctrl.goal} onClose={() => goalOpen.set(false)} />
         </If>
 
-        <If when={composerSheet() === 'quotes'}>
+        <If when={quoteNote()}>
+          {(editing) => (
+            <QuoteNoteEditor
+              reference={editing().quote.reference}
+              required={editing().kind === 'new'}
+              onCancel={() => quoteNote.set(null)}
+              onSave={(note) => {
+                const current = editing();
+                if (sideDraft && current.kind === 'edit') {
+                  sideDraft.quotes.update((items) =>
+                    updateQuoteNote(items, current.quote.id, note),
+                  );
+                } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
+                quoteNote.set(null);
+              }}
+            />
+          )}
+        </If>
+
+        <If when={composerSheet() === 'quotes' && !quoteNote()}>
           <ChatSheet
             title={tr('Quote')}
             scrollId="chat-quote-sheet-scroll"

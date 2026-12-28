@@ -406,6 +406,7 @@ export function MessageBody(props: {
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
+  onComment?: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
@@ -431,6 +432,7 @@ export function MessageBody(props: {
   // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
   const showMenu = computed(() => !props.selecting && isQuotable(props.row));
   const quoteEnabled = computed(() => props.canQuote);
+  const canComment = computed(() => !!props.onComment);
   const detailsLabel = computed(() => props.details?.label);
   const canSelectMessages = computed(() => !!props.onSelectMessages);
   const canShare = computed(() => !!props.share && isFinalBody(props.row));
@@ -469,6 +471,18 @@ export function MessageBody(props: {
                   disabled: !quoteEnabled(),
                   onSelect: quoteSelection,
                 },
+                ...(canComment()
+                  ? [
+                      {
+                        label: tr('Comment on selection…'),
+                        symbol: 'text.bubble',
+                        onSelect: () => {
+                          const text = selectedExcerpt();
+                          if (text) props.onComment?.(props.row, text);
+                        },
+                      },
+                    ]
+                  : []),
                 ...(detailsLabel()
                   ? [
                       {
@@ -899,6 +913,7 @@ export function DraftQuoteStrip(props: {
   requireQuote?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
+  onEditQuote?: (quote: DraftQuote) => void;
   onRemoveLink: (id: string) => void;
   onAskSide?: () => void;
 }) {
@@ -911,7 +926,12 @@ export function DraftQuoteStrip(props: {
   );
   const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
   const count = () => props.items.filter((item) => 'reference' in item).length;
-  const row = (item: DraftItem) => {
+  const row = (read: () => DraftItem) => {
+    const item = read();
+    const note = () => {
+      const current = read();
+      return 'reference' in current ? current.reference.note : undefined;
+    };
     const quote = 'reference' in item ? item : undefined;
     const title = 'reference' in item ? item.reference.label || tr('Quote') : tr('Side Question');
     const text = 'reference' in item ? item.reference.text : item.title;
@@ -939,7 +959,7 @@ export function DraftQuoteStrip(props: {
         >
           {text}
         </Text>
-        <If when={props.sheet && quote?.reference.note}>
+        <If when={props.sheet && note()}>
           {(note) => (
             <Text style={{ ...type.footnote, color: token('glass-muted') }}>{note()}</Text>
           )}
@@ -985,6 +1005,27 @@ export function DraftQuoteStrip(props: {
             }}
           >
             {preview()}
+          </Button>
+        </If>
+        <If when={quote && props.onEditQuote}>
+          <Button
+            testID="chat-edit-quote-comment"
+            accessibilityLabel={note() ? tr('Edit comment') : tr('Add comment')}
+            disabled={props.disabled}
+            onPress={() => {
+              const current = read();
+              if ('reference' in current) props.onEditQuote?.(current);
+            }}
+            activeStyle={glassContentPressStyle()}
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="chat" size={18} color={token(note() ? 'glass-accent' : 'glass-muted')} />
           </Button>
         </If>
         <Button
@@ -1046,7 +1087,7 @@ export function DraftQuoteStrip(props: {
           />
         </If>
         <Each of={props.items} key={(item) => item.id}>
-          {(item) => row(item())}
+          {(item) => row(item)}
         </Each>
       </View>
     );
@@ -1080,7 +1121,7 @@ export function DraftQuoteStrip(props: {
                 }}
               >
                 <Each of={props.items} key={(item) => item.id}>
-                  {(item) => row(item())}
+                  {(item) => row(item)}
                 </Each>
               </Scroll>
             )}
