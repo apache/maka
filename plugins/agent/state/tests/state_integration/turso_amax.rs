@@ -1002,3 +1002,122 @@ async fn hybrid_recall_experimental_env_gate_defaults_off_and_respects_overrides
 
     fixture.root.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn hybrid_recall_sync_all_sessions_handles_incremental_turns_and_idempotent_noop() {
+    let fixture = Fixture::open().await;
+    seed_session_turn(
+        &fixture,
+        "ma_sync_1",
+        "turn_s1",
+        "增量同步测试 incremental_sync_alpha",
+        "First turn response indexed into Turso AMAX.",
+        5_000,
+    )
+    .await;
+
+    let legacy = RecallStore::new(
+        fixture.root.data_writer().unwrap(),
+        fixture.owner.clone(),
+        PREFIX.into(),
+    )
+    .unwrap();
+    let amax_dir = tempfile::tempdir().unwrap();
+    let amax = Arc::new(
+        AmaxRecallStore::open(
+            amax_dir.path().join("sync.db"),
+            AmaxStoreConfig {
+                tier: AmaxTierMode::Warm,
+                journal: AmaxJournalMode::Mvcc,
+                hot_bytes: 256 * 1024,
+                leaf_bytes: 32 * 1024,
+                spill_bytes: 4096,
+                compact_runs: 4,
+                bg_flush: false,
+            },
+        )
+        .unwrap(),
+    );
+    let hybrid = HybridRecallStore::new(legacy, amax).unwrap();
+    let stop = CancellationToken::new();
+
+    // 1. First sync migrates ma_sync_1 and reclaims SQLite derived recall rows.
+    let (sessions_1, records_1) = hybrid
+        .sync_all_sessions(5_500, true, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(sessions_1, 1);
+    assert!(records_1 >= 2);
+    assert_eq!(count_sqlite_recall_rows(&fixture, "ma_sync_1").await, 0);
+
+    // 2. Immediate second sync is an O(1) watermark no-op.
+    let (sessions_noop, records_noop) = hybrid
+        .sync_all_sessions(5_600, true, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!((sessions_noop, records_noop), (0, 0));
+
+    // 3. Append a second turn to ma_sync_1 AND create a new session ma_sync_2.
+    seed_session_turn(
+        &fixture,
+        "ma_sync_1",
+        "turn_s2",
+        "后续增量回合 incremental_sync_beta",
+        "Second turn response appended after pruning turn 1.",
+        6_000,
+    )
+    .await;
+    seed_session_turn(
+        &fixture,
+        "ma_sync_2",
+        "turn_s3",
+        "第二会话 incremental_sync_gamma",
+        "Brand-new session created while AMAX is active.",
+        6_500,
+    )
+    .await;
+
+    let (sessions_2, records_2) = hybrid
+        .sync_all_sessions(7_000, true, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(sessions_2, 2);
+    assert!(records_2 >= 4);
+    assert_eq!(count_sqlite_recall_rows(&fixture, "ma_sync_1").await, 0);
+    assert_eq!(count_sqlite_recall_rows(&fixture, "ma_sync_2").await, 0);
+
+    // 4. All three turns (turn 1 + turn 2 in ma_sync_1, turn 1 in ma_sync_2) are searchable
+    //    directly from Turso AMAX even with zero rows in SQLite `agent_recall_messages`.
+    for (term, expected_session) in [
+        ("incremental_sync_alpha", "ma_sync_1"),
+        ("incremental_sync_beta", "ma_sync_1"),
+        ("incremental_sync_gamma", "ma_sync_2"),
+    ] {
+        let batch = hybrid
+            .search(
+                SearchQuery {
+                    terms: vec![term.into()],
+                    limit: Some(10),
+                    session_id: None,
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    transcript_only: false,
+                    tool_before: None,
+                },
+                1,
+                1,
+                stop.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.hits.len(),
+            1,
+            "expected exactly 1 hit for {term} from AMAX"
+        );
+        assert_eq!(batch.hits[0].session.metadata.id, expected_session);
+    }
+
+    fixture.root.shutdown().await.unwrap();
+}

@@ -29,6 +29,9 @@ autotests = false
 default = ["native-desktop"]
 native-desktop = ["maka-computer-use/native-desktop"]
 desktop-tests = []
+# Experimental opt-in Turso + AMAX Recall backend (runtime activation still requires
+# `MAKA_EXPERIMENTAL_TURSO_AMAX=1`).
+turso-amax = ["maka-agent-native/turso-amax", "maka-agent-state/turso-amax"]
 
 [[bin]]
 name = "maka"

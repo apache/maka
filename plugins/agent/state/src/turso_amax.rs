@@ -318,7 +318,7 @@ pub struct AmaxFootprint {
 pub struct AmaxRecallStore {
     path: PathBuf,
     config: AmaxStoreConfig,
-    conn: Arc<Connection>,
+    conn: std::sync::Mutex<Arc<Connection>>,
 }
 
 fn map_turso(err: impl std::fmt::Display) -> StoreError {
@@ -460,7 +460,17 @@ impl AmaxRecallStore {
         );
         conn.execute(routing_ddl).map_err(map_turso)?;
 
-        Ok(Self { path, config, conn })
+        Ok(Self {
+            path,
+            config,
+            conn: std::sync::Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Arc<Connection>> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn path(&self) -> &Path {
@@ -476,12 +486,11 @@ impl AmaxRecallStore {
         if records.is_empty() {
             return Ok(0);
         }
-        self.conn
-            .execute(begin_sql(self.config.journal))
+        let conn = self.lock_conn();
+        conn.execute(begin_sql(self.config.journal))
             .map_err(map_turso)?;
         let result = (|| -> Result<usize, StoreError> {
-            let mut stmt = self
-                .conn
+            let mut stmt = conn
                 .prepare(format!(
                     "INSERT OR REPLACE INTO {TABLE_NAME} (session_key, msg_key, doc) VALUES (?1, ?2, ?3)"
                 ))
@@ -505,11 +514,11 @@ impl AmaxRecallStore {
         })();
         match result {
             Ok(count) => {
-                self.conn.execute("COMMIT").map_err(map_turso)?;
+                conn.execute("COMMIT").map_err(map_turso)?;
                 Ok(count)
             }
             Err(err) => {
-                let _ = self.conn.execute("ROLLBACK");
+                let _ = conn.execute("ROLLBACK");
                 Err(err)
             }
         }
@@ -537,9 +546,10 @@ impl AmaxRecallStore {
 
     /// Delete all mirrored Recall messages belonging to `(owner, session_id)`.
     pub fn delete_session(&self, owner: &str, session_id: &str) -> Result<usize, StoreError> {
+        let conn = self.lock_conn();
         let s_key = session_key(owner, session_id);
         let existing = query_rows(
-            &self.conn,
+            &conn,
             &format!(
                 "SELECT COUNT(*) FROM {TABLE_NAME} WHERE session_key = ?1 AND doc->>'$.session_id' = ?2"
             ),
@@ -556,11 +566,10 @@ impl AmaxRecallStore {
         if count == 0 {
             return Ok(0);
         }
-        self.conn
-            .execute(begin_sql(self.config.journal))
+        conn.execute(begin_sql(self.config.journal))
             .map_err(map_turso)?;
         let res = query_rows(
-            &self.conn,
+            &conn,
             &format!(
                 "DELETE FROM {TABLE_NAME} WHERE session_key = ?1 AND doc->>'$.session_id' = ?2"
             ),
@@ -571,11 +580,11 @@ impl AmaxRecallStore {
         );
         match res {
             Ok(_) => {
-                self.conn.execute("COMMIT").map_err(map_turso)?;
+                conn.execute("COMMIT").map_err(map_turso)?;
                 Ok(count)
             }
             Err(err) => {
-                let _ = self.conn.execute("ROLLBACK");
+                let _ = conn.execute("ROLLBACK");
                 Err(err)
             }
         }
@@ -648,14 +657,14 @@ impl AmaxRecallStore {
 
         // Push full-text recall directly into the 3-tier `.inv` index via `amax_match`,
         // then fetch matching rowids and resolve full records cleanly.
+        let conn = self.lock_conn();
         let id_rows = query_rows(
-            &self.conn,
+            &conn,
             &format!("SELECT rowid FROM {TABLE_NAME} WHERE amax_match(doc, '$.body', ?1)"),
             vec![Value::build_text(combined_terms.clone())],
         )?;
         let mut hits = Vec::new();
-        let mut fetch = self
-            .conn
+        let mut fetch = conn
             .prepare(format!(
                 "SELECT doc, amax_score(doc, '$.body', ?1) FROM {TABLE_NAME} WHERE rowid = ?2"
             ))
@@ -746,12 +755,13 @@ impl AmaxRecallStore {
 
     /// Session-scoped point lookup backed by `.flt` `BlockedBloom` leaf pruning.
     pub fn find_by_session(&self, session_id: &str) -> Result<Vec<AmaxRecallRecord>, StoreError> {
+        let conn = self.lock_conn();
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'$.session_id' = ?1"),
             vec![Value::build_text(session_id.to_owned())],
         )?;
-        self.load_by_rowids(&rows)
+        load_by_rowids(&conn, &rows)
     }
 
     /// Time-window range lookup backed by `.flt` `SNARF` integer range leaf pruning.
@@ -762,12 +772,13 @@ impl AmaxRecallStore {
     ) -> Result<Vec<AmaxRecallRecord>, StoreError> {
         let lo = i64::try_from(since_ms).map_err(|_| invalid("since_ms exceeds i64"))?;
         let hi = i64::try_from(until_ms).map_err(|_| invalid("until_ms exceeds i64"))?;
+        let conn = self.lock_conn();
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'$.timestamp' BETWEEN ?1 AND ?2"),
             vec![Value::from_i64(lo), Value::from_i64(hi)],
         )?;
-        self.load_by_rowids(&rows)
+        load_by_rowids(&conn, &rows)
     }
 
     /// Hybrid vectorized `GROUP BY doc->>'$.role'` (optionally filtered by `amax_match`).
@@ -784,7 +795,8 @@ impl AmaxRecallStore {
                 Vec::new(),
             ),
         };
-        let rows = query_rows(&self.conn, &sql, args)?;
+        let conn = self.lock_conn();
+        let rows = query_rows(&conn, &sql, args)?;
         let mut counts = BTreeMap::new();
         for row in rows {
             if let (Some(role), Some(n)) = (
@@ -804,60 +816,35 @@ impl AmaxRecallStore {
         equals: &str,
     ) -> Result<Vec<AmaxRecallRecord>, StoreError> {
         validate_json_path(json_path)?;
+        let conn = self.lock_conn();
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!("SELECT rowid FROM {TABLE_NAME} WHERE doc->>'{json_path}' = ?1"),
             vec![Value::build_text(equals.to_owned())],
         )?;
-        self.load_by_rowids(&rows)
-    }
-
-    fn load_by_rowids(&self, id_rows: &[Vec<Value>]) -> Result<Vec<AmaxRecallRecord>, StoreError> {
-        let mut out = Vec::with_capacity(id_rows.len());
-        let mut fetch = self
-            .conn
-            .prepare(format!("SELECT doc FROM {TABLE_NAME} WHERE rowid = ?1"))
-            .map_err(map_turso)?;
-        for id_row in id_rows {
-            let Some(rowid) = id_row.first().and_then(Value::as_int) else {
-                continue;
-            };
-            bind_values(&mut fetch, vec![Value::from_i64(rowid)])?;
-            let fetched = fetch.run_collect_rows().map_err(map_turso)?;
-            fetch.reset().map_err(map_turso)?;
-            if let Some(row) = fetched.first() {
-                out.push(parse_record_row(&row[0])?);
-            }
-        }
-        out.sort_by(|a, b| {
-            a.session_id
-                .cmp(&b.session_id)
-                .then_with(|| a.sequence.cmp(&b.sequence))
-                .then_with(|| a.ordinal.cmp(&b.ordinal))
-        });
-        Ok(out)
+        load_by_rowids(&conn, &rows)
     }
 
     /// Seal committed Tier-0 WAL hot batches into an immutable `.amax` + `.inv` + `.flt` run.
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.conn
-            .execute(format!("PRAGMA amax_flush('{TABLE_NAME}')"))
+        let conn = self.lock_conn();
+        conn.execute(format!("PRAGMA amax_flush('{TABLE_NAME}')"))
             .map_err(map_turso)?;
         Ok(())
     }
 
     /// Compact all immutable runs and hot batches into a single compressed run.
     pub fn compact(&self) -> Result<(), StoreError> {
-        self.conn
-            .execute(format!("PRAGMA amax_compact('{TABLE_NAME}')"))
+        let conn = self.lock_conn();
+        conn.execute(format!("PRAGMA amax_compact('{TABLE_NAME}')"))
             .map_err(map_turso)?;
         Ok(())
     }
 
     /// Seal pending hot batches and truncate WAL / checkpoint MVCC log.
     pub fn checkpoint_truncate(&self) -> Result<(), StoreError> {
-        self.conn
-            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        let conn = self.lock_conn();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             .map_err(map_turso)?;
         Ok(())
     }
@@ -896,11 +883,11 @@ impl AmaxRecallStore {
     ) -> Result<(), StoreError> {
         let ts =
             i64::try_from(registered_at_ms).map_err(|_| invalid("registered_at_ms exceeds i64"))?;
-        self.conn
-            .execute(begin_sql(self.config.journal))
+        let conn = self.lock_conn();
+        conn.execute(begin_sql(self.config.journal))
             .map_err(map_turso)?;
         let res = query_rows(
-            &self.conn,
+            &conn,
             &format!(
                 "INSERT OR REPLACE INTO {ROUTING_TABLE_NAME}
                  (owner, session_id, migrated_from_sqlite, registered_at_ms)
@@ -915,11 +902,11 @@ impl AmaxRecallStore {
         );
         match res {
             Ok(_) => {
-                self.conn.execute("COMMIT").map_err(map_turso)?;
+                conn.execute("COMMIT").map_err(map_turso)?;
                 Ok(())
             }
             Err(err) => {
-                let _ = self.conn.execute("ROLLBACK");
+                let _ = conn.execute("ROLLBACK");
                 Err(err)
             }
         }
@@ -927,15 +914,24 @@ impl AmaxRecallStore {
 
     /// Remove `(owner, session_id)` from the AMAX routing registry (e.g. during rollback to SQLite).
     pub fn unregister_session(&self, owner: &str, session_id: &str) -> Result<bool, StoreError> {
-        let existed = self.is_session_registered(owner, session_id)?;
-        if !existed {
+        let conn = self.lock_conn();
+        let existing = query_rows(
+            &conn,
+            &format!(
+                "SELECT 1 FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 AND session_id = ?2 LIMIT 1"
+            ),
+            vec![
+                Value::build_text(owner.to_owned()),
+                Value::build_text(session_id.to_owned()),
+            ],
+        )?;
+        if existing.is_empty() {
             return Ok(false);
         }
-        self.conn
-            .execute(begin_sql(self.config.journal))
+        conn.execute(begin_sql(self.config.journal))
             .map_err(map_turso)?;
         let res = query_rows(
-            &self.conn,
+            &conn,
             &format!("DELETE FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 AND session_id = ?2"),
             vec![
                 Value::build_text(owner.to_owned()),
@@ -944,11 +940,11 @@ impl AmaxRecallStore {
         );
         match res {
             Ok(_) => {
-                self.conn.execute("COMMIT").map_err(map_turso)?;
+                conn.execute("COMMIT").map_err(map_turso)?;
                 Ok(true)
             }
             Err(err) => {
-                let _ = self.conn.execute("ROLLBACK");
+                let _ = conn.execute("ROLLBACK");
                 Err(err)
             }
         }
@@ -956,8 +952,9 @@ impl AmaxRecallStore {
 
     /// Check whether `(owner, session_id)` is currently routed to Turso AMAX.
     pub fn is_session_registered(&self, owner: &str, session_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn();
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!(
                 "SELECT 1 FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 AND session_id = ?2 LIMIT 1"
             ),
@@ -971,8 +968,9 @@ impl AmaxRecallStore {
 
     /// List all session IDs routed to Turso AMAX for `owner`.
     pub fn registered_sessions(&self, owner: &str) -> Result<BTreeSet<String>, StoreError> {
+        let conn = self.lock_conn();
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!(
                 "SELECT session_id FROM {ROUTING_TABLE_NAME} WHERE owner = ?1 ORDER BY session_id"
             ),
@@ -994,9 +992,10 @@ impl AmaxRecallStore {
         after: usize,
         exclude: Option<&ExcludedTail>,
     ) -> Result<AmaxContextWindow, StoreError> {
+        let conn = self.lock_conn();
         let s_key = session_key(owner, session_id);
         let rows = query_rows(
-            &self.conn,
+            &conn,
             &format!("SELECT doc FROM {TABLE_NAME} WHERE session_key = ?1 ORDER BY msg_key"),
             vec![Value::from_i64(s_key)],
         )?;
@@ -1290,6 +1289,68 @@ impl HybridRecallStore {
         Ok(count)
     }
 
+    /// Sync all new or updated sessions under this router's `(owner, prefix)` into Turso AMAX.
+    ///
+    /// Returns `(sessions_synced, records_upserted)`. Already-caught-up sessions are skipped
+    /// via a single SQLite watermark query.
+    pub async fn sync_all_sessions(
+        &self,
+        now_ms: u64,
+        prune_sqlite_recall: bool,
+        stop: CancellationToken,
+    ) -> Result<(usize, usize), StoreError> {
+        let Some(amax) = &self.amax else {
+            return Ok((0, 0));
+        };
+        let registered = amax.registered_sessions(&self.owner_key)?;
+        struct FindLagging {
+            owner: String,
+            prefix: String,
+            registered: BTreeSet<String>,
+        }
+        impl Query for FindLagging {
+            type Output = Vec<String>;
+            fn execute(self, c: &SqliteConnection) -> Result<Self::Output, StoreError> {
+                recall::query::sessions_needing_amax_sync(
+                    c,
+                    &self.owner,
+                    &self.prefix,
+                    &self.registered,
+                )
+            }
+        }
+        let pending = self
+            .legacy
+            .data_writer()
+            .query(FindLagging {
+                owner: self.owner_key.clone(),
+                prefix: self.legacy.session_prefix().to_owned(),
+                registered,
+            })
+            .await?;
+        if pending.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut sessions_synced = 0usize;
+        let mut records_upserted = 0usize;
+        for session_id in pending {
+            if stop.is_cancelled() {
+                break;
+            }
+            let n = self
+                .migrate_legacy_session(&session_id, now_ms, prune_sqlite_recall, stop.clone())
+                .await?;
+            sessions_synced += 1;
+            records_upserted += n;
+        }
+        // Seal bulk syncs eagerly into immutable `.amax`/`.inv`/`.flt` runs while letting tiny
+        // turn deltas batch naturally in Turso AMAX's durable Tier-0 WAL/MVCC buffer.
+        if records_upserted >= 64 {
+            amax.flush()?;
+        }
+        Ok((sessions_synced, records_upserted))
+    }
+
     /// Roll back an AMAX-routed session back to stock SQLite by rebuilding derived recall
     /// directly from authoritative `agent_facts`.
     pub async fn rollback_session_to_legacy(&self, session_id: &str) -> Result<(), StoreError> {
@@ -1505,6 +1566,34 @@ impl HybridRecallStore {
             gaps: Vec::new(),
         })
     }
+}
+
+fn load_by_rowids(
+    conn: &Arc<Connection>,
+    id_rows: &[Vec<Value>],
+) -> Result<Vec<AmaxRecallRecord>, StoreError> {
+    let mut out = Vec::with_capacity(id_rows.len());
+    let mut fetch = conn
+        .prepare(format!("SELECT doc FROM {TABLE_NAME} WHERE rowid = ?1"))
+        .map_err(map_turso)?;
+    for id_row in id_rows {
+        let Some(rowid) = id_row.first().and_then(Value::as_int) else {
+            continue;
+        };
+        bind_values(&mut fetch, vec![Value::from_i64(rowid)])?;
+        let fetched = fetch.run_collect_rows().map_err(map_turso)?;
+        fetch.reset().map_err(map_turso)?;
+        if let Some(row) = fetched.first() {
+            out.push(parse_record_row(&row[0])?);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.session_id
+            .cmp(&b.session_id)
+            .then_with(|| a.sequence.cmp(&b.sequence))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+    });
+    Ok(out)
 }
 
 fn accumulate_sidecars(dir: &Path, fp: &mut AmaxFootprint) -> Result<(), StoreError> {

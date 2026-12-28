@@ -336,6 +336,27 @@ impl Owner {
                     tracing::error!(%error, "Recall index backfill stopped");
                 }
             });
+            #[cfg(feature = "turso-amax")]
+            if self.recall.is_amax_enabled() {
+                let recall = self.recall.clone();
+                let store = self.store.clone();
+                self.background(move |stop| async move {
+                    let mut finished =
+                        store.subscribe_topic(maka_event_log::CommitTopic::RunFinished);
+                    recall.sync_amax_if_enabled(stop.clone()).await;
+                    loop {
+                        tokio::select! {
+                            _ = stop.cancelled() => break,
+                            changed = finished.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        recall.sync_amax_if_enabled(stop.clone()).await;
+                    }
+                });
+            }
         }
         self.scheduler.bind(self);
         self.todo.bind(self);

@@ -280,6 +280,41 @@ pub(crate) fn prune_session_derived_recall(
     Ok(deleted)
 }
 
+/// Return sessions under `(owner, prefix)` that have authoritative history rows and either
+/// are not yet registered in Turso AMAX or have appended history beyond their recall watermark.
+#[cfg(feature = "turso-amax")]
+pub(crate) fn sessions_needing_amax_sync(
+    c: &Connection,
+    owner: &str,
+    prefix: &str,
+    registered: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT ns.session, MAX(h.sequence) AS tip_seq, COALESCE(rh.sequence, 0) AS head_seq
+         FROM agent_namespaces ns
+         JOIN agent_session_history h ON h.namespace_id = ns.id
+         LEFT JOIN agent_recall_heads rh
+           ON rh.owner = ns.owner AND rh.session = ns.session
+         WHERE ns.owner = ?1
+         GROUP BY ns.id, ns.session, rh.sequence
+         ORDER BY ns.session",
+    )?;
+    let mut rows = stmt.query(params![owner])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        if !session.starts_with(prefix) {
+            continue;
+        }
+        let tip_seq: i64 = row.get(1)?;
+        let head_seq: i64 = row.get(2)?;
+        if tip_seq > 0 && (!registered.contains(&session) || tip_seq > head_seq) {
+            out.push(session);
+        }
+    }
+    Ok(out)
+}
+
 fn unsealed_message_from_header(
     c: &Connection,
     ns_id: crate::namespace::NamespaceId,

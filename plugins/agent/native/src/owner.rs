@@ -652,6 +652,16 @@ impl Owner {
                 })?,
         );
 
+        #[cfg(feature = "turso-amax")]
+        let amax = recall::open_amax_from_env(persistence.store()).map_err(|error| {
+            tracing::error!(stage = "turso_amax_open", %error, "Experimental Turso AMAX Recall backend failed to open");
+            initialization::InitializationError::owned(
+                format!("agent_turso_amax_unavailable: {error}"),
+                configuration.clone(),
+                None,
+                persistence.store().clone(),
+            )
+        })?;
         let recall = Arc::new(recall::Recall {
             authority: Default::default(),
             store: persistence.store().clone(),
@@ -663,6 +673,8 @@ impl Owner {
             stop: stop.clone(),
             workers: workers.clone(),
             services: context.services(),
+            #[cfg(feature = "turso-amax")]
+            amax,
         });
         if settings.recall {
             additional.extend(recall.tools());
