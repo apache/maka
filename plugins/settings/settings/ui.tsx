@@ -40,6 +40,7 @@ import { settingsItems } from '../../../products/maka/workbench/app/settingsSear
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
 import { trayMenuPreferences } from '../../../products/maka/workbench/app/trayMenuPreferences';
+import { inputSourcePreferences } from '../../../products/maka/workbench/app/inputSourcePreferences';
 import {
   dictationPreferences,
   supportsDictation,
@@ -565,6 +566,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           ...settingsItems('general')
             .filter((item) => {
               if (item.id === 'app-icon') return supportsAppIcon;
+              if (item.id === 'default-input-method') return inputSourcePreferences.supported;
               if (item.id === 'tray-icon' || item.id === 'tray-menu')
                 return trayMenuPreferences.supported;
               if (item.id === 'interface-scale')

@@ -5209,5 +5209,8 @@
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "这台电脑已加入其他服务器。请先在「{computer}」中选择「{disconnect}」。",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "此链接要求将这台电脑共享为主机。如只想连接而不共享，请让对方改发设备邀请链接。",
   "Back to Remote Access": "返回远程连接",
-  "This link requires sharing this computer as a host.": "此链接要求将这台电脑共享为主机。"
+  "This link requires sharing this computer as a host.": "此链接要求将这台电脑共享为主机。",
+  "Default input method": "默认输入法",
+  "Switch input method automatically when Maka gains focus.": "当 Maka 主窗口获得焦点时自动切换输入法。",
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "打开快捷面板时自动切换输入法，关闭后自动恢复原输入法。"
 }

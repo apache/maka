@@ -5209,5 +5209,8 @@
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Este equipo ya pertenece a un servidor. Selecciona «{disconnect}» en «{computer}».",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "Este enlace requiere que compartas este equipo como anfitrión. Para conectarte sin compartirlo, pide un enlace de invitación para dispositivos.",
   "Back to Remote Access": "Volver a Acceso remoto",
-  "This link requires sharing this computer as a host.": "Este enlace requiere que compartas este equipo como anfitrión."
+  "This link requires sharing this computer as a host.": "Este enlace requiere que compartas este equipo como anfitrión.",
+  "Default input method": "Método de entrada predeterminado",
+  "Switch input method automatically when Maka gains focus.": "Cambia automáticamente el método de entrada cuando Maka recibe el foco.",
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Cambia el método de entrada al abrir el lanzador rápido y restaura el anterior al cerrarlo."
 }

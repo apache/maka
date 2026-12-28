@@ -5209,5 +5209,8 @@
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "このコンピューターはすでにサーバーに参加しています。「{computer}」で「{disconnect}」を選択してください。",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。共有せずに接続する場合は、デバイス用の招待リンクを依頼してください。",
   "Back to Remote Access": "リモートアクセスに戻る",
-  "This link requires sharing this computer as a host.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。"
+  "This link requires sharing this computer as a host.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。",
+  "Default input method": "デフォルトの入力ソース",
+  "Switch input method automatically when Maka gains focus.": "Maka がフォーカスを得たときに入力ソースを自動で切り替えます。",
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "クイックランチャーを開くときに入力ソースを切り替え、閉じると元に戻します。"
 }

@@ -5209,5 +5209,8 @@
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Dieser Computer gehört bereits zu einem Server. Wähle unter „{computer}“ die Option „{disconnect}“.",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "Für diesen Link musst du diesen Computer als Host freigeben. Wenn du ihn nicht freigeben möchtest, bitte um einen Einladungslink für ein Gerät.",
   "Back to Remote Access": "Zurück zum Fernzugriff",
-  "This link requires sharing this computer as a host.": "Für diesen Link musst du diesen Computer als Host freigeben."
+  "This link requires sharing this computer as a host.": "Für diesen Link musst du diesen Computer als Host freigeben.",
+  "Default input method": "Standard-Eingabemethode",
+  "Switch input method automatically when Maka gains focus.": "Eingabemethode automatisch wechseln, wenn Maka den Fokus erhält.",
+  "Switch input method when opening the quick launcher, and restore the previous one on close.": "Eingabemethode beim Öffnen des Schnellstarters wechseln und beim Schließen wiederherstellen."
 }

@@ -54,6 +54,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
       'screenshot image export picture theme light dark 截图 截屏 消息截图 导出 图片 浅色 深色 主题',
     ],
     ['language', 'Language', '语言 中文 英文'],
+    ['default-input-method', 'Default input method', 'input method ime keyboard 输入法 默认输入法'],
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
     [
       'auto-dismiss-pending-choices',
