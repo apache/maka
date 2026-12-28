@@ -1203,9 +1203,11 @@ function ConnectComputerSubpage({ owner }: Props) {
                   }}
                 >
                   <Text style={{ ...bodyTextStyle, color: C.warning }}>
-                    {tr(
-                      'This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.',
-                    )}
+                    {owner.joinRole().showSwitch
+                      ? tr(
+                          'This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.',
+                        )
+                      : tr('This link requires sharing this computer as a host.')}
                   </Text>
                   <If when={shareBlocker()}>
                     {(blocker) => (

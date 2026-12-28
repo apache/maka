@@ -5208,5 +5208,6 @@
   "Server membership is invalid. Select {disconnect} under {computer}.": "サーバーのメンバーシップが無効です。「{computer}」で「{disconnect}」を選択してください。",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "このコンピューターはすでにサーバーに参加しています。「{computer}」で「{disconnect}」を選択してください。",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。共有せずに接続する場合は、デバイス用の招待リンクを依頼してください。",
-  "Back to Remote Access": "リモートアクセスに戻る"
+  "Back to Remote Access": "リモートアクセスに戻る",
+  "This link requires sharing this computer as a host.": "このリンクを使うには、このコンピューターをホストとして共有する必要があります。"
 }

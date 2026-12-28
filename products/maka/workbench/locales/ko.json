@@ -5208,5 +5208,6 @@
   "Server membership is invalid. Select {disconnect} under {computer}.": "서버 멤버십이 유효하지 않습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "이 컴퓨터는 이미 서버에 가입되어 있습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "이 링크를 사용하려면 이 컴퓨터를 호스트로 공유해야 합니다. 공유하지 않고 연결하려면 기기용 초대 링크를 요청하세요.",
-  "Back to Remote Access": "원격 액세스로 돌아가기"
+  "Back to Remote Access": "원격 액세스로 돌아가기",
+  "This link requires sharing this computer as a host.": "이 링크를 사용하려면 이 컴퓨터를 호스트로 공유해야 합니다."
 }

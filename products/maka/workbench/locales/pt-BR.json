@@ -5208,5 +5208,6 @@
   "Server membership is invalid. Select {disconnect} under {computer}.": "O vínculo com o servidor é inválido. Selecione “{disconnect}” em “{computer}”.",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Este computador já está vinculado a um servidor. Selecione “{disconnect}” em “{computer}”.",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "Este link exige que você compartilhe este computador como host. Para se conectar sem compartilhá-lo, peça um link de convite para dispositivos.",
-  "Back to Remote Access": "Voltar ao acesso remoto"
+  "Back to Remote Access": "Voltar ao acesso remoto",
+  "This link requires sharing this computer as a host.": "Este link exige que você compartilhe este computador como host."
 }

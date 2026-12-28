@@ -5208,5 +5208,6 @@
   "Server membership is invalid. Select {disconnect} under {computer}.": "L’appartenance au serveur est invalide. Sélectionnez « {disconnect} » dans « {computer} ».",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "Cet ordinateur est déjà rattaché à un serveur. Sélectionnez « {disconnect} » dans « {computer} ».",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "Ce lien exige de partager cet ordinateur en tant qu’hôte. Pour vous connecter sans le partager, demandez un lien d’invitation pour appareil.",
-  "Back to Remote Access": "Revenir à l’accès à distance"
+  "Back to Remote Access": "Revenir à l’accès à distance",
+  "This link requires sharing this computer as a host.": "Ce lien exige de partager cet ordinateur en tant qu’hôte."
 }

@@ -5208,5 +5208,6 @@
   "Server membership is invalid. Select {disconnect} under {computer}.": "伺服器成員資格異常。請先在「{computer}」中選取「{disconnect}」。",
   "This computer already belongs to a server. Select {disconnect} under {computer}.": "這台電腦已加入其他伺服器。請先在「{computer}」中選取「{disconnect}」。",
   "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "此連結要求將這台電腦共享為主機。若只想連線而不共享，請對方改傳裝置邀請連結。",
-  "Back to Remote Access": "返回遠端連線"
+  "Back to Remote Access": "返回遠端連線",
+  "This link requires sharing this computer as a host.": "此連結要求將這台電腦共享為主機。"
 }

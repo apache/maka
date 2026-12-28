@@ -58,6 +58,10 @@ test('a pasted host invitation cannot submit as a device, even with a hidden swi
     for (const fleet of [null, joinInput.fleet, { serverUrl: 'https://maka.example.com' }]) {
       const role = resolveJoinRole({ ...joinInput, directoryRole, fleet, inviteRole });
       assert.equal(role.submission, null);
+      assert.equal(
+        role.showSwitch,
+        Boolean(fleet && !fleet.serverUrl && directoryRole !== 'joined'),
+      );
     }
   }
 });
