@@ -157,6 +157,43 @@ fn read_message(
     })
 }
 
+#[cfg(feature = "turso-amax")]
+pub(crate) struct ExportedRecallRow {
+    pub(crate) owner: String,
+    pub(crate) session: String,
+    pub(crate) internal: bool,
+    pub(crate) transcript_visible: bool,
+    pub(crate) message: Message,
+}
+
+#[cfg(feature = "turso-amax")]
+pub(crate) fn export_all_messages(c: &Connection) -> Result<Vec<ExportedRecallRow>, StoreError> {
+    let sql = format!(
+        "SELECT {COLUMNS}, ns.owner, ns.session, d.internal, d.transcript_visible
+         FROM agent_recall_messages d {ORIGINAL}
+         ORDER BY ns.owner, ns.session, d.sequence, d.ordinal"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut blocks = blocks::BlockReader::default();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let message = read_message(c, row, &mut blocks)?;
+        let owner: String = row.get(19)?;
+        let session: String = row.get(20)?;
+        let internal: i64 = row.get(21)?;
+        let transcript_visible: i64 = row.get(22)?;
+        out.push(ExportedRecallRow {
+            owner,
+            session,
+            internal: internal != 0,
+            transcript_visible: transcript_visible != 0,
+            message,
+        });
+    }
+    Ok(out)
+}
+
 fn unsealed_message_from_header(
     c: &Connection,
     ns_id: crate::namespace::NamespaceId,
