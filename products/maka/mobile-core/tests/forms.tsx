@@ -22,6 +22,7 @@ import { NavStack, createNavStack } from 'nsh/base';
 import { installTheme } from '../app/theme/tokens';
 import { GoalSheet } from '../app/screens/chats/GoalSheet';
 import { NewChatSheet } from '../app/screens/chats/NewChatSheet';
+import { AdvancedConnectSheet } from '../app/screens/onboarding/AdvancedConnectSheet';
 import { WelcomeScreen } from '../app/screens/onboarding/WelcomeScreen';
 import { createGoalController } from '../app/state/goal';
 import { startHostPool } from '../app/state/hostPool';
@@ -51,13 +52,9 @@ mount(() => {
   return (
     <View style={{ flex: 1 }}>
       <NavStack state={nav} style={{ flex: 1 }}>
-        {() => (
-          <WelcomeScreen
-            onStartScan={() => screen.set('goal')}
-            onServer={() => screen.set('chat')}
-          />
-        )}
+        {() => <WelcomeScreen onStartScan={() => screen.set('goal')} />}
       </NavStack>
+      <AdvancedConnectSheet onTicketReady={close} onManualServer={() => screen.set('chat')} />
       <If when={screen() === 'goal'}>
         <GoalSheet goal={goal} onClose={close} />
       </If>

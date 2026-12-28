@@ -32,7 +32,7 @@ const reservedTriggers = collectReservedSlashTriggers([
   'resume',
   'find',
   'new',
-  'bot',
+  'baka',
   'workspace',
   'model',
   'settings',

@@ -527,6 +527,10 @@ pub(in crate::adapters) fn responses_content_array(
                 maka_agent_facts::model::prompt_source::source::ContentRecipe,
             >,
     >,
+    namespace: &'static str,
+    trailing_cache_breakpoint: Option<
+        maka_provider_protocol::responses::request::PromptCacheBreakpoint,
+    >,
     media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
 ) -> io::Result<Vec<SourceFragment>> {
@@ -535,6 +539,8 @@ pub(in crate::adapters) fn responses_content_array(
         content_array::Codec::Responses {
             media_transport,
             staged,
+            namespace,
+            trailing_cache_breakpoint,
         },
         maka_agent_facts::language::Language::EN,
     )

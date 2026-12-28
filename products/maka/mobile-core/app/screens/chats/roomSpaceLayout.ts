@@ -23,6 +23,16 @@ import {
   type RoomLayout,
 } from '../../../../workbench/app/roomSpacesCore.ts';
 
+export function roomSpaceBottomPadding(input: {
+  fullscreen: boolean;
+  keyboardHeight: number;
+  bottomInset: number;
+}): number {
+  const keyboard = Math.max(0, input.keyboardHeight);
+  const inset = Math.max(0, input.bottomInset);
+  return input.fullscreen ? keyboard : Math.max(keyboard, inset);
+}
+
 export type RoomLayoutUpdateOutcome =
   | { updated: true; layout?: RoomLayout | null }
   | { updated: false };

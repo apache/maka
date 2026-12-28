@@ -33,7 +33,7 @@ mod checkpoint_mode;
 mod summary;
 pub use checkpoint_mode::CheckpointMode;
 pub use summary::{
-    default_bot_compaction_prompt, default_compaction_prompt, summary_format_template,
+    default_baka_compaction_prompt, default_compaction_prompt, summary_format_template,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -20,7 +20,9 @@
 export const NEW_CHAT_CONNECT_TIMEOUT_MS = 15_000;
 
 export function isPendingDeepLink(link: { target: string } | null | undefined): boolean {
-  return link?.target === 'session' || link?.target === 'newChat';
+  return (
+    link?.target === 'session' || link?.target === 'newChat' || link?.target === 'restoreMirror'
+  );
 }
 
 export interface NewChatLinkWaitOptions<TLink> {

@@ -47,6 +47,7 @@ export interface BrowserOpenToolResult {
   readonly newTab?: boolean;
   readonly openedInStage?: boolean;
   readonly queued?: boolean;
+  readonly message?: string;
   readonly error?: string;
   readonly reason?: string;
 }
@@ -57,17 +58,12 @@ export interface BrowserSnapshotOutput {
   readonly requests: readonly BrowserOpenRequest[];
 }
 
-export interface BrowserPollInput {
+export interface BrowserWatchInput {
   readonly afterSeq: number;
   readonly bootId?: string;
-  readonly timeoutMs?: number;
 }
 
-export interface BrowserPollOutput {
-  readonly bootId: string;
-  readonly seq: number;
-  readonly requests: readonly BrowserOpenRequest[];
-}
+export type BrowserOpenEvent = BrowserSnapshotOutput;
 
 const openRequestSchema = {
   type: 'object',
@@ -261,14 +257,13 @@ export const STAGE_BROWSER_CONTROL_CONTRACT: Contract = {
         output: snapshotOutputSchema,
         resources: {},
       },
-      pollOpenRequests: {
-        mode: 'query',
+      watchOpenRequests: {
+        mode: 'subscription',
         input: {
           type: 'object',
           properties: {
             afterSeq: { type: 'integer', minimum: 0 },
             bootId: { type: 'string', minLength: 1, maxLength: 128 },
-            timeoutMs: { type: 'integer', minimum: 0, maximum: 25000 },
           },
           required: ['afterSeq'],
           additionalProperties: false,

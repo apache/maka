@@ -78,22 +78,34 @@ test('a Baka status never interpolates tool arguments, arbitrary labels or thoug
   );
 });
 
-test('history presents one safe action per call, retaining a failed result', () => {
+test('Baka history keeps worker receipts in order while merging tool results and excluding prose', () => {
+  const receipt = {
+    key: 'receipt',
+    first: {
+      role: 'user',
+      field: 'body',
+      origin: { kind: 'session_completion', sessionId: 'worker' },
+    },
+    text: 'Worker finished',
+  } as HistoryRow;
   const rows = [
+    { first: { role: 'assistant', field: 'body' }, text: 'progress' },
     { first: { field: 'thinking' }, text: 'private reasoning' },
     {
       first: {
         tool: { toolUseId: 'a', call: { name: 'Shell', title: { fallback: 'private command' } } },
       },
     },
+    receipt,
     { first: { tool: { toolUseId: 'a', result: { isError: true } } }, text: 'stderr' },
     { first: { tool: { toolUseId: 'b', call: { name: 'unknown private text' } } } },
   ] as HistoryRow[];
   assert.deepEqual(
     bakaHistorySteps(rows, (key) => key),
     [
-      { kind: 'tool', key: 'a', label: 'Run command', isError: true },
-      { kind: 'tool', key: 'b', label: 'Tool call', isError: false },
+      { kind: 'tool', key: 'tool:a', label: 'Run command', isError: true },
+      { kind: 'body', key: 'body:receipt', row: receipt, projected: false },
+      { kind: 'tool', key: 'tool:b', label: 'Tool call', isError: false },
     ],
   );
 });
@@ -101,12 +113,98 @@ test('history presents one safe action per call, retaining a failed result', () 
 test('ordinary conversations preview the last thought paragraph alongside the current action', () => {
   const active = { ...preview, thinking: 'Old\n\n**Checking**\nchanges', tools: [tool('Shell')] };
   assert.equal(
-    currentThinkingSummary(currentWorkStatus(run, active, false), active),
+    currentThinkingSummary(currentWorkStatus(run, active, false), active, run.runId, []),
     'Checking changes',
   );
-  assert.equal(currentThinkingSummary(currentWorkStatus(run, active, true), active), '');
   assert.equal(
-    currentThinkingSummary(currentWorkStatus({ ...run, runId: 'new' }, active, false), active),
+    currentThinkingSummary(currentWorkStatus(run, active, true), active, run.runId, []),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(
+      currentWorkStatus({ ...run, runId: 'new' }, active, false),
+      active,
+      'new',
+      [],
+    ),
+    '',
+  );
+});
+
+test('ordinary preview hands off to the current live work thought after history catches up', () => {
+  const work = (runId: string, thought?: string, kind = 'live') =>
+    ({
+      first: { runId, position: { kind }, work: { lastThought: thought && { text: thought } } },
+    }) as HistoryRow;
+  const previous = work('previous', 'Previous run');
+  const current = work('r', 'Earlier\n\n**Current** thought');
+  const running = { ...preview, thinking: 'Live thought', tools: [tool('Shell')] };
+  const covered = { ...running, thinking: '' };
+
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, running, false), running, run.runId, [
+      previous,
+      current,
+    ]),
+    'Live thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, covered, false), covered, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  const stalePreview = { ...running, runId: 'previous' };
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, stalePreview, false), stalePreview, run.runId, [
+      previous,
+      current,
+    ]),
+    'Current thought',
+  );
+  const preparing = { ...preview, tools: [tool('Shell', false)] };
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preparing, false), preparing, run.runId, [
+      current,
+    ]),
+    'Current thought',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [previous]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      current,
+      work('r'),
+    ]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, preview, false), preview, run.runId, [
+      work('r', 'Imported', 'imported'),
+    ]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(currentWorkStatus(run, running, true), running, run.runId, [current]),
+    '',
+  );
+  assert.equal(
+    currentThinkingSummary(
+      currentWorkStatus({ ...run, runId: 'new' }, running, false),
+      running,
+      'new',
+      [current],
+    ),
     '',
   );
 });

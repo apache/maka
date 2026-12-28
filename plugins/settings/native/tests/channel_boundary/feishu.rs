@@ -470,7 +470,7 @@ async fn feishu_host_js_boundary_atomic_secret_ws_ack_pairing_and_outbox() {
             _dir,
             root,
             store: _store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop,
@@ -495,7 +495,7 @@ async fn feishu_host_js_boundary_atomic_secret_ws_ack_pairing_and_outbox() {
                 json!({
                     "id": account_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key.to_string()],
+                    "installationId": [baka_key.to_string()],
                     "providerPackage": "maka.channel.feishu",
                     "channelKind": "feishu",
                     "enabled": true,
@@ -625,7 +625,7 @@ async fn feishu_host_js_boundary_atomic_secret_ws_ack_pairing_and_outbox() {
             let conn = rusqlite::Connection::open(&settings_db_path).unwrap();
             let status: Option<String> = conn
                 .query_row(
-                    "SELECT status FROM channel_outbox WHERE account_id = ? AND bot_outbox_sequence = 1",
+                    "SELECT status FROM channel_outbox WHERE account_id = ? AND baka_outbox_sequence = 1",
                     [account_id.to_string()],
                     |r| r.get(0),
                 )

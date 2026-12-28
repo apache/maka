@@ -512,7 +512,7 @@ impl FleetRouter {
                     .await?
                     .into_result();
             }
-            if operation.unconfirmed_receipt_json.is_some() {
+            if operation.unconfirmed_receipt_json.is_some() || operation.replay_blocked {
                 return Err(RemoteClientError::OperationNeedsReconciliation(op_id));
             }
         }

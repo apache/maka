@@ -26,6 +26,7 @@ import {
   hostConnectionState,
   hostConnectionErrorDetail,
   hostStatusText,
+  manualHostConnection,
   retryDisconnectedHosts,
 } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
@@ -86,7 +87,8 @@ export function OfflineComputer(props: { rootId: string }) {
   };
   const reconnect = async () => {
     if (connecting()) return;
-    if (host()?.mirrored) return retryDisconnectedHosts(props.rootId);
+    if (host()?.mirrored && !manualHostConnection(props.rootId))
+      return retryDisconnectedHosts(props.rootId);
     pending.set(true);
     try {
       await connectSavedHost(props.rootId);

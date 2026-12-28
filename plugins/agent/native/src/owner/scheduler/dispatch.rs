@@ -184,9 +184,9 @@ impl Owner {
             }
         };
         if matches!(plan.task.effect, ScheduledEffect::Discovery { .. })
-            && (!self.settings.bot || !self.bot.is(&target.session_id))
+            && (!self.settings.baka || !self.baka.is(&target.session_id))
         {
-            return Err("discovery_requires_bot".into());
+            return Err("discovery_requires_baka".into());
         }
         let basis = self
             .approve_background(
@@ -442,8 +442,8 @@ impl Owner {
     }
     fn script_error_notice(&self, plan: &Plan) -> Option<(ScheduledEffect, String)> {
         let session = &plan.task.effect.target().session_id;
-        let is_bot = self.settings.bot && self.bot.is(session);
-        if !tools::agent_can_access_plan(is_bot, session, plan) {
+        let is_baka = self.settings.baka && self.baka.is(session);
+        if !tools::agent_can_access_plan(is_baka, session, plan) {
             return None;
         }
         let facts = serde_json::json!({
@@ -535,7 +535,7 @@ impl Owner {
                 let discovery_granted =
                     matches!(plan.task.effect, ScheduledEffect::Discovery { .. })
                         && matches!(plan.authorization, Some(Approval::Discovery { .. }));
-                if discovery_granted && !self.settings.bot {
+                if discovery_granted && !self.settings.baka {
                     continue;
                 }
                 let execution = match &plan.authorization {
@@ -549,7 +549,7 @@ impl Owner {
                     _ => None,
                 };
                 let discovery_stale = match &discovery {
-                    Some((approval, _)) if !self.bot.is(&approval.target.session_id) => true,
+                    Some((approval, _)) if !self.baka.is(&approval.target.session_id) => true,
                     Some((approval, _)) => match self.session(&approval.target.session_id).await {
                         Ok(source) => {
                             super::super::discovery::check_target(&source, &approval.target)
@@ -597,7 +597,7 @@ impl Owner {
                     },
                 ) = &plan.authorization
             {
-                let source_changed = !self.bot.is(&grant.target.session_id)
+                let source_changed = !self.baka.is(&grant.target.session_id)
                     || match self.session(&grant.target.session_id).await {
                         Ok(source) => {
                             super::super::discovery::check_target(&source, &grant.target).is_err()

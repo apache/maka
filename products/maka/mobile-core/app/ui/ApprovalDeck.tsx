@@ -120,6 +120,7 @@ export type ApprovalReceipt = {
 function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 1) => void }) {
   return (
     <Button
+      ios={{ largeContentSymbol: props.step === -1 ? 'chevron.left' : 'chevron.right' }}
       accessibilityLabel={props.step === -1 ? tr('Previous request') : tr('Next request')}
       disabled={props.disabled}
       onPress={() => props.move(props.step)}
@@ -201,7 +202,10 @@ function DeckHeader(props: {
   );
 }
 
+export type PendingCardAnchor = { top: number; heading: () => ViewRef | undefined };
+
 export function ApprovalDeck(props: {
+  onAnchor?: (anchor: PendingCardAnchor) => void;
   pending: readonly AgentInteractionRecord[];
   receipts: readonly ApprovalReceipt[];
   sourceLine: string;
@@ -260,7 +264,18 @@ export function ApprovalDeck(props: {
         )}
       </Each>
       <If when={rows().length > 0}>
-        <View style={{ marginVertical: stacked() ? 8 : 0 }}>
+        <View
+          onLayout={({ bounds }) =>
+            props.onAnchor?.({
+              top: bounds.origin.y,
+              heading: () => {
+                const id = focus().requestId;
+                return id === null ? undefined : headings.get(id);
+              },
+            })
+          }
+          style={{ marginVertical: stacked() ? 8 : 0 }}
+        >
           <If when={props.submitting}>
             <Text role="status" style={{ ...type.footnote, color: token('muted-foreground') }}>
               {tr('Sending…')}

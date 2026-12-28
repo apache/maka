@@ -68,7 +68,8 @@ export function ModelsSettingsScreen(
       (error: unknown) => ({ value: null, error }),
     );
   const data = signal<{
-    images: Awaited<ReturnType<typeof readImagePreferences>> | null;
+    // Undefined needs a fresh read after an interrupted save; null awaits manual retry.
+    images: Awaited<ReturnType<typeof readImagePreferences>> | null | undefined;
     catalog: ConnectionCatalog;
     generation: number;
     revision: number;
@@ -178,6 +179,18 @@ export function ModelsSettingsScreen(
       })
     );
   });
+  const refreshImages = async () => {
+    const snapshot = data()!;
+    const images = await loadImages();
+    if (!work.canWrite() || !ready()) return;
+    data.set({ ...snapshot, images: images.value });
+    if ('error' in images) throw images.error;
+  };
+  effect(() => {
+    if (work.busy() || !ready() || data()!.images !== undefined || props.active?.() === false)
+      return;
+    untracked(() => void work.run(refreshImages));
+  });
   const changeImage = (id: string) => {
     const snapshot = data();
     const menu = imageMenu();
@@ -186,19 +199,24 @@ export function ModelsSettingsScreen(
     if (!option) return;
     const expectedRevision = snapshot.images.revision;
     void work.run(async () => {
-      const result = await rpc.mutate('settings', 'updateAssistantPreferences', {
-        expectedRevision,
-        mutation: { kind: 'image_generation', value: option.policy },
-      });
-      if (!work.canWrite() || !ready()) return;
-      if (result.kind === 'rejected')
-        throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
-      const images = await loadImages();
-      if (!work.canWrite() || !ready()) return;
-      data.set({ ...snapshot, images: images.value });
-      if ('error' in images) throw images.error;
-      if (result.kind === 'revision_conflict')
-        throw new Error(tr('Refresh and try again.'), { cause: result.kind });
+      try {
+        const result = await rpc
+          .mutate('settings', 'updateAssistantPreferences', {
+            expectedRevision,
+            mutation: { kind: 'image_generation', value: option.policy },
+          })
+          .catch((cause: unknown) => ({ kind: 'unknown' as const, cause }));
+        if (!work.canWrite() || !ready()) return;
+        if (result.kind === 'rejected')
+          throw new Error(tr('Could not read or update settings.'), { cause: result.kind });
+        // A lost reply does not tell us whether the Host committed the change.
+        await refreshImages();
+        if (result.kind === 'unknown') throw result.cause;
+        if (result.kind === 'revision_conflict')
+          throw new Error(tr('Refresh and try again.'), { cause: result.kind });
+      } finally {
+        if (!work.canWrite() && ready()) data.set({ ...snapshot, images: undefined });
+      }
     });
   };
   const externalStatus = () => {
@@ -231,6 +249,7 @@ export function ModelsSettingsScreen(
         <InsetGroup>
           <SettingChoice
             title={tr('Default model')}
+            multiline
             divider={!!currentModel()?.thinkingLevels.length}
             value={selected()}
             options={modelOptions()}
@@ -293,7 +312,7 @@ export function ModelsSettingsScreen(
           else={
             <GroupRow
               title={tr('Image generation')}
-              value={tr('Retry')}
+              value={data()?.images === undefined ? tr('Loading…') : tr('Retry')}
               disabled={work.busy()}
               onPress={reload}
             />
@@ -301,6 +320,7 @@ export function ModelsSettingsScreen(
         >
           <SettingChoice
             title={tr('Image generation')}
+            multiline
             value={imageMenu()!.selected}
             options={imageMenu()!.options}
             disabled={work.busy()}
