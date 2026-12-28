@@ -17,11 +17,30 @@
  * under the License.
  */
 
+pub mod batch_adapter;
+pub mod streaming;
 mod transcribers;
+pub mod vad;
 
+pub use batch_adapter::{
+    BatchHttpTransport, BatchTranscriberEngine, BatchVoiceSession, DefaultBatchHttpTransport,
+    RawHttpResponse, encode_pcm16_wav,
+};
+pub use streaming::{
+    AudioChunk, AudioFormat, DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_CHUNK_SAMPLES,
+    DEFAULT_MAX_SESSION_DURATION_MS, MAX_ALLOWED_SESSION_DURATION_MS, MAX_SESSION_AUDIO_BYTES,
+    MAX_VOCABULARY_HINT_CHARS, MAX_VOCABULARY_HINTS, PCM16_BYTES_PER_SAMPLE, TranscriptEvent,
+    UtteranceRangeMs, VOICE_BITS_PER_SAMPLE, VOICE_CHANNELS, VOICE_SAMPLE_RATE_HZ,
+    VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession,
+    VoiceSessionConfig, VoiceSessionState, VoiceSessionStateMachine, WAV_HEADER_BYTES,
+};
 pub use transcribers::{
     DASHSCOPE_MAX_WAV_BYTES, DEEPGRAM_MAX_WAV_BYTES, PreparedBody, PreparedHttpRequest,
     SpeechTranscriber, TranscriberCapabilities, VOLCENGINE_MAX_WAV_BYTES, transcriber_for,
+};
+pub use vad::{
+    EndpointEvent, EndpointReason, EndpointState, EndpointTracker, EnergyVadDetector, VadConfig,
+    VadDecision, VadDetector, pcm16_rms_normalized,
 };
 
 use crate::contract::{
