@@ -83,10 +83,8 @@ import {
 } from '../../../../workbench/app/modelSelectionCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
-import { formatFilePath } from '../../state/filePath';
 import {
   appendDraftQuotes,
-  appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
   isCompleteHistoryRow,
@@ -2156,7 +2154,7 @@ export function ChatScreen(
     !dictation.active() &&
     !composing() &&
     !ctrl.sending();
-  // The file page covers this chat during lift. Only the destination requires it to be active.
+  // The file page needs the session scope while this chat is covered.
   const fileDragScope = computed(() =>
     mainDraft() &&
     !pending &&
@@ -2180,14 +2178,7 @@ export function ChatScreen(
         const current = () => referenceScope() === scope;
         if (!current()) return;
         const ref = dragReference(key);
-        if (!ref) return;
-        if (ref.kind === 'file') {
-          if (
-            appendFileQuote(rootId, sessionId, formatFilePath(Buffer.from(ref.path, 'base64')), 1)
-          )
-            hapticSelection();
-          return;
-        }
+        if (ref?.kind !== 'message') return;
         const turn = turns().find((turn) => turn.key === ref.id);
         if (turn && selection.candidate(turn)?.quotable) void addReplies([turn], current);
       },
@@ -2488,6 +2479,7 @@ export function ChatScreen(
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
+    hasReplyMenu?: boolean;
     onSelectMessages?: () => void;
   }) => (
     <View
@@ -2514,7 +2506,11 @@ export function ChatScreen(
           const image = attachmentPreview.cachedReplyImage(id, url);
           if (image) return { name: image.name, draft: imageDraftAction(image) };
         }}
-        details={detailsAction(detailsKey(props.turn, props.row))}
+        details={
+          props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
+            ? undefined
+            : detailsAction(detailsKey(props.turn, props.row))
+        }
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
         share={props.share}
@@ -2870,7 +2866,8 @@ export function ChatScreen(
                         ? publishOutline
                         : undefined
                     }
-                    onSelectMessages={props.onSelectMessages}
+                    hasReplyMenu={props.hasReply}
+                    onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
                   />
                 )}
               </Each>
