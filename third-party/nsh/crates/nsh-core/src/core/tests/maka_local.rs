@@ -2389,6 +2389,31 @@ fn input_text_does_not_extend_its_ancestor_scroll_view() {
 }
 
 #[test]
+fn instant_outer_jump_tracks_rows_measured_above_its_target() {
+    use crate::prelude::*;
+
+    thread_local! {
+        static FIRST: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+    #[component]
+    fn Rows() -> impl IntoElement {
+        let first = signal(50.0);
+        FIRST.set(Some(first));
+        list(20, move |at| {
+            view().h(move || px(if at.index() == 0 { first.get() } else { 50.0 }))
+        })
+        .h(px(400.0))
+    }
+
+    let mut rig = ScrollRig::mount::<Rows>();
+    let first = FIRST.take().unwrap();
+    let view = rig.c.key(rig.list).unwrap();
+    rig.c.ask_outer(view, Some((200.0, false)), 0.0);
+    rig.update(|| first.set(150.0));
+    assert_eq!(rig.y, 300.0);
+}
+
+#[test]
 fn a_scroll_to_and_back_in_one_commit_ends_on_their_sum() {
     for animated in [false, true] {
         let mut c = core();

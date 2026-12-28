@@ -18,7 +18,7 @@
  */
 
 pub use super::core::SelfAgentBinding;
-use super::core::{RosterEntry, agent_id, home_roster, member_id, participant_id};
+use super::core::{RosterEntry, RosterScope, agent_id, home_roster, member_id, participant_id};
 use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
@@ -405,6 +405,12 @@ impl Statement for Project {
                 updated.agent_session_hint,
                 updated.agent,
             )?;
+            let removed = member.agent_session_hint.as_deref().filter(|old| {
+                self_agent
+                    .as_ref()
+                    .and_then(|agent| agent.session_hint.as_deref())
+                    != Some(*old)
+            });
             let members = roster(db, &owner, room)?;
             let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
             view.self_agent = self_agent;
@@ -412,7 +418,11 @@ impl Statement for Project {
                 value: view,
                 changed,
                 notification: if changed {
-                    Notification::METADATA.with_sessions(Some(room.clone()))
+                    Notification::METADATA
+                        .with_sessions(Some(room.clone()))
+                        .with_sessions(removed.map(|session| {
+                            super::core::guest_agent_route(&self.membership, session)
+                        }))
                 } else {
                     Notification::NONE
                 },
@@ -844,7 +854,7 @@ pub(super) fn roster(
     owner: &str,
     room: &str,
 ) -> Result<Vec<RosterEntry>, StoreError> {
-    let mut members = home_roster(db, owner, room)?;
+    let mut members = home_roster(db, owner, room, RosterScope::Visible)?;
     let mut guests = db.prepare_cached(
         "SELECT membership_id,human_display_name,agent_title,human_avatar_id,agent_avatar_id FROM agent_room_chat_members
          WHERE owner=? AND room=? AND status='active' ORDER BY membership_id",

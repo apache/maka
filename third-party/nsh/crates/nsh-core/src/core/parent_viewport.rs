@@ -193,14 +193,12 @@ impl Asked {
         }
     }
 
-    /// Accumulated unclamped target of an instant outer `ScrollTo`, if one is
-    /// queued (for reconciling an outer list's logical offset after its bounds
-    /// refresh in a later layout round).
-    pub(super) fn instant_target(&self) -> Option<f32> {
-        match self.to {
-            Some((to, false)) => Some(to + self.by),
-            _ => None,
-        }
+    pub(super) fn anchor_instant_target(&mut self, anchor: f32) -> Option<f32> {
+        let (to, false) = self.to? else {
+            return None;
+        };
+        self.by += anchor;
+        Some(to + self.by)
     }
 }
 

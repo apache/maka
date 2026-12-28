@@ -1519,7 +1519,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!fleet) return;
     fleet.catalog.setFilter(browser.filter());
     fleet.catalog.setComputerFilter(fleet.computerFilter());
-    if (fleet.localRootId !== null) fleet.catalog.setLocalSessions(browser.sessions());
+    if (fleet.localRootId !== null)
+      fleet.catalog.setLocalSessions(browser.sessions(), browser.groupedSessions());
   });
   const endRequest = signal<AutoLoadRequest<string> | null>(null);
   const useFleetPaging = () =>

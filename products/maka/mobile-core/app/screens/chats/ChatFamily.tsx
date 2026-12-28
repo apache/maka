@@ -60,14 +60,17 @@ import {
   StatusDot,
 } from '../../ui';
 import { sheetInsets } from '../../ui/SheetHeader';
-import { familyDetent, familyRows } from './familyRows';
+import { type activeTaskRows, familyDetent, familyRows } from './familyRows';
 
 const taskTarget = platform.os === 'android' ? 48 : spacing.rowMinHeight;
 
-export function BakaTaskButton(props: { rows: AgentSession[]; onPress: () => void }) {
-  const first = () => props.rows[0]?.title ?? '';
-  const waiting = () => props.rows.filter((s) => s.activity === 'waiting').length;
-  const running = () => props.rows.length - waiting();
+export function BakaTaskButton(props: {
+  group: ReturnType<typeof activeTaskRows>;
+  onPress: () => void;
+}) {
+  const first = () => props.group.rows[0]?.title ?? '';
+  const waiting = () => props.group.waiting;
+  const running = () => props.group.running;
   const summary = () =>
     [
       waiting() && tr('{count} waiting', { count: formatCount(waiting()) }),
@@ -282,26 +285,26 @@ function FamilyDestination(props: {
 function FamilySection(props: {
   title: string;
   catalog: Catalog;
-  activeRows?: AgentSession[];
+  tasks?: ReturnType<typeof activeTaskRows>;
   currentId: string;
   worker?: ReturnType<typeof watchBakaWorkers>;
   showEmpty?: boolean;
   onSelect: (session: AgentSession) => void;
   onReference?: (session: AgentSession) => void;
 }) {
-  const group = computed(() =>
-    familyRows(props.activeRows ?? props.catalog.sessions() ?? [], props.currentId),
+  const group = computed(
+    () => props.tasks ?? familyRows(props.catalog.sessions() ?? [], props.currentId),
   );
   const heading = () => {
     const { rows, waiting, running } = group();
     if (!rows.length) {
       if (props.catalog.error()) return null;
       if (!props.catalog.sessions())
-        return props.activeRows ? tr('Loading…') : props.title + ' · ' + tr('Loading…');
+        return props.tasks ? tr('Loading…') : props.title + ' · ' + tr('Loading…');
       return props.showEmpty ? tr('No subagents') : null;
     }
     return [
-      !props.activeRows && props.title + ' (' + formatCount(rows.length) + ')',
+      !props.tasks && props.title + ' (' + formatCount(rows.length) + ')',
       waiting && tr('{count} waiting', { count: waiting }),
       running && tr('{count} running', { count: running }),
     ]
@@ -362,7 +365,7 @@ type FamilyProps = {
   rootId: string;
   session: AgentSession;
   childrenCatalog: Catalog;
-  tasks?: { rows: AgentSession[]; reference: (session: AgentSession) => void };
+  tasks?: { group: ReturnType<typeof activeTaskRows>; reference: (session: AgentSession) => void };
   sides?: Catalog;
   onOpenSide: (session: AgentSession) => void;
   onOpen: (target: FamilyTarget) => void;
@@ -384,7 +387,7 @@ export function ChatFamily(props: FamilyProps) {
     ? watchRelatedSessions(props.rootId, parent, () => true, 'children')
     : undefined;
   const detent = () => {
-    const children = props.tasks?.rows ?? props.childrenCatalog.sessions();
+    const children = props.tasks?.group.rows ?? props.childrenCatalog.sessions();
     if (parent || !children || props.childrenCatalog.error() || props.sides?.error())
       return 'large';
     return familyDetent(
@@ -532,7 +535,7 @@ function FamilyContents(
         <FamilySection
           title={tr('Subagents')}
           worker={worker}
-          activeRows={props.tasks?.rows}
+          tasks={props.tasks?.group}
           onReference={props.onReference}
           catalog={props.childrenCatalog}
           currentId={props.session.id}
