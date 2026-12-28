@@ -338,40 +338,64 @@ impl VadWorker {
         }
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self) -> Result<(), VoiceError> {
         drop(self.tx.take());
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
+        if let Some(handle) = self.handle.take()
+            && let Err(join_err) = handle.await
+        {
+            return Err(VoiceError::Backend(format!(
+                "VAD worker terminated unexpectedly: {join_err}"
+            )));
         }
+        Ok(())
     }
 
-    async fn push_standard(&self, samples: Vec<i16>) -> Option<Vec<SampleEndpointEvent>> {
-        let tx = self.tx.as_ref()?;
+    async fn push_standard(
+        &self,
+        samples: Vec<i16>,
+    ) -> Result<Vec<SampleEndpointEvent>, VoiceError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| VoiceError::Backend("VAD worker channel is closed".into()))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(VadWorkerCommand::PushStandard {
             samples,
             reply: reply_tx,
         })
-        .ok()?;
-        reply_rx.await.ok()
+        .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))
     }
 
-    async fn slice_streaming(&self, samples: Vec<i16>) -> Option<Vec<VadSliceOp>> {
-        let tx = self.tx.as_ref()?;
+    async fn slice_streaming(&self, samples: Vec<i16>) -> Result<Vec<VadSliceOp>, VoiceError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| VoiceError::Backend("VAD worker channel is closed".into()))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(VadWorkerCommand::SliceStreaming {
             samples,
             reply: reply_tx,
         })
-        .ok()?;
-        reply_rx.await.ok()
+        .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))
     }
 
-    async fn flush(&self) -> Option<SampleEndpointEvent> {
-        let tx = self.tx.as_ref()?;
+    async fn flush(&self) -> Result<Option<SampleEndpointEvent>, VoiceError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| VoiceError::Backend("VAD worker channel is closed".into()))?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(VadWorkerCommand::Flush { reply: reply_tx }).ok()?;
-        reply_rx.await.ok().flatten()
+        tx.send(VadWorkerCommand::Flush { reply: reply_tx })
+            .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| VoiceError::Backend("VAD worker exited unexpectedly".into()))
     }
 
     fn reset(&self) {
@@ -618,6 +642,7 @@ impl StreamingVoiceCoordinator {
             accepted_bytes: 0,
             accepted_samples: 0,
             vad_worker,
+            vad_worker_failed: false,
             cmd_rx,
             event_tx,
             terminal_tx: Some(terminal_tx),
@@ -786,6 +811,7 @@ struct CoordinatorActor {
     accepted_bytes: usize,
     accepted_samples: usize,
     vad_worker: Option<VadWorker>,
+    vad_worker_failed: bool,
     cmd_rx: mpsc::Receiver<CoordinatorCommand>,
     event_tx: mpsc::Sender<SequencedVoiceEvent>,
     /// Dedicated non-blocking terminal delivery channel carrying an optional final
@@ -855,17 +881,29 @@ impl CoordinatorActor {
         );
     }
 
-    async fn shutdown_vad_worker(&mut self) {
+    async fn shutdown_vad_worker(&mut self) -> Result<(), VoiceError> {
         if let Some(worker) = self.vad_worker.take() {
-            worker.shutdown().await;
+            return worker.shutdown().await;
         }
+        Ok(())
+    }
+
+    async fn fail_on_vad_worker_loss(&mut self, fallback_err: VoiceError) -> VoiceError {
+        self.vad_worker_failed = true;
+        let err = match self.shutdown_vad_worker().await {
+            Err(join_err) => join_err,
+            Ok(()) => fallback_err,
+        };
+        // Release buffered audio in the underlying session without emitting Cancelled.
+        let _ = self.session.cancel();
+        err
     }
 
     async fn finalize_cancelled(&mut self) -> Option<TranscriptEvent> {
         if let Some(worker) = &self.vad_worker {
             worker.reset();
         }
-        self.shutdown_vad_worker().await;
+        let _ = self.shutdown_vad_worker().await;
         let cancelled = self.session.cancel();
         let _ = self.state_tx.send(VoiceSessionState::Cancelled);
         let ev = cancelled.clone().unwrap_or(TranscriptEvent::Cancelled);
@@ -930,11 +968,17 @@ impl CoordinatorActor {
         self.accepted_bytes = self.accepted_bytes.saturating_add(byte_len);
 
         let vad_events = match (&self.vad_worker, samples_for_vad) {
-            (Some(worker), Some(samples)) => tokio::select! {
-                biased;
-                _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
-                res = worker.push_standard(samples) => res.unwrap_or_default(),
-            },
+            (Some(worker), Some(samples)) => {
+                let res = tokio::select! {
+                    biased;
+                    _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
+                    res = worker.push_standard(samples) => res,
+                };
+                match res {
+                    Ok(events) => events,
+                    Err(err) => return Err(self.fail_on_vad_worker_loss(err).await),
+                }
+            }
             _ => Vec::new(),
         };
 
@@ -1027,7 +1071,7 @@ impl CoordinatorActor {
 
         let base_ts = chunk.timestamp_ms();
         let samples = chunk.into_samples();
-        let ops = {
+        let ops_res = {
             let worker = self
                 .vad_worker
                 .as_ref()
@@ -1035,8 +1079,12 @@ impl CoordinatorActor {
             tokio::select! {
                 biased;
                 _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
-                res = worker.slice_streaming(samples) => res.unwrap_or_default(),
+                res = worker.slice_streaming(samples) => res,
             }
+        };
+        let ops = match ops_res {
+            Ok(ops) => ops,
+            Err(err) => return Err(self.fail_on_vad_worker_loss(err).await),
         };
 
         let mut last_push_emitted_endpoint = false;
@@ -1095,10 +1143,14 @@ impl CoordinatorActor {
 
     async fn handle_flush_endpoint(&mut self) -> Result<Option<TranscriptEvent>, VoiceError> {
         if let Some(worker) = &self.vad_worker {
-            let flushed_vad = tokio::select! {
+            let flushed_vad_res = tokio::select! {
                 biased;
                 _ = self.cancel_token.cancelled() => return Err(VoiceError::SessionCancelled),
                 res = worker.flush() => res,
+            };
+            let flushed_vad = match flushed_vad_res {
+                Ok(ev) => ev,
+                Err(err) => return Err(self.fail_on_vad_worker_loss(err).await),
             };
             if let Some(SampleEndpointEvent::EndpointReached {
                 range_ms, reason, ..
@@ -1133,11 +1185,26 @@ impl CoordinatorActor {
         // Carry the optional last VAD endpoint outside the bounded queue alongside the
         // terminal event so finish() never hangs on a full event queue when VAD is enabled.
         let tail_vad_endpoint = if let Some(worker) = &self.vad_worker {
-            let flushed_vad = tokio::select! {
+            let flushed_vad_res = tokio::select! {
                 biased;
                 _ = self.cancel_token.cancelled() => return FinishOutcome::Cancelled,
                 res = worker.flush() => res,
             };
+            let flushed_vad = match flushed_vad_res {
+                Ok(ev) => ev,
+                Err(err) => {
+                    let err = self.fail_on_vad_worker_loss(err).await;
+                    self.commit_terminal_failed(None, &err);
+                    return FinishOutcome::Committed(Err(err));
+                }
+            };
+            // Join the VAD worker now that flushing is complete so any worker panic/join
+            // error surfaces before session finalization and ORT sessions release cleanly.
+            if let Err(err) = self.shutdown_vad_worker().await {
+                let err = self.fail_on_vad_worker_loss(err).await;
+                self.commit_terminal_failed(None, &err);
+                return FinishOutcome::Committed(Err(err));
+            }
             match flushed_vad {
                 Some(SampleEndpointEvent::EndpointReached {
                     range_ms, reason, ..
@@ -1209,13 +1276,13 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                 }
                 if let Err(ref err) = res {
                     let st = actor.session.state();
-                    let _ = actor.state_tx.send(st);
-                    if st == VoiceSessionState::Failed {
-                        actor.shutdown_vad_worker().await;
+                    if actor.vad_worker_failed || st == VoiceSessionState::Failed {
+                        let _ = actor.shutdown_vad_worker().await;
                         actor.commit_terminal_failed(None, err);
                         let _ = reply.send(res);
                         return None;
                     }
+                    let _ = actor.state_tx.send(st);
                 }
                 let _ = reply.send(res);
             }
@@ -1230,19 +1297,19 @@ async fn run_coordinator_loop(mut actor: CoordinatorActor) -> Option<TranscriptE
                 }
                 if let Err(ref err) = res {
                     let st = actor.session.state();
-                    let _ = actor.state_tx.send(st);
-                    if st == VoiceSessionState::Failed {
-                        actor.shutdown_vad_worker().await;
+                    if actor.vad_worker_failed || st == VoiceSessionState::Failed {
+                        let _ = actor.shutdown_vad_worker().await;
                         actor.commit_terminal_failed(None, err);
                         let _ = reply.send(res);
                         return None;
                     }
+                    let _ = actor.state_tx.send(st);
                 }
                 let _ = reply.send(res);
             }
             CoordinatorCommand::Finish { reply } => match actor.handle_finish().await {
                 FinishOutcome::Committed(res) => {
-                    actor.shutdown_vad_worker().await;
+                    let _ = actor.shutdown_vad_worker().await;
                     let _ = reply.send(res);
                     return None;
                 }
@@ -2233,6 +2300,183 @@ mod tests {
             observed_ticks_during_vad >= 3,
             "expected single-threaded Tokio worker to remain responsive during blocking VAD, got {observed_ticks_during_vad} ticks"
         );
+    }
+
+    #[tokio::test]
+    async fn panicking_vad_worker_fails_session_emits_single_failed_event_and_rejects_further_pushes()
+     {
+        struct PanicOnSecondFrameVad {
+            calls: usize,
+        }
+
+        impl VadDetector for PanicOnSecondFrameVad {
+            fn frame_samples(&self) -> usize {
+                320
+            }
+
+            fn detect(&mut self, _samples: &[i16]) -> VadDecision {
+                self.calls += 1;
+                if self.calls == 2 {
+                    panic!("simulated vad detector panic on second chunk");
+                }
+                VadDecision {
+                    is_speech: true,
+                    confidence: 0.9,
+                    rms_energy: 0.2,
+                }
+            }
+
+            fn reset(&mut self) {}
+        }
+
+        let vad_info = ActiveVadInfo {
+            backend: VadBackendKind::Custom,
+            frame_samples: 320,
+            speech_threshold: 0.5,
+            fallback_reason: None,
+        };
+        let cfg = StreamingPipelineConfig {
+            session: VoiceSessionConfig {
+                vad: Some(VadConfig {
+                    frame_duration_ms: 20,
+                    speech_threshold: 0.5,
+                    min_speech_ms: 20,
+                    silence_hangover_ms: 160,
+                    max_utterance_ms: 10_000,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (mut coordinator, rx) = StreamingVoiceCoordinator::start_with_custom_vad(
+            &UtteranceFingerprintEngine,
+            cfg,
+            Box::new(PanicOnSecondFrameVad { calls: 0 }),
+            vad_info,
+        )
+        .await
+        .unwrap();
+
+        // First chunk succeeds.
+        coordinator
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![8_000i16; 320], Some(0)).unwrap())
+            .await
+            .unwrap();
+
+        // Second chunk panics inside VadDetector::detect() -> MUST propagate backend failure!
+        let err = coordinator
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![8_000i16; 320], Some(20)).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "voice_backend_error");
+        assert_eq!(coordinator.state(), VoiceSessionState::Failed);
+
+        // Further pushes, flush, and finish MUST all be rejected; cancel() returns None.
+        assert_eq!(
+            coordinator
+                .push_audio(AudioChunk::pcm_16khz_mono(vec![8_000i16; 320], Some(40)).unwrap())
+                .await
+                .unwrap_err(),
+            VoiceError::SessionFinished
+        );
+        assert_eq!(
+            coordinator.flush_endpoint().await.unwrap_err(),
+            VoiceError::SessionFinished
+        );
+        assert_eq!(
+            coordinator.finish().await.unwrap_err(),
+            VoiceError::SessionFinished
+        );
+        assert_eq!(coordinator.cancel().await, None);
+
+        let events = rx.collect_all().await;
+        assert_strictly_monotonic_seq(&events);
+        let failed_events: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e.event, StreamingVoiceEvent::Failed { .. }))
+            .collect();
+        assert_eq!(failed_events.len(), 1);
+        assert!(matches!(
+            events.last().unwrap().event,
+            StreamingVoiceEvent::Failed { ref code, .. } if code == "voice_backend_error"
+        ));
+        assert!(!events.iter().any(|e| matches!(
+            e.event,
+            StreamingVoiceEvent::Transcript(
+                TranscriptEvent::Final { .. } | TranscriptEvent::Cancelled
+            )
+        )));
+    }
+
+    #[tokio::test]
+    async fn panicking_vad_worker_during_finish_flush_propagates_backend_failure() {
+        struct PanicOnResetVad;
+
+        impl VadDetector for PanicOnResetVad {
+            fn frame_samples(&self) -> usize {
+                320
+            }
+
+            fn detect(&mut self, _samples: &[i16]) -> VadDecision {
+                VadDecision {
+                    is_speech: true,
+                    confidence: 0.9,
+                    rms_energy: 0.2,
+                }
+            }
+
+            fn reset(&mut self) {
+                panic!("simulated vad detector panic on flush reset");
+            }
+        }
+
+        let vad_info = ActiveVadInfo {
+            backend: VadBackendKind::Custom,
+            frame_samples: 320,
+            speech_threshold: 0.5,
+            fallback_reason: None,
+        };
+        let cfg = StreamingPipelineConfig {
+            session: VoiceSessionConfig {
+                vad: Some(VadConfig {
+                    frame_duration_ms: 20,
+                    speech_threshold: 0.5,
+                    min_speech_ms: 20,
+                    silence_hangover_ms: 160,
+                    max_utterance_ms: 10_000,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (mut coordinator, rx) = StreamingVoiceCoordinator::start_with_custom_vad(
+            &UtteranceFingerprintEngine,
+            cfg,
+            Box::new(PanicOnResetVad),
+            vad_info,
+        )
+        .await
+        .unwrap();
+
+        coordinator
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![8_000i16; 320], Some(0)).unwrap())
+            .await
+            .unwrap();
+
+        // finish() triggers tracker.flush_exact() -> detector.reset() panics -> backend error!
+        let err = coordinator.finish().await.unwrap_err();
+        assert_eq!(err.code(), "voice_backend_error");
+        assert_eq!(coordinator.state(), VoiceSessionState::Failed);
+        assert_eq!(coordinator.cancel().await, None);
+
+        let events = rx.collect_all().await;
+        assert_strictly_monotonic_seq(&events);
+        assert!(matches!(
+            events.last().unwrap().event,
+            StreamingVoiceEvent::Failed { ref code, .. } if code == "voice_backend_error"
+        ));
     }
 
     #[tokio::test]

@@ -560,8 +560,12 @@ pub struct VoiceAssetsDiskUsage {
 /// enforcing the byte ceiling, and reporting progress.
 pub struct StagingWriter {
     asset_id: String,
+    // Field drop order is intentional: close `file`, then `temp_guard` removes
+    // the staging file, and only afterwards does `in_flight_guard` release the
+    // reservation in `VoiceAssetManager::in_flight`.
     file: File,
     temp_guard: StagingTempGuard,
+    in_flight_guard: InFlightGuard,
     hasher: Sha256,
     written_bytes: u64,
     max_bytes: u64,
@@ -574,6 +578,7 @@ impl StagingWriter {
         asset_id: String,
         file: File,
         temp_guard: StagingTempGuard,
+        in_flight_guard: InFlightGuard,
         expected_bytes: u64,
         on_progress: Option<ProgressCallback>,
     ) -> Self {
@@ -581,6 +586,7 @@ impl StagingWriter {
             asset_id,
             file,
             temp_guard,
+            in_flight_guard,
             hasher: Sha256::new(),
             written_bytes: 0,
             max_bytes: expected_bytes,
@@ -625,14 +631,19 @@ impl StagingWriter {
         }
     }
 
-    fn finish(self) -> Result<(u64, String, StagingTempGuard), AssetError> {
+    fn finish(self) -> Result<(u64, String, StagingTempGuard, InFlightGuard), AssetError> {
         self.emit_progress(DownloadPhase::Verifying);
         self.file
             .sync_all()
             .map_err(|err| AssetError::Io(format!("Failed syncing staging file: {err}")))?;
         drop(self.file);
         let digest = hex::encode(self.hasher.finalize());
-        Ok((self.written_bytes, digest, self.temp_guard))
+        Ok((
+            self.written_bytes,
+            digest,
+            self.temp_guard,
+            self.in_flight_guard,
+        ))
     }
 }
 
@@ -875,6 +886,8 @@ pub struct VoiceAssetManager {
     /// Tracks active asset operations and their pre-reserved `.staging/` filenames
     /// so `cleanup_staging()` never deletes an in-progress download.
     in_flight: Arc<Mutex<HashMap<String, Option<String>>>>,
+    #[cfg(test)]
+    before_commit_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl VoiceAssetManager {
@@ -888,7 +901,15 @@ impl VoiceAssetManager {
             catalog,
             source,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            before_commit_publish_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_before_commit_publish_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_commit_publish_hook = Some(hook);
+        self
     }
 
     /// Construct a manager using the built-in catalog and production HTTP source.
@@ -957,9 +978,11 @@ impl VoiceAssetManager {
         }
 
         // Pre-reserve the unique staging filename in `in_flight` BEFORE creating any file
-        // on disk so concurrent `cleanup_staging()` can never race and delete it.
+        // on disk, and move ownership of `in_flight_guard` through every blocking stage all
+        // the way past atomic rename so aborting the outer future can never release the
+        // reservation before publication or cleanup finishes.
         let temp_name = format!("{}-{}.part", spec.id, Uuid::new_v4());
-        let _in_flight_guard = self.acquire_in_flight(&spec.id, Some(temp_name.clone()))?;
+        let in_flight_guard = self.acquire_in_flight(&spec.id, Some(temp_name.clone()))?;
 
         let root_dir = self.root_dir.clone();
         let spec_id_for_stage = spec.id.clone();
@@ -988,13 +1011,13 @@ impl VoiceAssetManager {
 
             let staging_path = staging_dir.join(temp_name);
             let temp_file = create_staging_file_exclusive(&staging_path)?;
-            // Bind cleanup ownership immediately inside the blocking task so even dropping
-            // the outer future before returning cleans up the created staging file.
+            // Bind both cleanup and reservation ownership immediately inside the blocking task.
             let temp_guard = StagingTempGuard::new(staging_path);
             let writer = StagingWriter::new(
                 spec_id_for_stage,
                 temp_file,
                 temp_guard,
+                in_flight_guard,
                 expected_bytes,
                 progress_for_stage,
             );
@@ -1005,23 +1028,29 @@ impl VoiceAssetManager {
 
         let writer = self.source.fetch(&spec, writer, cancel.clone()).await?;
 
-        let (actual_bytes, actual_sha256, mut temp_guard) =
+        let (actual_bytes, actual_sha256, temp_guard, in_flight_guard) =
             tokio::task::spawn_blocking(move || writer.finish())
                 .await
                 .map_err(|_| AssetError::Io("Staging finalize task panicked".into()))??;
 
         // Honor cancellation triggered during the Verifying callback or sync_all() before publishing.
         if cancel.is_cancelled() {
+            drop(temp_guard);
+            drop(in_flight_guard);
             return Err(AssetError::Cancelled);
         }
 
         if actual_bytes != spec.expected_bytes {
+            drop(temp_guard);
+            drop(in_flight_guard);
             return Err(AssetError::SizeMismatch {
                 expected_bytes: spec.expected_bytes,
                 actual_bytes,
             });
         }
         if actual_sha256 != spec.sha256 {
+            drop(temp_guard);
+            drop(in_flight_guard);
             return Err(AssetError::ChecksumMismatch {
                 expected: spec.sha256.clone(),
                 actual: actual_sha256,
@@ -1030,17 +1059,33 @@ impl VoiceAssetManager {
 
         let rel_path_for_commit = spec.relative_path.clone();
         let cancel_for_commit = cancel.clone();
+        #[cfg(test)]
+        let before_publish_hook = self.before_commit_publish_hook.clone();
         let final_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, AssetError> {
+            // Keep the reservation alive inside this blocking closure until after rename
+            // (or after temp_guard deletes the staging file on error/cancellation).
+            // Declare temp_guard after _reservation so LIFO drop order always deletes
+            // any uncommitted staging file BEFORE releasing the in_flight reservation.
+            let _reservation = in_flight_guard;
+            let mut temp_guard = temp_guard;
             if cancel_for_commit.is_cancelled() {
                 return Err(AssetError::Cancelled);
             }
-            // Re-verify target directory chain right before atomic rename.
+            // Re-verify target directory chain and prepare destination parent directory.
             let final_path =
                 ensure_descendant_without_symlinks(&canonical_root, &rel_path_for_commit, false)?;
             if let Some(parent) = final_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
                     AssetError::Io(format!("Failed creating asset parent directory: {err}"))
                 })?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = before_publish_hook {
+                hook();
+            }
+            // Re-check cancellation after directory work, immediately before publication.
+            if cancel_for_commit.is_cancelled() {
+                return Err(AssetError::Cancelled);
             }
             atomic_replace_file(temp_guard.path(), &final_path)?;
             temp_guard.disarm();
@@ -2411,6 +2456,126 @@ mod tests {
 
         assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
         assert_eq!(manager.installed_path("drop-test").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn aborted_install_during_commit_retains_reservation_and_never_undoes_remove() {
+        use std::sync::Barrier;
+
+        let root = TempDir::new().unwrap();
+        let mirror = TempDir::new().unwrap();
+        let rel = "vad/commit-abort/model.onnx";
+        fs::create_dir_all(mirror.path().join("vad/commit-abort")).unwrap();
+
+        let payload = b"commit-phase-abort-regression-payload!".repeat(16);
+        fs::write(mirror.path().join(rel), &payload).unwrap();
+        let spec = test_spec(
+            "commit-abort",
+            rel,
+            "https://example.invalid/commit-abort.onnx".into(),
+            &payload,
+        );
+
+        let enter_commit = Arc::new(Barrier::new(2));
+        let release_commit = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter_commit);
+        let release_hook = Arc::clone(&release_commit);
+
+        let manager = Arc::new(
+            VoiceAssetManager::new(
+                root.path(),
+                VoiceAssetCatalog::from_specs([spec.clone()]).unwrap(),
+                Arc::new(LocalFileAssetSource::new(mirror.path())),
+            )
+            .with_before_commit_publish_hook(Arc::new(move || {
+                enter_hook.wait();
+                release_hook.wait();
+            })),
+        );
+
+        let m1 = Arc::clone(&manager);
+        let install_handle = tokio::spawn(async move {
+            m1.install("commit-abort", CancellationToken::new(), None)
+                .await
+        });
+
+        // Wait until install() has entered the blocking commit task (after directory prep, before rename).
+        let enter_wait = Arc::clone(&enter_commit);
+        tokio::task::spawn_blocking(move || enter_wait.wait())
+            .await
+            .unwrap();
+
+        // Abort the outer install future while the blocking commit is still running!
+        install_handle.abort();
+        let _ = install_handle.await;
+
+        // Reservation MUST still be held by the blocking commit task, so remove() MUST be rejected.
+        let early_rm = manager.remove("commit-abort").unwrap_err();
+        assert_eq!(
+            early_rm,
+            AssetError::AlreadyInProgress("commit-abort".into())
+        );
+
+        // Release the detached blocking commit so it finishes publication and drops its reservation.
+        let release_wait = Arc::clone(&release_commit);
+        tokio::task::spawn_blocking(move || release_wait.wait())
+            .await
+            .unwrap();
+
+        // Once remove() is accepted after the commit finishes, the old install can never undo it.
+        let removed = loop {
+            match manager.remove("commit-abort") {
+                Ok(removed) => break removed,
+                Err(AssetError::AlreadyInProgress(_)) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(other) => panic!("unexpected remove error: {other:?}"),
+            }
+        };
+        assert!(removed.existed);
+        assert_eq!(removed.freed_bytes, payload.len() as u64);
+        assert_eq!(manager.installed_path("commit-abort").unwrap(), None);
+        assert_eq!(manager.disk_usage().unwrap().staging_bytes, 0);
+
+        // Also verify cancellation triggered after directory prep (right before rename) preserves
+        // the previously installed file and leaves zero staging residue.
+        let v1_bytes = b"existing-v1-before-post-dir-cancel!".repeat(16);
+        fs::write(mirror.path().join(rel), &v1_bytes).unwrap();
+        let spec_v1 = test_spec(
+            "commit-abort",
+            rel,
+            "https://example.invalid/v1.onnx".into(),
+            &v1_bytes,
+        );
+        let mgr_v1 = VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs([spec_v1]).unwrap(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+        let installed_v1 = mgr_v1
+            .install("commit-abort", CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        fs::write(mirror.path().join(rel), &payload).unwrap();
+        let cancel_pre_publish = CancellationToken::new();
+        let cancel_trigger = cancel_pre_publish.clone();
+        let mgr_v2 = VoiceAssetManager::new(
+            root.path(),
+            VoiceAssetCatalog::from_specs([spec]).unwrap(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        )
+        .with_before_commit_publish_hook(Arc::new(move || {
+            cancel_trigger.cancel();
+        }));
+        let err = mgr_v2
+            .install("commit-abort", cancel_pre_publish, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AssetError::Cancelled);
+        assert_eq!(fs::read(&installed_v1.path).unwrap(), v1_bytes);
+        assert!(mgr_v1.verify("commit-abort").unwrap().valid);
+        assert_eq!(mgr_v2.disk_usage().unwrap().staging_bytes, 0);
     }
 
     #[tokio::test]
