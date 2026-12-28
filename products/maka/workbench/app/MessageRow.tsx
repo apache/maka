@@ -74,6 +74,7 @@ import {
   layered,
   floatingStyle,
   highContrast,
+  hoverRevealClass,
   IconButton,
   isTouchIdiom,
   lineWidth,
@@ -309,6 +310,7 @@ export function MessageRow({
     selection?: MessageSelection,
     exporter?: MessageExporter,
     trailingIcons?: JSX.Element,
+    onActionMenuOpenChange?: (open: boolean) => void,
   ): JSX.Element;
   /** What stays under a reply whether or not its actions show. */
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
@@ -720,12 +722,7 @@ export function MessageRow({
             }
           });
         }
-        const revealed =
-          menu && !isTouchIdiom()
-            ? reduceMotion()
-              ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]'
-            : undefined;
+        const actionMenuOpen = signal(false);
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
         const Item = (props: { label: string; disabled?: boolean; select(): void }) => (
@@ -785,6 +782,10 @@ export function MessageRow({
               }
             : undefined,
         );
+        const revealed = () =>
+          menu
+            ? hoverRevealClass({ keepVisible: exporter.menuOpen() || actionMenuOpen() })
+            : undefined;
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
         const marked = signal<ReadonlySet<string>>(new Set());
@@ -959,7 +960,7 @@ export function MessageRow({
                         else={
                           <If when={actionRow()}>
                             <View
-                              class={revealed}
+                              class={revealed()}
                               style={{
                                 flexDirection: 'row',
                                 flexWrap: 'wrap',
@@ -1027,6 +1028,7 @@ export function MessageRow({
                                         />
                                       </If>
                                     </>,
+                                    (open) => actionMenuOpen.set(open),
                                   )}
                                 </If>
                               </If>
@@ -1073,7 +1075,7 @@ export function MessageRow({
                           </If>
                         }
                       >
-                        <View class={revealed} style={{ marginLeft: compactCopyInset }}>
+                        <View class={revealed()} style={{ marginLeft: compactCopyInset }}>
                           <CompactReplyFooter
                             copy={<LocalMessageCopy text={() => row().text} />}
                             extra={
@@ -1234,24 +1236,39 @@ export function MessageRow({
                     >
                       <If when={(row().attachments?.length ?? 0) > 0}>
                         <View
-                          class={
-                            highlighted && !reduceMotion()
-                              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
-                              : undefined
-                          }
                           style={{
                             maxWidth: '100%',
-                            ...(row().text.trim().length === 0 &&
-                            (row().quotes?.length ?? 0) === 0 &&
-                            highlighted?.()
-                              ? {
-                                  padding: 4,
-                                  borderRadius: radius(12),
-                                  backgroundColor: layered(C.surface, 'selected'),
-                                }
-                              : {}),
+                            position: 'relative',
                           }}
                         >
+                          <If
+                            when={
+                              Boolean(highlighted) &&
+                              row().text.trim().length === 0 &&
+                              (row().quotes?.length ?? 0) === 0
+                            }
+                          >
+                            <View
+                              accessibilityElementsHidden
+                              class={
+                                !reduceMotion()
+                                  ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                                  : undefined
+                              }
+                              style={{
+                                position: 'absolute',
+                                top: -4,
+                                right: -4,
+                                bottom: -4,
+                                left: -4,
+                                borderRadius: radius(12),
+                                backgroundColor: highlighted?.()
+                                  ? layered(C.surface, 'selected')
+                                  : 'transparent',
+                                pointerEvents: 'none',
+                              }}
+                            />
+                          </If>
                           <HistoryAttachments
                             userScroll={userScroll}
                             sessionId={sessionId}
@@ -1361,7 +1378,7 @@ export function MessageRow({
                       </If>
                     </View>
                     <View
-                      class={revealed}
+                      class={revealed()}
                       style={
                         compactChat
                           ? {

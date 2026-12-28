@@ -1196,6 +1196,36 @@ export const actionPressColor = () =>
 export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
 export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
 
+export const SWITCH_TRACK_CLASS = 'w-[32px] h-[16px] p-[3px] flex-row items-center';
+export const SWITCH_THUMB_CLASS =
+  'size-[10px] checked:translate-x-[16px] rtl:checked:-translate-x-[16px] transition-transform duration-200 ease-[cubic-bezier(0.34,1.36,0.64,1)] motion-reduce:transition-none';
+export const switchTrackStyle = (checked: boolean, disabled = false) => ({
+  borderRadius: radius(PILL),
+  backgroundColor: checked && !disabled ? C.accent : C.pressed,
+  ...(platform.idiom === 'terminal'
+    ? {}
+    : { transition: `colors ${motion.hoverIn}ms ${motion.ease}` }),
+});
+export const switchThumbStyle = (checked: boolean, disabled = false) => ({
+  // Inside the track's 3pt padding, so the two corners stay concentric.
+  borderRadius: Math.max(0, radius(PILL) - 3),
+  backgroundColor: checked && !disabled ? C.onAccent : C.secondary,
+});
+
+/**
+ * Shared desktop hover/focus reveal classes for message action bars.
+ * Always visible on terminal, touch idioms, or while an inline menu/popover is open;
+ * animates opacity over 200ms on desktop unless Reduce Motion is enabled.
+ */
+export function hoverRevealClass(options?: { readonly keepVisible?: boolean }): string | undefined {
+  if (platform.idiom === 'terminal' || isTouchIdiom()) return undefined;
+  const transition = reduceMotion()
+    ? ''
+    : ' transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]';
+  if (options?.keepVisible) return `opacity-100${transition}`;
+  return `opacity-0 group-hover:opacity-100 group-focus-within:opacity-100${transition}`;
+}
+
 export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
 export type ButtonPressScale = 'default' | 'icon' | 'none';
 

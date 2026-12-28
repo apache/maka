@@ -62,6 +62,7 @@ import {
   captionTextStyle,
   controlFocusStyle,
   floatingStyle,
+  hoverRevealClass,
   layered,
   lineWidth,
   menuRowHoverStyle,
@@ -551,11 +552,7 @@ export function RoomQuickReactBar(props: {
   const choices = () => quickReactionChoices();
   return (
     <View
-      class={
-        props.pickerOpen()
-          ? 'opacity-100'
-          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-      }
+      class={hoverRevealClass({ keepVisible: props.pickerOpen() })}
       style={{
         position: 'absolute',
         top: -12,
@@ -1035,36 +1032,33 @@ export function RoomReactionStrip(props: {
             />
           )}
         </Each>
-        <RoomEmojiPickerPopover
-          open={pickerOpen}
-          setOpen={(v) => pickerOpen.set(v)}
-          onPick={props.onToggle}
-          align={props.align === 'right' ? 'end' : 'start'}
-          trigger={
-            <Button
-              accessibilityLabel={tr('Add reaction')}
-              tooltip={textTooltip(() => tr('Add reaction'))}
-              class={
-                pickerOpen() || platform.idiom === 'terminal' || isTouchIdiom()
-                  ? 'opacity-100'
-                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-              }
-              style={{
-                width: 24,
-                height: 22,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.surface,
-              }}
-              surface="filled"
-              fill={C.surface}
-              focusStyle={controlFocusStyle()}
-            >
-              <Icon name="smilePlus" size={12} color={C.secondary} />
-            </Button>
-          }
-        />
+        <View class={hoverRevealClass({ keepVisible: pickerOpen() })}>
+          <RoomEmojiPickerPopover
+            open={pickerOpen}
+            setOpen={(v) => pickerOpen.set(v)}
+            onPick={props.onToggle}
+            align={props.align === 'right' ? 'end' : 'start'}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Add reaction')}
+                tooltip={textTooltip(() => tr('Add reaction'))}
+                style={{
+                  width: 24,
+                  height: 22,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: C.surface,
+                }}
+                surface="filled"
+                fill={C.surface}
+                focusStyle={controlFocusStyle()}
+              >
+                <Icon name="smilePlus" size={12} color={C.secondary} />
+              </Button>
+            }
+          />
+        </View>
       </View>
     </If>
   );
