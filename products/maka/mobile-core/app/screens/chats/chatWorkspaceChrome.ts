@@ -23,6 +23,7 @@ export interface ChatSubtitleInput {
   mainChatTitle?: string;
   side: boolean;
   isBaka: boolean;
+  manualLabel?: string;
   hostName: string;
   workspacePath?: string;
   multiHost: boolean;
@@ -43,7 +44,9 @@ export function resolveChatSubtitleLine(input: ChatSubtitleInput): string {
   if (input.isBaka) return input.multiHost ? input.hostName : '';
   const workspace =
     input.workspacePath?.split('/').filter(Boolean).pop() || input.labels.defaultWorkspace;
-  return input.multiHost ? input.hostName + ' · ' + workspace : workspace;
+  return [input.manualLabel, input.multiHost ? input.hostName : '', workspace]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function isActiveBakaOutboxHead(

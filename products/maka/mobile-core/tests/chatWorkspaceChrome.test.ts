@@ -81,6 +81,32 @@ test('Baka chat hides workspace path in subtitle on single-host and shows only h
     }),
     'Mac Studio · maka',
   );
+  assert.equal(
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      manualLabel: 'Manual',
+      hostName: 'Mac Studio',
+      workspacePath: '/Users/alice/maka',
+      multiHost: false,
+      labels,
+    }),
+    'Manual · maka',
+  );
+  assert.equal(
+    resolveChatSubtitleLine({
+      forking: false,
+      side: false,
+      isBaka: false,
+      manualLabel: 'Manual',
+      hostName: 'Mac Studio',
+      workspacePath: '/Users/alice/maka',
+      multiHost: true,
+      labels,
+    }),
+    'Manual · Mac Studio · maka',
+  );
 });
 
 test('Baka chat hides Files & Changes header button, overflow menu, /files command, and keyboard accessory', () => {

@@ -95,6 +95,7 @@ import {
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   isHostBakaSession,
+  rememberHostBakaSession,
   listHostModels,
   manageRoom,
   readRoom,
@@ -1927,6 +1928,7 @@ export function createConversationController(
         generation,
       );
       if (!isCurrent(generation)) return;
+      if (head.isBaka === true) rememberHostBakaSession(rootId, sessionId);
       if (isActiveBakaOutboxHead(head, sessionId)) bakaGeneration.set(generation);
       else if (bakaGeneration() === generation) bakaGeneration.set(undefined);
       if (head.isBaka === false) nonBakaGeneration.set(generation);

@@ -17,10 +17,9 @@
  * under the License.
  */
 
-import { host, mount, signal, Text } from 'nsh';
+import { mount, signal, Text } from 'nsh';
 import type { AgentSession } from '../../app/bridge';
 import { ChatFamily } from '../../app/screens/chats/ChatFamily';
-import { activeTaskRows } from '../../app/screens/chats/familyRows';
 import { installTheme } from '../../app/theme/tokens';
 
 function session(id: string): AgentSession {
@@ -48,16 +47,10 @@ function session(id: string): AgentSession {
 
 installTheme();
 mount(() => {
-  const tasks = host.params.tasks === true;
   const open = signal(true);
   const selection = signal('');
   const children = Array.from({ length: 36 }, (_, i) => session(String(i)));
   children[0].activity = 'waiting';
-  if (tasks) {
-    children[1].title = 'Review';
-    children[2].title = 'Review';
-    children[2].activity = 'waiting';
-  }
   const childrenCatalog = {
     sessions: signal<AgentSession[] | null>(children),
     error: signal<string | null>(null),
@@ -72,15 +65,7 @@ mount(() => {
         rootId="test"
         session={session('root')}
         childrenCatalog={childrenCatalog}
-        sides={tasks ? undefined : sides}
-        tasks={
-          tasks
-            ? {
-                group: activeTaskRows(children, 'root'),
-                reference: (child) => selection.set('reference:' + child.id),
-              }
-            : undefined
-        }
+        sides={sides}
         onOpen={(target) => selection.set(target.kind)}
         onOpenSide={(side) => selection.set('side:' + side.id)}
         onClose={() => open.set(false)}

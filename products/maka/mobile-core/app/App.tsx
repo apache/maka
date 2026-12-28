@@ -184,6 +184,7 @@ import {
   type ScopedSession,
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
+import { replaceMemberRoutes } from './state/bakaWorkItems';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -201,7 +202,13 @@ type ChatsRoute =
   | { name: 'joinedRoom'; room: JoinedRoom; computer: RoomComputer }
   | { name: 'mirror'; rootId?: string }
   | MirrorDetail
-  | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
+  | {
+      name: 'chat';
+      item: ScopedSession;
+      main?: ScopedSession;
+      syntheticMain?: boolean;
+      zoomSource?: string;
+    }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
@@ -536,6 +543,7 @@ function MainTabShell() {
       fromCatalogRoot,
       afterClose,
       stillSelected,
+      replace,
       replaceMirror,
       link,
     }: {
@@ -543,6 +551,7 @@ function MainTabShell() {
       fromCatalogRoot?: boolean;
       afterClose?: Promise<void>;
       stillSelected?: () => boolean;
+      replace?: boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
     } = {},
@@ -586,7 +595,7 @@ function MainTabShell() {
       const parentRoutes =
         (pending && !inHome) || fromCatalogRoot || (link && !link.sourceRoot)
           ? routes.slice(0, 1)
-          : replaceMirror
+          : replace || replaceMirror
             ? routes.slice(0, -1)
             : routes;
       if (generation == null && hasOfflineMirror(hostById(rootId))) {
@@ -612,13 +621,26 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       const destination: ChatsRoute = { name: 'chat', item, main };
-      if (parentRoutes === routes && !main) nav.push(destination);
-      else
+      if (replace && !pending && !fromCatalogRoot && !link && !replaceMirror) {
+        nav.setRoutes(
+          replaceMemberRoutes(routes, item, main, (chatItem, opts) => ({
+            name: 'chat',
+            item: chatItem,
+            ...(opts?.main ? { main: opts.main } : {}),
+            ...(opts?.syntheticMain ? { syntheticMain: true } : {}),
+          })),
+        );
+      } else if (parentRoutes === routes && !main) {
+        nav.push(destination);
+      } else {
         nav.setRoutes([
           ...parentRoutes,
-          ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
+          ...(main && !replaceMirror
+            ? [{ name: 'chat', item: main, syntheticMain: true } as const]
+            : []),
           destination,
         ]);
+      }
       selectTab(inHome ? homeTab : chatsTab);
     })()
       .catch((cause) => {
@@ -1036,9 +1058,27 @@ function MainTabShell() {
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
-            if (target.kind === 'parent')
-              openConversation(rootId, target.id, hostName, findScopedSession(rootId, target.id));
-            else
+            if (target.kind === 'parent' || target.kind === 'member') {
+              const targetRootId = target.kind === 'member' ? target.rootId : rootId;
+              let targetHostName = hostName;
+              if (targetRootId !== rootId) {
+                const targetHost = hostById(targetRootId);
+                if (!targetHost) {
+                  showToast(tr('Unavailable'));
+                  return;
+                }
+                targetHostName = targetHost.hostName;
+              }
+              openConversation(
+                targetRootId,
+                target.id,
+                targetHostName,
+                findScopedSession(targetRootId, target.id),
+                {
+                  replace: target.kind === 'member' && target.replace,
+                },
+              );
+            } else
               nav.push({
                 name: 'chat',
                 item: scoped(rootId, hostName, target.session),
