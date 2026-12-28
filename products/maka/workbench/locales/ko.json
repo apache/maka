@@ -5200,5 +5200,7 @@
   "Remote Access is connecting…": "원격 연결 중…",
   "Original message": "원본 메시지",
   "Original message is unavailable": "원본 메시지를 사용할 수 없습니다",
-  "Return to previous position": "이전 위치로 돌아가기"
+  "Return to previous position": "이전 위치로 돌아가기",
+  "Clear search to clear finished automations": "완료된 자동화를 지우려면 검색어를 지우세요",
+  "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요."
 }

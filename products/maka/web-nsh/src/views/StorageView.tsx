@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal, View } from 'nsh';
+import { batch, cleanup, effect, signal, View } from 'nsh';
 import { tr } from '../../../workbench/app/locale';
 import {
   SettingsBody,
@@ -81,9 +81,11 @@ export function StorageView() {
   const confirmError = signal('');
 
   let alive = true;
+  let loadSeq = 0;
   let previewSeq = 0;
   cleanup(() => {
     alive = false;
+    loadSeq += 1;
     previewSeq += 1;
   });
 
@@ -94,20 +96,28 @@ export function StorageView() {
     draftExcludeArchived.set(Boolean(data.policy.excludeArchived));
   };
 
-  const load = async () => {
+  const load = async (options?: { resetDraft?: boolean }) => {
     const api = webHostRuntime.apiClient();
     if (!api) return;
+    const seq = ++loadSeq;
     loading.set(true);
     error.set('');
     try {
       const data = await api.storageOverview();
-      if (!alive) return;
-      overview.set(data);
-      syncDraftFromOverview(data);
+      if (!alive || seq !== loadSeq) return;
+      const shouldHydrate = overview() === null || Boolean(options?.resetDraft) || !policyDirty();
+      batch(() => {
+        overview.set(data);
+        if (shouldHydrate) {
+          syncDraftFromOverview(data);
+        }
+      });
     } catch (cause) {
-      if (alive) error.set(cause instanceof Error ? cause.message : String(cause));
+      if (alive && seq === loadSeq) {
+        error.set(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      if (alive) loading.set(false);
+      if (alive && seq === loadSeq) loading.set(false);
     }
   };
 
@@ -192,7 +202,7 @@ export function StorageView() {
       });
       if (!alive) return;
       notifyActionResult(tr('Storage policy saved'), res);
-      await load();
+      await load({ resetDraft: true });
     } catch (cause) {
       if (alive) error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {

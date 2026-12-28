@@ -5200,5 +5200,7 @@
   "Remote Access is connecting…": "Remote Access is connecting…",
   "Original message": "Original message",
   "Original message is unavailable": "Original message is unavailable",
-  "Return to previous position": "Return to previous position"
+  "Return to previous position": "Return to previous position",
+  "Clear search to clear finished automations": "Clear search to clear finished automations",
+  "Could not copy to the clipboard. Select the link manually.": "Could not copy to the clipboard. Select the link manually."
 }

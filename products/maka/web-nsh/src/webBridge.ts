@@ -72,7 +72,11 @@ export async function browserStorageRemove(key: string, session = false): Promis
 
 export async function copyBrowserText(text: string): Promise<boolean> {
   if (!canCall()) return false;
-  return Boolean(await nshHost.call('copyText', { text }));
+  try {
+    return Boolean(await nshHost.call('copyText', { text }));
+  } catch {
+    return false;
+  }
 }
 
 export async function getServerOrigin(): Promise<string> {

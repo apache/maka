@@ -790,3 +790,79 @@ export function roomResult<T>(reply: unknown): T {
   if (outcome.result.kind === 'failure') throw new Error(outcome.result.diagnostic);
   return outcome.result.value as T;
 }
+
+export function mergeRoomMentions(input: {
+  text: string;
+  extraMentions: readonly string[];
+  replyAutoMention: string | null;
+  selfSessionId: string;
+}): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (!id || id === input.selfSessionId || seen.has(id)) return;
+    seen.add(id);
+    merged.push(id);
+  };
+  for (const id of extractInlineMentionIds(input.text)) add(id);
+  for (const id of input.extraMentions) add(id);
+  if (input.replyAutoMention) add(input.replyAutoMention);
+  return merged;
+}
+
+export function visibleRoomExtraMentions(input: {
+  text: string;
+  extraMentions: readonly string[];
+  replyAutoMention: string | null;
+  selfSessionId: string;
+}): string[] {
+  const inline = new Set(extractInlineMentionIds(input.text));
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (!id || id === input.selfSessionId || inline.has(id) || seen.has(id)) return;
+    seen.add(id);
+    visible.push(id);
+  };
+  for (const id of input.extraMentions) add(id);
+  if (input.replyAutoMention) add(input.replyAutoMention);
+  return visible;
+}
+
+export function planReplyAutoMention(input: {
+  sender: string | null;
+  selfSessionId: string;
+  text: string;
+  extraMentions: readonly string[];
+}): string | null {
+  if (!input.sender || input.sender === input.selfSessionId) return null;
+  if (extractInlineMentionIds(input.text).includes(input.sender)) return null;
+  if (input.extraMentions.includes(input.sender)) return null;
+  return input.sender;
+}
+
+export function normalizeRestoredRoomDraft(input: {
+  text: string;
+  mentions?: readonly string[];
+  replyTo?: string | null;
+  replyAutoMention?: string | null;
+  selfSessionId: string;
+}): { extraMentions: string[]; replyAutoMention: string | null } {
+  const inlineIds = new Set(extractInlineMentionIds(input.text));
+  const extraMentions: string[] = [];
+  const seen = new Set<string>();
+  for (const id of input.mentions ?? []) {
+    if (!id || id === input.selfSessionId || inlineIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    extraMentions.push(id);
+  }
+  const candidate = input.replyTo ? (input.replyAutoMention ?? null) : null;
+  const replyAutoMention =
+    candidate &&
+    candidate !== input.selfSessionId &&
+    !inlineIds.has(candidate) &&
+    !seen.has(candidate)
+      ? candidate
+      : null;
+  return { extraMentions, replyAutoMention };
+}
