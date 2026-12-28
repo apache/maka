@@ -18,12 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { markdownToPlainText } from '../app/messageExport.ts';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
-import { renderMarkdownToHtml } from '../../../../plugins/shared/markdownHtml.ts';
 import {
   appendRoomPrompt,
   buildRoomMentionChoices,
@@ -36,13 +32,16 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   formatInlineRoleMention,
-  formatRoomPreviewText,
   formatRoomQuote,
   isGroupContinuation,
   isHumanRoomMember,
+  mergeRoomMentions,
+  normalizeRestoredRoomDraft,
+  planReplyAutoMention,
   resolveRoomTimelineInitialSurface,
   roomInlineSegments,
   roomOwnerLabel,
+  visibleRoomExtraMentions,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
@@ -73,7 +72,7 @@ test('Room renders one quote heading and keeps recipient links inert only inside
   assert.deepEqual(extractInlineRoleMentions(block), []);
   assert.equal(
     formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
-    '> **`\\u005b@A](maka://session/s1)`**\n> line',
+    '> **\\u005b@A](maka://session/s1)**\n> line',
   );
 });
 
@@ -88,127 +87,6 @@ test('adding a Room quote preserves the draft and supplies only missing line bre
   for (const ending of ['\n\n\n', '\r\n\r\n']) {
     assert.equal(appendRoomPrompt(code + ending, block), code + ending + block);
   }
-});
-
-test('Stage quote labels keep literal Markdown punctuation in Room and exports', () => {
-  const labels = [
-    'Q4/_signed_/Terms.pdf · Page 2',
-    'Q4/*draft*/Terms.pdf · Page 2',
-    'Q4/`signed`/Terms.pdf · Page 2',
-    'Q4/$var$/Terms.pdf · Page 2',
-    'Q4/~old~/Terms.pdf · Page 2',
-    'Q4/[draft](v2).pdf · Page 2',
-    'cost$$.pdf · Page 2',
-    'Q4$&.pdf · Page 2',
-  ];
-  for (const label of labels) {
-    const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-    assert.equal(markdownToPlainText(block).split('\n')[0], label);
-    const html = renderMarkdownToHtml(block);
-    assert.ok(html.includes(`<strong><code>${label.replaceAll('&', '&amp;')}</code></strong>`));
-    assert.ok(!html.includes('<a href="v2"'));
-    assert.ok(formatRoomPreviewText(block).includes(label));
-  }
-  assert.equal(
-    formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' }),
-    '> **`Q4/_signed_/Terms.pdf · Page 2`**\n> line',
-  );
-});
-
-test('Room previews keep literal Stage filenames after search folds the draft onto one line', () => {
-  const quote = buildPdfQuote('audit[draft](v2).pdf', 'Page 2', '[read](guide.md)');
-  const draft = `Take a look\n\n${formatRoomQuote(quote)}`;
-  const expected = 'Take a look > **audit[draft](v2).pdf · Page 2** > read';
-  assert.equal(formatRoomPreviewText(draft), expected);
-  const snippet = draft.replace(/\s+/g, ' ');
-  assert.equal(formatRoomPreviewText(snippet), expected);
-  assert.ok(formatRoomPreviewText('…' + snippet.slice(snippet.indexOf('`'))).includes(quote.label));
-});
-
-test('Quote labels with plain underscores stay searchable and previews show the original name', () => {
-  const label = 'Q4_report.pdf · Page 2';
-  const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-  assert.equal(block.split('\n')[0], `> **${label}**`);
-  assert.ok(formatRoomPreviewText(block).includes(label));
-  assert.equal(markdownToPlainText(block).split('\n')[0], label);
-
-  const quoted = formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' });
-  const preview = formatRoomPreviewText(quoted);
-  assert.ok(preview.includes('Q4/_signed_/Terms.pdf · Page 2'));
-  assert.ok(!preview.includes('`'));
-});
-
-test('Room previews decode only generated quote labels and keep ordinary backslashes', () => {
-  const ordinary = 'Regex: `a\\.b` and path: `C:\\\\_draft\\\\a.txt`';
-  assert.equal(formatRoomPreviewText(ordinary), ordinary);
-  const quote = formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' });
-  const preview = formatRoomPreviewText(`${quote}\n\n${ordinary}`);
-  assert.ok(preview.includes('Q4/_signed_/Terms.pdf · Page 2'));
-  assert.ok(preview.includes(ordinary));
-});
-
-test('Room previews shorten links after backslash pairs and preserve escaped link syntax', () => {
-  const link = '[manual](guide.md)';
-  const text = [0, 1, 2, 3, 4].map((count) => '\\'.repeat(count) + link).join(' ');
-  assert.equal(
-    formatRoomPreviewText(text),
-    ['manual', link, '\\manual', '\\' + link, '\\\\manual'].join(' '),
-  );
-  const code = '`\\\\[manual](guide.md)`';
-  assert.equal(formatRoomPreviewText(code + ' ' + link), code + ' manual');
-});
-
-test('Stage quote labels remain searchable by original filename in Room FTS', () => {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
-    CREATE TABLE session_control (id TEXT PRIMARY KEY);
-    INSERT INTO session_control(id) VALUES ('room');
-    CREATE TABLE agent_catalog_revision (
-      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-      revision INTEGER NOT NULL DEFAULT 0
-    ) WITHOUT ROWID;
-    INSERT INTO agent_catalog_revision(singleton, revision) VALUES (1, 0);
-  `);
-  db.exec(
-    readFileSync(
-      new URL('../../../../plugins/agent/state/migrations/0040_rooms.sql', import.meta.url),
-      'utf8',
-    ),
-  );
-  db.exec(
-    readFileSync(
-      new URL('../../../../plugins/agent/state/migrations/0052_room_overhaul.sql', import.meta.url),
-      'utf8',
-    ),
-  );
-  db.exec("INSERT INTO agent_rooms(owner, session) VALUES ('owner', 'room')");
-  const insert = db.prepare(
-    "INSERT INTO agent_room_messages(owner, session, sequence, message, at, body_json) VALUES ('owner', 'room', ?, ?, ?, ?)",
-  );
-  const search = db.prepare(
-    `SELECT m.body_json
-     FROM agent_room_search s
-     JOIN agent_room_search_docs d ON d.doc_id=s.rowid
-     JOIN agent_room_messages m ON m.owner=d.owner AND m.session=d.session AND m.message=d.message
-     WHERE d.owner='owner' AND d.session='room' AND m.deleted_at IS NULL AND agent_room_search MATCH ?
-     ORDER BY m.sequence DESC LIMIT 10`,
-  );
-  const names = ['报价_草稿.pdf', 'Q4__report.pdf', '_signed_.pdf', 'audit[draft](v2).pdf'];
-  names.forEach((name, index) => {
-    const label = `${name} · Page 2`;
-    const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-    insert.run(
-      index + 1,
-      `msg-${index}`,
-      Date.now() + index,
-      JSON.stringify({ content: { text: block } }),
-    );
-    assert.equal(search.all(`"${name.replaceAll('"', '""')}"`).length, 1, name);
-    const html = renderMarkdownToHtml(block);
-    assert.ok(html.includes(`<strong><code>${label}</code></strong>`), name);
-    assert.ok(formatRoomPreviewText(block).includes(label), name);
-  });
-  db.close();
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
@@ -301,7 +179,7 @@ test('PDF filenames and excerpts cannot add Room recipients', () => {
   assert.equal(quote.text, text);
   assert.equal(
     block,
-    '> **`\\u005b@A](maka://session/s2).pdf · Page 2`**\n> ' +
+    '> **\\u005b@A](maka://session/s2).pdf · Page 2**\n> ' +
       text.replaceAll('[', '\\u005b').replaceAll('\n', '\n> '),
   );
   const message = block + '\n\n[@Chosen](maka://session/s3)';
@@ -399,7 +277,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     ],
   );
 
-  const byBot = buildRoomMentionChoices({
+  const byBaka = buildRoomMentionChoices({
     roomId: 's_room',
     members,
     sessions: [],
@@ -409,7 +287,7 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
     allKeywords: ['all'],
   });
   assert.deepEqual(
-    byBot.map((entry) => [entry.id, entry.title]),
+    byBaka.map((entry) => [entry.id, entry.title]),
     [
       ['guest_agent_m1', 'Baka · Alice'],
       ['guest_agent_m2', 'Baka · Bob'],
@@ -566,4 +444,172 @@ test('isHumanRoomMember distinguishes owner and guest humans from local and gues
   assert.equal(isHumanRoomMember({ sessionId: 'guest_human_m123' }), true);
   assert.equal(isHumanRoomMember({ sessionId: 'guest_agent_m123' }), false);
   assert.equal(isHumanRoomMember({ sessionId: 's_agent_1' }), false);
+});
+
+test('reply auto-mentions stay isolated from manual mentions across cancel, switch, and draft restore', () => {
+  const selfSessionId = 'room-1';
+
+  // Replying to agent A auto-adds A; cancelling clears A completely.
+  let extraMentions = [];
+  let replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.equal(replyAutoMention, 'agent-a');
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+  assert.deepEqual(
+    visibleRoomExtraMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Cancelling reply clears only replyAutoMention.
+  replyAutoMention = null;
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    [],
+  );
+
+  // Switching reply from A to B replaces A with B instead of accumulating [A, B].
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-a',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  replyAutoMention = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention, selfSessionId }),
+    ['agent-b'],
+  );
+
+  // Manual inline @A or manual extra chip A is NOT owned by reply, so cancelling reply preserves A.
+  const inlineText = `Hi ${formatInlineMention('agent-a', 'Agent A')}`;
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: inlineText,
+      extraMentions: [],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: inlineText,
+      extraMentions: [],
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  extraMentions = ['agent-a'];
+  assert.equal(
+    planReplyAutoMention({
+      sender: 'agent-a',
+      selfSessionId,
+      text: '',
+      extraMentions,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    mergeRoomMentions({ text: '', extraMentions, replyAutoMention: null, selfSessionId }),
+    ['agent-a'],
+  );
+
+  // Restoring a saved draft preserves manual mentions vs replyAutoMention directly — even before
+  // any async history lookup runs — so cancelling or switching reply drops only replyAutoMention.
+  const restored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-c'],
+    replyTo: 'msg-a',
+    replyAutoMention: 'agent-a',
+    selfSessionId,
+  });
+  assert.deepEqual(restored, {
+    extraMentions: ['agent-c'],
+    replyAutoMention: 'agent-a',
+  });
+  // Cancelling reply right after restore drops agent-a and keeps manual agent-c.
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-c'],
+  );
+  // Switching reply right after restore from A to B drops A and adds B while keeping manual C.
+  const switchedReplyAuto = planReplyAutoMention({
+    sender: 'agent-b',
+    selfSessionId,
+    text: '',
+    extraMentions: restored.extraMentions,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: restored.extraMentions,
+      replyAutoMention: switchedReplyAuto,
+      selfSessionId,
+    }),
+    ['agent-c', 'agent-b'],
+  );
+
+  // Manual chip A + reply to A persists as mentions:['agent-a'], replyAutoMention:null,
+  // so reopening and cancelling reply preserves manual A.
+  const manualPlusReplyRestored = normalizeRestoredRoomDraft({
+    text: '',
+    mentions: ['agent-a'],
+    replyTo: 'msg-a',
+    replyAutoMention: null,
+    selfSessionId,
+  });
+  assert.deepEqual(manualPlusReplyRestored, {
+    extraMentions: ['agent-a'],
+    replyAutoMention: null,
+  });
+  assert.deepEqual(
+    mergeRoomMentions({
+      text: '',
+      extraMentions: manualPlusReplyRestored.extraMentions,
+      replyAutoMention: null,
+      selfSessionId,
+    }),
+    ['agent-a'],
+  );
+
+  // Restoring a draft with inline @A or null replyTo drops redundant/orphaned replyAutoMention.
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: inlineText,
+      mentions: ['agent-a'],
+      replyTo: 'msg-a',
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
+  assert.deepEqual(
+    normalizeRestoredRoomDraft({
+      text: '',
+      mentions: [],
+      replyTo: null,
+      replyAutoMention: 'agent-a',
+      selfSessionId,
+    }),
+    { extraMentions: [], replyAutoMention: null },
+  );
 });

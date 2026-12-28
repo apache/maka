@@ -3388,6 +3388,359 @@ async fn antigravity_goal_resumes_after_stop_with_ui_approval() {
     }
 }
 
+async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Value)> {
+    tokio::fs::write(rig.sandbox.home.join("expect-baka-tools"), b"")
+        .await
+        .map_err(|e| e.to_string())?;
+    let opened = mutate(sdk, "agent", "openBaka", json!({})).await?;
+    let session = opened["sessionId"].as_str().ok_or("missing Baka")?;
+    let pin = mutate(
+        sdk,
+        "agent",
+        "changeMemory",
+        json!({
+            "kind":"create","content":"Baka private marker","pinned":true
+        }),
+    )
+    .await?;
+    assert_eq!(pin["kind"], "saved", "{pin}");
+    let message = format!(
+        "MAKA_EXTERNAL_CASE {}",
+        json!({
+            "label":label,"session":session,"workspace":rig.sandbox.workspace
+        })
+    );
+    let sent = mutate(
+        sdk,
+        "agent",
+        "send",
+        json!({
+            "sessionId":session,"message":message,"delivery":"queue",
+            "backend":{"kind":"executor","selection":{"executor":"external",
+                "settings":{"runtime":"antigravity","model":"default"}}}
+        }),
+    )
+    .await?;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    let run = delivered_run(sdk, session, &sent["messageId"]).await?;
+    Ok((session.to_owned(), run))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_concurrent_sleep_sends_only_one_reply() {
+    configured_case("antigravity", "concurrent sleep", async |rig, _, sdk, _| {
+        let (session, run) = launch_baka(rig, &sdk, "ACP-racing-sleep").await?;
+        let race = rig.controller.event("ACP-racing-sleep", "race").await?;
+        let results = race["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        let winner = results
+            .iter()
+            .position(|r| r["isError"] != true)
+            .expect("one successful sleep");
+        assert!(
+            results[winner]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Sent 1 message(s) to the user. Turn ended.")
+        );
+        let loser = &results[1 - winner];
+        assert_eq!(loser["isError"], true, "{race}");
+        assert!(
+            loser["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Turn ended. No further tools can be called."),
+            "{race}"
+        );
+        terminal_state(&sdk, &session, &run, "completed").await?;
+        let wire = rig.transcript(race["pid"].as_u64().unwrap()).await?;
+        assert!(
+            !wire
+                .input
+                .iter()
+                .any(|row| row["method"] == "session/cancel")
+        );
+        let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+        assert_eq!(outbox["through"], 1, "{outbox}");
+        assert_eq!(outbox["messages"][0]["text"], ["first", "second"][winner]);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_stopped_caller_keeps_private_receipt_held_until_user_resumes() {
+    configured_case("antigravity", "held completion", async |rig, _, sdk, _| {
+        let (session, run) = launch_baka(rig, &sdk, "ACP-stop-parent").await?;
+        let original = rig
+            .controller
+            .event("ACP-stop-parent", "registered")
+            .await?;
+        let child = rig.controller.event("ACP-child", "ready").await?;
+        let stopped = mutate(
+            &sdk,
+            "agent",
+            "stop",
+            json!({"sessionId":session,"runId":run}),
+        )
+        .await?;
+        assert_eq!(stopped["requested"], true);
+        terminal_state(&sdk, &session, &run, "cancelled").await?;
+        rig.controller.send(
+            child["pid"].as_u64().unwrap(),
+            json!({"action":"complete","promptId":child["promptId"]}),
+        )?;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let message = loop {
+            tick.tick().await;
+            let queue = query(&sdk, "agent", "queue", json!({"sessionId":session})).await?;
+            if let Some(entry) = queue["entries"].as_array().unwrap().first() {
+                assert_eq!(entry["kind"], "held", "{entry}");
+                assert_eq!(entry["origin"]["kind"], "session_completion", "{entry}");
+                break entry["messageId"].clone();
+            }
+        };
+        let resume = send_native(&sdk, &session, "ACP-steer-resume", "Resume", false).await?;
+        terminal_state(&sdk, &session, &resume, "completed").await?;
+        let receipt = rig.controller.event("ACP-receipt", "ready").await?;
+        assert_eq!(receipt["thread"], original["thread"]);
+        let delivered = delivered_run(&sdk, &session, &message).await?;
+        terminal_state(&sdk, &session, &delivered, "completed").await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_legacy_schedule_title_edit_preserves_isolation() {
+    configured_case(
+        "antigravity",
+        "legacy schedule",
+        async |rig, anchor, sdk, _| {
+            let (session, run) = launch_baka(rig, &sdk, "ACP-steer-seed").await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let private = rig.controller.event("ACP-steer-seed", "ready").await?;
+            let observed = query(&sdk, "agent", "observe", json!({"sessionId":session})).await?;
+            let current = &observed["session"];
+            let run_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() + 3_600_000;
+            let wake = json!({"label":"ACP-wake", "session":session});
+            let mut input = json!({
+                "timezone":"UTC", "misfire":"skip",
+                "task":{
+                    "title":"Existing plan",
+                    "intentBody":format!("MAKA_EXTERNAL_CASE {wake}"),
+                    "schedule":{"kind":"once", "runAt":run_at},
+                    "effect":{"kind":"executor_session", "target":{
+                        "sessionId":session, "workspace":current["workspace"],
+                        "permissions":current["permissions"], "binding":current["binding"],
+                        "boundaryRevision":current["boundaryRevision"]
+                    }, "selection":{
+                        "executor":"external",
+                        "settings":{"runtime":"antigravity", "model":"default"}
+                    }}
+                }
+            });
+            let created = mutate(
+                &sdk, "agent", "schedule", json!({"kind":"create", "input":input}),
+            ).await?;
+            assert_eq!(created["kind"], "committed", "{created}");
+            let id = &created["taskId"];
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].quit(anchor).await?;
+            let path = rig.sandbox.root.join("runtime-rust.sqlite");
+            let task_id = id.as_str().unwrap().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let db = rusqlite::Connection::open(path).unwrap();
+                let changed = db.execute(
+                    "UPDATE plugin_data
+                     SET value_json=json_remove(value_json,'$.authorization.approval.allowBakaMemory')
+                     WHERE package_id='maka.agent.scheduler'
+                       AND json_extract(value_json,'$.task.id')=?1
+                       AND json_extract(value_json,'$.authorization.approval.allowBakaMemory')=1",
+                    [task_id],
+                ).unwrap();
+                assert_eq!(changed, 1);
+            })
+            .await
+            .unwrap();
+            let (_anchor, sdk) = rig.start().await?;
+            let detail = query(&sdk, "agent", "schedules", json!({"kind":"get", "taskId":id})).await?;
+            input["task"]["title"] = json!("Renamed plan");
+            let saved = mutate(
+                &sdk, "agent", "schedule",
+                json!({"kind":"update", "taskId":id,
+                    "revision":detail["detail"]["revision"], "input":input}),
+            ).await?;
+            assert_eq!(saved["kind"], "committed", "{saved}");
+            let fire = mutate(
+                &sdk, "agent", "schedule",
+                json!({"kind":"trigger_now", "taskId":id, "revision":saved["revision"]}),
+            ).await?;
+            assert_eq!(fire["kind"], "committed", "{fire}");
+            let wake = rig.controller.event("ACP-wake", "ready").await?;
+            assert_ne!(wake["thread"], private["thread"]);
+            let wire = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
+            assert!(!wire.input.iter().any(|row| {
+                row.to_string().contains("Baka private marker")
+            }));
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_sleep_returns_before_prompt_end_and_fences_late_tools() {
+    configured_case("antigravity", "Baka sleep", async |rig, _, sdk, _| {
+        let (session, run) = launch_baka(rig, &sdk, "ACP-baka-sleep").await?;
+        let slept = rig.controller.event("ACP-baka-sleep", "slept").await?;
+        assert!(
+            slept["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Sent 1 message(s) to the user. Turn ended."),
+            "{slept}"
+        );
+        terminal_state(&sdk, &session, &run, "completed").await?;
+        let transcript = rig.transcript(slept["pid"].as_u64().unwrap()).await?;
+        assert!(
+            !transcript
+                .input
+                .iter()
+                .any(|row| row["method"] == "session/cancel")
+        );
+        assert!(
+            transcript
+                .output
+                .iter()
+                .any(|row| row["id"] == transcript.task_prompt()["id"]
+                    && row["result"]["stopReason"] == "end_turn")
+        );
+        let run = send_native(&sdk, &session, "ACP-baka-overrun", "Late call", false).await?;
+        let late = rig.controller.event("ACP-baka-overrun", "late").await?;
+        assert_eq!(late["result"]["isError"], true, "{late}");
+        terminal_state(&sdk, &session, &run, "completed").await?;
+        let outbox = query(&sdk, "agent", "bakaOutbox", json!({"after":0})).await?;
+        assert_eq!(outbox["through"], 2, "{outbox}");
+        let messages = outbox["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages
+                .iter()
+                .all(|message| message["text"] == "All done.")
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_wakes_resume_the_private_thread() {
+    for label in ["ACP-schedule", "ACP-parent", "ACP-watch"] {
+        configured_case("antigravity", label, async |rig, _, sdk, _| {
+            let (session, run) = launch_baka(rig, &sdk, label).await?;
+            let original = rig.controller.event(label, "ready").await?;
+            let wake = if label == "ACP-schedule" {
+                let schedule = rig.controller.event(label, "scheduled").await?;
+                rig.controller.send(
+                    schedule["pid"].as_u64().unwrap(),
+                    json!({"action":"complete","promptId":schedule["promptId"]}),
+                )?;
+                terminal_state(&sdk, &session, &run, "completed").await?;
+                rig.controller.event("ACP-wake", "ready").await?
+            } else {
+                let child = rig.controller.event("ACP-child", "ready").await?;
+                terminal_state(&sdk, &session, &run, "completed").await?;
+                rig.controller.send(
+                    child["pid"].as_u64().unwrap(),
+                    json!({"action":"complete","promptId":child["promptId"]}),
+                )?;
+                rig.controller.event("ACP-receipt", "ready").await?
+            };
+            if label == "ACP-watch" {
+                let header = wake["text"].as_str().unwrap().lines().next().unwrap();
+                let origin: Value =
+                    serde_json::from_str(&header[header.find('{').unwrap()..header.len() - 1])
+                        .unwrap();
+                assert_eq!(origin["kind"], "baka_worker", "{header}");
+            }
+            assert_eq!(wake["thread"], original["thread"], "{label}");
+            let transcript = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
+            assert!(
+                transcript
+                    .input
+                    .iter()
+                    .any(|row| row["method"] == "session/resume"
+                        && row["params"]["sessionId"] == original["thread"])
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_room_schedule_stays_out_of_the_private_thread() {
+    configured_case(
+        "antigravity",
+        "Baka Room schedule",
+        async |rig, _, sdk, _| {
+            let (session, run) = launch_baka(rig, &sdk, "ACP-steer-seed").await?;
+            terminal_state(&sdk, &session, &run, "completed").await?;
+            let private = rig.controller.event("ACP-steer-seed", "ready").await?;
+            let first = rig.transcript(private["pid"].as_u64().unwrap()).await?;
+            assert!(first.input.iter().any(|row| {
+                row.pointer("/params/_meta/antigravity/systemPrompt/append")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("Baka private marker"))
+            }));
+            let room = mutate(
+                &sdk,
+                "agent",
+                "create",
+                json!({
+                  "kind":"room","title":"Public","labels":[],
+                  "workspace":{"kind":"directory","path":rig.sandbox.workspace}
+                }),
+            )
+            .await?;
+            let job = json!({"label":"ACP-schedule","session":session});
+            let mention = mutate(
+                &sdk,
+                "agent",
+                "send",
+                json!({
+                    "sessionId":room["session"]["id"],"mentions":[session],
+                    "message":format!("MAKA_EXTERNAL_CASE {job}")
+                }),
+            )
+            .await?;
+            assert_eq!(mention["deliveries"][0]["kind"], "accepted", "{mention}");
+            let schedule = rig.controller.event("ACP-schedule", "scheduled").await?;
+            assert_ne!(schedule["thread"], private["thread"]);
+            rig.controller.send(
+                schedule["pid"].as_u64().unwrap(),
+                json!({"action":"complete","promptId":schedule["promptId"]}),
+            )?;
+            let wake = rig.controller.event("ACP-wake", "ready").await?;
+            assert_eq!(wake["thread"], schedule["thread"]);
+            let transcript = rig.transcript(wake["pid"].as_u64().unwrap()).await?;
+            assert!(
+                !transcript
+                    .input
+                    .iter()
+                    .any(|row| row.to_string().contains("Baka private marker"))
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_automation_wakes_the_original_conversation_after_the_turn() {
     let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");

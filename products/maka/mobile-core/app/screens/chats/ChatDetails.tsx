@@ -257,10 +257,10 @@ export function ChatDetails(props: {
     <View style={{ paddingTop: 8 }}>
       <Text
         style={{
-          ...type.headline,
-          color: token('foreground'),
+          ...type.footnote,
+          color: token('muted-foreground'),
           marginHorizontal: spacing.pageX,
-          marginBottom: 16,
+          marginBottom: 8,
         }}
       >
         {props.title}

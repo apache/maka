@@ -96,6 +96,8 @@ export type RuntimeProtocol =
   | AgentExternalAgents
   | AgentExternalAcpCandidatesRead
   | AgentExternalAcpCandidates
+  | AgentExternalAcpTestRead
+  | AgentExternalAcpTestResult
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -109,7 +111,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
-  | BotChoiceAutoExpire
+  | BakaChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -348,6 +350,35 @@ export type CaptureTime = number;
  * Non-empty user comment attached to a quoted excerpt.
  */
 export type QuoteNote = string;
+export type ForwardedRole = 'user' | 'assistant';
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type FactId = string;
+export type RunId = string;
 /**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
@@ -1080,12 +1111,28 @@ export type AgentExternalModels =
       kind: 'error';
       detail: string;
     };
+export type AgentExternalAcpTestResult =
+  | {
+      kind: 'connected';
+      protocolVersion: string;
+      agent?: string | null;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'unsupported';
+      detail: string;
+    }
+  | {
+      kind: 'failed';
+      detail: string;
+    };
 export type ExternalTaskId = string;
 /**
  * Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).
  */
 export type Language = string;
-export type RunId = string;
 export type ExecutorSetupAction =
   | {
       kind: 'check';
@@ -1384,7 +1431,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
-export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
+export type BakaChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -2077,8 +2124,8 @@ export type SettingsPreferencesMutation =
       value: DictationPolicy;
     }
   | {
-      kind: 'bot_choice_auto_expire';
-      value: BotChoiceAutoExpire;
+      kind: 'baka_choice_auto_expire';
+      value: BakaChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -3226,33 +3273,6 @@ export type AgentForkPosition =
       kind: 'before_source_turn';
       position: HistoryRowAddress;
     };
-/**
- * An original row within the actual read capability supplied by the caller.
- * Marker paths are relative to that capability; none of these fields grants access.
- */
-export type HistoryRowAddress =
-  | {
-      kind: 'live';
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'snapshot';
-      path: RunId[];
-      snapshot: string;
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'imported';
-      path: RunId[];
-      snapshot: string;
-      messageOrdinal: number;
-      partOrdinal: number;
-    };
-export type FactId = string;
 export type AgentSessionActivity = 'idle' | 'working' | 'waiting';
 export type Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentImportsRead =
@@ -5026,7 +5046,7 @@ export type MessageOrigin =
       objective: string;
     }
   | {
-      kind: 'bot_worker';
+      kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
     }
@@ -5679,6 +5699,9 @@ export type HostRequest =
       value: unknown;
     }
   | {
+      operation: 'waitCancelled';
+    }
+  | {
       operation: 'call';
       import: string;
       provider?: number;
@@ -5871,6 +5894,7 @@ export interface ClientDraft {
   quotes?: QuoteRef[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Display metadata for an immutable Host upload in this exact draft owner.
@@ -5888,6 +5912,12 @@ export interface QuoteRef {
   sourceTurnId?: string | null;
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
+  transcript?: ForwardedTranscript | null;
+  /**
+   * True when this quote represents a single-target direct reply to a specific message
+   * (distinct from ordinary multi-passage quotes and comments).
+   */
+  isReply?: boolean;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -5897,6 +5927,23 @@ export interface SessionQuoteSource {
   sessionName: string;
   capturedAt: CaptureTime;
   truncated: boolean;
+}
+export interface ForwardedTranscript {
+  id: string;
+  source: SessionQuoteSource;
+  /**
+   * @minItems 1
+   */
+  items: [ForwardedMessage, ...ForwardedMessage[]];
+}
+export interface ForwardedMessage {
+  role: ForwardedRole;
+  through: number;
+  position: HistoryRowAddress;
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  totalBytes: number;
+  text: string;
 }
 /**
  * One complete editor revision, including the upload receipts it has handled.
@@ -5911,6 +5958,7 @@ export interface ClientDraftEdit {
   settledUploads?: string[];
   mentions?: string[];
   replyTo?: string | null;
+  replyAutoMention?: string | null;
 }
 /**
  * Stable product owner, independent of endpoint aliases, VM instances and UI nodes.
@@ -6542,10 +6590,10 @@ export interface AgentConfiguration {
    */
   todo?: boolean;
   /**
-   * Enable the Bot mode: one persistent Session that reaches its user only
+   * Enable the Baka mode: one persistent Session that reaches its user only
    * through `SendUser`, with a Host-owned outbox.
    */
-  bot?: boolean;
+  baka?: boolean;
   /**
    * Generate a bounded auxiliary title for automatically named conversations.
    */
@@ -6987,8 +7035,14 @@ export interface AgentExternalAcpCandidate {
   name: string;
   executable: string;
   args: string[];
-  configured: boolean;
   configuredId?: string | null;
+}
+export interface AgentExternalAcpTestRead {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -7191,6 +7245,7 @@ export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;
@@ -7623,7 +7678,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
-  botChoiceAutoExpire?: BotChoiceAutoExpire;
+  bakaChoiceAutoExpire?: BakaChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -8534,7 +8589,7 @@ export interface AgentScheduledSummary {
   approved: boolean;
   status: Status;
   /**
-   * A Bot-created one-time discovery that no longer needs approval.
+   * A Baka-created one-time discovery that no longer needs approval.
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
@@ -9878,6 +9933,8 @@ export interface HistoryQuote {
   label?: string | null;
   truncated: boolean;
   note?: HistoryNote | null;
+  forwarded?: HistoryTranscriptRef | null;
+  isReply?: boolean;
 }
 /**
  * Bounded display preview of a user comment attached to a quote.
@@ -9885,6 +9942,10 @@ export interface HistoryQuote {
 export interface HistoryNote {
   text: string;
   truncated?: boolean;
+}
+export interface HistoryTranscriptRef {
+  id: string;
+  count: number;
 }
 export interface HistoryTurnRecommendations {
   tools?: string[];

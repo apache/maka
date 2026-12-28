@@ -144,7 +144,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   dictation: 'mic',
   connections: 'cpu',
   memory: 'thinking',
-  roles: 'bot',
+  roles: 'baka',
   skills: 'book',
   mcp: 'link',
   'web-search': 'search',
@@ -351,13 +351,26 @@ export function ModelSettings(props: {
     cleanup(props.input.attach({ leave, busy }));
   }
   const choose = (request: { from: string | null; to: string }) => {
+    const sameSection = request.from === request.to;
     const valid = () =>
       alive &&
       !busy() &&
       (contributed()?.key ?? null) === request.from &&
-      request.from !== request.to;
+      (!sameSection || Boolean(page()?.nested() && page()?.returnToRoot));
     if (!valid()) return;
     leave(() => {
+      if (sameSection) {
+        const current = page();
+        if (!valid() || !current?.nested() || !current.returnToRoot) return;
+        if (!operations.pending().length) {
+          operations.error.set('');
+          operations.notice.set('');
+        }
+        anchor.set(null);
+        pending.set(null);
+        current.returnToRoot();
+        return;
+      }
       const target = pages().find((item) => item.key === request.to);
       if (!valid() || !target) return;
       if (!operations.pending().length) {
@@ -379,7 +392,7 @@ export function ModelSettings(props: {
   const initialAnchor = parseImportSettingsPage(props.input.page)
     ? undefined
     : props.input.page?.split('#')[1];
-  if (initialAnchor) highlight(initialAnchor);
+  const pendingInitialAnchor = signal<string | null>(initialAnchor ?? null);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -426,6 +439,18 @@ export function ModelSettings(props: {
       pending.set(row);
     });
   };
+  effect(() => {
+    const initial = pendingInitialAnchor();
+    const registration = navigation();
+    if (!initial || !registration || registration.key !== contributed()?.key) return;
+    untracked(() => {
+      pendingInitialAnchor.set(null);
+      const id = registration.value.revealTarget
+        ? registration.value.revealTarget(initial)
+        : initial;
+      if (id) highlight(id);
+    });
+  });
   effect(() => {
     const row = pending();
     const registration = navigation();
@@ -609,16 +634,6 @@ export function ModelSettings(props: {
           props.route.set({ instance: target.instance.instance, id: target.id });
           pending.set(targetRow);
         });
-        return;
-      }
-      if (from === target.key) {
-        const current = page();
-        if (current?.nested() && current.returnToRoot) {
-          leave(() => {
-            if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;
-            current.returnToRoot?.();
-          });
-        }
         return;
       }
       choose({ from, to: target.key });

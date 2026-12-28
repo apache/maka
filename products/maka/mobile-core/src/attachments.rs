@@ -203,8 +203,53 @@ impl Drop for UploadAttempt {
     }
 }
 
+struct GalleryPages {
+    send: tokio::sync::mpsc::Sender<media::DocumentPage>,
+    closed: CancellationToken,
+}
+
+impl GalleryPages {
+    fn supply(
+        &self,
+        index: u32,
+        name: String,
+        blob: ImageData,
+    ) -> Result<impl std::future::Future<Output = Result<(), JsError>> + 'static, JsError> {
+        let closed = self.closed.clone();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let result = if closed.is_cancelled() {
+            None
+        } else {
+            match self.send.try_send(media::DocumentPage {
+                index,
+                name,
+                blob,
+                done,
+            }) {
+                Ok(()) => Some(result),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) if closed.is_cancelled() => {
+                    None
+                }
+                Err(err) => return Err(media::error(err)),
+            }
+        };
+        Ok(async move {
+            match result {
+                None => Ok(()),
+                Some(result) => match result.await {
+                    Ok(result) => result,
+                    Err(_) if closed.is_cancelled() => Ok(()),
+                    Err(err) => Err(media::error(err)),
+                },
+            }
+        })
+    }
+}
+
 #[nsh_core::element::class]
 struct DocumentPreview {
+    pages: Option<GalleryPages>,
+
     item: media::PreviewItem,
     cancel: CancellationToken,
 }
@@ -222,7 +267,58 @@ impl DocumentPreview {
             blob.0,
             self.item.clone(),
             self.cancel.clone(),
+            None,
         ))
+    }
+
+    pub fn present_gallery(
+        &mut self,
+        blob: PickedBlob,
+        index: u32,
+        count: u32,
+        request: Callback<Option<u32>>,
+        loading: String,
+    ) -> Result<Later<()>, JsError> {
+        if index >= count {
+            return Err(JsError::Error("Invalid document index".into()));
+        }
+        let (send, pages) = tokio::sync::mpsc::channel(1);
+        let closed = CancellationToken::new();
+        self.pages = Some(GalleryPages {
+            send,
+            closed: closed.clone(),
+        });
+        let preview = media::preview_document(
+            blob.0,
+            self.item.clone(),
+            self.cancel.clone(),
+            Some(media::DocumentGallery {
+                loading,
+                index,
+                count,
+                request,
+                pages,
+                closed,
+            }),
+        );
+        Ok(Later::new(async move { preview.await.map(|_| ()) }))
+    }
+
+    pub fn supply(
+        &self,
+        index: u32,
+        blob: PickedBlob,
+        mime_type: String,
+        name: String,
+    ) -> Result<Later<()>, JsError> {
+        let name = media::document_name(&mime_type, &name)
+            .ok_or_else(|| JsError::Error("Unsupported document".into()))?;
+        let supply = self
+            .pages
+            .as_ref()
+            .ok_or_else(|| JsError::Error("Missing gallery".into()))?
+            .supply(index, name, blob.0)?;
+        Ok(Later::new(supply))
     }
 }
 
@@ -285,6 +381,11 @@ impl IosAttachments {
         Later::new(media::pick(camera, limit))
     }
 
+    pub fn supports_document(&self, mime_type: String) -> bool {
+        attachment_platform().supports_document_preview()
+            && media::document_suffix(&mime_type).is_some()
+    }
+
     pub fn pick_files(
         &self,
         sys: System,
@@ -310,6 +411,7 @@ impl IosAttachments {
             return None;
         }
         Some(Instance::new(DocumentPreview {
+            pages: None,
             item: match mime_type.as_str() {
                 "image/jpeg" => media::PreviewItem::Markup("Image.jpg"),
                 "image/png" => media::PreviewItem::Markup("Image.png"),
@@ -340,6 +442,10 @@ impl IosAttachments {
             ));
         }
         Ok(Later::new(attachment_platform().copy_png(blob.0)))
+    }
+
+    pub fn workspace_export(&self, name: String) -> Later<Instance<media::WorkspaceExport>> {
+        media::workspace_export(name)
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
@@ -656,6 +762,91 @@ mod tests {
     };
 
     const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn gallery_pages() -> (
+        GalleryPages,
+        tokio::sync::mpsc::Receiver<media::DocumentPage>,
+    ) {
+        let (send, pages) = tokio::sync::mpsc::channel(1);
+        (
+            GalleryPages {
+                send,
+                closed: CancellationToken::new(),
+            },
+            pages,
+        )
+    }
+
+    fn page(
+        pages: &GalleryPages,
+    ) -> Result<impl std::future::Future<Output = Result<(), JsError>> + 'static, JsError> {
+        pages.supply(1, "page.pdf".into(), ImageData::new(b"pdf"))
+    }
+
+    #[test]
+    fn document_gallery_dismissal_settles_queued_and_late_pages_without_crossing_presentations() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pages, receiver) = gallery_pages();
+            let pending = page(&pages).unwrap();
+            pages.closed.cancel();
+            // A late supply can race with both a full queue and receiver teardown.
+            assert!(page(&pages).unwrap().await.is_ok());
+            drop(receiver);
+            assert!(pending.await.is_ok());
+            assert!(page(&pages).unwrap().await.is_ok());
+
+            let (other, receiver) = gallery_pages();
+            drop(receiver);
+            assert!(page(&other).is_err());
+        });
+    }
+
+    #[test]
+    fn document_gallery_retry_does_not_close_the_previous_presentation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (first, receiver) = gallery_pages();
+            let failed = page(&first).unwrap();
+            drop(receiver);
+
+            let (second, mut receiver) = gallery_pages();
+            let retry = page(&second).unwrap();
+            receiver.recv().await.unwrap().done.send(Ok(())).unwrap();
+            second.closed.cancel();
+            assert!(retry.await.is_ok());
+            assert!(failed.await.is_err());
+        });
+    }
+
+    #[test]
+    fn document_gallery_preserves_page_errors_and_unexpected_channel_failures() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (pages, mut receiver) = gallery_pages();
+            let pending = page(&pages).unwrap();
+            assert!(page(&pages).is_err(), "a full queue is not a dismissal");
+            let request = receiver.recv().await.unwrap();
+            request
+                .done
+                .send(Err(media::error("stage failed")))
+                .unwrap();
+            pages.closed.cancel();
+            assert!(format!("{:?}", pending.await.unwrap_err()).contains("stage failed"));
+
+            let (pages, receiver) = gallery_pages();
+            let pending = page(&pages).unwrap();
+            drop(receiver);
+            assert!(pending.await.is_err());
+            assert!(page(&pages).is_err());
+        });
+    }
 
     fn test_attachments() -> IosAttachments {
         IosAttachments {

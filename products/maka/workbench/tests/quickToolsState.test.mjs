@@ -527,3 +527,29 @@ test('planLegacyDisabledMigration expands raw whole-group quick-library-ui to qu
     { targetsToDisable: [['id-lib']] },
   );
 });
+
+test('migrateChoices and migrateUsage upgrade legacy bot quick-launcher keys to baka in place', () => {
+  const choices = migrateChoices({
+    'quick-chat-ui/tool/bot': { shortcut: 'mod+shift+b', alias: 'bk' },
+    'conversations-ui/quickConversations/bot': { alias: 'old' },
+    'maka.quick-chat/bot': { alias: 'cmd' },
+  });
+  assert.equal(choices.migrated, true);
+  assert.deepEqual(choices.value, {
+    'quick-chat-ui/tool/baka': { shortcut: 'mod+shift+b', alias: 'bk' },
+    'maka.quick-chat/baka': { alias: 'cmd' },
+  });
+  assert.equal(migrateChoices(choices.value).migrated, false);
+
+  const usage = migrateUsage({
+    'quick-chat-ui/tool/bot': { uses: 3, lastUsed: 100 },
+    'conversations-ui/quickConversations/bot': { uses: 2, lastUsed: 200 },
+    'maka.quick-chat/bot': { uses: 1, lastUsed: 150 },
+  });
+  assert.equal(usage.migrated, true);
+  assert.deepEqual(usage.value, {
+    'quick-chat-ui/tool/baka': { uses: 5, lastUsed: 200 },
+    'maka.quick-chat/baka': { uses: 1, lastUsed: 150 },
+  });
+  assert.equal(migrateUsage(usage.value).migrated, false);
+});

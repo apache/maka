@@ -241,7 +241,7 @@ export function installation(
     [
       'sessionRead',
       'SessionRead',
-      'Inspect an Agent conversation or Room in one call: metadata, active/latest Run state and blockers, pending questions/approvals, queued messages, Room roster/topic/pins, and transcript. Omit sessionId to inspect your own Session. Use the exact qualified URI for joined Rooms. Links like [#Room](maka://session/<id>), [@Conversation](maka://session/<id>), or Room attachment URIs maka://session/<id>/attachments/<attachment-id> can be read with Read({ path }) or SessionRead({ sessionId: "<id>" }). For Agent sessions, view defaults to "turns" (conversation digest with resultPath URIs you can pass to Read for full tool outputs); use "raw" for raw chunks or "status_only" to skip transcript rows. Paginate with beforeCursor/afterCursor as cursor, navigate Rooms with messageId + anchor ("at" | "before" | "after" | "around"), search Rooms with searchQuery, or pass row for exact Recall/Cell lookups. Reading a finished worker\'s untruncated tail (view != "status_only", default/tail position) automatically retracts its pending completion notice.',
+      'Use the visible quote if it answers the question. Otherwise, for a cited plain user message or final assistant reply, read it first with view="source" and only sessionId and row (through, position, field="body"). Pass next unchanged for more. If the original is unavailable, say so. Search beyond the cited message only when requested. Inspect an Agent conversation or Room in one call: metadata, active/latest Run state and blockers, pending questions/approvals, queued messages, Room roster/topic/pins, and transcript. Omit sessionId to inspect your own Session. Use the exact qualified URI for joined Rooms. Links like [#Room](maka://session/<id>), [@Conversation](maka://session/<id>), or Room attachment URIs maka://session/<id>/attachments/<attachment-id> can be read with Read({ path }) or SessionRead({ sessionId: "<id>" }). For Agent sessions, view defaults to "turns" (conversation digest with resultPath URIs you can pass to Read for full tool outputs); use "raw" for raw chunks or "status_only" to skip transcript rows. Paginate with beforeCursor/afterCursor as cursor, navigate Rooms with messageId + anchor ("at" | "before" | "after" | "around"), search Rooms with searchQuery, or pass row to browse around a Recall/Cell reference. Reading a finished worker\'s untruncated tail (turns or raw view, default/tail position without row or cursor) automatically retracts its pending completion notice.',
     ],
     [
       'sessionCreate',
@@ -256,7 +256,7 @@ export function installation(
     [
       'respond',
       'SessionRespond',
-      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Bot), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
+      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Baka), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
     ],
     [
       'sessionStop',
@@ -266,7 +266,7 @@ export function installation(
     [
       'roomSpaceObserve',
       'RoomSpaceObserve',
-      'Observe the private seat-projected state, turn token, legalActions, and recent events of a mounted Room Space plugin. Omit spaceId to inspect the Room primary space.',
+      'Observe your seat’s private view, turn token, legal actions and recent events. Omit spaceId to inspect the Room’s primary space. A positive droppedEventCount means older events were discarded because the seat buffer was full. Use the current view and legal actions to decide what to do. An absent count means the provider did not report it.',
     ],
     [
       'roomSpaceAct',
@@ -297,8 +297,8 @@ export function installation(
     recall: true,
     scheduledTasks: true,
     todo: true,
-    // Registers SendUser for the Bot Session only; nothing runs until the user opens the Bot.
-    bot: true,
+    // Registers SendUser for the Baka Session only; nothing runs until the user opens the Baka.
+    baka: true,
     goals: true,
     automaticTitles: true,
     tools,

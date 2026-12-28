@@ -19,6 +19,7 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
+import { iosAttachments } from 'maka/host';
 import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
@@ -26,7 +27,8 @@ import type {
   AgentAttachmentImageSource,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
-import { isPreviewableImage, type AttachmentInfo } from './attachments';
+import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
+import { readPages } from './attachmentTransfer';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
@@ -48,10 +50,12 @@ type Unresolved = {
 type Preview = (Attachment | Unresolved) & {
   draftKey?: number;
   gallery?: Gallery;
+  messageItems?: readonly AttachmentInfo[];
   zoomSource?: string;
 };
 type PreviewState =
   | { kind: 'loading' | 'failed'; request: Preview }
+  | { kind: 'file'; request: Preview & Attachment; path: string; version: string }
   | { kind: 'ready'; request: Preview & Attachment; url: string };
 
 function isRemote(preview: Preview): preview is Preview & Remote {
@@ -110,8 +114,6 @@ export function conversationImage(
   if (index < 0) return;
   return { ...items[index], gallery: { items, index } };
 }
-
-const pageWindow = 4;
 
 type Download = {
   data?: {
@@ -201,7 +203,9 @@ async function queryPage(
           ? { bytesBase64: Buffer.from(source.path).toString('base64') }
           : { attachment: source },
       offset,
-      limit: pageLimit(source, info),
+      // readFileRange also returns the MIME type, size and version. Request only
+      // its minimum range until we know whether the file has a preview.
+      limit: source.kind === 'workspace' && offset === 0 ? 1 : pageLimit(source, info),
       expectedVersion,
     });
     return {
@@ -241,41 +245,21 @@ async function readAttachment(
   current: () => boolean,
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
-  let offset = 0;
   const pageBytes = pageLimit(source, info);
-  let pages = 0;
-  let shortened = false;
-  let batch = [first];
-  while (current()) {
-    for (const page of batch) {
-      const before = offset;
-      offset = acceptPage(download, page, expectedSource, offset, info);
-      const { bytes, digest, mimeType, hash } = download.data!;
-      if (offset === bytes.length) {
-        if (hash && 'sha256:' + hash.digest('hex') !== digest)
-          throw new Error('Attachment digest mismatch');
-        return new Blob([bytes], { type: mimeType });
-      }
-      if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
-        throw new Error('Attachment exceeded its page budget');
-      // The Host may shorten a page to fit the envelope. Restart at the
-      // actual end, not the next speculative offset; never hash across a gap.
-      if (offset - before !== pageBytes) {
-        shortened = true;
-        break;
-      }
-    }
-    const start = offset;
-    const count = Math.min(
-      shortened ? 1 : pageWindow,
-      Math.ceil((first.totalBytes - start) / pageBytes),
-    );
-    batch = await Promise.all(
-      Array.from({ length: count }, (_, i) =>
-        queryPage(rootId, sessionId, source, epoch, start + i * pageBytes, info, first.digest),
-      ),
-    );
-  }
+  const complete = await readPages(
+    first,
+    first.totalBytes,
+    source.kind === 'workspace' ? 1 : pageBytes,
+    pageBytes,
+    current,
+    (offset) => queryPage(rootId, sessionId, source, epoch, offset, info, first.digest),
+    (page, offset) => acceptPage(download, page, expectedSource, offset, info),
+  );
+  if (!complete || !current()) return;
+  const { bytes, digest, mimeType, hash } = download.data!;
+  if (hash && 'sha256:' + hash.digest('hex') !== digest)
+    throw new Error('Attachment digest mismatch');
+  return new Blob([bytes], { type: mimeType });
 }
 
 // History has no duration. Read just the movie header, skipping mdat by its
@@ -508,6 +492,23 @@ export function createAttachmentPreview(
               bytes: input.totalBytes,
             }
           : (job.preview?.info ?? replyImageInfo(input));
+      if (
+        source.kind === 'workspace' &&
+        job.preview &&
+        (!info.bytes ||
+          info.bytes > maxPreviewBytes ||
+          (!isPreviewableImage(info.mimeType) &&
+            !isVideo(info.mimeType) &&
+            !iosAttachments.supportsDocument(info.mimeType)))
+      ) {
+        state.set({
+          kind: 'file',
+          request: { ...job.preview, info },
+          path: source.path,
+          version: input.digest,
+        });
+        return;
+      }
       const { page } = decodePage(input, expectedSource, 0, info);
       const row = rows.get(key);
       if (row) row.bytes = info.bytes;
@@ -648,8 +649,92 @@ export function createAttachmentPreview(
     };
   }
 
+  function documentGallery(
+    supported: (mime: string) => boolean,
+    supply: (index: number, url: string, mime: string, name: string) => Promise<void>,
+  ) {
+    const owner = state();
+    const epoch = generation();
+    if (owner?.kind !== 'ready' || epoch == null) return;
+    const { messageItems, location } = owner.request;
+    if (!messageItems || location.kind !== 'remote') return;
+    const { source } = location;
+    if (source.kind !== 'room' && source.kind !== 'history') return;
+    const items = messageItems.flatMap((info, attachmentIndex) =>
+      info.bytes > 0 && info.bytes <= maxPreviewBytes && supported(info.mimeType)
+        ? [{ info, source: { ...source, attachmentIndex } }]
+        : [],
+    );
+    const index = items.findIndex((item) => item.source.attachmentIndex === source.attachmentIndex);
+    if (index < 0 || items.length < 2) return;
+
+    let selected: { index: number } | null = null;
+    let running = false;
+    let disposed = false;
+    const download: Download = {};
+    const live = () => !disposed && state() === owner && active() && generation() === epoch;
+    const serve = async () => {
+      running = true;
+      while (live() && selected !== null) {
+        const request = selected;
+        const item = items[request.index];
+        const current = () => live() && selected === request;
+        try {
+          const first = await queryPage(rootId, sessionId, item.source, epoch, 0, item.info);
+          const blob = await readAttachment(
+            rootId,
+            sessionId,
+            item.source,
+            item.info,
+            first,
+            download,
+            epoch,
+            current,
+          );
+          if (blob && current()) {
+            const url = URL.createObjectURL(blob);
+            try {
+              await supply(request.index, url, item.info.mimeType, item.info.name);
+            } finally {
+              URL.revokeObjectURL(url);
+            }
+          }
+        } catch (cause) {
+          if (current()) {
+            console.warn('Could not preview document', cause);
+            state.set({
+              kind: 'failed',
+              request: {
+                info: item.info,
+                location: { kind: 'remote', source: item.source },
+                messageItems,
+              },
+            });
+          }
+        } finally {
+          releaseDownload(download);
+        }
+        if (selected === request) break;
+      }
+      running = false;
+    };
+    return {
+      index,
+      count: items.length,
+      request(page: number | null) {
+        selected = page === null ? null : { index: page };
+        if (!running) void serve();
+      },
+      dispose() {
+        disposed = true;
+        releaseDownload(download);
+      },
+    };
+  }
+
   return {
     state,
+    documentGallery,
     inlineImage,
     cachedReplyImage,
     cachedUrl(info: AttachmentInfo, source: AgentAttachmentImageSource) {

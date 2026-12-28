@@ -119,7 +119,7 @@ pub enum ContinuationRejection {
     NotCertified,
     Unmanaged,
     WorkspaceOmitted,
-    Bot,
+    Baka,
     Checklist,
     Schedule,
     Goal,

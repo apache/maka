@@ -279,6 +279,10 @@ const glyphs = {
   ],
 } satisfies Record<string, Shape[]>;
 
+const [head, eyes] = glyphs.baka;
+export const bakaTabSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="25" height="25"><path d="${head!.d}" fill="none" stroke="black" stroke-width="1.9"/><path d="${eyes!.d}"/></svg>`;
+export const bakaSelectedSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="25" height="25"><path d="${head!.d} ${eyes!.d}" fill-rule="evenodd"/></svg>`;
+
 export type IconName = keyof typeof glyphs;
 
 const pathCache = new Map<string, Path2D>();

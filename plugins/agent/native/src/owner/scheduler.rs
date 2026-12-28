@@ -164,6 +164,8 @@ pub(super) enum BackgroundGrant {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ExecutorApproval {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) allow_baka_memory: bool,
     pub(super) language: Language,
     pub(super) target: ScheduledTarget,
     pub(super) selection: maka_agent_facts::executor::Selection,
@@ -476,11 +478,11 @@ impl Owner {
             else {
                 return Err("scheduler_discovery_plan_required".into());
             };
-            if !self.settings.bot
+            if !self.settings.baka
                 || !self.settings.scheduled_tasks
-                || !self.bot.is(&target.session_id)
+                || !self.baka.is(&target.session_id)
             {
-                return Err("discovery_requires_bot".into());
+                return Err("discovery_requires_baka".into());
             }
             let saved = match &task_id {
                 Some(id) => scheduler.change_basis(id).await?,
@@ -772,9 +774,6 @@ impl Owner {
             _ => None,
         };
         let is_discovery = matches!(plan.task.effect, ScheduledEffect::Discovery { .. });
-        if is_discovery && matches!(plan.task.schedule, TaskSchedule::Script { .. }) {
-            return Err("discovery_requires_time_schedule".into());
-        }
         let retain = is_discovery
             && !matches!(change, ScheduleChange::Approve { input: Some(_), .. })
             && saved.is_some_and(|saved| saved.plan.task.effect == plan.task.effect)
@@ -801,7 +800,20 @@ impl Owner {
             if is_discovery && matches!(change, ScheduleChange::Resume { .. }) {
                 return Err("scheduler_user_approval_required".into());
             }
-            let authorized = self.approve_schedule(plan, sandbox_ceiling).await?;
+            let session = &plan.task.effect.target().session_id;
+            let allow_baka_memory = match (change, previous) {
+                (ScheduleChange::Create { .. }, None) => self.is_baka_memory_session(session),
+                (
+                    _,
+                    Some(Approval::Execution {
+                        approval: BackgroundGrant::Executor(grant),
+                    }),
+                ) => grant.allow_baka_memory && grant.target.session_id == *session,
+                _ => false,
+            };
+            let authorized = self
+                .approve_schedule(plan, sandbox_ceiling, allow_baka_memory)
+                .await?;
             if let Approval::Discovery { tools, .. } = &authorized {
                 match expected_tools {
                     Some(expected) if expected != tools.names.as_slice() => {
@@ -1010,7 +1022,15 @@ fn schedule_candidate(
                 return Err("scheduler_execution_unavailable".into());
             }
             next.task.next_fire_at = Some(at);
-            next.claim(at).map_err(reason)?;
+            if !matches!(
+                (&next.task.schedule, &next.task.effect),
+                (
+                    TaskSchedule::Script { .. },
+                    ScheduledEffect::Discovery { .. }
+                )
+            ) {
+                next.claim(at).map_err(reason)?;
+            }
             next
         }
         ScheduleChange::ClearHistory { .. } => plan()?.clear_history(at),

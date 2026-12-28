@@ -304,7 +304,19 @@ impl Converter {
                                 call.completed = true;
                                 (call.key.clone(), Some(call.turn.clone()))
                             }
-                            Some(_) => return Err(Error::Invalid("duplicate Codex tool result")),
+                            Some(_) => {
+                                if output.is_null() {
+                                    return Err(Error::Invalid("Codex tool output is absent"));
+                                }
+                                let text = output_note_text(&output)?;
+                                self.append(
+                                    line.number,
+                                    timestamp,
+                                    source_id,
+                                    Content::Note { text },
+                                )?;
+                                return Ok(());
+                            }
                             None => (format!("unmatched:{}", line.number), None),
                         };
                         let record = Record {
@@ -336,27 +348,9 @@ impl Converter {
                             return Err(Error::Invalid("Codex tool output is absent"));
                         }
                         source_id = Some(id);
-                        let text = match output {
-                            serde_json::Value::String(text) => text,
-                            serde_json::Value::Array(items) => {
-                                let extracted = items
-                                    .iter()
-                                    .filter_map(|item| {
-                                        item.as_str().or_else(|| {
-                                            item.get("text").and_then(serde_json::Value::as_str)
-                                        })
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                if extracted.is_empty() {
-                                    serde_json::to_string(&items)?
-                                } else {
-                                    extracted
-                                }
-                            }
-                            other => serde_json::to_string(&other)?,
-                        };
-                        Some(Content::Note { text })
+                        Some(Content::Note {
+                            text: output_note_text(&output)?,
+                        })
                     }
                     Response::FunctionOutput { call_id: None, .. } => {
                         return Err(Error::Invalid("missing Codex tool call_id"));
@@ -491,5 +485,27 @@ impl Converter {
             timestamp,
             content,
         })
+    }
+}
+
+fn output_note_text(output: &serde_json::Value) -> Result<String, Error> {
+    match output {
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Array(items) => {
+            let extracted = items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("text").and_then(serde_json::Value::as_str))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if extracted.is_empty() {
+                Ok(serde_json::to_string(items)?)
+            } else {
+                Ok(extracted)
+            }
+        }
+        other => Ok(serde_json::to_string(other)?),
     }
 }

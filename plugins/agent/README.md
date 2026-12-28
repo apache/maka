@@ -58,15 +58,17 @@ Baka-exclusive memory endpoints (`memories`, `memory`, `changeMemory`, `manageMe
 
 ## Proactive discovery
 
-The Bot can propose a discovery plan when Bot and scheduling are enabled. New plans default to read-only. The user approves the workspace, model and tool selection. The Host derives each tool's category from its bound service or built-in role. A fresh worker receives the approved names within its current tool ceiling. A one-time follow-up inherits that selection. Widening it requires user approval.
+The Baka can propose a discovery plan when Baka and scheduling are enabled. New plans default to read-only. The user approves the workspace, model and tool selection. The Host derives each tool's category from its bound service or built-in role. A fresh worker receives the approved names within its current tool ceiling. A one-time follow-up inherits that selection. Widening it requires user approval.
 
-One investigation occupies the shared slot through cleanup and report handoff. The worker calls `DiscoveryComplete` to settle quietly or hand findings to the Bot. The Bot decides whether to notify the user. The scheduler keeps plans, receipts, and shared investigation memory in its existing store. Recovery follows the original Run and receipt. Quoted user feedback can refer directly to the investigation record.
+One investigation occupies the shared slot through cleanup and report handoff. The worker calls `DiscoveryComplete` to settle quietly or hand findings to the Baka. The Baka decides whether to notify the user. The scheduler keeps plans, receipts, and shared investigation memory in its existing store. Recovery follows the original Run and receipt. Quoted user feedback can refer directly to the investigation record.
+
+A discovery plan can also use the scheduler's stateful Script schedule as an event trigger. Each check keeps the plan's persisted cursor, dedupe key, backoff and restart recovery, runs with the plan's approved discovery tool grant, and passes its trigger summary and data into the investigation input. Read-only plans keep their checks read-only, and a new script plan still waits for user approval.
 
 See the [product guide](../../products/maka/README.md#proactive-discovery), [schedule contract](api/src/contract/scheduler.rs), and [Host tests](native/src/owner/driver/tests/model_recovery/discovery.rs).
 
 ## Agent Roles
 
-File-driven, reusable Agent Roles (`roles`, `watchRoles`, `role`, `saveRole`, `deleteRole` in [`api/src/role.rs`](api/src/role.rs), exposed via the lean `AgentRole` tool for Bot and direct Markdown editing in ordinary sessions) live as Markdown files with YAML frontmatter in 4-tier precedence order: `<workspace>/.maka/agents/<slug>.md`, `<workspace>/.agents/agents/<slug>.md`, `~/.maka/agents/<slug>.md`, and `~/.agents/agents/<slug>.md`. A Role optionally declares a native model or external executor backend (omitted inherits the caller/global default), ceiling-clipped `permissions` (`inherit` | `read_only` | `workspace_write`), `workspace` mode (`same` | `worktree`), associated `skills`, and a role instruction body. Creating a Direct Chat, Room participant, or delegated subagent freezes an immutable `AppliedRole` snapshot preserved across fork and checkpoint handoff.
+File-driven, reusable Agent Roles (`roles`, `watchRoles`, `role`, `saveRole`, `deleteRole` in [`api/src/role.rs`](api/src/role.rs), exposed via the lean `AgentRole` tool for Baka and direct Markdown editing in ordinary sessions) live as Markdown files with YAML frontmatter in 4-tier precedence order: `<workspace>/.maka/agents/<slug>.md`, `<workspace>/.agents/agents/<slug>.md`, `~/.maka/agents/<slug>.md`, and `~/.agents/agents/<slug>.md`. A Role optionally declares a native model or external executor backend (omitted inherits the caller/global default), ceiling-clipped `permissions` (`inherit` | `read_only` | `workspace_write`), `workspace` mode (`same` | `worktree`), associated `skills`, and a role instruction body. Creating a Direct Chat, Room participant, or delegated subagent freezes an immutable `AppliedRole` snapshot preserved across fork and checkpoint handoff.
 
 ## MCP servers
 

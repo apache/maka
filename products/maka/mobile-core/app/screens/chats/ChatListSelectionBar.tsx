@@ -47,7 +47,6 @@ import {
   GroupFooter,
   GroupRow,
   Icon,
-  type IconName,
   InsetGroup,
 } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
@@ -210,6 +209,7 @@ export function createChatSelection(
       const result = batch.settle(results.flat());
       if (!result) return;
       const { succeeded, unchanged, failed, errors, remaining } = result;
+      if (!remaining) animateEditing();
       selected.set(remaining);
       if (!failed.size && !unchanged) return;
       const title = tr('Completed: {done} of {total}', {
@@ -268,9 +268,10 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
     alive = false;
   });
   const close = () => props.selection.cancelMove(host);
-  effect(() => {
+  const load = () => {
+    error.set('');
     const current = () => alive && props.selection.moving() === host;
-    void untracked(() => listHostProjects(host.rootId, current)).then(
+    void listHostProjects(host.rootId, current).then(
       (items) => {
         if (current()) projects.set(items);
       },
@@ -278,7 +279,8 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
         if (current()) error.set(message(cause));
       },
     );
-  });
+  };
+  untracked(load);
   return (
     <Sheet
       open
@@ -303,38 +305,57 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
           />
         </If>
         <If when={error()}>
-          <BannerNotice tone="warning" title={error()} />
+          <BannerNotice
+            tone="warning"
+            title={error()}
+            source={host.hostName}
+            actionLabel={tr('Retry')}
+            onAction={load}
+          />
         </If>
         <If when={!error() && !projects()?.length}>
           <GroupFooter text={projects() ? tr('No available projects') : tr('Loading…')} />
         </If>
-        <InsetGroup elevated header={tr('Computer: {name}', { name: host.hostName })}>
-          <Each of={projects() ?? []} key={(item) => item.reference.id}>
-            {(item, index) => (
-              <GroupRow
-                title={item().name}
-                subtitle={item().path}
-                divider={index() < projects()!.length - 1}
-                onPress={() => void props.selection.run({ host, path: item().path })}
-              />
-            )}
-          </Each>
-        </InsetGroup>
+        <If when={projects()?.length}>
+          <InsetGroup elevated header={tr('Computer: {name}', { name: host.hostName })}>
+            <Each of={projects() ?? []} key={(item) => item.reference.id}>
+              {(item, index) => (
+                <GroupRow
+                  title={item().name}
+                  subtitle={item().path}
+                  divider={index() < projects()!.length - 1}
+                  onPress={() => void props.selection.run({ host, path: item().path })}
+                />
+              )}
+            </Each>
+          </InsetGroup>
+        </If>
       </Scroll>
     </Sheet>
   );
 }
 
+const toolSymbols = {
+  archive: 'archivebox',
+  restore: 'arrow.uturn.backward',
+  folder: 'folder',
+  trash: 'trash',
+};
+
 function Tool(props: {
   title: string;
-  icon: IconName;
+  icon: keyof typeof toolSymbols;
   danger?: boolean;
   disabled: boolean;
   onPress: () => void;
 }) {
+  const compact = () => windowSize().width < 360 * fontScale();
   const color = () => token(props.danger ? 'glass-destructive' : 'glass-foreground');
   return (
     <Button
+      ios={{
+        largeContentSymbol: compact() ? toolSymbols[props.icon] : undefined,
+      }}
       accessibilityLabel={props.title}
       disabled={props.disabled}
       onPress={props.onPress}
@@ -353,10 +374,7 @@ function Tool(props: {
         padding: 4,
       }}
     >
-      <If
-        when={windowSize().width >= 360 * fontScale()}
-        else={<Icon name={props.icon} color={color()} size={20} />}
-      >
+      <If when={!compact()} else={<Icon name={props.icon} color={color()} size={20} />}>
         <Text
           style={{
             ...type.subheadlineMedium,

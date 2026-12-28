@@ -35,6 +35,8 @@ import {
   isLocalSpaceMessage,
   isRoomModelShareRequest,
   mountSpaceInLayout,
+  planRoomMessageReveal,
+  shouldClearRoomAtEndForJump,
   switchPrimarySpace,
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
@@ -692,4 +694,109 @@ test('disconnected and replaced rooms both settle requests without returning a s
   const response = dispatchRoomModelShare(host, request, () => token);
   token = 'replacement';
   assert.deepEqual(await response, expected);
+});
+
+test('planRoomMessageReveal expands collapsed chat drawer or locally escapes plugin-only spaces', () => {
+  const pluginWithChat = {
+    primary: 'board',
+    spaces: [
+      { id: 'board', package: 'acme.board', entry: 'main', config: {}, authority: 'home' },
+      { id: CHAT_SPACE_ID, package: CHAT_PACKAGE, entry: 'main', config: {}, authority: 'home' },
+    ],
+    bindings: [],
+  };
+  const pluginOnly = {
+    primary: 'board',
+    spaces: [{ id: 'board', package: 'acme.board', entry: 'main', config: {}, authority: 'home' }],
+    bindings: [],
+  };
+
+  // Plugin space active with collapsed chat drawer -> open drawer.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: true, chatDrawerOpen: false }),
+    'open-drawer',
+  );
+  // Drawer already open -> no layout toggle needed.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: true, chatDrawerOpen: true }),
+    'none',
+  );
+  // Plugin-only room without chat companion space -> local escape to chat.
+  assert.equal(
+    planRoomMessageReveal(pluginOnly, { pluginSpaceActive: true, chatDrawerOpen: false }),
+    'escape-to-chat',
+  );
+  // Normal chat view or already locally escaped -> no-op.
+  assert.equal(
+    planRoomMessageReveal(pluginWithChat, { pluginSpaceActive: false, chatDrawerOpen: false }),
+    'none',
+  );
+  assert.equal(
+    planRoomMessageReveal(defaultChatLayout(), { pluginSpaceActive: false, chatDrawerOpen: false }),
+    'none',
+  );
+});
+
+test('shouldClearRoomAtEndForJump keeps atEnd true for short rooms and bottom-message jumps', () => {
+  // Short room (content fits inside viewport) -> keep atEnd true so Latest stays hidden.
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 0,
+      contentHeight: 320,
+      viewportHeight: 600,
+      threshold: 48,
+    }),
+    false,
+  );
+  // Target message near the bottom of a tall room -> keep atEnd true.
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 1380,
+      contentHeight: 2000,
+      viewportHeight: 600,
+      threshold: 48,
+    }),
+    false,
+  );
+  // Target message well above the bottom -> clear atEnd so subsequent reflows do not yank to end.
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 240,
+      contentHeight: 2000,
+      viewportHeight: 600,
+      threshold: 48,
+    }),
+    true,
+  );
+  // Unmeasured viewport -> do not spuriously clear atEnd.
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 100,
+      contentHeight: 2000,
+      viewportHeight: 0,
+      threshold: 48,
+    }),
+    false,
+  );
+  // Vertical scroll content padding counts toward total scrollable height.
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 0,
+      contentHeight: 580,
+      viewportHeight: 600,
+      padding: 18,
+      threshold: 48,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldClearRoomAtEndForJump({
+      targetY: 0,
+      contentHeight: 650,
+      viewportHeight: 600,
+      padding: 18,
+      threshold: 48,
+    }),
+    true,
+  );
 });

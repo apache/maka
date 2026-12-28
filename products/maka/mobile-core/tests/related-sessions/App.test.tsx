@@ -49,3 +49,17 @@ test('the picker scrolls in both directions and the final side question clears t
   await app.press(last);
   await app.waitFor('text:side:last');
 });
+
+test('a task has a separate named reference target and just one sheet title', async () => {
+  const app = await open('./App.tsx', { host: { params: { tasks: true } } });
+  const reference = 'role:button[Add a reference · Conversation 0]';
+  await app.waitFor(reference);
+  await app.waitFor('text:#2 · Review');
+  expect(app.texts().includes('#1 · Review')).toBe(false);
+  const row = app.layout('id:family-row:0')!;
+  const action = app.layout(reference)!;
+  expect(action.x - row.x - row.width).toBeGreaterThanOrEqual(8);
+  expect(Math.min(action.width, action.height)).toBeGreaterThanOrEqual(44);
+  expect(app.texts().filter((text) => text.startsWith('Subagents'))).toEqual(['Subagents']);
+  expect(app.texts().includes('Current conversation: Conversation root')).toBe(false);
+});

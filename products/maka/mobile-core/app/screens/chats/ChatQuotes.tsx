@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { UserText } from './UserMessageBody';
 import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
@@ -225,6 +226,7 @@ export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
+  onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
   imageActions?: ReplyImages['imageActions'];
@@ -232,7 +234,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
-  details: MessageDetailsAction;
+  details?: MessageDetailsAction;
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
@@ -258,6 +260,13 @@ export function MessageBody(props: {
     if (!parsed || !view || sourceId()) return;
     return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
   });
+  // UIKit retains the presented action IDs; rebinding contextMenu retires them in NSH.
+  const showMenu = computed(() => !props.selecting && isQuotable(props.row));
+  const quoteEnabled = computed(() => props.canQuote);
+  const detailsLabel = computed(() => props.details?.label);
+  const canSelectMessages = computed(() => !!props.onSelectMessages);
+  const canShare = computed(() => !!props.share && isFinalBody(props.row));
+  const canAskSide = computed(() => !!props.onAskSide);
   const quoteSelection = () => {
     const text = selectedExcerpt();
     if (text && !props.selecting && props.canQuote) props.onQuote(props.row, text);
@@ -281,7 +290,7 @@ export function MessageBody(props: {
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         contextMenu={
-          !props.selecting && isQuotable(props.row)
+          showMenu()
             ? [
                 { role: 'copy' },
                 { role: 'selectAll' },
@@ -289,20 +298,28 @@ export function MessageBody(props: {
                 {
                   label: tr('Quote selection'),
                   symbol: 'quote.bubble',
-                  disabled: !props.canQuote,
+                  disabled: !quoteEnabled(),
                   onSelect: quoteSelection,
                 },
-                { ...props.details, symbol: 'info.circle' },
-                ...(props.onSelectMessages
+                ...(detailsLabel()
+                  ? [
+                      {
+                        label: detailsLabel()!,
+                        symbol: 'info.circle',
+                        onSelect: () => props.details?.onSelect(),
+                      },
+                    ]
+                  : []),
+                ...(canSelectMessages()
                   ? [
                       {
                         label: tr('Select messages'),
                         symbol: 'checkmark.circle',
-                        onSelect: props.onSelectMessages,
+                        onSelect: () => props.onSelectMessages?.(),
                       },
                     ]
                   : []),
-                ...(props.share && isFinalBody(props.row)
+                ...(canShare()
                   ? [
                       {
                         label: tr('Share or export selection…'),
@@ -316,7 +333,7 @@ export function MessageBody(props: {
                       },
                     ]
                   : []),
-                ...(props.onAskSide
+                ...(canAskSide()
                   ? [
                       {
                         label: tr('Ask Side Question'),
@@ -351,18 +368,16 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
+              onShareFile={props.onShareFile}
               onLinkPress={({ url }) => props.onLink(url)}
             />
           }
         >
-          <Text
-            textSource={
-              sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined
-            }
-            style={{ ...type.body, color: token('foreground') }}
-          >
-            {props.row.text}
-          </Text>
+          <UserText
+            text={props.row.text}
+            source={sourceId() ? { id: props.row.key, offset: props.row.first.offset } : undefined}
+            onLink={props.onLink}
+          />
         </If>
       </View>
       <If when={!props.selecting && selectedExcerpt()}>
@@ -439,8 +454,10 @@ export function createReplyActions(
 }
 
 export function ReplyActions(props: {
+  sender: string;
   enabled: boolean;
   menuEnabled?: boolean;
+  senderInset?: number;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -505,10 +522,13 @@ export function ReplyActions(props: {
           <View
             style={{
               minHeight: spacing.rowMinHeight,
+              paddingLeft: props.senderInset,
               justifyContent: 'center',
             }}
           >
-            <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {props.sender}
+            </Text>
           </View>
         }
       >
@@ -525,7 +545,9 @@ export function ReplyActions(props: {
                   justifyContent: 'center',
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
               </View>
             }
             preview={
@@ -537,7 +559,9 @@ export function ReplyActions(props: {
                   backgroundColor: token('surface'),
                 }}
               >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {props.sender}
+                </Text>
                 <Text
                   style={{
                     ...type.body,

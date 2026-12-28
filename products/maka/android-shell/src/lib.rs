@@ -17,6 +17,9 @@
  * under the License.
  */
 
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod share_cache;
+
 pub use maka_mobile_core::{
     MOBILE_SHELL_JS, engine_config, engine_config_with_bridge, mobile_bundle,
     register_space_web_scheme,
@@ -27,6 +30,7 @@ pub extern crate nsh;
 
 #[cfg(target_os = "android")]
 mod android_app {
+    use crate::share_cache::{self, ShareSource};
     use maka_mobile_core::{
         attachments::MAX_BYTES,
         bridge::HostBridge,
@@ -63,10 +67,7 @@ mod android_app {
             unix::fs::PermissionsExt,
         },
         path::{Path, PathBuf},
-        sync::{
-            Arc, Once, OnceLock,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::{Arc, Once, OnceLock},
         time::{Duration, SystemTime},
     };
     use tokio::sync::oneshot;
@@ -83,7 +84,6 @@ mod android_app {
     static HOST_BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
     static SHARE_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
     static TMPDIR_INIT: Once = Once::new();
-    static SHARE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     const SHARE_STALE_AGE: Duration = Duration::from_secs(600);
     const MEDIA_PICK_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
@@ -148,13 +148,7 @@ mod android_app {
             name: String,
             _cancel: CancellationToken,
         ) -> BoxFuture<Result<(), JsError>> {
-            Box::pin(async move {
-                let path = persist_staged_for_share(file, name).await?;
-                share::show(ShareRequest::new().file(path))
-                    .await
-                    .map(drop)
-                    .map_err(|err| error(err.to_string()))
-            })
+            Box::pin(share_file(file, Some(name), ShareSource::Retained))
         }
 
         fn share_blob(&self, blob: ImageData, name: String) -> BoxFuture<Result<(), JsError>> {
@@ -168,19 +162,11 @@ mod android_app {
         }
 
         fn share_staged(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
-            Box::pin(async move {
-                let name = file
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("attachment.bin")
-                    .to_owned();
-                let path = persist_staged_for_share(file, name).await?;
-                share::show(ShareRequest::new().file(path))
-                    .await
-                    .map(drop)
-                    .map_err(|err| error(err.to_string()))
-            })
+            Box::pin(share_file(file, None, ShareSource::Retained))
+        }
+
+        fn share_workspace_export(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(share_file(file, None, ShareSource::WorkspaceExport))
         }
 
         fn export_text_file(
@@ -195,23 +181,6 @@ mod android_app {
                     .map_err(|err| error(err.to_string()))?;
                 Ok(outcome.action == ShareAction::Shared)
             })
-        }
-    }
-
-    fn sanitize_share_name(name: &str) -> String {
-        let base = Path::new(name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("attachment.bin");
-        if base.is_empty()
-            || base == "."
-            || base == ".."
-            || base.contains(['\\', ':', '/'])
-            || base.chars().any(char::is_control)
-        {
-            "attachment.bin".to_owned()
-        } else {
-            base.to_owned()
         }
     }
 
@@ -238,47 +207,43 @@ mod android_app {
         }
     }
 
-    fn alloc_share_path(name: &str) -> Result<PathBuf, JsError> {
+    fn share_root() -> Result<&'static Path, JsError> {
         let root = SHARE_CACHE_DIR
             .get()
             .ok_or_else(|| error("Android share cache directory is unavailable"))?;
         fs::create_dir_all(root).map_err(error)?;
-        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(error)?;
         prune_stale_share_files(root);
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let seq = SHARE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let subdir = root.join(format!("share-{stamp}-{seq}"));
-        fs::create_dir_all(&subdir).map_err(error)?;
-        let _ = fs::set_permissions(&subdir, fs::Permissions::from_mode(0o700));
-        Ok(subdir.join(sanitize_share_name(name)))
+        Ok(root)
     }
 
     async fn persist_bytes_for_share(name: String, bytes: Vec<u8>) -> Result<PathBuf, JsError> {
         blocking(move || {
-            let path = alloc_share_path(&name)?;
-            fs::write(&path, bytes).map_err(error)?;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            Ok::<_, JsError>(path)
+            share_cache::persist(share_root()?, Path::new(&name), |path| {
+                fs::write(path, bytes)
+            })
+            .map_err(error)
         })
         .await
         .map_err(error)?
     }
 
-    async fn persist_staged_for_share(
+    async fn share_file(
         file: Arc<StagedFile>,
-        name: String,
-    ) -> Result<PathBuf, JsError> {
-        blocking(move || {
-            let path = alloc_share_path(&name)?;
-            fs::copy(file.path(), &path).map_err(error)?;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            Ok::<_, JsError>(path)
+        name: Option<String>,
+        source: ShareSource,
+    ) -> Result<(), JsError> {
+        let path = blocking(move || {
+            source
+                .persist(share_root()?, name.as_deref(), file.path())
+                .map_err(error)
         })
         .await
-        .map_err(error)?
+        .map_err(error)??;
+        share::show(ShareRequest::new().file(path))
+            .await
+            .map(drop)
+            .map_err(|err| error(err.to_string()))
     }
 
     async fn start_open_document(

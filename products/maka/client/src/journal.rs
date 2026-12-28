@@ -19,6 +19,7 @@
 
 //! Client-owned correlation and original receipts, independent of UI nodes.
 use crate::{CONTROL_KIND, CONTROL_METHODS, Result, SETTINGS_KIND, SETTINGS_METHODS, ServiceOwner};
+use maka_agent_facts::input::QuoteRef;
 use maka_plugin_core::operation::OperationResult;
 use maka_plugin_core::{
     composition::InstanceId,
@@ -127,6 +128,108 @@ pub struct Draft {
     #[serde(default)]
     pub mentions: Vec<String>,
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_auto_mention: Option<String>,
+}
+
+// Older clients reject unknown fields in drafts.quotes and can update the row without
+// touching forwarded. Bind the extra cards to the revision so those edits stay authoritative.
+fn encode_quotes(quotes: &[QuoteRef], expected: Option<u64>) -> Result<(String, Option<String>)> {
+    if !quotes.iter().any(|q| q.transcript.is_some()) {
+        return Ok((serde_json::to_string(quotes).map_err(error)?, None));
+    }
+    let revision = expected
+        .unwrap_or(0)
+        .checked_add(1)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or("invalid draft revision")?;
+    let mut ordinary = Vec::new();
+    let mut cards = Vec::new();
+    for (index, quote) in quotes.iter().enumerate() {
+        if quote.transcript.is_some() {
+            cards.push((index, quote));
+        } else {
+            ordinary.push(quote);
+        }
+    }
+    Ok((
+        serde_json::to_string(&ordinary).map_err(error)?,
+        Some(serde_json::to_string(&(revision, cards)).map_err(error)?),
+    ))
+}
+
+fn decode_quotes(row: &SqliteRow) -> Result<Vec<QuoteRef>> {
+    let mut quotes: Vec<QuoteRef> =
+        serde_json::from_str(row.try_get("quotes").map_err(error)?).map_err(error)?;
+    if let Some(json) = row.try_get::<Option<&str>, _>("forwarded").map_err(error)? {
+        let (revision, cards): (i64, Vec<(usize, QuoteRef)>) =
+            serde_json::from_str(json).map_err(error)?;
+        if revision == row.try_get::<i64, _>("revision").map_err(error)? {
+            let mut next = 0;
+            for (index, card) in cards {
+                if index < next || index > quotes.len() || card.transcript.is_none() {
+                    return Err("invalid forwarded draft position".into());
+                }
+                quotes.insert(index, card);
+                next = index + 1;
+            }
+            maka_agent_facts::input::validate_quotes(&quotes)?;
+        }
+    }
+    Ok(quotes)
+}
+
+// Older clients can update drafts (for example switching reply_to from A to B)
+// without touching reply_auto_mention. Bind the stored mention to the saved
+// revision and reply target so older-client edits stay authoritative.
+pub(crate) fn encode_reply_auto_mention(
+    reply_to: Option<&str>,
+    reply_auto_mention: Option<&str>,
+    expected: Option<u64>,
+) -> Result<Option<String>> {
+    let (Some(reply_to), Some(mention)) = (
+        reply_to.filter(|id| !id.is_empty()),
+        reply_auto_mention.filter(|mention| !mention.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let revision = expected
+        .unwrap_or(0)
+        .checked_add(1)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or("invalid draft revision")?;
+    Ok(Some(
+        serde_json::to_string(&(revision, reply_to, mention)).map_err(error)?,
+    ))
+}
+
+pub(crate) fn decode_reply_auto_mention(
+    row: &SqliteRow,
+    mentions: &[String],
+) -> Result<Option<String>> {
+    let Some(reply_to) = row
+        .try_get::<Option<&str>, _>("reply_to")
+        .map_err(error)?
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(raw) = row
+        .try_get::<Option<&str>, _>("reply_auto_mention")
+        .map_err(error)?
+    else {
+        return Ok(None);
+    };
+    let (saved_revision, saved_reply_to, mention): (i64, String, String) =
+        serde_json::from_str(raw).map_err(error)?;
+    if saved_revision != row.try_get::<i64, _>("revision").map_err(error)?
+        || saved_reply_to != reply_to
+        || mention.is_empty()
+        || mentions.contains(&mention)
+    {
+        return Ok(None);
+    }
+    Ok(Some(mention))
 }
 
 /// A send owns this frozen content after the editor moves to its next draft.
@@ -163,6 +266,8 @@ pub struct DraftEdit {
     #[serde(default)]
     pub mentions: Vec<String>,
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_auto_mention: Option<String>,
 }
 impl From<String> for DraftEdit {
     fn from(text: String) -> Self {
@@ -461,12 +566,14 @@ impl Journal {
                 sqlx::query(index).execute(&mut *transaction).await
                     .map_err(|error| format!("client journal creating recovery index: {error}"))?;
             }
-            sqlx::query("CREATE TABLE IF NOT EXISTS drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, quotes TEXT NOT NULL DEFAULT '[]')")
+            sqlx::query("CREATE TABLE IF NOT EXISTS drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, reply_auto_mention TEXT, quotes TEXT NOT NULL DEFAULT '[]')")
                 .execute(&mut *transaction).await.map_err(|error| format!("client journal creating drafts table: {error}"))?;
             for (column, add) in [
                 ("mentions", "ALTER TABLE drafts ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'"),
                 ("reply_to", "ALTER TABLE drafts ADD COLUMN reply_to TEXT"),
+                ("reply_auto_mention", "ALTER TABLE drafts ADD COLUMN reply_auto_mention TEXT"),
                 ("quotes", "ALTER TABLE drafts ADD COLUMN quotes TEXT NOT NULL DEFAULT '[]'"),
+                ("forwarded", "ALTER TABLE drafts ADD COLUMN forwarded TEXT"),
             ] {
                 let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('drafts') WHERE name=?)")
                     .bind(column).fetch_one(&mut *transaction).await.map_err(error)?;
@@ -482,6 +589,17 @@ impl Journal {
             // Retire unsettled legacy subagent preset RPCs removed in the Agent Roles upgrade.
             sqlx::query("UPDATE operations SET abandoned = 1 WHERE abandoned = 0 AND (receipt IS NULL OR json_extract(receipt,'$.outcome.kind') IN ('unresolved','unknown') OR json_extract(receipt,'$.cleanup.kind') != 'confirmed') AND json_extract(context,'$.endpoint')='agent' AND json_extract(context,'$.method') IN ('createPreset','updatePreset','deletePreset')")
                 .execute(&mut *transaction).await.map_err(error)?;
+            let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(error)?;
+            if user_version < DESKTOP_JOURNAL_SCHEMA_VERSION {
+                migrate_bot_to_baka(&mut transaction).await?;
+                sqlx::query("PRAGMA user_version = 1")
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(error)?;
+            }
             transaction
                 .commit()
                 .await
@@ -505,22 +623,24 @@ impl Journal {
         })
     }
     pub(crate) async fn load_draft(&self, key: &DraftKey) -> Result<Option<Draft>> {
-        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes FROM drafts d WHERE d.owner=?")
+        let row = sqlx::query("SELECT d.revision,CASE WHEN d.consumed=1 THEN '' ELSE d.text END AS text,CASE WHEN d.consumed=1 THEN '[]' ELSE d.attachments END AS attachments,CASE WHEN d.consumed=1 THEN '[]' ELSE d.mentions END AS mentions,CASE WHEN d.consumed=1 THEN NULL ELSE d.reply_to END AS reply_to,CASE WHEN d.consumed=1 OR d.reply_to IS NULL OR d.reply_to='' THEN NULL ELSE d.reply_auto_mention END AS reply_auto_mention,CASE WHEN d.consumed=1 THEN '[]' ELSE d.quotes END AS quotes,CASE WHEN d.consumed=0 THEN d.forwarded END AS forwarded FROM drafts d WHERE d.owner=?")
             .bind(serde_json::to_string(key).map_err(error)?)
             .fetch_optional(&self.pool)
             .await
             .map_err(error)?;
         row.map(|row| {
+            let mentions: Vec<String> =
+                serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+            let reply_auto_mention = decode_reply_auto_mention(&row, &mentions)?;
             Ok(Draft {
-                quotes: serde_json::from_str(row.try_get("quotes").map_err(error)?)
-                    .map_err(error)?,
+                quotes: decode_quotes(&row)?,
                 revision: row.try_get::<i64, _>("revision").map_err(error)? as u64,
                 text: row.try_get("text").map_err(error)?,
                 attachments: serde_json::from_str(row.try_get("attachments").map_err(error)?)
                     .map_err(error)?,
-                mentions: serde_json::from_str(row.try_get("mentions").map_err(error)?)
-                    .map_err(error)?,
+                mentions,
                 reply_to: row.try_get("reply_to").map_err(error)?,
+                reply_auto_mention,
             })
         })
         .transpose()
@@ -864,4 +984,697 @@ pub(crate) fn uploaded_attachment(operation: &Operation) -> Result<Option<DraftA
         return Err("attachment upload receipt differs from the original file".into());
     }
     Ok(Some(attachment))
+}
+
+fn rename_legacy_agent_method(method: &str) -> Option<&'static str> {
+    match method {
+        "openBot" => Some("openBaka"),
+        "markBotRead" => Some("markBakaRead"),
+        "respondBotChoice" => Some("respondBakaChoice"),
+        "dismissBotChoice" => Some("dismissBakaChoice"),
+        "botOutbox" => Some("bakaOutbox"),
+        "watchBotOutbox" => Some("watchBakaOutbox"),
+        _ => None,
+    }
+}
+
+fn rewrite_legacy_bot_quote_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("bot/")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!("baka/{rest}"))
+    } else {
+        None
+    }
+}
+
+fn transform_quote_json(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            if let Some(Value::String(id)) = map.get("sourceMessageId")
+                && let Some(next) = rewrite_legacy_bot_quote_id(id)
+            {
+                map.insert("sourceMessageId".to_owned(), Value::String(next));
+                changed = true;
+            }
+            if let Some(transcript) = map.get_mut("transcript") {
+                changed |= transform_quote_json(transcript);
+            }
+            if let Some(items) = map.get_mut("items") {
+                changed |= transform_quote_json(items);
+            }
+            if let Some(quotes) = map.get_mut("quotes") {
+                changed |= transform_quote_json(quotes);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= transform_quote_json(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn transform_client_structured_payload(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut changed = false;
+            if map.get("kind").and_then(Value::as_str) == Some("bot_choice_auto_expire") {
+                map.insert(
+                    "kind".to_owned(),
+                    Value::String("baka_choice_auto_expire".to_owned()),
+                );
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("bot_worker")
+                && map.contains_key("sessionId")
+            {
+                map.insert("kind".to_owned(), Value::String("baka_worker".to_owned()));
+                changed = true;
+            }
+            if map.get("kind").and_then(Value::as_str) == Some("unavailable")
+                && map.get("reason").and_then(Value::as_str) == Some("bot")
+            {
+                map.insert("reason".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("dismissedBy").and_then(Value::as_str) == Some("bot") {
+                map.insert("dismissedBy".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if map.get("pauseSource").and_then(Value::as_str) == Some("bot") {
+                map.insert("pauseSource".to_owned(), Value::String("baka".to_owned()));
+                changed = true;
+            }
+            if let Some(Value::String(id)) = map.get("sourceMessageId")
+                && let Some(next) = rewrite_legacy_bot_quote_id(id)
+            {
+                map.insert("sourceMessageId".to_owned(), Value::String(next));
+                changed = true;
+            }
+            for (old_k, new_k) in [
+                ("isBot", "isBaka"),
+                ("botChoiceAutoExpire", "bakaChoiceAutoExpire"),
+                ("botOutboxSequence", "bakaOutboxSequence"),
+                ("botOpenChoicesDigest", "bakaOpenChoicesDigest"),
+            ] {
+                if let Some(v) = map.remove(old_k) {
+                    map.entry(new_k.to_owned()).or_insert(v);
+                    changed = true;
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "text" | "body" | "markdown" | "prompt" | "summary" | "diagnostic"
+                ) {
+                    continue;
+                }
+                changed |= transform_client_structured_payload(v);
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= transform_client_structured_payload(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+const DESKTOP_JOURNAL_SCHEMA_VERSION: i64 = 1;
+
+async fn migrate_bot_to_baka(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    // One-time v0 -> v1 upgrade, gated by PRAGMA user_version inside the schema transaction.
+    // operations.reference holds the immutable RecoveryRef shared with Host application_operations
+    // and is intentionally preserved verbatim so in-flight receipt recovery never hits EventConflict.
+    let mut after_op_rowid = 0i64;
+    loop {
+        let op_rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT rowid, id, context, receipt FROM operations
+             WHERE rowid > ?
+               AND (instr(context, 'Bot') > 0 OR instr(context, 'bot') > 0
+                    OR (receipt IS NOT NULL AND (instr(receipt, 'Bot') > 0 OR instr(receipt, 'bot') > 0)))
+             ORDER BY rowid LIMIT 500",
+        )
+        .bind(after_op_rowid)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(error)?;
+        if op_rows.is_empty() {
+            break;
+        }
+        for (rowid, id, ctx_raw, rec_raw) in op_rows {
+            after_op_rowid = rowid;
+            let mut changed = false;
+
+            let mut ctx_val: Value = serde_json::from_str(&ctx_raw).map_err(error)?;
+            if ctx_val.get("endpoint").and_then(Value::as_str) == Some("agent")
+                && let Some(old_m) = ctx_val.get("method").and_then(Value::as_str)
+                && let Some(new_m) = rename_legacy_agent_method(old_m)
+            {
+                ctx_val["method"] = Value::String(new_m.to_owned());
+                changed = true;
+            }
+            if let Some(corr) = ctx_val.get_mut("correlation") {
+                changed |= transform_client_structured_payload(corr);
+            }
+
+            let next_rec = match rec_raw {
+                Some(raw) => {
+                    let mut val: Value = serde_json::from_str(&raw).map_err(error)?;
+                    if let Some(result_val) = val.pointer_mut("/outcome/result/value") {
+                        changed |= transform_client_structured_payload(result_val);
+                    }
+                    Some(serde_json::to_string(&val).map_err(error)?)
+                }
+                None => None,
+            };
+
+            if changed {
+                let next_ctx = serde_json::to_string(&ctx_val).map_err(error)?;
+                sqlx::query("UPDATE operations SET context = ?, receipt = ? WHERE id = ?")
+                    .bind(next_ctx)
+                    .bind(next_rec)
+                    .bind(id)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(error)?;
+            }
+        }
+    }
+
+    let mut after_draft_rowid = 0i64;
+    loop {
+        let draft_rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT rowid, owner, quotes, forwarded FROM drafts
+             WHERE rowid > ?
+               AND (instr(quotes, 'bot/') > 0
+                    OR (forwarded IS NOT NULL AND instr(forwarded, 'bot/') > 0))
+             ORDER BY rowid LIMIT 500",
+        )
+        .bind(after_draft_rowid)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(error)?;
+        if draft_rows.is_empty() {
+            break;
+        }
+        for (rowid, owner, quotes_raw, forwarded_raw) in draft_rows {
+            after_draft_rowid = rowid;
+            let mut changed = false;
+            let mut quotes_val: Value = serde_json::from_str(&quotes_raw).map_err(error)?;
+            changed |= transform_quote_json(&mut quotes_val);
+
+            let next_forwarded = match forwarded_raw {
+                Some(raw) => {
+                    let mut val: Value = serde_json::from_str(&raw).map_err(error)?;
+                    changed |= transform_quote_json(&mut val);
+                    Some(serde_json::to_string(&val).map_err(error)?)
+                }
+                None => None,
+            };
+
+            if changed {
+                let next_quotes = serde_json::to_string(&quotes_val).map_err(error)?;
+                sqlx::query("UPDATE drafts SET quotes = ?, forwarded = ? WHERE owner = ?")
+                    .bind(next_quotes)
+                    .bind(next_forwarded)
+                    .bind(owner)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(error)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod v115_journal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn desktop_journal_migrates_operations_and_draft_quotes_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.sqlite");
+
+        let initial = Journal::open(&path).await.unwrap();
+        let op_id = Uuid::new_v4();
+        let dep_id = Uuid::new_v4();
+        let context = json!({
+            "id": op_id,
+            "host": { "stateDomain": "root-1", "deployment": dep_id, "revision": 1 },
+            "endpoint": "agent",
+            "method": "respondBotChoice",
+            "sessionId": "s-baka",
+            "correlation": { "sourceMessageId": "bot/42", "text": "keep bot/42 in user prose" },
+            "draft": null,
+            "upload": null
+        });
+        let reference = json!({
+            "source": { "stateDomain": "root-1", "deployment": dep_id, "revision": 1 },
+            "namespace": [],
+            "export": "agent",
+            "method": "respondBotChoice",
+            "operation": op_id,
+            "fingerprint": format!("sha256-{}", "a".repeat(64)),
+            "contract": { "name": "maka.agent.Agent", "version": 1, "transport": "remote", "digest": format!("sha256-{}", "b".repeat(64)) },
+            "recovery": "journal_v1"
+        });
+        let receipt = json!({
+            "kind": "recorded",
+            "outcome": {
+                "kind": "returned",
+                "result": {
+                    "kind": "success",
+                    "value": { "isBot": true, "dismissedBy": "bot", "text": "bot prose untouched" }
+                }
+            },
+            "cleanup": { "kind": "confirmed" }
+        });
+        sqlx::query("INSERT INTO operations(id, domain, deployment, context, reference, receipt, abandoned) VALUES (?, ?, ?, ?, ?, ?, 0)")
+            .bind(op_id.to_string())
+            .bind("root-1")
+            .bind(dep_id.to_string())
+            .bind(context.to_string())
+            .bind(reference.to_string())
+            .bind(receipt.to_string())
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+
+        let quotes =
+            json!([{ "sourceMessageId": "bot/9", "text": "bot/9 quoted body" }]).to_string();
+        let forwarded =
+            json!({ "sourceMessageId": "bot/12", "text": "forwarded bot/12 text" }).to_string();
+        sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, quotes, forwarded) VALUES ('owner-1', 1, 'bot/9 draft text', 0, '[]', '[]', ?, ?)")
+            .bind(quotes)
+            .bind(forwarded)
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        // Simulate a pre-cutover v0 journal DB before reopening.
+        sqlx::query("PRAGMA user_version = 0")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        drop(initial);
+
+        let migrated = Journal::open(&path).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&migrated.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, DESKTOP_JOURNAL_SCHEMA_VERSION);
+        let (ctx_s, ref_s, rec_s): (String, String, String) =
+            sqlx::query_as("SELECT context, reference, receipt FROM operations WHERE id = ?")
+                .bind(op_id.to_string())
+                .fetch_one(&migrated.pool)
+                .await
+                .unwrap();
+        let ctx_v: Value = serde_json::from_str(&ctx_s).unwrap();
+        let ref_v: Value = serde_json::from_str(&ref_s).unwrap();
+        let rec_v: Value = serde_json::from_str(&rec_s).unwrap();
+        assert_eq!(ctx_v["method"], "respondBakaChoice");
+        assert_eq!(ctx_v["correlation"]["sourceMessageId"], "baka/42");
+        assert_eq!(ctx_v["correlation"]["text"], "keep bot/42 in user prose");
+        // RecoveryRef identity evidence stays immutable so Host recovery matches contract_digest & fingerprint.
+        assert_eq!(ref_v, reference);
+        assert_eq!(rec_v["outcome"]["result"]["value"]["isBaka"], true);
+        assert_eq!(rec_v["outcome"]["result"]["value"]["dismissedBy"], "baka");
+        assert_eq!(
+            rec_v["outcome"]["result"]["value"]["text"],
+            "bot prose untouched"
+        );
+
+        let (text_s, quotes_s, fwd_s): (String, String, String) =
+            sqlx::query_as("SELECT text, quotes, forwarded FROM drafts WHERE owner = 'owner-1'")
+                .fetch_one(&migrated.pool)
+                .await
+                .unwrap();
+        assert_eq!(text_s, "bot/9 draft text");
+        let qv: Value = serde_json::from_str(&quotes_s).unwrap();
+        let fv: Value = serde_json::from_str(&fwd_s).unwrap();
+        assert_eq!(qv[0]["sourceMessageId"], "baka/9");
+        assert_eq!(qv[0]["text"], "bot/9 quoted body");
+        assert_eq!(fv["sourceMessageId"], "baka/12");
+        assert_eq!(fv["text"], "forwarded bot/12 text");
+
+        // Post-upgrade rows written at v1 must never be re-scanned or mutated on later opens.
+        let post_quotes = json!([{ "sourceMessageId": "bot/99", "text": "post-v1" }]).to_string();
+        sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, quotes, forwarded) VALUES ('owner-post', 1, 'ok', 0, '[]', '[]', ?, NULL)")
+            .bind(&post_quotes)
+            .execute(&migrated.pool)
+            .await
+            .unwrap();
+        drop(migrated);
+
+        let reopened = Journal::open(&path).await.unwrap();
+        let kept_quotes: String =
+            sqlx::query_scalar("SELECT quotes FROM drafts WHERE owner = 'owner-post'")
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept_quotes, post_quotes, "v1 migration must run once only");
+    }
+
+    #[tokio::test]
+    async fn draft_preserves_reply_auto_mention_separately_across_save_load_and_restore_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft-reply-mentions.sqlite");
+        let journal = Journal::open(&path).await.unwrap();
+        let dep_id = Uuid::new_v4();
+        let host = DeploymentRef {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            revision: 1,
+        };
+        let key = DraftKey {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+            export: "agent".into(),
+            session_id: "room-1".into(),
+            editor_id: "composer".into(),
+        };
+
+        // 1. Save a draft with manual mention C and reply auto-mention A.
+        let saved = journal
+            .save_draft(
+                &key,
+                None,
+                DraftEdit {
+                    text: "hello".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: Some("msg-a".into()),
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.mentions, vec!["agent-c"]);
+        assert_eq!(saved.reply_to.as_deref(), Some("msg-a"));
+        assert_eq!(saved.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        let loaded = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.mentions, vec!["agent-c"]);
+        assert_eq!(loaded.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        // 2. Reserve a send, mark it failed/retryable, then restore_send into an empty composer.
+        let op_id = Uuid::new_v4();
+        let snapshot = SendSnapshot {
+            draft: loaded.clone(),
+            selection: json!({ "delivery": "steer" }),
+        };
+        let operation = Operation {
+            id: op_id,
+            host: host.clone(),
+            endpoint: "agent".into(),
+            method: "send".into(),
+            session_id: Some("room-1".into()),
+            correlation: serde_json::to_value(&snapshot).unwrap(),
+            draft: Some(DraftReference {
+                key: key.clone(),
+                revision: loaded.revision,
+            }),
+            upload: None,
+            reference: None,
+            receipt: None,
+            abandoned: false,
+        };
+        journal.reserve_send(&operation).await.unwrap();
+        // Consumed draft clears both reply_to and reply_auto_mention.
+        let consumed = journal.load_draft(&key).await.unwrap().unwrap();
+        assert!(consumed.mentions.is_empty());
+        assert_eq!(consumed.reply_to, None);
+        assert_eq!(consumed.reply_auto_mention, None);
+
+        // Abandoning makes the operation retryable/restorable.
+        sqlx::query("UPDATE operations SET abandoned = 1 WHERE id = ?")
+            .bind(op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let restored = journal
+            .restore_send(&host, &key, op_id, Some(consumed.revision))
+            .await
+            .unwrap();
+        assert_eq!(restored.mentions, vec!["agent-c"]);
+        assert_eq!(restored.reply_to.as_deref(), Some("msg-a"));
+        assert_eq!(restored.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        // 3. Clearing reply_to clears reply_auto_mention while preserving manual mention C,
+        // and serialized Draft omits "replyAutoMention" when None (compat with historical capsules).
+        let cleared = journal
+            .save_draft(
+                &key,
+                Some(restored.revision),
+                DraftEdit {
+                    text: "hello".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: None,
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.mentions, vec!["agent-c"]);
+        assert_eq!(cleared.reply_to, None);
+        assert_eq!(cleared.reply_auto_mention, None);
+        let serialized_cleared = serde_json::to_value(&cleared).unwrap();
+        assert!(
+            serialized_cleared.get("replyAutoMention").is_none(),
+            "Draft::reply_auto_mention = None must be omitted from JSON for upgrade_compat"
+        );
+
+        // 4. Legacy SendSnapshot JSON without "replyAutoMention" deserializes cleanly, and
+        // restore_send preserves an active newer reply while respecting manual mention precedence.
+        let legacy_snapshot_json = json!({
+            "draft": {
+                "revision": 1,
+                "text": "failed msg",
+                "attachments": [],
+                "quotes": [],
+                "mentions": ["agent-b"],
+                "replyTo": "msg-old"
+            },
+            "selection": { "delivery": "steer" }
+        });
+        let legacy_snapshot: SendSnapshot = serde_json::from_value(legacy_snapshot_json).unwrap();
+        assert_eq!(legacy_snapshot.draft.reply_auto_mention, None);
+
+        let active_reply = journal
+            .save_draft(
+                &key,
+                Some(cleared.revision),
+                DraftEdit {
+                    text: "new reply".into(),
+                    mentions: vec![],
+                    reply_to: Some("msg-new".into()),
+                    reply_auto_mention: Some("agent-b".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let failed_op_id = Uuid::new_v4();
+        let failed_op = Operation {
+            id: failed_op_id,
+            host: host.clone(),
+            endpoint: "agent".into(),
+            method: "send".into(),
+            session_id: Some("room-1".into()),
+            correlation: serde_json::to_value(&legacy_snapshot).unwrap(),
+            draft: None,
+            upload: None,
+            reference: None,
+            receipt: None,
+            abandoned: true,
+        };
+        journal.reserve(&failed_op).await.unwrap();
+        let owner = serde_json::to_string(&key).unwrap();
+        sqlx::query("UPDATE operations SET draft_owner = ?, abandoned = 1 WHERE id = ?")
+            .bind(&owner)
+            .bind(failed_op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pending_sends(operation, owner) VALUES (?, ?)")
+            .bind(failed_op_id.to_string())
+            .bind(&owner)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        // Restoring merges manual "agent-b" from the failed send, keeps active "msg-new",
+        // and drops redundant reply_auto_mention "agent-b" since it is now manually mentioned.
+        let merged_restore = journal
+            .restore_send(&host, &key, failed_op_id, Some(active_reply.revision))
+            .await
+            .unwrap();
+        assert_eq!(merged_restore.reply_to.as_deref(), Some("msg-new"));
+        assert_eq!(merged_restore.mentions, vec!["agent-b"]);
+        assert_eq!(merged_restore.reply_auto_mention, None);
+
+        // 5. Send-boundary merge deduplicates manual mention + reply auto-mention cleanly,
+        // and ignores orphaned reply_auto_mention when reply_to is absent/empty.
+        assert_eq!(
+            crate::merge_draft_send_mentions(
+                vec!["agent-c".into()],
+                Some("msg-a"),
+                Some("agent-a".into()),
+            ),
+            vec!["agent-c", "agent-a"]
+        );
+        assert_eq!(
+            crate::merge_draft_send_mentions(
+                vec!["agent-a".into()],
+                Some("msg-a"),
+                Some("agent-a".into()),
+            ),
+            vec!["agent-a"]
+        );
+        assert_eq!(
+            crate::merge_draft_send_mentions(vec!["agent-c".into()], None, Some("agent-a".into()),),
+            vec!["agent-c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_drafts_table_without_reply_auto_mention_migrates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-drafts.sqlite");
+        let dep_id = Uuid::new_v4();
+        let key = DraftKey {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+            export: "agent".into(),
+            session_id: "room-legacy".into(),
+            editor_id: "composer".into(),
+        };
+        {
+            use sqlx::Connection as _;
+
+            let opts = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+            sqlx::query("CREATE TABLE drafts (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, attachments TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', reply_to TEXT, quotes TEXT NOT NULL DEFAULT '[]', forwarded TEXT)")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO drafts(owner, revision, text, consumed, attachments, mentions, reply_to, quotes, forwarded) VALUES (?, 2, 'hi', 0, '[]', '[\"agent-x\"]', 'msg-1', '[]', NULL)")
+                .bind(serde_json::to_string(&key).unwrap())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let journal = Journal::open(&path).await.unwrap();
+        let loaded = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.mentions, vec!["agent-x"]);
+        assert_eq!(loaded.reply_to.as_deref(), Some("msg-1"));
+        assert_eq!(loaded.reply_auto_mention, None);
+
+        // Save a reply to A with reply_auto_mention = agent-a, then simulate an older
+        // client updating reply_to to B and bumping revision without touching the new column.
+        let reply_a = journal
+            .save_draft(
+                &key,
+                Some(loaded.revision),
+                DraftEdit {
+                    text: "reply A".into(),
+                    mentions: vec!["agent-c".into()],
+                    reply_to: Some("msg-a".into()),
+                    reply_auto_mention: Some("agent-a".into()),
+                    ..DraftEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply_a.reply_auto_mention.as_deref(), Some("agent-a"));
+
+        let owner = serde_json::to_string(&key).unwrap();
+        sqlx::query(
+            "UPDATE drafts SET text='reply B', mentions='[\"agent-b\"]', reply_to='msg-b', revision=revision+1 WHERE owner=?",
+        )
+        .bind(&owner)
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+
+        let after_older_edit = journal.load_draft(&key).await.unwrap().unwrap();
+        assert_eq!(after_older_edit.revision, reply_a.revision + 1);
+        assert_eq!(after_older_edit.reply_to.as_deref(), Some("msg-b"));
+        assert_eq!(after_older_edit.mentions, vec!["agent-b"]);
+        assert_eq!(after_older_edit.reply_auto_mention, None);
+
+        // Restoring an unsent draft on top of an older-client-edited active draft also
+        // discards the stale reply_auto_mention instead of resurrecting agent-a.
+        let host = DeploymentRef {
+            state_domain: "root-1".into(),
+            deployment: dep_id,
+            revision: 1,
+        };
+        let failed_op_id = Uuid::new_v4();
+        let snapshot = SendSnapshot {
+            draft: Draft {
+                revision: 1,
+                text: "unsent".into(),
+                attachments: vec![],
+                quotes: vec![],
+                mentions: vec![],
+                reply_to: None,
+                reply_auto_mention: None,
+            },
+            selection: json!({ "delivery": "steer" }),
+        };
+        journal
+            .reserve(&Operation {
+                id: failed_op_id,
+                host: host.clone(),
+                endpoint: "agent".into(),
+                method: "send".into(),
+                session_id: Some("room-legacy".into()),
+                correlation: serde_json::to_value(&snapshot).unwrap(),
+                draft: None,
+                upload: None,
+                reference: None,
+                receipt: None,
+                abandoned: true,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE operations SET draft_owner = ?, abandoned = 1 WHERE id = ?")
+            .bind(&owner)
+            .bind(failed_op_id.to_string())
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pending_sends(operation, owner) VALUES (?, ?)")
+            .bind(failed_op_id.to_string())
+            .bind(&owner)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+
+        let restored = journal
+            .restore_send(&host, &key, failed_op_id, Some(after_older_edit.revision))
+            .await
+            .unwrap();
+        assert_eq!(restored.reply_to.as_deref(), Some("msg-b"));
+        assert_eq!(restored.mentions, vec!["agent-b"]);
+        assert_eq!(restored.reply_auto_mention, None);
+    }
 }

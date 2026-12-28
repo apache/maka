@@ -129,12 +129,17 @@ impl Provider for Codex {
                     "subscription requires the Responses protocol".into(),
                 ));
             }
-            let thinking_levels = request
-                .overrides
-                .as_ref()
-                .and_then(|o| o.thinking_levels.clone())
-                .or_else(|| info.thinking_levels.clone())
-                .unwrap_or_default();
+            let reasoning_disabled = info.capabilities.and_then(|c| c.reasoning) == Some(false);
+            let thinking_levels = if reasoning_disabled {
+                Vec::new()
+            } else {
+                request
+                    .overrides
+                    .as_ref()
+                    .and_then(|o| o.thinking_levels.clone())
+                    .or_else(|| info.thinking_levels.clone())
+                    .unwrap_or_default()
+            };
             let level = request.thinking_level.or_else(|| {
                 request
                     .overrides
@@ -207,6 +212,7 @@ impl Provider for Codex {
                 request_compression: configuration.request_compression,
                 media_transport:
                     maka_agent_facts::configuration::MediaTransportCapabilities::default(),
+                ephemeral_effort: !reasoning_disabled,
             };
             model.validate()?;
             Ok(model)

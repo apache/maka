@@ -27,10 +27,12 @@ import {
   signal,
   Text,
   View,
+  type JSX,
   type ViewRef,
   token,
   windowSize,
 } from 'nsh';
+import { permissionActionLabel } from '../approval';
 import { motion, spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
 import { Icon } from './Icon';
@@ -44,23 +46,22 @@ export function ApprovalButton(props: {
   kind: 'allow' | 'session' | 'deny';
   busy?: boolean;
   floating?: boolean;
-  weight: number;
   onPress: () => void;
 }) {
   const color = () => {
     switch (props.kind) {
       case 'allow':
-        return token(props.floating ? 'glass-primary-fg' : 'primary-foreground');
+        return token('glass-primary-fg');
       case 'deny':
         return token(props.floating ? 'glass-foreground' : 'approval-reject');
       case 'session':
-        return token(props.floating ? 'glass-accent' : 'primary');
+        return token('glass-accent');
     }
   };
   const fill = () => {
     switch (props.kind) {
       case 'allow':
-        return token(props.floating ? 'glass-accent' : 'primary');
+        return token('glass-accent');
       case 'deny':
         return token(props.floating ? 'surface-elevated' : 'surface-muted');
       case 'session':
@@ -92,7 +93,8 @@ export function ApprovalButton(props: {
       }
       style={{
         minHeight: spacing.rowMinHeight,
-        flex: props.floating ? props.weight : 'auto',
+        flexGrow: 1,
+        flexShrink: props.kind === 'deny' ? 0 : props.kind === 'session' ? 2 : 1,
         minWidth: spacing.rowMinHeight,
         maxWidth: '100%',
         paddingHorizontal: 5,
@@ -207,6 +209,8 @@ export function ApprovalOutcome(props: {
   );
 }
 
+export const stackApprovalActions = () => windowSize().width < 340 * fontScale();
+
 export function ApprovalActions(props: {
   allowLabel?: string;
   denyLabel?: string;
@@ -219,8 +223,7 @@ export function ApprovalActions(props: {
   return (
     <View
       style={{
-        flexDirection: !props.floating && windowSize().width < 340 * fontScale() ? 'column' : 'row',
-        flexWrap: props.floating ? 'nowrap' : 'wrap',
+        flexDirection: stackApprovalActions() ? 'column' : 'row',
         gap: 8,
       }}
     >
@@ -228,7 +231,6 @@ export function ApprovalActions(props: {
         <ApprovalButton
           title={props.denyLabel!}
           kind="deny"
-          weight={props.onAllowSession ? 0.72 : 1}
           busy={props.busy}
           floating={props.floating}
           onPress={props.onDeny!}
@@ -236,9 +238,8 @@ export function ApprovalActions(props: {
       </If>
       <If when={props.onAllowSession}>
         <ApprovalButton
-          title={tr('This session')}
+          title={permissionActionLabel('session')}
           kind="session"
-          weight={1.04}
           busy={props.busy}
           floating={props.floating}
           onPress={props.onAllowSession!}
@@ -248,7 +249,6 @@ export function ApprovalActions(props: {
         <ApprovalButton
           title={props.allowLabel!}
           kind="allow"
-          weight={props.onAllowSession ? 1.24 : 1}
           busy={props.busy}
           floating={props.floating}
           onPress={props.onAllow!}
@@ -263,7 +263,8 @@ export function ApprovalCard(props: {
   focusOutcome?: () => boolean;
   badge: string;
   timestamp?: string;
-  sourceLine: string;
+  sourceLine?: string;
+  children?: JSX.Element;
   title: string;
   detail?: string;
   monospaceDetail?: boolean;
@@ -321,7 +322,7 @@ export function ApprovalCard(props: {
                   ...type.caption,
                   fontWeight: '600',
                   flexShrink: 1,
-                  color: token('warning'),
+                  color: token('warning-ink'),
                 }}
               >
                 {props.badge}
@@ -352,19 +353,20 @@ export function ApprovalCard(props: {
               {props.sourceLine}
             </Text>
           </If>
-          <Text
-            ref={props.headingRef}
-            role={props.inline ? 'header' : undefined}
-            style={{
-              ...type.headline,
-              color: token('foreground'),
-              numberOfLines: props.inline ? undefined : 2,
-              textOverflow: props.inline ? undefined : 'ellipsis',
-            }}
-          >
-            {props.title}
-          </Text>
-
+          <If when={props.title}>
+            <Text
+              ref={props.headingRef}
+              role={props.inline ? 'header' : undefined}
+              style={{
+                ...type.headline,
+                color: token('foreground'),
+                numberOfLines: props.inline ? undefined : 2,
+                textOverflow: props.inline ? undefined : 'ellipsis',
+              }}
+            >
+              {props.title}
+            </Text>
+          </If>
           <If when={props.detail}>
             <View
               style={{
@@ -387,6 +389,7 @@ export function ApprovalCard(props: {
           </If>
         </View>
 
+        {props.children}
         <If
           when={props.accepted !== undefined}
           else={

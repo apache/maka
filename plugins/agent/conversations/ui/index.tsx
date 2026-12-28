@@ -70,6 +70,15 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   >([]);
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
+    forwardTarget(sessionId) {
+      const visible = owner(sessionId);
+      if (visible) return visible.forwardTarget(sessionId);
+      for (const pane of [views, ...sides()]) {
+        const target = pane.forwardTarget(sessionId);
+        if (target !== null) return target;
+      }
+      return null;
+    },
     sessions: () => [
       ...[views, ...sides()].flatMap((pane) => {
         const id = pane.sessionId();
@@ -108,7 +117,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const AgentSide = (props: { input: ConversationSessionInput }) => {
     const side = createConversationUi(context, host, window, {
       browsing: views.browsing,
-      botSession: views.botSession,
+      bakaSession: views.bakaSession,
     });
     sides.set([...sides(), side]);
     cleanup(() => sides.set(sides().filter((pane) => pane !== side)));
@@ -265,7 +274,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       'sessions',
       'find',
       'new',
-      'bot',
+      'baka',
       'workspace',
       'models',
       'settings',

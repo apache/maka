@@ -43,7 +43,7 @@ import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
 import type { MessageDetailsAction } from './ChatQuotes';
 import { messageActions } from './messageActions';
-import { UserMessageBody } from './UserMessageBody';
+import { UserMessageBody, UserText } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
 const target = {
@@ -346,6 +346,7 @@ export function RoomTranscriptItem(
     sessionId?: string;
     ownerAvatarId?: string | null;
     motionKey?: string;
+    onShareFile?: (path: string) => void;
     onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
@@ -568,6 +569,7 @@ export function RoomTranscriptItem(
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
+                          onShareFile={props.onShareFile}
                           onLinkPress={({ url }) => props.onLink(url)}
                         />
                       }
@@ -576,7 +578,13 @@ export function RoomTranscriptItem(
                         text={humanText}
                         expanded={props.expanded}
                         onToggle={props.onToggle}
-                      />
+                      >
+                        <UserText
+                          text={props.message.content.text}
+                          plain={humanText()}
+                          onLink={props.onLink}
+                        />
+                      </UserMessageBody>
                     </If>
                   </If>
                   <HistoryAttachments

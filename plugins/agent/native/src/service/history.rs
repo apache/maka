@@ -38,8 +38,12 @@ pub(super) use navigation::{landmarks, search};
 mod data;
 mod imported;
 mod projection;
+mod request_context;
+mod session_source;
 mod source;
 mod stream;
+
+pub(super) use request_context::read as request_context;
 
 pub(crate) use media::{
     AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,
@@ -159,20 +163,20 @@ pub(crate) async fn read(
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
     let history = state.session_history(owner.run_owner(), input.session_id.clone());
-    let (bot_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
-        let bot_history = owner.has_bot_history(&input.session_id).await?;
+    let (baka_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
+        let baka_history = owner.has_baka_history(&input.session_id).await?;
         let filter = match owner
-            .bot_chat_send_user_turns(&input.session_id, &scope.cancellation)
+            .baka_chat_send_user_turns(&input.session_id, &scope.cancellation)
             .await?
         {
             Some(send_user_turns) => {
-                maka_agent_state::session_history::source_tree::TranscriptFilter::BotChat {
+                maka_agent_state::session_history::source_tree::TranscriptFilter::BakaChat {
                     send_user_turns,
                 }
             }
             None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
         };
-        (bot_history, filter)
+        (baka_history, filter)
     } else {
         (
             false,
@@ -185,12 +189,88 @@ pub(crate) async fn read(
         &history,
         &cut,
         &input,
-        bot_history,
+        baka_history,
         transcript_filter,
     )
     .await?;
     check_cancelled(scope)?;
     Ok(page.into())
+}
+
+pub(super) async fn transcript(
+    owner: &Owner,
+    scope: &Scope,
+    input: ui::HistoryTranscriptRead,
+) -> Result<ui::HistoryTranscriptPage, String> {
+    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+    let history = open(owner, scope, &input.session_id).await?;
+    let cut = cut(&history, Some(input.through)).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|e| e.to_string())?;
+    let item = tree
+        .item(&input.position)
+        .await
+        .map_err(|e| e.to_string())?;
+    let data = tree
+        .source_for_path(input.position.path(), source::snapshot_id(&input.position))
+        .await
+        .map_err(|e| e.to_string())?;
+    check_cancelled(scope)?;
+    let quotes = match item {
+        SourceItem::Canonical(item) => {
+            projection::input_quotes(&data, &item, &input.position).await?
+        }
+        SourceItem::Imported {
+            message,
+            message_ordinal,
+            part_ordinal,
+        } => {
+            let data::DataSource::Snapshot(snapshot) = &data else {
+                return Err("agent_history_import_scope_invalid".into());
+            };
+            imported::input_quotes(
+                snapshot,
+                &message,
+                message_ordinal,
+                part_ordinal,
+                &scope.cancellation,
+            )
+            .await?
+        }
+    };
+    let quote = quotes
+        .into_iter()
+        .take(projection::MAX_QUOTES)
+        .find(|quote| {
+            quote
+                .transcript
+                .as_ref()
+                .is_some_and(|card| card.id == input.transcript_id)
+        })
+        .ok_or("agent_history_source_missing")?;
+    let page = tokio::task::spawn_blocking(move || transcript_page(quote, input.offset))
+        .await
+        .map_err(|error| error.to_string())??;
+    authorize(owner, scope, &input.session_id).await?;
+    Ok(page)
+}
+
+fn transcript_page(
+    quote: maka_agent_facts::input::QuoteRef,
+    offset: usize,
+) -> Result<ui::HistoryTranscriptPage, String> {
+    const PAGE_BYTES: usize = 28 * 1024;
+    let json = serde_json::to_string(&quote).map_err(|e| e.to_string())?;
+    if offset >= json.len() || !json.is_char_boundary(offset) {
+        return Err("agent_history_offset_invalid".into());
+    }
+    let end = json.floor_char_boundary(offset + PAGE_BYTES);
+    Ok(ui::HistoryTranscriptPage {
+        offset,
+        total_bytes: json.len(),
+        text: json[offset..end].to_owned(),
+    })
 }
 
 pub(super) async fn images(
@@ -365,7 +445,7 @@ async fn window(
     history: &SessionHistory,
     cut: &HistoryCut,
     input: &ui::History,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
@@ -379,7 +459,7 @@ async fn window(
         input.work_through,
         input.include_thinking,
         input.view,
-        bot_history,
+        baka_history,
         transcript_filter,
         &scope.cancellation,
     )
@@ -558,7 +638,7 @@ async fn tree_window(
 }
 #[expect(
     clippy::too_many_arguments,
-    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, transcript filter, and cancellation"
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, baka metadata flag, transcript filter, and cancellation"
 )]
 fn tree_window_inner<'a>(
     tree: &'a maka_agent_state::session_history::source_tree::SourceTree,
@@ -568,7 +648,7 @@ fn tree_window_inner<'a>(
     work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
-    bot_history: bool,
+    baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     stop: &'a tokio_util::sync::CancellationToken,
 ) -> futures_util::future::BoxFuture<'a, Result<wire::Page, String>> {
@@ -634,7 +714,7 @@ fn tree_window_inner<'a>(
         };
         let mut cache = source::Cache::new(
             view == wire::HistoryView::Chat,
-            bot_history,
+            baka_history,
             include_thinking,
             transcript_filter,
         );
@@ -1114,6 +1194,7 @@ fn encoded_bytes(value: &impl serde::Serialize) -> Result<usize, String> {
     Ok(count.0)
 }
 
+pub(super) use session_source::session_source;
 pub(super) use source::prompt;
 pub(crate) use source::source;
 
@@ -2372,7 +2453,7 @@ mod readable_context_tail_tests {
             automation_id: "task".into(),
             title: "Report".into(),
         };
-        let worker = MessageOrigin::BotWorker {
+        let worker = MessageOrigin::BakaWorker {
             session_id: "worker".into(),
             run_id: None,
         };
@@ -3790,6 +3871,194 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn executor_history_projects_external_steering_admitted_message_and_quotes() {
+        use maka_agent_facts::{
+            durable::{ExecutionIdentity, FactId, Trigger},
+            external_steering::{ExternalSteeringEvent, ExternalSteeringKey},
+            input::{DeliveredMessage, QuoteRef},
+            message::{MessageDisposition, Placement, RootSourceMessage, aggregate},
+        };
+        use maka_agent_state::{
+            external_steering::{ExternalSteeringSource, ExternalSteeringSpec},
+            queue::{
+                Consume, Placement as QueuePlacement, PreparedRequest, QueueCommand, QueueEdit,
+                RequestId,
+            },
+            session_history::source_tree::{SourceItem, SourceTree},
+        };
+
+        let mut fx = Fixture::open().await;
+        let (claim, head, task, _) =
+            append_executor_outputs(&mut fx, "opening external turn", []).await;
+        let run = claim.run();
+        let run_source = fx.history.run_source(run).await.unwrap();
+
+        let steered_id = "m-ext-steer-visible".to_owned();
+        let mut steered_input = MessageInput::from("mid-turn steered follow-up".to_owned());
+        steered_input.quotes = Some(vec![QuoteRef {
+            source_message_id: Some("baka/1".into()),
+            text: "quoted snippet".into(),
+            label: Some("Baka".into()),
+            source_turn_id: None,
+            is_reply: false,
+            source: None,
+            note: None,
+            transcript: None,
+        }]);
+        let root_source = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: steered_id.clone(),
+                submitted_content_digest: steered_input.content_digest().unwrap(),
+                content: steered_input.clone(),
+                origin: None,
+            },
+            unprepared_content: steered_input.clone(),
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let source_blob = ContentBlob::json(&root_source).unwrap();
+        let resources = ContentBlob::json(&json!([])).unwrap();
+        let queued_input = ContentBlob::json(&RunInput::Message {
+            content: steered_input,
+            request_fingerprint: None,
+            source_messages: vec![root_source.clone()],
+        })
+        .unwrap();
+        let mut queued_spec = run_source.spec.clone();
+        queued_spec.trigger = Trigger::Message {
+            message_id: steered_id.clone(),
+        };
+        queued_spec.input = queued_input.reference().clone();
+
+        let request = RequestId("req-ext-steer-proj".into());
+        let revision = fx
+            .store
+            .queue()
+            .read(fx.session.clone())
+            .await
+            .unwrap()
+            .revision;
+        fx.store
+            .queue()
+            .execute(
+                fx.session.clone(),
+                QueueCommand {
+                    id: FactId::new(),
+                    at: UnixMillis(50),
+                    expected_revision: revision,
+                    edit: QueueEdit::Enqueue {
+                        request: Box::new(PreparedRequest {
+                            id: request.clone(),
+                            message_id: steered_id.clone(),
+                            spec: queued_spec,
+                            source: source_blob.reference().clone(),
+                            resources: resources.reference().clone(),
+                            required_tools: Default::default(),
+                            enqueue_memory_epoch: None,
+                        }),
+                        placement: QueuePlacement::Steering {
+                            run,
+                            expected_head: head,
+                        },
+                    },
+                },
+                vec![
+                    fx.dummy.clone(),
+                    source_blob.clone(),
+                    resources.clone(),
+                    queued_input,
+                ],
+            )
+            .await
+            .unwrap();
+
+        let prefix = fx
+            .store
+            .queue()
+            .steering(fx.session.clone(), run)
+            .await
+            .unwrap();
+        let aggregated = ContentBlob::json(&aggregate(
+            [root_source.into_attributed_input(Language::EN)].iter(),
+        ))
+        .unwrap();
+        let key = ExternalSteeringKey {
+            task,
+            steering: uuid::Uuid::new_v4(),
+        };
+        let descriptor = ContentBlob::json(&ExternalSteeringSpec {
+            schema_version: SCHEMA_VERSION,
+            execution: ExecutionIdentity {
+                session_id: fx.session.clone(),
+                turn_id: run_source.spec.turn_id.clone(),
+                run_id: run,
+            },
+            key,
+            consume: Consume {
+                session: fx.session.clone(),
+                requests: vec![request],
+                expected_revision: prefix.revision,
+            },
+            sources: vec![ExternalSteeringSource {
+                request: prefix.entries[0].request.id.clone(),
+                source: source_blob.reference().clone(),
+                resources: resources.reference().clone(),
+            }],
+            input: aggregated.reference().clone(),
+        })
+        .unwrap();
+        fx.append(
+            &claim,
+            head,
+            vec![
+                Fact::ExternalSteering {
+                    event: ExternalSteeringEvent::Prepared {
+                        key,
+                        descriptor: descriptor.reference().clone(),
+                    },
+                },
+                Fact::ExternalSteering {
+                    event: ExternalSteeringEvent::Admitted { key },
+                },
+            ],
+            vec![source_blob, resources, aggregated, descriptor],
+        )
+        .await;
+
+        let (_, rows) = history_page(&fx.history, P::Start, V::Chat).await;
+        let steered = rows
+            .iter()
+            .find(|row| row.message_id.as_deref() == Some(steered_id.as_str()))
+            .expect("steered ExternalSteering::Admitted user message must project in Chat history");
+        assert_eq!(steered.role, wire::Role::User);
+        assert_eq!(steered.text, "mid-turn steered follow-up");
+        assert_eq!(steered.quotes.len(), 1);
+        assert_eq!(steered.quotes[0].text, "quoted snippet");
+
+        // Verify `projection::input_quotes` resolves quotes from the ExternalSteering::Admitted position.
+        let cut = cut(&fx.history, None).await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+        let item = tree.item(&steered.position).await.unwrap();
+        let data = tree
+            .source_for_path(
+                steered.position.path(),
+                source::snapshot_id(&steered.position),
+            )
+            .await
+            .unwrap();
+        let SourceItem::Canonical(canonical) = item else {
+            panic!("expected canonical source item");
+        };
+        let quotes = projection::input_quotes(&data, &canonical, &steered.position)
+            .await
+            .expect("input_quotes must succeed for ExternalSteering::Admitted position");
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].text, "quoted snippet");
+    }
+
+    #[tokio::test]
     async fn executor_history_preserves_tool_results_across_pages_and_eviction() {
         let mut fx = Fixture::open().await;
         let start = |id: &str, name: &str| json!({"type":"tool_start","toolCallId":id,"name":name,"input":{}});
@@ -4085,7 +4354,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
+    async fn baka_chat_folds_many_internal_steps_preserves_metadata_and_navigates_anchors() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{Fact, ModelAttemptId, StepId, Terminal, ToolDecision, ToolDisplay, ToolKey},
@@ -4098,7 +4367,7 @@ mod readable_context_tail_tests {
         let mut fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        async fn append_bot_turn(
+        async fn append_baka_turn(
             fx: &mut Fixture,
             prompt: &str,
             origin: Option<MessageOrigin>,
@@ -4305,11 +4574,11 @@ mod readable_context_tail_tests {
         }
 
         let t1 =
-            append_bot_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
-        let t2 = append_bot_turn(
+            append_baka_turn(&mut fx, "human turn 1", None, 28, false, Some("internal 1")).await;
+        let t2 = append_baka_turn(
             &mut fx,
             "worker report 1",
-            Some(MessageOrigin::BotWorker {
+            Some(MessageOrigin::BakaWorker {
                 session_id: "worker-1".into(),
                 run_id: None,
             }),
@@ -4318,7 +4587,7 @@ mod readable_context_tail_tests {
             Some("internal 2"),
         )
         .await;
-        let t3 = append_bot_turn(
+        let t3 = append_baka_turn(
             &mut fx,
             "worker quiet completion",
             Some(MessageOrigin::SessionCompletion {
@@ -4331,7 +4600,7 @@ mod readable_context_tail_tests {
         )
         .await;
         let t4 =
-            append_bot_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
+            append_baka_turn(&mut fx, "human turn 4", None, 28, false, Some("internal 4")).await;
 
         let cut = fx.history.capture().await.unwrap();
         let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
@@ -4427,10 +4696,10 @@ mod readable_context_tail_tests {
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t1.as_str()))
             .expect("human landmark");
-        let bot_lmk = landmarks
+        let baka_lmk = landmarks
             .iter()
             .find(|m| m.turn_id.as_deref() == Some(t2.as_str()))
-            .expect("bot worker landmark");
+            .expect("baka worker landmark");
 
         let wire::Page::Ready {
             chunks: human_jump, ..
@@ -4457,14 +4726,14 @@ mod readable_context_tail_tests {
         );
 
         let wire::Page::Ready {
-            chunks: bot_jump,
-            before: bot_jump_before,
+            chunks: baka_jump,
+            before: baka_jump_before,
             ..
         } = Box::pin(tree_window_inner(
             &tree,
             Some(cut.through_sequence),
             wire::Position::Row {
-                position: bot_lmk.position.clone(),
+                position: baka_lmk.position.clone(),
                 field: wire::HistoryField::Body,
             },
             None,
@@ -4478,10 +4747,10 @@ mod readable_context_tail_tests {
         .await
         .unwrap();
         assert_eq!(
-            bot_jump.first().and_then(|c| c.turn_id.as_deref()),
+            baka_jump.first().and_then(|c| c.turn_id.as_deref()),
             Some(t2.as_str())
         );
-        let before_cursor = bot_jump_before.expect("t2 has earlier turn t1");
+        let before_cursor = baka_jump_before.expect("t2 has earlier turn t1");
 
         let wire::Page::Ready {
             chunks: prev_page,
@@ -4515,7 +4784,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
+    async fn baka_chat_b1_b4_zero_blob_tool_only_sleep_legacy_null_and_multi_worker_attachments() {
         use maka_agent_facts::{
             accounting::Outcome,
             durable::{
@@ -4531,7 +4800,7 @@ mod readable_context_tail_tests {
         let fx = Fixture::open().await;
         let stop = CancellationToken::new();
 
-        // Single tool-only completed Bot turn (no final assistant text) with:
+        // Single tool-only completed Baka turn (no final assistant text) with:
         // - First worker report from "s_z_first" referencing attachment:img_z and attachment:img_shared
         // - Second steered worker report from "s_a_second" (lexicographically smaller!) referencing
         //   maka://runtime/attachments/img_a and attachment:img_shared
@@ -4547,7 +4816,7 @@ mod readable_context_tail_tests {
                     .reference()
                     .digest
                     .clone(),
-                origin: Some(MessageOrigin::BotWorker {
+                origin: Some(MessageOrigin::BakaWorker {
                     session_id: "s_z_first".into(),
                     run_id: None,
                 }),
@@ -4831,7 +5100,7 @@ mod readable_context_tail_tests {
         // B1 + B2 + B3 + B4 on indexed tool_name rows: ZERO canonical item BLOBs loaded.
         let mut cache = source::Cache::default();
         cache.chat = true;
-        cache.bot_history = true;
+        cache.baka_history = true;
         let window_rows = source::window(
             &tree,
             None,
@@ -4847,7 +5116,7 @@ mod readable_context_tail_tests {
         .unwrap();
         assert_eq!(
             cache.loaded_canonical_items, 0,
-            "completed tool-only Bot turn must fold via index metadata without loading tool BLOBs"
+            "completed tool-only Baka turn must fold via index metadata without loading tool BLOBs"
         );
         assert_eq!(window_rows.len(), 1);
         let source::WindowRow::Work(chunk) = &window_rows[0] else {
@@ -4902,7 +5171,7 @@ mod readable_context_tail_tests {
             .unwrap();
         let mut legacy_cache = source::Cache::default();
         legacy_cache.chat = true;
-        legacy_cache.bot_history = true;
+        legacy_cache.baka_history = true;
         let legacy_rows = source::window(
             &tree,
             None,
@@ -4927,7 +5196,7 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
-    async fn bot_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
+    async fn baka_chat_r3_cell_children_commentary_sleep_and_thinking_anchor() {
         use maka_agent_facts::{
             accounting::Outcome,
             cells::{CellEvent, CellId, CellOwner},
@@ -5044,13 +5313,13 @@ mod readable_context_tail_tests {
             *ts += 1;
         };
 
-        // Turn 1 (R3-2): Completed Bot turn with Code Mode Cell child calls + trailing sleep.
+        // Turn 1 (R3-2): Completed Baka turn with Code Mode Cell child calls + trailing sleep.
         let cell_turn = format!("turn-{}", fx.ts);
         {
             let (run, head) = fx
                 .admit_run(
                     "worker wakeup",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_cell_worker".into(),
                         run_id: None,
                     }),
@@ -5407,7 +5676,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "worker done",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_commentary".into(),
                         run_id: None,
                     }),
@@ -5513,7 +5782,7 @@ mod readable_context_tail_tests {
             let (run, head) = fx
                 .admit_run(
                     "early commentary worker",
-                    Some(MessageOrigin::BotWorker {
+                    Some(MessageOrigin::BakaWorker {
                         session_id: "s_worker_early".into(),
                         run_id: None,
                     }),
@@ -5779,7 +6048,7 @@ mod readable_context_tail_tests {
         // Only the 1 human user row from Turn 4 is loaded as a canonical item; all 4 WorkGroups are synthesized.
         assert_eq!(
             cache.loaded_canonical_items, 1,
-            "all 4 Bot work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
+            "all 4 Baka work groups (Cell, final commentary, early commentary, thinking) must synthesize without loading tool/cell BLOBs"
         );
         let by_turn = |turn: &str| {
             rows.iter()
@@ -5804,7 +6073,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_final.len(),
             1,
-            "R3-3: final-attempt commentary + sleep Bot turn must keep a visible WorkGroup anchor"
+            "R3-3: final-attempt commentary + sleep Baka turn must keep a visible WorkGroup anchor"
         );
         let c_final_work = c_final[0].work.as_ref().unwrap();
         assert!(c_final_work.slept);
@@ -5818,7 +6087,7 @@ mod readable_context_tail_tests {
         assert_eq!(
             c_early.len(),
             1,
-            "R3-3: early-attempt commentary + final sleep Bot turn must stay on lightweight WorkGroup path"
+            "R3-3: early-attempt commentary + final sleep Baka turn must stay on lightweight WorkGroup path"
         );
         let c_early_work = c_early[0].work.as_ref().unwrap();
         assert!(c_early_work.slept);

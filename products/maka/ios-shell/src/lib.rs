@@ -56,7 +56,8 @@ mod ios_platform {
     use maka_mobile_core::{
         attachments::MAX_BYTES,
         media::{
-            MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile, check_size, error,
+            DocumentGallery, MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile,
+            check_size, error,
         },
         platform::{AttachmentPlatform, BoxFuture, MobilePlatform},
     };
@@ -158,7 +159,7 @@ mod ios_platform {
                 || maka_mobile_core::media::document_name(mime, &name).is_some();
             Box::pin(async move {
                 if preview {
-                    media::ios::quick_look::show(file.path(), false, cancel)
+                    media::ios::quick_look::show(file.path(), false, cancel, None)
                         .await
                         .map(drop)
                 } else {
@@ -175,26 +176,62 @@ mod ios_platform {
             &self,
             blob: ImageData,
             item: PreviewItem,
+            gallery: Option<DocumentGallery>,
             cancel: CancellationToken,
         ) -> BoxFuture<Result<PreviewResult, JsError>> {
             Box::pin(async move {
-                if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
-                    return Err(error("Invalid document size"));
-                }
                 if cancel.is_cancelled() {
+                    if let Some(gallery) = &gallery {
+                        gallery.closed.cancel();
+                    }
                     return Ok(PreviewResult(None));
                 }
                 let (name, editable) = match item {
                     PreviewItem::Document(name) => (name, false),
                     PreviewItem::Markup(name) => (name.into(), true),
                 };
-                let file = StagedFile::write(name, blob).await?;
-                let result =
-                    media::ios::quick_look::show(file.path(), editable, cancel.clone()).await;
+                let mut gallery = match gallery {
+                    Some(g) => {
+                        let loading = StagedFile::write(
+                            format!("{}.txt", g.loading),
+                            ImageData::new(g.loading.clone()),
+                        )
+                        .await?;
+                        Some((g, loading))
+                    }
+                    None => None,
+                };
+                let file = media::ios::quick_look::stage_document(name, blob).await?;
+                let path = file.path().to_owned();
+                let mut files = std::collections::VecDeque::from([(
+                    gallery.as_ref().map_or(0, |(g, _)| g.index),
+                    file,
+                )]);
+                let result = media::ios::quick_look::show(
+                    &path,
+                    editable,
+                    cancel.clone(),
+                    gallery
+                        .as_mut()
+                        .map(|(g, pending)| (g, &mut files, pending.path())),
+                )
+                .await;
+                let loading = gallery.map(|(g, loading)| {
+                    // Mark normal dismissal before dropping the receiver, not after file cleanup.
+                    if result.is_ok() {
+                        g.closed.cancel();
+                    }
+                    loading
+                });
                 blocking(move || {
                     use std::io::Read;
 
-                    drop(file);
+                    if let Some(loading) = loading {
+                        loading.close().map_err(error)?;
+                    }
+                    for (_, file) in files {
+                        file.close().map_err(error)?;
+                    }
                     let Some(copy) = result? else {
                         return Ok(PreviewResult(None));
                     };

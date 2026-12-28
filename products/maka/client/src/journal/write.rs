@@ -319,24 +319,21 @@ async fn save_draft(
         return Err("invalid draft attachments".into());
     }
     let encoded_key = serde_json::to_string(key).map_err(error)?;
-    let previous: Option<(String, String)> =
-        sqlx::query_as("SELECT attachments, quotes FROM drafts WHERE owner=?")
+    let previous =
+        sqlx::query("SELECT revision, attachments, quotes, forwarded FROM drafts WHERE owner=?")
             .bind(&encoded_key)
             .fetch_optional(&mut *connection)
             .await
             .map_err(error)?;
-    let previous_quotes = previous.as_ref().map(|(_, quotes)| quotes.as_str());
     let quotes = match (edit.quotes, expected) {
         (Some(quotes), _) => {
-            if quotes.len() > 16 || quotes.iter().any(|quote| quote.text.trim().is_empty()) {
-                return Err("invalid draft quotes".into());
-            }
+            maka_agent_facts::input::validate_quotes(&quotes)?;
             quotes
         }
-        (None, Some(_)) => previous_quotes
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(error)?
+        (None, Some(_)) => previous
+            .as_ref()
+            .map(super::decode_quotes)
+            .transpose()?
             .unwrap_or_default(),
         (None, None) => Vec::new(),
     };
@@ -345,9 +342,8 @@ async fn save_draft(
     // metadata available for that CAS; consumed load still returns [].
     let mut admitted: Vec<DraftAttachment> = previous
         .as_ref()
-        .map(|(attachments, _)| serde_json::from_str(attachments))
-        .transpose()
-        .map_err(error)?
+        .map(|row| serde_json::from_str(row.try_get("attachments").map_err(error)?).map_err(error))
+        .transpose()?
         .unwrap_or_default();
     for id in &edit.settled_uploads {
         let row = sqlx::query("SELECT context,reference,receipt,abandoned FROM operations WHERE id=? AND domain=? AND deployment=? AND draft_owner=?")
@@ -373,24 +369,39 @@ async fn save_draft(
     {
         return Err("draft attachment differs from its original upload receipt".into());
     }
-    let encoded_quotes = serde_json::to_string(&quotes).map_err(error)?;
+    let reply_auto_mention = if edit.reply_to.as_deref().is_some_and(|id| !id.is_empty()) {
+        edit.reply_auto_mention
+            .filter(|mention| !mention.is_empty() && !edit.mentions.contains(mention))
+    } else {
+        None
+    };
+    let encoded_reply_auto_mention = super::encode_reply_auto_mention(
+        edit.reply_to.as_deref(),
+        reply_auto_mention.as_deref(),
+        expected,
+    )?;
+    let (encoded_quotes, forwarded) = super::encode_quotes(&quotes, expected)?;
     let row = if let Some(revision) = expected {
-            sqlx::query("UPDATE drafts SET revision=revision+1,text=?,attachments=?,mentions=?,reply_to=?,quotes=?,consumed=0 WHERE owner=? AND revision=? RETURNING revision,text,attachments,mentions,reply_to")
-                .bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_quotes).bind(&encoded_key).bind(revision as i64)
+            sqlx::query("UPDATE drafts SET revision=revision+1,text=?,attachments=?,mentions=?,reply_to=?,reply_auto_mention=?,quotes=?,forwarded=?,consumed=0 WHERE owner=? AND revision=? RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention")
+                .bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_reply_auto_mention).bind(encoded_quotes).bind(forwarded).bind(&encoded_key).bind(revision as i64)
                 .fetch_optional(&mut *connection).await.map_err(error)?
         } else {
-            sqlx::query("INSERT INTO drafts (owner,revision,text,attachments,mentions,reply_to,quotes) VALUES (?,1,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING revision,text,attachments,mentions,reply_to")
-                .bind(&encoded_key).bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_quotes)
+            sqlx::query("INSERT INTO drafts (owner,revision,text,attachments,mentions,reply_to,reply_auto_mention,quotes,forwarded) VALUES (?,1,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention")
+                .bind(&encoded_key).bind(edit.text).bind(attachments).bind(mentions).bind(edit.reply_to).bind(encoded_reply_auto_mention).bind(encoded_quotes).bind(forwarded)
                 .fetch_optional(&mut *connection).await.map_err(error)?
         }.ok_or("draft revision conflicts with a newer saved value")?;
+    let saved_mentions: Vec<String> =
+        serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+    let saved_reply_auto_mention = super::decode_reply_auto_mention(&row, &saved_mentions)?;
     Ok(Draft {
         quotes,
         revision: row.try_get::<i64, _>("revision").map_err(error)? as u64,
         text: row.try_get("text").map_err(error)?,
         attachments: serde_json::from_str(row.try_get("attachments").map_err(error)?)
             .map_err(error)?,
-        mentions: serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?,
+        mentions: saved_mentions,
         reply_to: row.try_get("reply_to").map_err(error)?,
+        reply_auto_mention: saved_reply_auto_mention,
     })
 }
 
@@ -421,7 +432,7 @@ async fn reserve_send(
     let owner = serde_json::to_string(&draft.key).map_err(error)?;
     reserve(connection, reservation).await?;
     let consumed = sqlx::query(
-        "UPDATE drafts SET consumed=1,text='',attachments='[]',mentions='[]',reply_to=NULL,quotes='[]' WHERE owner=? AND revision=? AND consumed=0",
+        "UPDATE drafts SET consumed=1,text='',attachments='[]',mentions='[]',reply_to=NULL,reply_auto_mention=NULL,quotes='[]',forwarded=NULL WHERE owner=? AND revision=? AND consumed=0",
     )
     .bind(&owner)
     .bind(draft.revision as i64)
@@ -498,7 +509,7 @@ async fn restore_send(
         serde_json::from_value(previous.correlation).map_err(error)?;
 
     let current = sqlx::query(
-        "SELECT revision,consumed,text,attachments,mentions,reply_to,quotes FROM drafts WHERE owner=?",
+        "SELECT revision,consumed,text,attachments,mentions,reply_to,reply_auto_mention,quotes,forwarded FROM drafts WHERE owner=?",
     )
     .bind(&owner)
     .fetch_optional(&mut *connection)
@@ -512,25 +523,41 @@ async fn restore_send(
     if actual_revision != expected {
         return Err("draft revision conflicts with a newer saved value".into());
     }
-    let (existing_text, mut next_attachments, mut next_mentions, existing_reply_to, mut quotes) =
-        match current {
-            Some(row) if row.try_get::<i64, _>("consumed").map_err(error)? == 0 => (
+    let (
+        existing_text,
+        mut next_attachments,
+        mut next_mentions,
+        existing_reply_to,
+        existing_reply_auto_mention,
+        mut quotes,
+    ) = match current {
+        Some(row) if row.try_get::<i64, _>("consumed").map_err(error)? == 0 => {
+            let existing_mentions: Vec<String> =
+                serde_json::from_str(row.try_get("mentions").map_err(error)?).map_err(error)?;
+            let existing_reply_auto_mention =
+                super::decode_reply_auto_mention(&row, &existing_mentions)?;
+            (
                 row.try_get::<String, _>("text").map_err(error)?,
                 serde_json::from_str::<Vec<DraftAttachment>>(
                     row.try_get("attachments").map_err(error)?,
                 )
                 .map_err(error)?,
-                serde_json::from_str::<Vec<String>>(row.try_get("mentions").map_err(error)?)
-                    .map_err(error)?,
+                existing_mentions,
                 row.try_get::<Option<String>, _>("reply_to")
                     .map_err(error)?,
-                serde_json::from_str::<Vec<maka_agent_facts::input::QuoteRef>>(
-                    row.try_get("quotes").map_err(error)?,
-                )
-                .map_err(error)?,
-            ),
-            _ => (String::new(), Vec::new(), Vec::new(), None, Vec::new()),
-        };
+                existing_reply_auto_mention,
+                super::decode_quotes(&row)?,
+            )
+        }
+        _ => (
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    };
 
     let restored_text = snapshot.draft.text;
     let next_text = if restored_text.is_empty() {
@@ -554,27 +581,57 @@ async fn restore_send(
         }
     }
     for quote in snapshot.draft.quotes {
-        if !quotes.contains(&quote) {
+        if quote.is_reply {
+            if !quotes.iter().any(|existing| existing.is_reply) {
+                quotes.insert(0, quote);
+            }
+            continue;
+        }
+        let present = match &quote.transcript {
+            Some(card) => quotes
+                .iter()
+                .any(|q| q.transcript.as_ref().is_some_and(|t| t.id == card.id)),
+            None => quotes.contains(&quote),
+        };
+        if !present {
             quotes.push(quote);
         }
     }
-    if quotes.len() > 16 {
-        return Err("restored draft exceeds the quote limit".into());
-    }
-    let encoded_quotes = serde_json::to_string(&quotes).map_err(error)?;
-    let next_reply_to = existing_reply_to.or(snapshot.draft.reply_to);
+    maka_agent_facts::input::validate_quotes(&quotes)?;
+    let (encoded_quotes, forwarded) = super::encode_quotes(&quotes, expected)?;
+    let (next_reply_to, next_reply_auto_mention) = if existing_reply_to
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+    {
+        (existing_reply_to, existing_reply_auto_mention)
+    } else {
+        (snapshot.draft.reply_to, snapshot.draft.reply_auto_mention)
+    };
+    let next_reply_auto_mention = if next_reply_to.as_deref().is_some_and(|id| !id.is_empty()) {
+        next_reply_auto_mention
+            .filter(|mention| !mention.is_empty() && !next_mentions.contains(mention))
+    } else {
+        None
+    };
+    let encoded_reply_auto_mention = super::encode_reply_auto_mention(
+        next_reply_to.as_deref(),
+        next_reply_auto_mention.as_deref(),
+        expected,
+    )?;
     let encoded_attachments = serde_json::to_string(&next_attachments).map_err(error)?;
     let encoded_mentions = serde_json::to_string(&next_mentions).map_err(error)?;
 
     let saved = if let Some(revision) = expected {
         sqlx::query(
-            "UPDATE drafts SET revision=revision+1,text=?,attachments=?,mentions=?,reply_to=?,quotes=?,consumed=0 WHERE owner=? AND revision=? RETURNING revision,text,attachments,mentions,reply_to",
+            "UPDATE drafts SET revision=revision+1,text=?,attachments=?,mentions=?,reply_to=?,reply_auto_mention=?,quotes=?,forwarded=?,consumed=0 WHERE owner=? AND revision=? RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention",
         )
         .bind(&next_text)
         .bind(&encoded_attachments)
         .bind(&encoded_mentions)
         .bind(&next_reply_to)
+        .bind(&encoded_reply_auto_mention)
         .bind(&encoded_quotes)
+        .bind(&forwarded)
         .bind(&owner)
         .bind(revision as i64)
         .fetch_optional(&mut *connection)
@@ -582,14 +639,16 @@ async fn restore_send(
         .map_err(error)?
     } else {
         sqlx::query(
-            "INSERT INTO drafts (owner,revision,text,attachments,mentions,reply_to,quotes) VALUES (?,1,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING revision,text,attachments,mentions,reply_to",
+            "INSERT INTO drafts (owner,revision,text,attachments,mentions,reply_to,reply_auto_mention,quotes,forwarded) VALUES (?,1,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING revision,text,attachments,mentions,reply_to,reply_auto_mention",
         )
         .bind(&owner)
         .bind(&next_text)
         .bind(&encoded_attachments)
         .bind(&encoded_mentions)
         .bind(&next_reply_to)
+        .bind(&encoded_reply_auto_mention)
         .bind(&encoded_quotes)
+        .bind(&forwarded)
         .fetch_optional(&mut *connection)
         .await
         .map_err(error)?
@@ -598,14 +657,18 @@ async fn restore_send(
 
     dismiss_send(connection, original).await?;
 
+    let saved_mentions: Vec<String> =
+        serde_json::from_str(saved.try_get("mentions").map_err(error)?).map_err(error)?;
+    let saved_reply_auto_mention = super::decode_reply_auto_mention(&saved, &saved_mentions)?;
     Ok(Draft {
         quotes,
         revision: saved.try_get::<i64, _>("revision").map_err(error)? as u64,
         text: saved.try_get("text").map_err(error)?,
         attachments: serde_json::from_str(saved.try_get("attachments").map_err(error)?)
             .map_err(error)?,
-        mentions: serde_json::from_str(saved.try_get("mentions").map_err(error)?).map_err(error)?,
+        mentions: saved_mentions,
         reply_to: saved.try_get("reply_to").map_err(error)?,
+        reply_auto_mention: saved_reply_auto_mention,
     })
 }
 
