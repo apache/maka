@@ -5202,5 +5202,10 @@
   "Original message is unavailable": "원본 메시지를 사용할 수 없습니다",
   "Return to previous position": "이전 위치로 돌아가기",
   "Clear search to clear finished automations": "완료된 자동화를 지우려면 검색어를 지우세요",
-  "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요."
+  "Could not copy to the clipboard. Select the link manually.": "클립보드에 복사하지 못했습니다. 링크를 직접 선택하세요.",
+  "Built-in Maka Server is on. Turn it off under {advanced} → {server}.": "내장 Maka Server가 켜져 있습니다. 먼저 「{advanced}」 → 「{server}」에서 꺼 주세요.",
+  "Server membership is invalid. Select {disconnect} under {computer}.": "서버 멤버십이 유효하지 않습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",
+  "This computer already belongs to a server. Select {disconnect} under {computer}.": "이 컴퓨터는 이미 서버에 가입되어 있습니다. 「{computer}」에서 「{disconnect}」를 선택하세요.",
+  "This link requires sharing this computer as a host. To connect without sharing, ask for a device invitation link.": "이 링크를 사용하려면 이 컴퓨터를 호스트로 공유해야 합니다. 공유하지 않고 연결하려면 기기용 초대 링크를 요청하세요.",
+  "Back to Remote Access": "원격 액세스로 돌아가기"
 }

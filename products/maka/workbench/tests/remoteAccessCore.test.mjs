@@ -27,9 +27,72 @@ import {
   computePairingCodeLayout,
   formatSasCode,
   isRemoteTurnOffUncertain,
+  parseJoinInviteRole,
+  resolveJoinRole,
   resolveQrChannels,
   resolveRemoteAccessAnchorSubpage,
 } from '../app/remoteAccessCore.ts';
+
+const joinInput = {
+  directoryRole: 'none',
+  fleet: { serverUrl: null },
+  inviteRole: null,
+  shareComputer: true,
+  busy: false,
+};
+
+test('sharing is available only when idle with no directory role', () => {
+  for (const directoryRole of ['none', 'builtin', 'invalidMembership']) {
+    for (const busy of [true, false]) {
+      const role = resolveJoinRole({ ...joinInput, directoryRole, busy });
+      assert.equal(role.showSwitch, true);
+      assert.equal(role.switchDisabled, busy || directoryRole !== 'none');
+    }
+  }
+});
+
+test('a pasted host invitation cannot submit as a device, even with a hidden switch', () => {
+  const inviteRole = parseJoinInviteRole('  maka://join?token=example&role=host#details  ');
+  assert.equal(inviteRole, 'host');
+  for (const directoryRole of ['builtin', 'invalidMembership', 'joined', undefined]) {
+    for (const fleet of [null, joinInput.fleet, { serverUrl: 'https://maka.example.com' }]) {
+      const role = resolveJoinRole({ ...joinInput, directoryRole, fleet, inviteRole });
+      assert.equal(role.submission, null);
+    }
+  }
+});
+
+test('a host invitation requires sharing even after a manual toggle', () => {
+  const input = { ...joinInput, inviteRole: parseJoinInviteRole('maka://join?role=host') };
+  assert.equal(resolveJoinRole(input).submission, 'host');
+  assert.equal(resolveJoinRole({ ...input, shareComputer: false }).submission, null);
+  assert.equal(resolveJoinRole({ ...input, shareComputer: false, fleet: null }).submission, 'host');
+});
+
+test('device, any, unscoped invitations and codes still allow device joins', () => {
+  for (const [link, expected] of [
+    ['maka://join?role=device', 'device'],
+    ['maka://join?role=any', 'any'],
+    ['maka://join', null],
+    ['123456', null],
+  ]) {
+    const inviteRole = parseJoinInviteRole(link);
+    assert.equal(inviteRole, expected);
+    for (const directoryRole of ['builtin', 'invalidMembership', 'joined']) {
+      assert.equal(
+        resolveJoinRole({ ...joinInput, directoryRole, inviteRole }).submission,
+        'device',
+      );
+    }
+    assert.equal(
+      resolveJoinRole({ ...joinInput, inviteRole, shareComputer: false }).submission,
+      'device',
+    );
+  }
+  for (const inviteRole of ['any', null]) {
+    assert.equal(resolveJoinRole({ ...joinInput, inviteRole }).submission, 'host');
+  }
+});
 
 test('computeAccessSummary distinguishes off, lan, public, and error states', () => {
   assert.equal(
