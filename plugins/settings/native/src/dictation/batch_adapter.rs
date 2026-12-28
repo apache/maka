@@ -38,6 +38,7 @@ use super::{
     encode_prepared_request, read_bounded_response_body, transcriber_for,
 };
 use futures_util::future::BoxFuture;
+use maka_agent_facts::configuration::policy::MAX_DICTATION_PROMPT_CHARS;
 use reqwest::{StatusCode, header::HeaderMap};
 use std::sync::Arc;
 
@@ -259,7 +260,17 @@ impl BatchTranscriberEngine {
         config: VoiceSessionConfig,
     ) -> Result<BatchVoiceSession, VoiceError> {
         config.validate()?;
-        if let Some(model) = self.endpoint.model.as_deref()
+        let transcriber_caps = self.transcriber.as_ref().capabilities();
+        let model = self
+            .endpoint
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if transcriber_caps.requires_model && model.is_none() {
+            return Err(TranscriptionError::MissingModel.into());
+        }
+        if let Some(model) = model
             && !self.transcriber.as_ref().supports_batch_model(model)
         {
             return Err(TranscriptionError::InvalidInput(
@@ -268,6 +279,7 @@ impl BatchTranscriberEngine {
             )
             .into());
         }
+        let hints = build_transcription_hints(&config)?;
         let engine_caps = self.capabilities();
         let effective_max_wav_bytes = config.max_audio_bytes.min(engine_caps.max_audio_bytes);
         if effective_max_wav_bytes < WAV_HEADER_BYTES + PCM16_BYTES_PER_SAMPLE {
@@ -275,13 +287,15 @@ impl BatchTranscriberEngine {
                 "Effective WAV byte limit is too small to hold audio data".into(),
             ));
         }
+        let effective_max_duration_ms = config.max_duration_ms.min(engine_caps.max_duration_ms);
         // Account for the 44-byte RIFF/WAVE header so encoded output never exceeds the ceiling.
         let max_pcm_bytes = (effective_max_wav_bytes - WAV_HEADER_BYTES) & !1;
         let lifecycle =
-            VoiceSessionStateMachine::new(config.format, max_pcm_bytes, config.max_duration_ms)?;
+            VoiceSessionStateMachine::new(config.format, max_pcm_bytes, effective_max_duration_ms)?;
 
         Ok(BatchVoiceSession {
             config,
+            hints,
             lifecycle,
             pcm_samples: Vec::new(),
             transcriber: self.transcriber.clone(),
@@ -295,6 +309,7 @@ impl BatchTranscriberEngine {
 /// Bounded PCM-buffering session that uploads a single WAV payload on `finish()`.
 pub struct BatchVoiceSession {
     config: VoiceSessionConfig,
+    hints: TranscriptionHints,
     lifecycle: VoiceSessionStateMachine,
     pcm_samples: Vec<i16>,
     transcriber: TranscriberRef,
@@ -362,42 +377,56 @@ impl VoiceSession for BatchVoiceSession {
 
             let samples = std::mem::take(&mut self.pcm_samples);
             let format = self.config.format;
-            let wav = encode_pcm16_wav(&samples, format)?;
-            drop(samples);
-
-            let audio = BatchAudio {
-                bytes: wav,
-                file_name: "speech.wav",
-                mime_type: "audio/wav",
-            };
-            let hints = build_transcription_hints(&self.config);
+            let hints = self.hints.clone();
             let transcriber = self.transcriber.clone();
             let endpoint = self.endpoint.clone();
+            let is_loopback = self.endpoint.is_loopback;
+            let network_policy = self.network_policy.clone();
+            let transport = Arc::clone(&self.transport);
 
-            let prepared = tokio::task::spawn_blocking(move || {
-                transcriber.as_ref().build_request(audio, &endpoint, &hints)
-            })
-            .await
-            .map_err(|_| {
-                TranscriptionError::InvalidInput("Invalid transcription payload".into())
-            })??;
-
-            let response = self
-                .transport
-                .send(
-                    prepared,
-                    self.endpoint.is_loopback,
-                    self.network_policy.clone(),
+            let outcome: Result<String, VoiceError> = async {
+                // Keep PCM -> WAV encoding and wire request construction off Tokio worker threads.
+                let prepared = tokio::task::spawn_blocking(
+                    move || -> Result<PreparedHttpRequest, VoiceError> {
+                        let wav = encode_pcm16_wav(&samples, format)?;
+                        drop(samples);
+                        let audio = BatchAudio {
+                            bytes: wav,
+                            file_name: "speech.wav",
+                            mime_type: "audio/wav",
+                        };
+                        Ok(transcriber
+                            .as_ref()
+                            .build_request(audio, &endpoint, &hints)?)
+                    },
                 )
-                .await?;
+                .await
+                .map_err(|_| {
+                    VoiceError::Transcription(TranscriptionError::InvalidInput(
+                        "Invalid transcription payload".into(),
+                    ))
+                })??;
 
-            let transcript = self.transcriber.as_ref().parse_response(
-                response.status,
-                &response.headers,
-                &response.body,
-            )?;
+                let response = transport
+                    .send(prepared, is_loopback, network_policy)
+                    .await?;
 
-            self.lifecycle.complete_finish(transcript, false)
+                let transcript = self.transcriber.as_ref().parse_response(
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                )?;
+                Ok(transcript)
+            }
+            .await;
+
+            match outcome {
+                Ok(transcript) => self.lifecycle.complete_finish(transcript, false),
+                Err(err) => {
+                    self.lifecycle.fail_finish();
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -407,7 +436,9 @@ impl VoiceSession for BatchVoiceSession {
     }
 }
 
-fn build_transcription_hints(config: &VoiceSessionConfig) -> TranscriptionHints {
+fn build_transcription_hints(
+    config: &VoiceSessionConfig,
+) -> Result<TranscriptionHints, VoiceError> {
     let language = config
         .language_hint
         .as_deref()
@@ -429,7 +460,15 @@ fn build_transcription_hints(config: &VoiceSessionConfig) -> TranscriptionHints 
         (None, true) => None,
     };
 
-    TranscriptionHints { language, prompt }
+    if let Some(combined) = prompt.as_deref()
+        && combined.chars().count() > MAX_DICTATION_PROMPT_CHARS
+    {
+        return Err(VoiceError::InvalidConfig(format!(
+            "Combined prompt_hint and vocabulary_hints exceed {MAX_DICTATION_PROMPT_CHARS} characters"
+        )));
+    }
+
+    Ok(TranscriptionHints { language, prompt })
 }
 
 #[cfg(test)]
@@ -814,5 +853,187 @@ mod tests {
             .err()
             .expect("realtime-only model must be rejected by batch adapter");
         assert_eq!(err.code(), "dictation_invalid_input");
+    }
+
+    #[tokio::test]
+    async fn batch_adapter_clamps_duration_to_engine_capability_ceiling() {
+        let transcriber = Arc::new(MockSpeechTranscriber::new(OPENAI_MAX_WAV_BYTES));
+        let transport = Arc::new(MockBatchTransport::new("ok"));
+        let engine = BatchTranscriberEngine::with_custom_transcriber(
+            "duration_cap_batch",
+            Arc::clone(&transcriber) as Arc<dyn SpeechTranscriber + Send + Sync>,
+            sample_endpoint(DictationProtocol::OpenaiAudioTranscriptions),
+            maka_network::Policy::default(),
+            Arc::clone(&transport) as Arc<dyn BatchHttpTransport>,
+        );
+
+        // Request 300 s (allowed by VoiceSessionConfig), but engine capability caps at 120 s.
+        let config = VoiceSessionConfig {
+            max_duration_ms: 300_000,
+            ..Default::default()
+        };
+        let mut session = engine.start_batch_session(config).unwrap();
+
+        // Push 12 x 10 s chunks (120 s exact, 3.84 MiB PCM < 25 MiB cap).
+        for i in 0..12u64 {
+            let chunk = AudioChunk::pcm_16khz_mono(vec![1i16; 160_000], Some(i * 10_000)).unwrap();
+            session.push_audio(chunk).await.unwrap();
+        }
+
+        // Pushing 1 more sample exceeds the clamped 120_000 ms engine capability ceiling.
+        let err = session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![1i16], Some(120_000)).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VoiceError::DurationLimitExceeded {
+                limit_ms: DEFAULT_MAX_SESSION_DURATION_MS,
+                attempted_ms: DEFAULT_MAX_SESSION_DURATION_MS + 1,
+            }
+        );
+        assert_eq!(transcriber.build_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn batch_adapter_enforces_combined_prompt_char_ceiling() {
+        let transcriber = Arc::new(MockSpeechTranscriber::new(OPENAI_MAX_WAV_BYTES));
+        let transport = Arc::new(MockBatchTransport::new("ok"));
+        let engine = BatchTranscriberEngine::with_custom_transcriber(
+            "prompt_cap_batch",
+            Arc::clone(&transcriber) as Arc<dyn SpeechTranscriber + Send + Sync>,
+            sample_endpoint(DictationProtocol::OpenaiAudioTranscriptions),
+            maka_network::Policy::default(),
+            Arc::clone(&transport) as Arc<dyn BatchHttpTransport>,
+        );
+
+        // Exact 1024-char combined prompt ("a"*1019 + ", " + "xyz" == 1024) succeeds.
+        let exact_config = VoiceSessionConfig {
+            prompt_hint: Some("a".repeat(MAX_DICTATION_PROMPT_CHARS - 5)),
+            vocabulary_hints: vec!["xyz".into()],
+            ..Default::default()
+        };
+        assert!(engine.start_batch_session(exact_config).is_ok());
+
+        // 1025-char combined prompt ("a"*1020 + ", " + "xyz" == 1025) fails closed.
+        let overflow_combined = VoiceSessionConfig {
+            prompt_hint: Some("a".repeat(MAX_DICTATION_PROMPT_CHARS - 4)),
+            vocabulary_hints: vec!["xyz".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.start_batch_session(overflow_combined),
+            Err(VoiceError::InvalidConfig(_))
+        ));
+
+        // Vocabulary-only hints whose joined length exceeds 1024 chars also fail closed.
+        let vocab_overflow = VoiceSessionConfig {
+            vocabulary_hints: (0..20)
+                .map(|i| format!("term_{i:02}_{}", "x".repeat(52)))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.start_batch_session(vocab_overflow),
+            Err(VoiceError::InvalidConfig(_))
+        ));
+    }
+
+    struct FailingBatchTransport;
+
+    impl BatchHttpTransport for FailingBatchTransport {
+        fn send(
+            &self,
+            _prepared: PreparedHttpRequest,
+            _is_loopback: bool,
+            _network_policy: maka_network::Policy,
+        ) -> BoxFuture<'_, Result<RawHttpResponse, TranscriptionError>> {
+            Box::pin(async {
+                Err(TranscriptionError::Transport {
+                    code: "dictation_transport_error",
+                    message: "simulated network failure".into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_adapter_finish_failure_converges_to_failed_terminal_state() {
+        let transcriber = Arc::new(MockSpeechTranscriber::new(OPENAI_MAX_WAV_BYTES));
+        let engine = BatchTranscriberEngine::with_custom_transcriber(
+            "failing_batch",
+            Arc::clone(&transcriber) as Arc<dyn SpeechTranscriber + Send + Sync>,
+            sample_endpoint(DictationProtocol::OpenaiAudioTranscriptions),
+            maka_network::Policy::default(),
+            Arc::new(FailingBatchTransport),
+        );
+
+        let mut session = engine
+            .start_batch_session(VoiceSessionConfig::default())
+            .unwrap();
+        session
+            .push_audio(AudioChunk::pcm_16khz_mono(vec![500; 320], None).unwrap())
+            .await
+            .unwrap();
+
+        let err = session.finish().await.unwrap_err();
+        assert_eq!(err.code(), "dictation_transport_error");
+        assert_eq!(session.state(), VoiceSessionState::Failed);
+        assert_eq!(session.buffered_pcm_bytes(), 0);
+
+        // Failed session is terminal: cancel() must not emit a stale Cancelled event.
+        assert_eq!(session.cancel(), None);
+        assert_eq!(session.state(), VoiceSessionState::Failed);
+        assert_eq!(
+            session
+                .push_audio(AudioChunk::pcm_16khz_mono(vec![1; 16], None).unwrap())
+                .await
+                .unwrap_err(),
+            VoiceError::SessionFinished
+        );
+        assert_eq!(
+            session.finish().await.unwrap_err(),
+            VoiceError::SessionFinished
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_adapter_validates_requires_model_upfront_on_start_session() {
+        let transcriber = Arc::new(MockSpeechTranscriber::new(OPENAI_MAX_WAV_BYTES));
+        let transport = Arc::new(MockBatchTransport::new("never"));
+
+        for missing_model in [None, Some("   ".to_owned())] {
+            let mut endpoint = sample_endpoint(DictationProtocol::OpenaiAudioTranscriptions);
+            endpoint.model = missing_model;
+            let engine = BatchTranscriberEngine::with_custom_transcriber(
+                "missing_model_batch",
+                Arc::clone(&transcriber) as Arc<dyn SpeechTranscriber + Send + Sync>,
+                endpoint,
+                maka_network::Policy::default(),
+                Arc::clone(&transport) as Arc<dyn BatchHttpTransport>,
+            );
+
+            let err = engine
+                .start_session(VoiceSessionConfig::default())
+                .await
+                .err()
+                .expect("requires_model=true transcriber must reject missing model upfront");
+            assert_eq!(
+                err,
+                VoiceError::Transcription(TranscriptionError::MissingModel)
+            );
+        }
+
+        // Protocols with requires_model=false (e.g. DeepSeek) allow model=None.
+        let mut deepseek_endpoint = sample_endpoint(DictationProtocol::DeepseekToolsAsr);
+        deepseek_endpoint.model = None;
+        let deepseek_engine =
+            BatchTranscriberEngine::new(deepseek_endpoint, maka_network::Policy::default());
+        assert!(
+            deepseek_engine
+                .start_session(VoiceSessionConfig::default())
+                .await
+                .is_ok()
+        );
     }
 }

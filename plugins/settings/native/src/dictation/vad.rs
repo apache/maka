@@ -412,6 +412,9 @@ impl<D: VadDetector> EndpointTracker<D> {
             }
             EndpointState::Silence | EndpointState::SpeechPending => None,
         };
+        self.processed_samples = self
+            .processed_samples
+            .saturating_add(self.residual.len() as u64);
         self.state = EndpointState::Silence;
         self.residual.clear();
         self.consecutive_speech_samples = 0;
@@ -744,5 +747,46 @@ mod tests {
             })
         );
         assert_eq!(tracker.state(), EndpointState::Silence);
+    }
+
+    #[test]
+    fn endpoint_tracker_flush_with_partial_frame_preserves_monotonic_timestamps() {
+        let config = VadConfig {
+            frame_duration_ms: 20, // 320 samples per frame
+            speech_threshold: 0.05,
+            min_speech_ms: 40,
+            silence_hangover_ms: 200,
+            max_utterance_ms: 5_000,
+        };
+        let vad = EnergyVadDetector::from_config(&config).unwrap();
+        let mut tracker = EndpointTracker::new(config, vad).unwrap();
+
+        // Push 110 ms of speech (1760 samples = 5 full frames + 160 residual samples).
+        let first_events = tracker.push_samples(&tone_samples(110, 9_000));
+        assert_eq!(
+            first_events,
+            vec![EndpointEvent::SpeechStarted { start_ms: 0 }]
+        );
+
+        // Flush advances processed_samples across the 160 residual samples to 110 ms.
+        let flushed = tracker.flush();
+        assert_eq!(
+            flushed,
+            Some(EndpointEvent::EndpointReached {
+                range_ms: UtteranceRangeMs {
+                    start_ms: 0,
+                    end_ms: 110,
+                },
+                reason: EndpointReason::ExplicitFlush,
+            })
+        );
+        assert_eq!(tracker.processed_duration_ms(), 110);
+
+        // Subsequent speech starts strictly at >= 110 ms without timestamp regression.
+        let next_events = tracker.push_samples(&tone_samples(60, 9_000));
+        assert_eq!(
+            next_events,
+            vec![EndpointEvent::SpeechStarted { start_ms: 110 }]
+        );
     }
 }

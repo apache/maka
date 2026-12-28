@@ -493,6 +493,7 @@ pub enum VoiceSessionState {
     Active,
     Finishing,
     Finished,
+    Failed,
     Cancelled,
 }
 
@@ -685,17 +686,29 @@ impl VoiceSessionStateMachine {
                 Ok(TranscriptEvent::Final { text, refined })
             }
             VoiceSessionState::Cancelled => Err(VoiceError::SessionCancelled),
-            VoiceSessionState::Finished => Err(VoiceError::SessionFinished),
+            VoiceSessionState::Finished | VoiceSessionState::Failed => {
+                Err(VoiceError::SessionFinished)
+            }
             VoiceSessionState::Active => Err(VoiceError::InvalidState(
                 "complete_finish called before begin_finish".into(),
             )),
         }
     }
 
+    /// Converge an in-flight `Finishing` session into the terminal `Failed` state
+    /// so subsequent `cancel()` calls return `None` instead of emitting a stale `Cancelled`.
+    pub fn fail_finish(&mut self) {
+        if self.state == VoiceSessionState::Finishing {
+            self.state = VoiceSessionState::Failed;
+            self.last_stable_prefix.clear();
+            self.latest_partial = None;
+        }
+    }
+
     /// Idempotently cancel the session.
     ///
     /// Returns `Some(TranscriptEvent::Cancelled)` on the first transition to `Cancelled`,
-    /// and `None` if already cancelled or already finished.
+    /// and `None` if already cancelled, finished, or failed.
     pub fn cancel(&mut self) -> Option<TranscriptEvent> {
         match self.state {
             VoiceSessionState::Active | VoiceSessionState::Finishing => {
@@ -704,7 +717,9 @@ impl VoiceSessionStateMachine {
                 self.latest_partial = None;
                 Some(TranscriptEvent::Cancelled)
             }
-            VoiceSessionState::Cancelled | VoiceSessionState::Finished => None,
+            VoiceSessionState::Cancelled
+            | VoiceSessionState::Finished
+            | VoiceSessionState::Failed => None,
         }
     }
 
@@ -712,9 +727,9 @@ impl VoiceSessionStateMachine {
         match self.state {
             VoiceSessionState::Active => Ok(()),
             VoiceSessionState::Cancelled => Err(VoiceError::SessionCancelled),
-            VoiceSessionState::Finishing | VoiceSessionState::Finished => {
-                Err(VoiceError::SessionFinished)
-            }
+            VoiceSessionState::Finishing
+            | VoiceSessionState::Finished
+            | VoiceSessionState::Failed => Err(VoiceError::SessionFinished),
         }
     }
 }
@@ -1399,5 +1414,23 @@ mod tests {
         );
         // Second explicit flush with no active speech is None.
         assert_eq!(session.flush_endpoint().await.unwrap(), None);
+    }
+
+    #[test]
+    fn state_machine_fail_finish_converges_to_failed_and_suppresses_stale_cancel() {
+        let mut sm =
+            VoiceSessionStateMachine::new(AudioFormat::PCM_16KHZ_MONO, 4096, 1000).unwrap();
+        sm.begin_finish().unwrap();
+        assert_eq!(sm.state(), VoiceSessionState::Finishing);
+
+        sm.fail_finish();
+        assert_eq!(sm.state(), VoiceSessionState::Failed);
+        assert_eq!(sm.cancel(), None);
+        assert_eq!(sm.state(), VoiceSessionState::Failed);
+        assert_eq!(sm.ensure_active().unwrap_err(), VoiceError::SessionFinished);
+        assert_eq!(
+            sm.complete_finish("late".into(), false).unwrap_err(),
+            VoiceError::SessionFinished
+        );
     }
 }
