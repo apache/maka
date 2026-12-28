@@ -33,10 +33,10 @@ use objc2::runtime::AnyObject;
 use objc2::{Encode, Encoding, class, msg_send};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDataProvider, CGImage};
-use objc2_foundation::{NSArray, NSDictionary, NSLocale, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSLocale, NSNumber, NSString};
 
 use super::tree::{Node, Snapshot, Value, clean};
-use crate::sight::{self, Pixels};
+use crate::sight::{self, Area, Pixels};
 
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
@@ -211,8 +211,6 @@ impl Eyes {
     /// The pictures that go with what the model is told next, and whether the window shows the
     /// same as when the model saw it last.
     pub fn pictures(&self) -> (Vec<Vec<u8>>, bool) {
-        /// One pixel of so many may differ: a clock or a count that goes on is no effect.
-        const FEW: usize = 400;
         let screens = self.screens.take();
         let Some((window, _)) = self.window.get() else {
             return (Vec::new(), false);
@@ -231,6 +229,55 @@ impl Eyes {
             }
         })
         .unwrap_or_default()
+    }
+
+    /// Whether the window draws itself and nothing of it can be seen.
+    pub fn is_hidden(&self) -> bool {
+        self.window
+            .get()
+            .is_some_and(|(window, frame)| autoreleasepool(|_| is_hidden(window, frame)))
+    }
+
+    /// The picture of the window as it is now, to tell later what a press did.
+    pub fn state(&self) -> Option<Pixels> {
+        let (window, _) = self.window.get()?;
+        autoreleasepool(|_| pixels_of(&*capture(window)?))
+    }
+
+    /// Whether a press at `place` has shown something since `before`: what stands around the place
+    /// differs, or more of the window than a clock or a count that goes on.
+    pub fn answered(&self, before: &Pixels, place: CGPoint) -> bool {
+        const AROUND: f64 = 24.0;
+        const SOME: usize = 30;
+        let (Some((_, frame)), Some(now)) = (self.window.get(), self.state()) else {
+            return true;
+        };
+        let scale = now.width as f64 / frame.size.width;
+        let (x, y) = (place.x - frame.origin.x, place.y - frame.origin.y);
+        let at = |points: f64| (points * scale).max(0.0) as usize;
+        let around = Area {
+            left: at(x - AROUND),
+            top: at(y - AROUND),
+            right: at(x + AROUND),
+            bottom: at(y + AROUND),
+        };
+        now.changed_in(before, around) > SOME || now.changed(before) * FEW >= now.width * now.height
+    }
+
+    /// Whether a place is in a list beside the main part: a press there opens something, and what
+    /// is typed next goes into it.
+    pub fn is_in_list(&self, before: &Pixels, place: CGPoint) -> bool {
+        let Some((_, frame)) = self.window.get() else {
+            return false;
+        };
+        let scale = frame.size.width / before.width as f64;
+        let panes = panes(&before.edges((40.0 / scale) as usize), scale, frame);
+        let wide = |pane: &(f64, f64)| pane.1 - pane.0;
+        let widest = panes.iter().map(wide).fold(0.0, f64::max);
+        panes
+            .iter()
+            .find(|(left, right)| (*left..*right).contains(&place.x))
+            .is_some_and(|pane| wide(pane) > BAR && wide(pane) < widest)
     }
 
     /// Whether the window is one that only a picture shows.
@@ -354,6 +401,9 @@ impl Eyes {
         Some(reading)
     }
 }
+
+/// One pixel of so many may differ: a clock or a count that goes on is no effect.
+const FEW: usize = 400;
 
 /// The widest bar of icons, in points.
 const BAR: f64 = 100.0;
@@ -817,6 +867,73 @@ fn picture(window: u32, options: u32) -> Option<CFRetained<CGImage>> {
     let image = unsafe { capture(null, ONLY_THIS_WINDOW, window, WITHOUT_SHADOW | options) };
     // SAFETY: see above.
     NonNull::new(image).map(|image| unsafe { CFRetained::from_raw(image) })
+}
+
+/// Whether nothing of a window can be seen: others cover it, or it is minimised or on another
+/// desktop. Some apps that draw themselves then keep each press for the moment they are seen.
+pub fn is_hidden(window: u32, frame: CGRect) -> bool {
+    const ON_SCREEN: u32 = 1 << 0;
+    /// So many places across and down are looked at.
+    const PLACES: usize = 24;
+    let Some(windows) = windows(ON_SCREEN) else {
+        return false;
+    };
+    let number = |of: &Info, key: &str| {
+        of.objectForKey(&NSString::from_str(key))?
+            .downcast::<NSNumber>()
+            .ok()
+    };
+    let is_it =
+        |of: &Info| number(of, "kCGWindowNumber").is_some_and(|number| number.as_u32() == window);
+    // From the front to the back.
+    let Some(at) = windows.iter().position(|of| is_it(&of)) else {
+        return true;
+    };
+    let above: Vec<CGRect> = windows
+        .iter()
+        .take(at)
+        // Panels that float over all apps, such as our own, are not solid.
+        .filter(|of| number(of, "kCGWindowLayer").is_some_and(|layer| layer.as_i64() == 0))
+        .filter(|of| number(of, "kCGWindowAlpha").is_some_and(|alpha| alpha.as_f64() > 0.99))
+        .filter_map(|of| {
+            let bounds = of.objectForKey(&NSString::from_str("kCGWindowBounds"))?;
+            let bounds = bounds.downcast::<NSDictionary>().ok()?;
+            // SAFETY: the window server keys the bounds of a window by strings.
+            let bounds = unsafe { Retained::cast_unchecked::<Info>(bounds) };
+            let side = |key: &str| number(&bounds, key).map(|number| number.as_f64());
+            Some(CGRect {
+                origin: CGPoint {
+                    x: side("X")?,
+                    y: side("Y")?,
+                },
+                size: CGSize {
+                    width: side("Width")?,
+                    height: side("Height")?,
+                },
+            })
+        })
+        .collect();
+    (0..PLACES * PLACES).all(|place| {
+        let share = |at: usize| (at as f64 + 0.5) / PLACES as f64;
+        let point = CGPoint {
+            x: frame.origin.x + share(place % PLACES) * frame.size.width,
+            y: frame.origin.y + share(place / PLACES) * frame.size.height,
+        };
+        above.iter().any(|over| super::contains(over, point))
+    })
+}
+
+type Info = NSDictionary<NSString, AnyObject>;
+
+/// What the window server tells of the windows, from the front to the back.
+fn windows(options: u32) -> Option<Retained<NSArray<Info>>> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C-unwind" {
+        fn CGWindowListCopyWindowInfo(options: u32, window: u32) -> *mut NSArray<Info>;
+    }
+    // SAFETY: plain arguments; the list comes with a +1 retain count, and each window in it is a
+    // dictionary with strings as keys.
+    unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(options, 0)) }
 }
 
 /// A picture as an argument of a message.

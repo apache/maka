@@ -55,17 +55,22 @@ impl Pixels {
 
     /// How many pixels a person would see to differ from `before`.
     pub fn changed(&self, before: &Pixels) -> usize {
+        self.changed_in(before, self.whole())
+    }
+
+    /// The same in one part of the picture.
+    pub fn changed_in(&self, before: &Pixels, part: Area) -> usize {
         const SEEN: u32 = 24;
         if (self.width, self.height) != (before.width, before.height) {
             return self.width * self.height;
         }
-        (0..self.height)
+        (part.top..part.bottom.min(self.height))
             .map(|y| {
                 let line = |of: &Pixels| y * of.row..y * of.row + of.width * 4;
                 if self.bytes[line(self)] == before.bytes[line(before)] {
                     return 0;
                 }
-                (0..self.width)
+                (part.left..part.right.min(self.width))
                     .filter(|&x| apart(self.at(x, y), before.at(x, y)) > SEEN)
                     .count()
             })

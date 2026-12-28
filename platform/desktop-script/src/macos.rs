@@ -55,6 +55,7 @@ use crate::guard;
 use crate::presence::{self, Person, QUIET, Senses, Way};
 use crate::prompt;
 use crate::script::{Command, Direction, Frame, Line, Selector, Span};
+use crate::sight::Pixels;
 
 use apps::App;
 pub use apps::only as only_apps;
@@ -198,6 +199,8 @@ struct Target {
     /// The app opens the addresses of the web: its windows hold pages, and its commands leave them.
     is_browser: bool,
     translations: HashMap<String, Vec<String>>,
+    /// A press did nothing while the app was behind others.
+    only_in_front: bool,
 }
 
 impl Target {
@@ -718,6 +721,7 @@ impl MacDesktop {
             builds_late: hides_its_tree,
             is_browser,
             translations: HashMap::new(),
+            only_in_front: false,
         });
         self.keep_awake();
         self.watcher.tap(self.target()?.app.pid);
@@ -2118,8 +2122,19 @@ impl MacDesktop {
             let at = Instant::now();
             let posted = self.input.posted;
             let shown = picture::shown_already(&snapshot.nodes, index);
+            let drawn = snapshot.nodes[index].drawn.is_some();
+            if drawn && self.come_out(&permit)? {
+                // The window may show something else than the one that nobody saw did.
+                continue;
+            }
+            let before = drawn.then(|| self.eyes.state()).flatten();
             match self.press(&snapshot, index, &permit) {
                 Ok(()) => {
+                    if let Some(before) = before
+                        && shown.is_none()
+                    {
+                        self.see_through(&snapshot, index, before, &permit)?;
+                    }
                     if shown.is_some_and(|part| self.press_closed(&part)) {
                         // The row stands where it was. A failure leaves the part empty, which
                         // the next line tells.
@@ -2194,6 +2209,110 @@ impl MacDesktop {
                 }
             }
         }
+    }
+
+    /// Sees to it that a press in a window that draws itself did something. An app may ignore a
+    /// press while it is not in front and tell nobody: then it comes to the front and the press
+    /// is made again.
+    fn see_through(
+        &mut self,
+        snapshot: &Snapshot,
+        index: usize,
+        before: Pixels,
+        permit: &Permit,
+    ) -> Result<(), Stop> {
+        let place = center(&snapshot.nodes[index].frame);
+        if self.answers(&before, place) {
+            return Ok(());
+        }
+        let name = snapshot.nodes[index].value_text().unwrap_or_default();
+        let app = self.target()?.app.clone();
+        let in_list = self.eyes.is_in_list(&before, place);
+        let mut state = before;
+        if input::front_pid() != Some(app.pid) {
+            self.come_forward(permit)?;
+            if !in_list && guard::commits(&name) {
+                return Err(self.stop_here(format!(
+                    "the press on {name:?} showed no effect while {} was behind other windows. The app is in front now. It was not pressed again, as it may have worked: look whether it did",
+                    app.name
+                )));
+            }
+            state = self.eyes.state().unwrap_or(state);
+            self.press(snapshot, index, permit)
+                .map_err(|_| Stop::new(format!("{name:?} cannot be clicked")))?;
+            if self.answers(&state, place) {
+                if let Some(target) = &mut self.target {
+                    target.only_in_front = true;
+                }
+                return Ok(());
+            }
+        }
+        if in_list {
+            return Err(self.stop_here(format!(
+                "the press on {name:?} changed nothing in the window. It is open already, or the app did not take the press: look which it is before you type"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Waits until a press at `place` shows something, or has had its time to.
+    fn answers(&self, before: &Pixels, place: CGPoint) -> bool {
+        const TIME: Duration = Duration::from_millis(700);
+        let at = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(30));
+            if self.eyes.answered(before, place) {
+                return true;
+            }
+            if at.elapsed() > TIME {
+                return false;
+            }
+        }
+    }
+
+    /// Brings a window that draws itself to the front when it would not take input where it is: an
+    /// app may keep each press and key for a covered window until the window is seen, and do them
+    /// all then. True when the window was brought there.
+    fn come_out(&mut self, permit: &Permit) -> Result<bool, Stop> {
+        let target = self.target()?;
+        let away = input::front_pid() != Some(target.app.pid);
+        let comes = away && (target.only_in_front || self.eyes.is_hidden());
+        if comes {
+            self.come_forward(permit)?;
+        }
+        Ok(comes)
+    }
+
+    /// Brings the app to the front once the person has let go of the keys and the mouse: what they
+    /// type must not land in it.
+    fn come_forward(&mut self, permit: &Permit) -> Result<(), Stop> {
+        const LET_GO: Duration = Duration::from_secs(2);
+        const PATIENCE: Duration = Duration::from_secs(20);
+        const ARRIVES: Duration = Duration::from_secs(3);
+        let app = self.target()?.app.clone();
+        let start = Instant::now();
+        while input::hardware_idle() < LET_GO {
+            if self.input.stopped() || start.elapsed() > PATIENCE {
+                return Err(Stop::new(format!(
+                    "{} takes clicks only in front, and the person was at the keyboard or the mouse, so it was not brought there",
+                    app.name
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        apps::present(&app, permit).map_err(|error| {
+            Stop::new(format!("{} did not come to the front: {error}", app.name))
+        })?;
+        let asked = Instant::now();
+        while input::front_pid() != Some(app.pid) {
+            if asked.elapsed() > ARRIVES {
+                return Err(Stop::new(format!("{} did not come to the front", app.name)));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The window draws itself once more as the active one.
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
     }
 
     /// Whether a press on the row of what was open has emptied the part that showed it. A chat
@@ -2642,6 +2761,7 @@ impl MacDesktop {
             })
             .collect();
         at = Instant::now();
+        self.come_out(&permit)?;
         self.keys(pid, &keys, into_text || drawn, &permit)?;
         self.pending = Some(Pending {
             event: Some(self.input.posted),
@@ -5328,6 +5448,7 @@ impl MacDesktop {
         else {
             return self.scroll(selector, direction, amount, gate);
         };
+        self.come_out(&permit)?;
         self.roll(snapshot, index, direction, amount, &permit)?;
         Ok(Outcome::Done)
     }
@@ -5459,6 +5580,7 @@ impl MacDesktop {
             else {
                 continue;
             };
+            self.come_out(&permit)?;
             self.roll(snapshot.clone(), index, Direction::Down, step, &permit)?;
             self.catch_up();
             let Some(now) = self.rest_after(&snapshot)? else {
