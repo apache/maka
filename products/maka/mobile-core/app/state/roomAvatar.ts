@@ -29,6 +29,7 @@ import type { RoomAction } from './sessions';
 
 export type RoomAvatarTarget = Extract<RoomAction, { kind: 'set_member_avatar' }>['target'];
 import { hostQuery } from '../bridge';
+import { activeHostInfo } from './hostPool';
 import { tr } from '../locale';
 
 export const MAX_ROOM_AVATAR_BYTES = 5 * 1024 * 1024;
@@ -38,8 +39,8 @@ const AVATAR_CACHE_LIMIT = 128;
 const urlCache = new Map<string, string>();
 const inFlight = new Map<string, Promise<string | null>>();
 
-function cacheKey(rootId: string, sessionId: string, avatarId: string): string {
-  return rootId + '\0' + sessionId + '\0' + avatarId;
+function cacheKey(rootId: string, sessionId: string, avatarId: string, scope?: string): string {
+  return JSON.stringify([rootId, sessionId, avatarId, scope ?? null]);
 }
 
 function storeCachedUrl(key: string, url: string) {
@@ -67,20 +68,25 @@ export function cachedRoomAvatarUrl(
   rootId: string | undefined,
   sessionId: string | undefined,
   avatarId: string | null | undefined,
+  scope?: string,
 ): string | null {
   if (!rootId || !sessionId || !avatarId) return null;
-  return touchCachedUrl(cacheKey(rootId, sessionId, avatarId));
+  return touchCachedUrl(cacheKey(rootId, sessionId, avatarId, scope));
 }
 
 export function loadRoomAvatarUrl(
   rootId: string,
   sessionId: string,
   avatarId: string,
+  options?: { scope?: string; generation?: number },
 ): Promise<string | null> {
-  const key = cacheKey(rootId, sessionId, avatarId);
+  const key = cacheKey(rootId, sessionId, avatarId, options?.scope);
   const hit = touchCachedUrl(key);
   if (hit) return Promise.resolve(hit);
-  const pending = inFlight.get(key);
+  const generation = options?.generation ?? activeHostInfo(rootId)?.generation;
+  if (generation === undefined) return Promise.resolve(null);
+  const flightKey = JSON.stringify([key, generation]);
+  const pending = inFlight.get(flightKey);
   if (pending) return pending;
 
   const task = (async (): Promise<string | null> => {
@@ -100,6 +106,7 @@ export function loadRoomAvatarUrl(
           'attachmentImage',
           input,
           rootId,
+          generation,
         );
         if (page.kind !== 'ready') return null;
         if (page.totalBytes <= 0 || page.totalBytes > MAX_DOWNLOAD_AVATAR_BYTES) return null;
@@ -124,10 +131,10 @@ export function loadRoomAvatarUrl(
     } catch {
       return null;
     } finally {
-      inFlight.delete(key);
+      inFlight.delete(flightKey);
     }
   })();
-  inFlight.set(key, task);
+  inFlight.set(flightKey, task);
   return task;
 }
 

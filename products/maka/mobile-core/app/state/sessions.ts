@@ -56,6 +56,7 @@ import {
 } from './hostPool';
 import { tr } from '../locale';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
+import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
 import { hapticNotification, hapticSelection } from './preferences';
 import {
@@ -310,7 +311,7 @@ interface SessionSubscription {
   headRequest?: { watchRevision?: string };
   bakaRequest?: object;
   restartingBaka?: Promise<ScopedSession>;
-  roomsRequest?: Promise<JoinedRooms>;
+  roomsRequest?: { computer: RoomComputer };
 }
 
 interface CatalogHead {
@@ -1265,13 +1266,16 @@ export type JoinedRoom = { rootId: string } & Pick<
   'sessionId' | 'membershipId' | 'title' | 'hostName' | 'mode' | 'localSessionId'
 >;
 const joinedByHost = signal<
-  Record<string, { generation: number } & (JoinedRooms | { error: string })>
+  Record<string, { generation: number; computer: RoomComputer } & (JoinedRooms | { error: string })>
 >({});
 
 export const scopedJoinedRooms = computed(() =>
   scopedHosts().flatMap(({ rootId, hostName }) => {
     const group = joinedByHost()[rootId];
-    return group && activeHostInfo(rootId)?.generation === group.generation
+    const connection = activeHostInfo(rootId);
+    return group &&
+      connection?.generation === group.generation &&
+      group.computer.matches(hostById(rootId), connection.generation)
       ? [{ rootId, hostName, ...group }]
       : [];
   }),
@@ -1280,6 +1284,8 @@ export const scopedJoinedRooms = computed(() =>
 export async function refreshJoinedRooms(rootId: string) {
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
+  const computer = roomComputer(hostById(rootId), sub.connectionGeneration);
+  if (!computer || !computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation)) return;
   const request = hostQuery<JoinedRooms>(
     'agent',
     'joinedRooms',
@@ -1287,12 +1293,17 @@ export async function refreshJoinedRooms(rootId: string) {
     rootId,
     sub.connectionGeneration,
   );
-  sub.roomsRequest = request;
+  const current = { computer };
+  sub.roomsRequest = current;
   const group = await request.catch((cause) => ({ error: errorMessage(cause) }));
-  if (activeSubscriptions.get(rootId) === sub && sub.roomsRequest === request)
+  if (
+    activeSubscriptions.get(rootId) === sub &&
+    sub.roomsRequest === current &&
+    computer.matches(hostById(rootId), activeHostInfo(rootId)?.generation)
+  )
     joinedByHost.update((previous) => ({
       ...previous,
-      [rootId]: { generation: sub.connectionGeneration, ...group },
+      [rootId]: { generation: sub.connectionGeneration, computer, ...group },
     }));
 }
 
@@ -1526,10 +1537,16 @@ export function startSessionsStore() {
     pruneForgottenHosts(bakasByHost, saved);
     pruneForgottenHosts(joinedByHost, saved);
     for (const {
-      host: { rootId, hostName },
+      host,
       connection: { generation },
     } of current) {
-      if (activeSubscriptions.has(rootId)) continue;
+      const { rootId, hostName } = host;
+      const existing = activeSubscriptions.get(rootId);
+      if (existing) {
+        if (!existing.roomsRequest?.computer.matches(host, generation))
+          untracked(() => void refreshJoinedRooms(rootId));
+        continue;
+      }
       const sub: SessionSubscription = {
         connectionGeneration: generation,
         catalogWatchError: signal<string | null>(null),

@@ -1023,6 +1023,8 @@
   "You may not receive notifications when Maka is in the background or disconnected.": "Vous risquez de ne pas recevoir de notifications si Maka est en arrière-plan ou déconnectée.",
   "Join Room": "Rejoindre le salon",
   "Join from": "Rejoindre depuis",
+  "Go back and choose the Room again.": "Revenez en arrière et sélectionnez à nouveau le salon.",
+  "The computer’s identity changed. Choose again to preview the invitation.": "L’identité de l’ordinateur a changé. Sélectionnez à nouveau un ordinateur pour afficher l’invitation.",
   "Only this Room is shared.": "Seul ce salon est partagé.",
   "Chat only": "Discussion uniquement",
   "Collaboration": "Collaboration",
