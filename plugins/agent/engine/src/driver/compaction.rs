@@ -561,6 +561,7 @@ impl Engine {
     pub(super) async fn checkpoint_for_next_run(
         &self,
         view: &RunView,
+        ports: &dyn crate::ports::DriverPorts,
     ) -> Result<Option<ContentBlob>, RunError> {
         if view.cancelled_by_risk
             || !view.compaction_frontier_is_closed()
@@ -584,6 +585,7 @@ impl Engine {
                 run: view.run,
                 attempt,
             },
+            ports,
         )
         .await?
         .as_ref()
@@ -596,6 +598,7 @@ impl Engine {
         &self,
         view: &RunView,
         origin: SummaryOrigin,
+        ports: &dyn crate::ports::DriverPorts,
     ) -> Result<Option<CompactedContext>, RunError> {
         let original = self.store.model_attempt(origin.run, origin.attempt).await?;
         if let Some(reference) = &view.baseline {
@@ -725,6 +728,7 @@ impl Engine {
                 None => CheckpointMode::PreTurn,
             }
         };
+        let memory_projection = ports.refresh_memory_for_compaction(view).await?;
         let compacted = CompactedContext {
             summary_origin: (origin.run != view.run).then_some(origin),
             source_capture: request.source_capture,
@@ -737,6 +741,7 @@ impl Engine {
                 summary_step_id: original.step,
             },
             native,
+            memory_projection,
         };
         compacted.validate().map_err(unsupported)?;
         Ok(Some(compacted))

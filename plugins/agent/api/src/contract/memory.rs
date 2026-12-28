@@ -17,89 +17,156 @@
  * under the License.
  */
 
-pub use maka_agent_facts::memory::*;
+pub use maka_agent_facts::memory::{
+    LoadedMemory, LoadedMemoryKind, MemoryPage, MemoryRecord, MemorySource, RecallFact,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoriesFilter {
+    #[default]
+    All,
+    Pinned,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoriesRead {
+    #[serde(default)]
+    pub filter: MemoriesFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub include_expired: bool,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryRead {
-    pub scope: MemoryScope,
-    pub id: MemoryId,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum MemoryChange {
+    Create {
+        content: String,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+    },
+    Update {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default)]
+        clear_expires_at: bool,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageMemoryAction {
+    /// Save a concise, self-contained personal memory.
+    Add,
+    /// Update an existing memory by short ID prefix or full ID.
+    Update,
+    /// Permanently delete a memory by short ID prefix or full ID.
+    Delete,
+    /// List or search existing memories cleanly without chat noise.
+    List,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoriesRead {
-    pub scope: MemoryScope,
-    pub after: Option<MemoryId>,
-    pub limit: u32,
+pub struct ManageMemory {
+    pub action: ManageMemoryAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_date: Option<String>,
+    #[serde(default)]
+    pub clear_expiry: bool,
+    #[serde(default)]
+    pub pinned_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemorySectionRead {
-    pub scope: MemoryScope,
-    pub section: MemorySection,
-    pub after: Option<MemoryId>,
-    pub limit: u32,
+pub struct MemoryCounts {
+    pub pinned: u64,
+    pub max_pinned: u64,
+    pub hot: u64,
+    pub total: u64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryPage {
-    pub records: Vec<MemoryRecord>,
-    pub next: Option<MemoryId>,
+pub struct ManageMemoryListItem {
+    pub id: String,
+    pub content: String,
+    pub pinned: bool,
+    pub source: MemorySource,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryChange {
-    pub scope: MemoryScope,
-    pub edit: MemoryEdit,
-    pub resolution: Option<MemoryResolution>,
+pub struct ManageMemoryResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub counts: MemoryCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<ManageMemoryListItem>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryHistoryRead {
-    pub scope: MemoryScope,
-    pub id: MemoryId,
-    pub after: Option<MemoryRevision>,
-    pub limit: u32,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryHistoryPage {
-    pub versions: Vec<MemoryVersion>,
-    pub next: Option<MemoryRevision>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryEvidenceRead {
-    pub scope: MemoryScope,
-    pub id: MemoryId,
-    pub assertion: MemoryRevision,
-    pub after: Option<u64>,
-    pub limit: u32,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryEvidencePage {
-    pub evidence: Vec<MemoryEvidence>,
-    pub next: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryResolution {
-    pub session_id: Option<String>,
-    pub model: crate::contract::ModelSelection,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReconcileMemories {
-    pub scope: MemoryScope,
-    pub writes: Vec<MemoryWrite>,
-    pub resolution: Option<MemoryResolution>,
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum MemoryResult {
+    Saved { memory: MemoryRecord },
+    Deleted { id: String },
+    NotFound { id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -108,73 +175,3 @@ pub struct LoadedMemoriesRead {
     pub session_id: String,
     pub run_id: maka_agent_facts::durable::RunId,
 }
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExtractMemories {
-    pub session_id: String,
-    pub model: crate::contract::ModelSelection,
-    pub scope: MemoryScope,
-    pub range: MemoryExtractionRange,
-    pub intent: MemoryExtractionIntent,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryExtractionRange {
-    /// Exclusive lower bound of the authorized history range.
-    pub after_sequence: u64,
-    /// Inclusive upper bound identifying an exact committed history boundary.
-    pub through_sequence: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MemoryExtractionIntent {
-    Remember { instruction: String },
-    Organize,
-}
-
-/// The Host derives the instruction, model and source range from the calling Run.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RememberConversation {
-    #[serde(default)]
-    pub scope: ConversationMemoryScope,
-    #[serde(default)]
-    pub mode: ConversationMemoryMode,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConversationMemoryScope {
-    #[default]
-    Project,
-    Personal,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConversationMemoryMode {
-    #[default]
-    Remember,
-    Organize,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetAutomaticMemory {
-    pub session_id: String,
-    pub enabled: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AutomaticMemoryRead {
-    pub session_id: String,
-    pub before_sequence: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RequestMemoryExtraction {}

@@ -36,6 +36,7 @@ import {
   fontSizes,
 } from './ui';
 import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
@@ -44,6 +45,7 @@ type Attachment = {
   quickLauncher?: boolean;
   editor(): ComposerEditor | null;
   draft(): string;
+  quotes?(): readonly QuoteRef[];
   selection(): { start: number; end: number };
   active(): boolean;
   send(text: string, previous: string): void;
@@ -293,6 +295,7 @@ function controller(id: string, open: () => Recording) {
       sendOnFinish = send;
       phase.set('upload');
       const original = view;
+      const quotes = original?.quotes?.();
       try {
         const text = await native.finish();
         if (recorder !== native) return;
@@ -315,7 +318,7 @@ function controller(id: string, open: () => Recording) {
           if (!result && original === view && original.active()) {
             const message = expected.slice(0, range.start) + text + expected.slice(range.end);
             cancel();
-            if (send) original.send(message, expected);
+            if (send && original.quotes?.() === quotes) original.send(message, expected);
             return;
           }
         }

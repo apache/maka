@@ -332,7 +332,7 @@ async fn channel_discord_real_host_js_boundary_roundtrip_and_zero_secret_leak() 
             _dir,
             root,
             store,
-            bot_key,
+            baka_key,
             deployment,
             client,
             host_stop: stop,
@@ -363,7 +363,7 @@ async fn channel_discord_real_host_js_boundary_roundtrip_and_zero_secret_leak() 
                 json!({
                     "id": account_id,
                     "expectedRevision": 0,
-                    "installationId": [bot_key],
+                    "installationId": [baka_key],
                     "providerPackage": "maka.channel.discord",
                     "channelKind": "discord",
                     "enabled": true,
@@ -501,7 +501,7 @@ async fn channel_discord_real_host_js_boundary_roundtrip_and_zero_secret_leak() 
             let conn = rusqlite::Connection::open(&settings_db_path).unwrap();
             let status: String = conn
                 .query_row(
-                    "SELECT status FROM channel_outbox WHERE account_id = ? AND bot_outbox_sequence = 1",
+                    "SELECT status FROM channel_outbox WHERE account_id = ? AND baka_outbox_sequence = 1",
                     [account_id.to_string()],
                     |r| r.get(0),
                 )

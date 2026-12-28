@@ -83,23 +83,7 @@ impl AssistantBatch {
         let producer = self.producer.take();
         let mut parts = std::mem::take(&mut self.parts);
         let tool_outputs = std::mem::take(&mut self.tool_outputs);
-        let keep_reasoning_only = attempt.is_some_and(|id| {
-            prefix_attempt == Some(id)
-                || view
-                    .attempts
-                    .get(&id)
-                    .and_then(|state| state.closed.as_ref())
-                    .is_some_and(|closed| {
-                        closed.outcome == maka_agent_facts::accounting::Outcome::Success
-                            && closed.protocol.get("finishReason")
-                                != Some(&json!(maka_agent_facts::model::ModelFinishReason::Length))
-                    })
-        });
-        let has_committed_output = !tool_outputs.is_empty()
-            || parts
-                .iter()
-                .any(|part| !matches!(part, AssistantPart::Reasoning { .. }));
-        if !keep_reasoning_only && !has_committed_output {
+        if !should_keep_assistant_batch(attempt, prefix_attempt, view, &parts, &tool_outputs) {
             return Ok(());
         }
         if !parts.is_empty() {
@@ -126,8 +110,34 @@ impl AssistantBatch {
     }
 }
 
+pub(crate) fn should_keep_assistant_batch(
+    attempt: Option<ModelAttemptId>,
+    prefix_attempt: Option<ModelAttemptId>,
+    view: &RunView,
+    parts: &[AssistantPart],
+    tool_outputs: &[Message],
+) -> bool {
+    let keep_reasoning_only = attempt.is_some_and(|id| {
+        prefix_attempt == Some(id)
+            || view
+                .attempts
+                .get(&id)
+                .and_then(|state| state.closed.as_ref())
+                .is_some_and(|closed| {
+                    closed.outcome == maka_agent_facts::accounting::Outcome::Success
+                        && closed.protocol.get("finishReason")
+                            != Some(&json!(maka_agent_facts::model::ModelFinishReason::Length))
+                })
+    });
+    let has_committed_output = !tool_outputs.is_empty()
+        || parts
+            .iter()
+            .any(|part| !matches!(part, AssistantPart::Reasoning { .. }));
+    keep_reasoning_only || has_committed_output
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FailureNote {
+pub(crate) enum FailureNote {
     Include,
     Omit,
 }
@@ -277,6 +287,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 driver.media_projection(modalities),
                                 true,
                                 source.message.origin.as_ref(),
+                                (driver.include_user_message_ids
+                                    && source.message.origin.is_none())
+                                .then_some(source.message.message_id.as_str()),
                                 &driver.resources,
                                 &driver.cancellation,
                             )
@@ -333,6 +346,15 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     return Ok(None);
                 }
                 Box::pin(async move {
+                    if driver.exclude_memory_tools
+                        && matches!(
+                            part,
+                            ModelPart::ToolCall { call }
+                                if maka_agent_state::recall::is_manage_memory_tool_name(&call.name)
+                        )
+                    {
+                        return Ok(());
+                    }
                     if !allowed_attempts.contains(attempt) {
                         assistant.flush(view, prefix_attempt, messages).await?;
                         messages.append(Message::user(format!("Late original-model observation (data only, not a replayable assistant item; no completion inferred):\n{}",serde_json::to_string(&json!({"attempt":attempt,"part":part})).map_err(RunError::Json)?))).await?;
@@ -431,10 +453,21 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 })
             }
             Fact::ToolResultAccepted { tool, outcome, .. } => Box::pin(async move {
-                let key = (driver.live_replay(reader, view.run)
+                let exclude_memory = driver.exclude_memory_tools;
+                let cached_call = tool_calls.get(tool).cloned();
+                if exclude_memory {
+                    let call = match cached_call.clone() {
+                        Some(call) => call,
+                        None => reader.tool_call(view.run, tool).await?,
+                    };
+                    if maka_agent_state::recall::is_manage_memory_tool_name(&call.name) {
+                        return Ok(());
+                    }
+                }
+                let key = (!exclude_memory
+                    && driver.live_replay(reader, view.run)
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
                 .then_some((fact.id, modalities));
-                let cached_call = tool_calls.get(tool).cloned();
                 let projected = driver
                     .replay_cache
                     .tool_result(&driver.resources, key, async {
@@ -445,7 +478,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                         if call.provider_executed {
                             return Ok(None);
                         }
-                        let output = driver
+                        let mut output = driver
                             .project_accepted_fact(
                                 reader,
                                 view,
@@ -457,6 +490,10 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 preloaded,
                             )
                             .await?;
+                        if exclude_memory && call.name == "Recall" {
+                            let recall_json = load_recall_output_json(reader, view.run, fact).await;
+                            strip_memory_facts_from_tool_output(&mut output, recall_json.as_ref());
+                        }
                         Ok(Some(ReplayedTool {
                             message: tool_message(&call, output),
                             requests_compaction: call.name == crate::owner::compaction::TOOL
@@ -525,11 +562,13 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             .flush(self.view, self.prefix_attempt, self.messages)
             .await?;
         let cells = self.recorded.cells.values().cloned().collect();
+        let has_steering = !self.recorded.steering.is_empty();
         Ok((
             ReplayedTail {
                 cells,
                 compaction_request: self.compaction_request,
                 last_emitted_attempt: self.assistant.last_emitted_attempt,
+                has_steering,
             },
             self.recorded,
             self.allowed_attempts,
@@ -679,7 +718,9 @@ async fn unaccepted_tool_output(
     })))
 }
 
-fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
+pub(crate) mod readonly;
+
+pub(crate) fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
     let mut message = Message::tool(call.id.clone(), call.name.clone(), output);
     if let Message::Tool { content, .. } = &mut message {
         content[0].provider_options = call.provider_options.clone();
@@ -689,7 +730,7 @@ fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message {
 
 const MAX_FAILED_TURN_DIAGNOSTIC_CHARS: usize = 512;
 
-fn failed_turn_note(
+pub(crate) fn failed_turn_note(
     language: maka_agent_facts::language::Language,
     diagnostic: Option<&str>,
 ) -> String {
@@ -712,5 +753,61 @@ fn failed_turn_note(
             maka_agent_facts::i18n::driver::failed_turn_note_with_reason(language, reason)
         }
         None => maka_agent_facts::i18n::driver::failed_turn_note(language).into(),
+    }
+}
+
+pub(crate) async fn load_recall_output_json(
+    reader: &HistorySource<'_>,
+    run: maka_agent_facts::durable::RunId,
+    fact: &maka_agent_facts::durable::RecordedFact,
+) -> Option<serde_json::Value> {
+    let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
+        return None;
+    };
+    let accepted: maka_agent_facts::tool_output::AcceptedToolResult =
+        reader.decode(run, result).await.ok()?;
+    let maka_agent_facts::tool_output::AcceptedToolResult::Local { result: ret_ref } = accepted
+    else {
+        return None;
+    };
+    let returned: maka_agent_facts::artifact::ToolReturn<
+        maka_agent_facts::tool_output::ReturnedToolResult,
+    > = reader.decode(run, &ret_ref).await.ok()?;
+    match returned.body.output {
+        maka_agent_facts::tool_output::ToolOutput::Json(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn sanitize_recall_text(text: &str, recall_json: Option<&serde_json::Value>) -> Option<String> {
+    if let Some(json) = recall_json
+        && let Some(stripped) =
+            maka_agent_state::recall::sanitize_recall_text_with_facts_json(text, json)
+    {
+        return Some(stripped);
+    }
+    maka_agent_state::recall::strip_recall_memory_facts(text)
+}
+
+pub(crate) fn strip_memory_facts_from_tool_output(
+    output: &mut ToolOutput,
+    recall_json: Option<&serde_json::Value>,
+) {
+    match output {
+        ToolOutput::Text(value) | ToolOutput::ErrorText(value) => {
+            if let Some(stripped) = sanitize_recall_text(value, recall_json) {
+                *value = stripped;
+            }
+        }
+        ToolOutput::Content(parts) => {
+            for part in parts {
+                if let maka_model::prompt::ContentPart::Text { text, .. } = part
+                    && let Some(stripped) = sanitize_recall_text(text, recall_json)
+                {
+                    *text = stripped;
+                }
+            }
+        }
+        ToolOutput::Json(_) | ToolOutput::ErrorJson(_) => {}
     }
 }

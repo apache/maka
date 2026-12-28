@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_VISIBLE_WORKER_PILLS, shownWorkers } from '../app/botWorkerStatus.ts';
+import { DEFAULT_VISIBLE_WORKER_PILLS, shownWorkers } from '../app/bakaWorkerStatus.ts';
 import {
   collectReservedSlashTriggers,
   createPendingTemplateInsert,
@@ -797,7 +797,7 @@ test('pinnedPromptPillState reflects sendBlock for send and insert pills and hid
     },
   );
 
-  // When !canInsert (reloading or read-only archived Bot), pill is truly disabled and omits executable hints.
+  // When !canInsert (reloading or read-only archived Baka), pill is truly disabled and omits executable hints.
   assert.deepEqual(
     pinnedPromptPillState({
       template: sendTpl,

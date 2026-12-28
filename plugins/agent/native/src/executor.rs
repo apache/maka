@@ -106,6 +106,7 @@ pub(crate) struct Executors {
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     package_id: String,
     activation: String,
+    memory_refresh: Option<external::ExternalMemoryRefresh>,
 }
 pub(super) enum ActiveDelivery {
     Steer,
@@ -126,6 +127,10 @@ impl Executors {
             Implementation::External(owner) => Some(owner.clone()),
             _ => None,
         }
+    }
+
+    pub(crate) fn memory_refresh(&self) -> Option<&external::ExternalMemoryRefresh> {
+        self.memory_refresh.as_ref()
     }
 
     pub fn capture_with_router(
@@ -208,11 +213,13 @@ impl Executors {
                 return Err("agent_executor_name_ambiguous".into());
             }
         }
+        let memory_refresh = external::ExternalMemoryRefresh::from_context(context)?;
         Ok(Self {
             backends: result,
             root_router,
             package_id: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
+            memory_refresh,
         })
     }
     pub fn active_delivery(
@@ -336,6 +343,7 @@ impl Executors {
                 router,
                 package_id: self.package_id.clone(),
                 activation: self.activation.clone(),
+                memory_refresh: self.memory_refresh.clone(),
             });
             return Ok(Backend {
                 accepted: Accepted {

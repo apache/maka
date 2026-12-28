@@ -32,7 +32,7 @@ import {
 import {
   buildMessageExportHtml,
   buildSuggestedExportTitle,
-  exportMessageFromBotMessage,
+  exportMessageFromBakaMessage,
   exportMessageFromHistoryRow,
   exportMessageFromRoomMessage,
   formatMessagesAsMarkdown,
@@ -43,7 +43,7 @@ import {
   sanitizeDownloadFilename,
 } from '../app/messageExport.ts';
 import {
-  botSelectionId,
+  bakaSelectionId,
   clearMessageExportSelection,
   countSelectedExportables,
   createInitialMessageExportSelection,
@@ -51,10 +51,10 @@ import {
   exitMessageExportSelection,
   exitMessageExportSelectionIfEpoch,
   historySelectionId,
-  isBotMessageExportable,
+  isBakaMessageExportable,
   isHistoryRowExportable,
   isRoomMessageExportable,
-  parseBotSelectionId,
+  parseBakaSelectionId,
   parseHistorySelectionId,
   selectOrderedExportables,
   toggleMessageExportSelection,
@@ -62,7 +62,7 @@ import {
 
 const SAMPLE_TS = Date.UTC(2026, 11, 10, 9, 30, 0);
 
-test('adapters map history rows, bot messages, and room messages into ExportMessage', () => {
+test('adapters map history rows, baka messages, and room messages into ExportMessage', () => {
   const fromHistory = exportMessageFromHistoryRow(
     {
       key: 'row-1',
@@ -86,28 +86,28 @@ test('adapters map history rows, bot messages, and room messages into ExportMess
   assert.equal(fromHistory.conversationTitle, 'Architecture Review');
   assert.equal(fromHistory.attachments?.length, 1);
 
-  const fromBot = exportMessageFromBotMessage(
+  const fromBaka = exportMessageFromBakaMessage(
     {
       sequence: 7,
-      messageId: 'bot-7',
+      messageId: 'baka-7',
       text: 'Scheduled check finished.',
       at: SAMPLE_TS,
     },
-    { botLabel: 'Baka', conversationTitle: 'Daily Digest' },
+    { bakaLabel: 'Baka', conversationTitle: 'Daily Digest' },
   );
-  assert.equal(fromBot.role, 'bot');
-  assert.equal(fromBot.author, 'Baka');
+  assert.equal(fromBaka.role, 'baka');
+  assert.equal(fromBaka.author, 'Baka');
   assert.equal(
-    exportMessageFromBotMessage({
+    exportMessageFromBakaMessage({
       sequence: 8,
-      messageId: 'bot-8',
+      messageId: 'baka-8',
       text: 'Fallback label check.',
       at: SAMPLE_TS,
     }).author,
     'Baka',
   );
-  assert.equal(fromBot.timestamp, SAMPLE_TS);
-  assert.equal(fromBot.conversationTitle, 'Daily Digest');
+  assert.equal(fromBaka.timestamp, SAMPLE_TS);
+  assert.equal(fromBaka.conversationTitle, 'Daily Digest');
 
   const fromRoomAgent = exportMessageFromRoomMessage(
     {
@@ -509,8 +509,8 @@ test('exportability predicates exclude blank, tool, streaming, sending, and dele
     false,
   );
 
-  assert.equal(isBotMessageExportable({ text: 'Done' }), true);
-  assert.equal(isBotMessageExportable({ text: ' \n\t ' }), false);
+  assert.equal(isBakaMessageExportable({ text: 'Done' }), true);
+  assert.equal(isBakaMessageExportable({ text: ' \n\t ' }), false);
 
   assert.equal(isRoomMessageExportable({ content: { text: 'Hi' } }), true);
   assert.equal(
@@ -529,16 +529,16 @@ test('selectOrderedExportables preserves chronological order regardless of selec
   const timeline = [
     { id: historySelectionId('1'), text: 'First user', exportable: true },
     { id: historySelectionId('2'), text: 'Tool step', exportable: false },
-    { id: botSelectionId(1), text: 'First bot', exportable: true },
+    { id: bakaSelectionId(1), text: 'First baka', exportable: true },
     { id: historySelectionId('3'), text: 'Second user', exportable: true },
-    { id: botSelectionId(2), text: 'Deleted or empty', exportable: false },
+    { id: bakaSelectionId(2), text: 'Deleted or empty', exportable: false },
     { id: historySelectionId('4'), text: 'Second assistant', exportable: true },
   ];
 
-  assert.notEqual(historySelectionId('1'), botSelectionId(1));
+  assert.notEqual(historySelectionId('1'), bakaSelectionId(1));
 
   let state = enterMessageExportSelection(historySelectionId('4'));
-  state = toggleMessageExportSelection(state, botSelectionId(1));
+  state = toggleMessageExportSelection(state, bakaSelectionId(1));
   state = toggleMessageExportSelection(state, historySelectionId('2'));
   state = toggleMessageExportSelection(state, historySelectionId('1'));
 
@@ -551,7 +551,7 @@ test('selectOrderedExportables preserves chronological order regardless of selec
   );
   assert.deepEqual(
     ordered.map((item) => item.text),
-    ['First user', 'First bot', 'Second assistant'],
+    ['First user', 'First baka', 'Second assistant'],
   );
   assert.equal(
     countSelectedExportables(
@@ -567,12 +567,12 @@ test('selectOrderedExportables preserves chronological order regardless of selec
 test('selection ID parsers and countSelectedExportables handle early-exit, deduplication, and empty inputs', () => {
   assert.equal(parseHistorySelectionId(historySelectionId('m42')), 'm42');
   assert.equal(parseHistorySelectionId('row:'), null);
-  assert.equal(parseHistorySelectionId('bot:1'), null);
+  assert.equal(parseHistorySelectionId('baka:1'), null);
 
-  assert.equal(parseBotSelectionId(botSelectionId(7)), 7);
-  assert.equal(parseBotSelectionId('bot:'), null);
-  assert.equal(parseBotSelectionId('bot:abc'), null);
-  assert.equal(parseBotSelectionId('row:7'), null);
+  assert.equal(parseBakaSelectionId(bakaSelectionId(7)), 7);
+  assert.equal(parseBakaSelectionId('baka:'), null);
+  assert.equal(parseBakaSelectionId('baka:abc'), null);
+  assert.equal(parseBakaSelectionId('row:7'), null);
 
   let inspected = 0;
   const items = [
@@ -618,7 +618,7 @@ test('selection ID parsers and countSelectedExportables handle early-exit, dedup
 test('buildMessageExportHtml renders multi-message header count, role layering, and escapes count label', () => {
   const messages = [
     { role: 'user', author: 'You', timestamp: SAMPLE_TS, markdown: 'Question one' },
-    { role: 'bot', author: 'Maka', timestamp: SAMPLE_TS + 1000, markdown: 'Bot summary' },
+    { role: 'baka', author: 'Maka', timestamp: SAMPLE_TS + 1000, markdown: 'Baka summary' },
     {
       role: 'assistant',
       author: 'Reviewer',
@@ -638,7 +638,7 @@ test('buildMessageExportHtml renders multi-message header count, role layering, 
   assert.ok(html.includes('class="card-head"'));
   assert.ok(html.includes('class="msg-count-pill">3 messages &lt;b&gt;ok&lt;/b&gt;</span>'));
   assert.ok(html.includes('<article class="msg role-user">'));
-  assert.ok(html.includes('<article class="msg role-bot">'));
+  assert.ok(html.includes('<article class="msg role-baka">'));
   assert.ok(html.includes('<article class="msg role-assistant">'));
   assert.equal((html.match(/<article class="msg /g) ?? []).length, 3);
 

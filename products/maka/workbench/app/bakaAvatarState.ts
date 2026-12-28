@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { ObservedState } from './botTranscriptCore';
+import type { ObservedState } from './bakaTranscriptCore';
 
 /**
  * Five visual states for the sidebar Baka entry avatar, ordered by precedence:
@@ -44,42 +44,42 @@ export type BakaReceiptsInput =
   | null
   | undefined;
 
-export type BakaRemoteBotInput = {
-  /** Outbox unread flag (the sole source of truth for Bot unread notifications). */
+export type BakaRemoteBakaInput = {
+  /** Outbox unread flag (the sole source of truth for Baka unread notifications). */
   readonly unread: boolean;
   readonly openChoiceCount: number;
   readonly session?: BakaSessionSnapshot | null;
   /** Live active workers without sticky sidebar-retained snapshots; preferred when provided. */
   readonly activeWorkers?: readonly BakaSessionSnapshot[];
   readonly workers: readonly BakaSessionSnapshot[];
-  /** Live transient worker receipt states observed for this root's Bot workers. */
+  /** Live transient worker receipt states observed for this root's Baka workers. */
   readonly workerReceipts?: BakaReceiptsInput;
 };
 
 export type DeriveBakaAvatarStateInput = {
   /** Local Baka's own session snapshot (independent of sidebar archive filter). */
-  readonly localBotSession?: BakaSessionSnapshot | null;
+  readonly localBakaSession?: BakaSessionSnapshot | null;
   /** Live active direct child workers of local Baka (excluding sticky retained snapshots). */
   readonly localWorkers?: readonly BakaSessionSnapshot[];
-  /** Live transient worker receipt states observed for the currently mounted Bot host. */
+  /** Live transient worker receipt states observed for the currently mounted Baka host. */
   readonly localReceipts?: BakaReceiptsInput;
   /** Local unresolved choice cards + waiting workers count. */
   readonly localOpenChoiceCount?: number;
   /** Whether local Baka has unread outbox messages (ignoring active-selection exclusion). */
-  readonly localBotUnread?: boolean;
+  readonly localBakaUnread?: boolean;
   /** Multi-computer fleet scope; omitted in single-root mode. */
   readonly fleet?: {
     readonly localRootId: string | null;
     /** Currently active/mounted root in the workbench (used when localRootId is null, e.g. Web). */
     readonly activeRootId?: string | null;
     readonly roots: readonly BakaRemoteRootInput[];
-    readonly botStates: ReadonlyMap<string, BakaRemoteBotInput>;
+    readonly bakaStates: ReadonlyMap<string, BakaRemoteBakaInput>;
     readonly computerFilter: string | null;
     /** Root whose Baka view is currently open, suppressing only the `has-news` state. */
     readonly excludeUnreadRootId?: string | null;
   } | null;
   /** Single-root shortcut: true when the local Baka view is currently open. */
-  readonly localBotSelected?: boolean;
+  readonly localBakaSelected?: boolean;
 };
 
 function isLiveSession(
@@ -92,7 +92,7 @@ function isLiveSession(
  * Persistent failure applies only to Baka's own session when its latest run failed
  * and remains unread (cleared automatically when the user opens Baka and marks it read).
  */
-function isUnhandledBotFailure(session: BakaSessionSnapshot | null | undefined): boolean {
+function isUnhandledBakaFailure(session: BakaSessionSnapshot | null | undefined): boolean {
   if (!isLiveSession(session)) return false;
   return (
     session.activity === 'idle' &&
@@ -126,16 +126,16 @@ function iterReceipts(receipts: BakaReceiptsInput): Iterable<ObservedState> | nu
  * Whether a local SessionSurface needs its own independent active_or_unread root subscription
  * to preserve local Baka's live state across sidebar filter switches (e.g. Archived / Needs you).
  */
-export function needsStandaloneBotSelfCatalog(input: {
+export function needsStandaloneBakaSelfCatalog(input: {
   readonly hasAppActiveOrUnread: boolean;
-  readonly hasBotSession: boolean;
+  readonly hasBakaSession: boolean;
   readonly hasFleet: boolean;
   readonly fleetLocalRootId: string | null;
   readonly hostRootId: string;
 }): boolean {
-  if (input.hasAppActiveOrUnread || !input.hasBotSession) return false;
+  if (input.hasAppActiveOrUnread || !input.hasBakaSession) return false;
   // Desktop/Terminal fleets exclude their own localRootId from rootCatalog, whereas
-  // Web fleets have localRootId === null and observe every root via rootCatalog.watchBotSelf.
+  // Web fleets have localRootId === null and observe every root via rootCatalog.watchBakaSelf.
   return !input.hasFleet || input.fleetLocalRootId === input.hostRootId;
 }
 
@@ -162,23 +162,23 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
   };
 
   const inspectRoot = (
-    botSelf: BakaSessionSnapshot | null | undefined,
+    bakaSelf: BakaSessionSnapshot | null | undefined,
     activeWorkers: readonly BakaSessionSnapshot[],
     receipts: BakaReceiptsInput,
     openChoiceCount: number,
     outboxUnread: boolean,
     suppressNews: boolean,
   ) => {
-    if (isUnhandledBotFailure(botSelf)) hasFailed = true;
+    if (isUnhandledBakaFailure(bakaSelf)) hasFailed = true;
     for (const worker of activeWorkers) {
       if (isSessionWaiting(worker)) hasWaiting = true;
       if (isSessionWorking(worker)) hasThinking = true;
     }
     inspectReceipts(receipts);
-    if (openChoiceCount > 0 || isSessionWaiting(botSelf)) hasWaiting = true;
-    if (isSessionWorking(botSelf)) hasThinking = true;
-    // Bot notifies unread strictly through its outbox (see unread.ts); silent wakeups
-    // setting botSelf.hasUnread without outboxUnread must not trigger has-news.
+    if (openChoiceCount > 0 || isSessionWaiting(bakaSelf)) hasWaiting = true;
+    if (isSessionWorking(bakaSelf)) hasThinking = true;
+    // Baka notifies unread strictly through its outbox (see unread.ts); silent wakeups
+    // setting bakaSelf.hasUnread without outboxUnread must not trigger has-news.
     if (!suppressNews && outboxUnread) {
       hasNews = true;
     }
@@ -187,19 +187,19 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
   const fleet = input.fleet ?? null;
   if (!fleet) {
     inspectRoot(
-      input.localBotSession ?? null,
+      input.localBakaSession ?? null,
       input.localWorkers ?? [],
       input.localReceipts ?? null,
       Math.max(0, input.localOpenChoiceCount ?? 0),
-      Boolean(input.localBotUnread),
-      Boolean(input.localBotSelected),
+      Boolean(input.localBakaUnread),
+      Boolean(input.localBakaSelected),
     );
   } else {
     const {
       localRootId,
       activeRootId = null,
       roots,
-      botStates,
+      bakaStates,
       computerFilter,
       excludeUnreadRootId = null,
     } = fleet;
@@ -207,8 +207,8 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
       localRootId !== null && (computerFilter === null || computerFilter === localRootId);
 
     if (includeLocal) {
-      const localRemoteFallback = botStates.get(localRootId);
-      const localSelf = input.localBotSession ?? localRemoteFallback?.session ?? null;
+      const localRemoteFallback = bakaStates.get(localRootId);
+      const localSelf = input.localBakaSession ?? localRemoteFallback?.session ?? null;
       const localWorkers =
         input.localWorkers ??
         localRemoteFallback?.activeWorkers ??
@@ -217,8 +217,8 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
       const localOpenChoices =
         input.localOpenChoiceCount ?? localRemoteFallback?.openChoiceCount ?? 0;
       const localUnread =
-        input.localBotUnread !== undefined
-          ? input.localBotUnread
+        input.localBakaUnread !== undefined
+          ? input.localBakaUnread
           : Boolean(localRemoteFallback?.unread);
       inspectRoot(
         localSelf,
@@ -235,7 +235,7 @@ export function deriveBakaAvatarState(input: DeriveBakaAvatarStateInput): BakaAv
       if (!root.connected) continue;
       if (localRootId !== null && root.rootId === localRootId) continue;
       if (computerFilter !== null && root.rootId !== computerFilter) continue;
-      const state = botStates.get(root.rootId);
+      const state = bakaStates.get(root.rootId);
       const isMountedActiveRoot =
         localRootId === null && activeRootId !== null && root.rootId === activeRootId;
       if (!state) {

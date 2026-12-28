@@ -32,7 +32,7 @@ export interface TrayLauncherToggleOptions {
 interface TrayActionsProvider {
   newConversation(): void;
   toggleLauncher(options?: TrayLauncherToggleOptions): void;
-  openMakaBot(): void;
+  openMakaBaka(): void;
   openSettings(page?: string): void;
   checkForUpdates(): void;
   openUpdates(): void;

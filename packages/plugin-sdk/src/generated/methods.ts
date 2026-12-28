@@ -200,85 +200,15 @@ export type AgentAgentRoleOutput_RoleResult =
   | {
       kind: 'thinkingLevelUnavailable';
     };
-export type AgentAutomaticMemoryOutput_AutomaticMemoryOutcome =
-  | {
-      kind: 'saved';
-    }
-  | {
-      kind: 'empty';
-    }
-  | {
-      kind: 'skipped';
-      reason: string;
-    }
-  | {
-      kind: 'failed';
-      reason: string;
-    };
-export type AgentAutomaticMemoryOutput_MemoryBatchResult =
-  | {
-      kind: 'committed';
-      results: AgentAutomaticMemoryOutput_MemoryResult[];
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    };
-export type AgentAutomaticMemoryOutput_MemoryResult =
-  | {
-      kind: 'created';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'revised';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'skipped_conflict';
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    }
-  | {
-      kind: 'evidence_added';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'suppressed';
-    }
-  | {
-      kind: 'saved';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'deleted';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'conflict';
-      actual: number;
-    }
-  | {
-      kind: 'not_found';
-    }
-  | {
-      kind: 'invalid_state';
-    };
 /**
- * Who dismissed an open Bot choice card without submitting a choice.
+ * Who dismissed an open Baka choice card without submitting a choice.
  */
-export type AgentBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
+export type AgentBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
 /**
- * Selection cardinality for an inline Bot decision prompt.
+ * Selection cardinality for an inline Baka decision prompt.
  */
-export type AgentBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
-export type AgentBotOutboxOutput_AttachmentKind =
+export type AgentBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
   | 'video'
@@ -286,84 +216,7 @@ export type AgentBotOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
-export type AgentChangeMemoryInput_MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type AgentChangeMemoryInput_MemoryEdit =
-  | {
-      kind: 'add_evidence';
-      id: string;
-      expectedRevision: number;
-      assertion: number;
-      reference: AgentChangeMemoryInput_MemoryEvidenceReference;
-    }
-  | {
-      kind: 'create';
-      body: string;
-      metadata?: AgentChangeMemoryInput_MemoryMetadata;
-    }
-  | {
-      kind: 'create_always';
-      body: string;
-      metadata?: AgentChangeMemoryInput_MemoryMetadata;
-    }
-  | {
-      kind: 'correct';
-      id: string;
-      expectedRevision: number;
-      body: string;
-      metadata?: AgentChangeMemoryInput_MemoryMetadata;
-    }
-  | {
-      kind: 'set_always';
-      id: string;
-      expectedRevision: number;
-      always: boolean;
-    }
-  | {
-      kind: 'delete';
-      id: string;
-      expectedRevision: number;
-    }
-  | {
-      kind: 'restore';
-      id: string;
-      expectedRevision: number;
-      body: string;
-      metadata?: AgentChangeMemoryInput_MemoryMetadata;
-    };
-export type AgentChangeMemoryInput_MemoryKind =
-  | 'unspecified'
-  | 'fact'
-  | 'preference'
-  | 'instruction';
-export type AgentChangeMemoryInput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentChangeMemoryInput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
+export type AgentChangeMemoryOutput_MemorySource = 'user' | 'baka';
 /**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
@@ -462,7 +315,7 @@ export type AgentCheckpointReceiptOutput_AgentCheckpointContinuationRejection =
   | 'not_certified'
   | 'unmanaged'
   | 'workspace_omitted'
-  | 'bot'
+  | 'baka'
   | 'checklist'
   | 'schedule'
   | 'goal'
@@ -964,9 +817,9 @@ export type AgentDeliverRootOperationInput_CompletionDestination =
     };
 export type AgentDeliverRootOperationInput_CompletionStatus = 'completed' | 'failed' | 'cancelled';
 /**
- * Who dismissed an open Bot choice card without submitting a choice.
+ * Who dismissed an open Baka choice card without submitting a choice.
  */
-export type AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
+export type AgentDismissBakaChoiceOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
 export type AgentExternalUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -1005,73 +858,6 @@ export type AgentExternalUsageLimitsOutput_UsagePeriod =
     }
   | {
       kind: 'monthly';
-    };
-export type AgentExtractMemoriesInput_MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type AgentExtractMemoriesInput_MemoryExtractionIntent =
-  | {
-      kind: 'remember';
-      instruction: string;
-    }
-  | {
-      kind: 'organize';
-    };
-export type AgentExtractMemoriesOutput_MemoryResult =
-  | {
-      kind: 'created';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'revised';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'skipped_conflict';
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    }
-  | {
-      kind: 'evidence_added';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'suppressed';
-    }
-  | {
-      kind: 'saved';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'deleted';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'conflict';
-      actual: number;
-    }
-  | {
-      kind: 'not_found';
-    }
-  | {
-      kind: 'invalid_state';
     };
 export type AgentGitCompareInput_AgentGitCompareSpec =
   | {
@@ -1213,6 +999,144 @@ export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceCons
 export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
 export type AgentHistoryImagesInput_HistoryRowAddress = Runtime.HistoryRowAddress;
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentHistoryRequestContextInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentHistoryRequestContextInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentHistoryRequestContextInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentHistoryRequestContextInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentHistoryRequestContextInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentHistoryRequestContextInput_FactId = string;
+export type AgentHistoryRequestContextInput_RunId = string;
+export type AgentHistoryRequestContextInput_ModelAttemptId = string;
+export type AgentHistoryRequestContextInput_AgentHistoryRequestContextSection =
+  | 'overview'
+  | 'messages'
+  | 'tools';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity =
+  | 'exact'
+  | 'reconstructed';
+export type AgentHistoryRequestContextOutput_StepId = string;
+export type AgentHistoryRequestContextOutput_ModelAttemptId = string;
+export type AgentHistoryRequestContextOutput_ModelPurpose = 'main' | 'summary';
+export type AgentHistoryRequestContextOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlockKind =
+  | 'base_instructions'
+  | 'global_instructions'
+  | 'workspace_instructions'
+  | 'skills'
+  | 'role'
+  | 'session_instructions'
+  | 'available_roles'
+  | 'dynamic_context'
+  | 'other';
+export type AgentHistoryRequestContextOutput_UsageOutcome =
+  | ('success' | 'error' | 'aborted')
+  | 'unknown';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextRole =
+  | 'system'
+  | 'user'
+  | 'assistant'
+  | 'tool';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextPart =
+  | {
+      kind: 'text';
+      text: string;
+      truncated?: boolean;
+      totalBytes: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'reasoning';
+      text?: string | null;
+      truncated?: boolean;
+      totalBytes: number;
+      opaque?: AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'opaque_compaction';
+      metadata: AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'media';
+      media: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'tool_call';
+      toolCallId: string;
+      toolName: string;
+      input: string;
+      inputIsJson?: boolean;
+      inputTruncated?: boolean;
+      inputTotalBytes: number;
+      providerExecuted?: boolean | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'tool_result';
+      toolCallId: string;
+      toolName: string;
+      isError?: boolean;
+      isNotification?: boolean;
+      parts: AgentHistoryRequestContextOutput_AgentHistoryRequestContextToolOutputPart[];
+      [k: string]: unknown | undefined;
+    };
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestMediaRef =
+  | {
+      kind: 'content';
+      digest: string;
+      bytes: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'attachment';
+      id: string;
+      [k: string]: unknown | undefined;
+    };
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextToolOutputPart =
+  | {
+      kind: 'text';
+      text: string;
+      truncated?: boolean;
+      totalBytes: number;
+      isJson?: boolean;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'media';
+      media: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor;
+      [k: string]: unknown | undefined;
+    };
 export type AgentHistoryRequestsInput_HistoryRowAddress = Runtime.HistoryRowAddress;
 export type AgentHistoryRequestsOutput_StepId = string;
 export type AgentHistoryRequestsOutput_ModelAttemptId = string;
@@ -1511,15 +1435,18 @@ export type AgentLoadedHistoryCheckpointToolImageInput_HistoryRowAddress =
     };
 export type AgentLoadedHistoryCheckpointToolImageInput_FactId = string;
 export type AgentLoadedHistoryCheckpointToolImageInput_RunId = string;
+export type AgentLoadedMemoriesOutput_LoadedMemoryKind = 'pinned' | 'active';
+export type AgentManageMemoryInput_ManageMemoryAction = 'add' | 'update' | 'delete' | 'list';
+export type AgentManageMemoryOutput_MemorySource = 'user' | 'baka';
 /**
- * Who dismissed an open Bot choice card without submitting a choice.
+ * Who dismissed an open Baka choice card without submitting a choice.
  */
-export type AgentMarkBotReadOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
+export type AgentMarkBakaReadOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
 /**
- * Selection cardinality for an inline Bot decision prompt.
+ * Selection cardinality for an inline Baka decision prompt.
  */
-export type AgentMarkBotReadOutput_AgentBotChoiceMode = 'single' | 'multi';
-export type AgentMarkBotReadOutput_AttachmentKind =
+export type AgentMarkBakaReadOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentMarkBakaReadOutput_AttachmentKind =
   | 'image'
   | 'audio'
   | 'video'
@@ -1527,132 +1454,10 @@ export type AgentMarkBotReadOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
-export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
-export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
-export type AgentMemoriesOutput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentMemoriesOutput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type AgentMemoryOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemoryOutput_MemoryState = 'active' | 'suppressed';
-export type AgentMemoryOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
-export type AgentMemoryOutput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentMemoryOutput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type AgentMemoryEvidenceOutput_MemorySource =
-  | {
-      kind: 'conversation';
-      reference: AgentMemoryEvidenceOutput_MemoryEvidenceReference;
-      observedAt: number;
-      operationId: string;
-    }
-  | {
-      kind: 'user_operation';
-      operationId: string;
-      observedAt: number;
-    };
-export type AgentMemoryHistoryOutput_MemoryKind =
-  | 'unspecified'
-  | 'fact'
-  | 'preference'
-  | 'instruction';
-export type AgentMemoryHistoryOutput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentMemoryHistoryOutput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type AgentMemoryHistoryOutput_MemorySource =
-  | {
-      kind: 'conversation';
-      reference: AgentMemoryHistoryOutput_MemoryEvidenceReference;
-      observedAt: number;
-      operationId: string;
-    }
-  | {
-      kind: 'user_operation';
-      operationId: string;
-      observedAt: number;
-    };
-export type AgentMemoryHistoryOutput_MemoryGeneration = 'user_input' | 'extraction';
-export type AgentMemorySectionInput_MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type AgentMemorySectionInput_MemorySection = 'always' | 'automatic';
-export type AgentMemorySectionOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
-export type AgentMemorySectionOutput_MemoryState = 'active' | 'suppressed';
-export type AgentMemorySectionOutput_MemoryKind =
-  | 'unspecified'
-  | 'fact'
-  | 'preference'
-  | 'instruction';
-export type AgentMemorySectionOutput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentMemorySectionOutput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type AgentOpenBotOutput_AgentBotRejection =
+export type AgentMemoriesInput_MemoriesFilter = 'all' | 'pinned';
+export type AgentMemoriesOutput_MemorySource = 'user' | 'baka';
+export type AgentMemoryOutput_MemorySource = 'user' | 'baka';
+export type AgentOpenBakaOutput_AgentBakaRejection =
   | 'disabled'
   | 'creation_rejected'
   | 'no_workspace';
@@ -1772,7 +1577,7 @@ export type AgentPublishCheckpointOutput_AgentCheckpointContinuationRejection =
   | 'not_certified'
   | 'unmanaged'
   | 'workspace_omitted'
-  | 'bot'
+  | 'baka'
   | 'checklist'
   | 'schedule'
   | 'goal'
@@ -2166,178 +1971,6 @@ export type AgentReadRemoteImageOutput_AgentFileContent =
       mimeType: string;
     };
 export type AgentReadRemoteImageOutput_AgentFileKind = 'file' | 'directory' | 'symlink' | 'other';
-export type AgentReconcileMemoriesInput_MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type AgentReconcileMemoriesInput_MemoryEdit =
-  | {
-      kind: 'add_evidence';
-      id: string;
-      expectedRevision: number;
-      assertion: number;
-      reference: AgentReconcileMemoriesInput_MemoryEvidenceReference;
-    }
-  | {
-      kind: 'create';
-      body: string;
-      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
-    }
-  | {
-      kind: 'create_always';
-      body: string;
-      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
-    }
-  | {
-      kind: 'correct';
-      id: string;
-      expectedRevision: number;
-      body: string;
-      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
-    }
-  | {
-      kind: 'set_always';
-      id: string;
-      expectedRevision: number;
-      always: boolean;
-    }
-  | {
-      kind: 'delete';
-      id: string;
-      expectedRevision: number;
-    }
-  | {
-      kind: 'restore';
-      id: string;
-      expectedRevision: number;
-      body: string;
-      metadata?: AgentReconcileMemoriesInput_MemoryMetadata;
-    };
-export type AgentReconcileMemoriesInput_MemoryKind =
-  | 'unspecified'
-  | 'fact'
-  | 'preference'
-  | 'instruction';
-export type AgentReconcileMemoriesInput_MemoryStatement =
-  | 'unspecified'
-  | 'assertion'
-  | 'preference'
-  | 'intention';
-export type AgentReconcileMemoriesInput_MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type AgentReconcileMemoriesOutput_MemoryResult =
-  | {
-      kind: 'created';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'revised';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'skipped_conflict';
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    }
-  | {
-      kind: 'evidence_added';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'suppressed';
-    }
-  | {
-      kind: 'saved';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'deleted';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'conflict';
-      actual: number;
-    }
-  | {
-      kind: 'not_found';
-    }
-  | {
-      kind: 'invalid_state';
-    };
-export type AgentRememberConversationInput_ConversationMemoryScope = 'project' | 'personal';
-export type AgentRememberConversationInput_ConversationMemoryMode = 'remember' | 'organize';
-export type AgentRememberConversationOutput_MemoryResult =
-  | {
-      kind: 'created';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'revised';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'skipped_conflict';
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    }
-  | {
-      kind: 'evidence_added';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'suppressed';
-    }
-  | {
-      kind: 'saved';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'deleted';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'conflict';
-      actual: number;
-    }
-  | {
-      kind: 'not_found';
-    }
-  | {
-      kind: 'invalid_state';
-    };
 export type AgentRequestSystemPermissionOutput_AgentSystemPermissionOutcome =
   | {
       kind: 'system_permission_granted';
@@ -2373,10 +2006,10 @@ export type AgentResolveRevealTargetInput_FileReadPath =
       absolute: string;
     };
 /**
- * Who dismissed an open Bot choice card without submitting a choice.
+ * Who dismissed an open Baka choice card without submitting a choice.
  */
-export type AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
-export type AgentRespondBotChoiceOutput_AgentSendRejection =
+export type AgentRespondBakaChoiceOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
+export type AgentRespondBakaChoiceOutput_AgentSendRejection =
   | 'model_unavailable'
   | 'workspace_unavailable'
   | 'skills_unavailable'
@@ -3954,7 +3587,11 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'history_unavailable'
   | 'closed';
 export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
-export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
+export type AgentSessionReadInput_AgentSessionTranscriptView =
+  | 'turns'
+  | 'raw'
+  | 'status_only'
+  | 'source';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
 /**
@@ -4452,6 +4089,11 @@ export type AgentSessionReadOutput_AgentRoomActor =
       kind: 'guest_agent';
       membershipId: string;
     };
+export type AgentSessionReadOutput_AgentSessionSourceRole = 'user' | 'assistant';
+export type AgentSessionReadOutput_AgentSessionSourceNext = {
+  view: 'source';
+  cursor: string;
+};
 export type AgentSessionSendInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
 /**
@@ -4485,76 +4127,6 @@ export type AgentSessionSendInput_ThinkingLevel =
  */
 export type AgentSessionSendInput_ExecutorEffort = string;
 export type AgentSessionSendInput_RunId = string;
-export type AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome =
-  | {
-      kind: 'saved';
-    }
-  | {
-      kind: 'empty';
-    }
-  | {
-      kind: 'skipped';
-      reason: string;
-    }
-  | {
-      kind: 'failed';
-      reason: string;
-    };
-export type AgentSetAutomaticMemoryOutput_MemoryBatchResult =
-  | {
-      kind: 'committed';
-      results: AgentSetAutomaticMemoryOutput_MemoryResult[];
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    };
-export type AgentSetAutomaticMemoryOutput_MemoryResult =
-  | {
-      kind: 'created';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'revised';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'skipped_conflict';
-    }
-  | {
-      kind: 'retryable';
-      reason: string;
-    }
-  | {
-      kind: 'evidence_added';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'suppressed';
-    }
-  | {
-      kind: 'saved';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'deleted';
-      id: string;
-      revision: number;
-    }
-  | {
-      kind: 'conflict';
-      actual: number;
-    }
-  | {
-      kind: 'not_found';
-    }
-  | {
-      kind: 'invalid_state';
-    };
 export type AgentSetProjectMcpDecisionInput_AgentProjectMcpDecisionInput = 'trusted' | 'declined';
 export type AgentSystemPermissionStatusOutput_AgentSystemPermissionOutcome =
   | {
@@ -4583,14 +4155,14 @@ export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
 /**
- * Who dismissed an open Bot choice card without submitting a choice.
+ * Who dismissed an open Baka choice card without submitting a choice.
  */
-export type AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor = 'bot' | 'user' | 'system';
+export type AgentWatchBakaOutboxOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
 /**
- * Selection cardinality for an inline Bot decision prompt.
+ * Selection cardinality for an inline Baka decision prompt.
  */
-export type AgentWatchBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
-export type AgentWatchBotOutboxOutput_AttachmentKind =
+export type AgentWatchBakaOutboxOutput_AgentBakaChoiceMode = 'single' | 'multi';
+export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'image'
   | 'audio'
   | 'video'
@@ -4733,7 +4305,7 @@ export type SettingsAssistantPreferencesOutput_DictationProtocol =
   | 'deepgram_listen_v1'
   | 'dashscope_asr'
   | 'volcengine_asr_flash';
-export type SettingsAssistantPreferencesOutput_BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
+export type SettingsAssistantPreferencesOutput_BakaChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsChannelPairInput_SettingsChannelPairingDecision =
   | 'pending'
@@ -5311,7 +4883,7 @@ export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepgram_listen_v1'
   | 'dashscope_asr'
   | 'volcengine_asr_flash';
-export type SettingsWatchAssistantPreferencesOutput_BotChoiceAutoExpire =
+export type SettingsWatchAssistantPreferencesOutput_BakaChoiceAutoExpire =
   | 'off'
   | '24h'
   | '3d'
@@ -5551,22 +5123,7 @@ export interface ServiceMethods {
       input: Runtime.AgentAttachmentIsImageRead;
       output: boolean;
     };
-    automaticMemory: {
-      mode: 'query';
-      input: {
-        sessionId: string;
-        beforeSequence?: number | null;
-      };
-      output: {
-        enabled: boolean;
-        epoch: number;
-        settledThrough: number;
-        pendingThrough?: number | null;
-        receipts: AgentAutomaticMemoryOutput_AutomaticMemoryReceipt[];
-        nextBeforeSequence?: number | null;
-      };
-    };
-    botOutbox: {
+    bakaOutbox: {
       mode: 'query';
       input: {
         /**
@@ -5587,8 +5144,8 @@ export interface ServiceMethods {
          */
         limit?: number;
         /**
-         * Read this Session's records instead of the current Bot's, so a Bot that was
-         * replaced can still be read. Reading grants nothing: only the current Bot
+         * Read this Session's records instead of the current Baka's, so a Baka that was
+         * replaced can still be read. Reading grants nothing: only the current Baka
          * speaks.
          */
         sessionId?: string | null;
@@ -5596,17 +5153,17 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The registered Bot Session, including while archived or awaiting replacement.
+         * The registered Baka Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
         /**
-         * On the unscoped outbox, the Session that openBot would reuse.
+         * On the unscoped outbox, the Session that openBaka would reuse.
          */
         activeSessionId?: string | null;
         /**
-         * Whether the Session that was read is, or once was, a Bot Session.
+         * Whether the Session that was read is, or once was, a Baka Session.
          */
-        isBot: boolean;
+        isBaka: boolean;
         /**
          * Highest sequence recorded so far; 0 when empty.
          */
@@ -5614,24 +5171,24 @@ export interface ServiceMethods {
         /**
          * Updates existing messages without advancing the unread cursor.
          */
-        discoveryLink?: AgentBotOutboxOutput_AgentBotDiscoveryLink | null;
+        discoveryLink?: AgentBakaOutboxOutput_AgentBakaDiscoveryLink | null;
         /**
          * Updates an existing message's inline choice resolution without advancing the unread cursor.
          */
-        choiceResolution?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        choiceResolution?: AgentBakaOutboxOutput_AgentBakaChoiceResolutionUpdate | null;
         /**
          * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
          * resolutions (including dismissals) so watch coalescing applies multiple cards losslessly.
          */
-        choiceResolutions?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        choiceResolutions?: AgentBakaOutboxOutput_AgentBakaChoiceResolutionUpdate[];
         /**
          * Currently open choice cards (unresolved), ordered by sequence.
          */
-        openChoices?: AgentBotOutboxOutput_AgentBotOpenChoice[];
+        openChoices?: AgentBakaOutboxOutput_AgentBakaOpenChoice[];
         /**
          * @maxItems 100
          */
-        messages: AgentBotOutboxOutput_AgentBotMessage[];
+        messages: AgentBakaOutboxOutput_AgentBakaMessage[];
         /**
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
@@ -5662,56 +5219,37 @@ export interface ServiceMethods {
     };
     changeMemory: {
       mode: 'mutation';
-      input: {
-        scope: AgentChangeMemoryInput_MemoryScope;
-        edit: AgentChangeMemoryInput_MemoryEdit;
-        resolution?: AgentChangeMemoryInput_MemoryResolution | null;
-      };
+      input:
+        | {
+            kind: 'create';
+            content: string;
+            pinned?: boolean;
+            expiresAt?: number | null;
+          }
+        | {
+            kind: 'update';
+            id: string;
+            content?: string | null;
+            pinned?: boolean | null;
+            expiresAt?: number | null;
+            clearExpiresAt?: boolean;
+          }
+        | {
+            kind: 'delete';
+            id: string;
+          };
       output:
         | {
-            kind: 'created';
-            id: string;
-            revision: number;
-          }
-        | {
-            kind: 'revised';
-            id: string;
-            revision: number;
-          }
-        | {
-            kind: 'skipped_conflict';
-          }
-        | {
-            kind: 'retryable';
-            reason: string;
-          }
-        | {
-            kind: 'evidence_added';
-            id: string;
-            revision: number;
-          }
-        | {
-            kind: 'suppressed';
-          }
-        | {
             kind: 'saved';
-            id: string;
-            revision: number;
+            memory: AgentChangeMemoryOutput_MemoryRecord;
           }
         | {
             kind: 'deleted';
             id: string;
-            revision: number;
-          }
-        | {
-            kind: 'conflict';
-            actual: number;
           }
         | {
             kind: 'not_found';
-          }
-        | {
-            kind: 'invalid_state';
+            id: string;
           };
     };
     changeSession: {
@@ -6053,10 +5591,10 @@ export interface ServiceMethods {
       input: Runtime.AgentDirectories;
       output: Runtime.AgentDirectoryPage;
     };
-    dismissBotChoice: {
+    dismissBakaChoice: {
       mode: 'mutation';
       /**
-       * Close an open Bot choice card on behalf of the user without waking the Bot.
+       * Close an open Baka choice card on behalf of the user without waking the Baka.
        */
       input: {
         sessionId: string;
@@ -6065,21 +5603,21 @@ export interface ServiceMethods {
         reason?: string | null;
       };
       /**
-       * Atomic settlement outcome for `agent.dismissBotChoice`.
+       * Atomic settlement outcome for `agent.dismissBakaChoice`.
        */
       output:
         | {
             kind: 'dismissed';
             sequence: number;
             choiceId: string;
-            resolution: AgentDismissBotChoiceOutput_AgentBotChoiceResolution;
+            resolution: AgentDismissBakaChoiceOutput_AgentBakaChoiceResolution;
             choiceResolutionRevision: number;
           }
         | {
             kind: 'already_resolved';
             sequence: number;
             choiceId: string;
-            resolution: AgentDismissBotChoiceOutput_AgentBotChoiceResolution;
+            resolution: AgentDismissBakaChoiceOutput_AgentBakaChoiceResolution;
             choiceResolutionRevision?: number | null;
           };
     };
@@ -6130,25 +5668,6 @@ export interface ServiceMethods {
           }
         | {
             kind: 'unavailable';
-          };
-    };
-    extractMemories: {
-      mode: 'mutation';
-      input: {
-        sessionId: string;
-        model: AgentExtractMemoriesInput_ModelSelection;
-        scope: AgentExtractMemoriesInput_MemoryScope;
-        range: AgentExtractMemoriesInput_MemoryExtractionRange;
-        intent: AgentExtractMemoriesInput_MemoryExtractionIntent;
-      };
-      output:
-        | {
-            kind: 'committed';
-            results: AgentExtractMemoriesOutput_MemoryResult[];
-          }
-        | {
-            kind: 'retryable';
-            reason: string;
           };
     };
     fileCandidates: {
@@ -6454,6 +5973,59 @@ export interface ServiceMethods {
       input: Runtime.AgentHistoryPromptRead;
       output: Runtime.AgentHistoryPrompt | null;
     };
+    historyRequestContext: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        /**
+         * Any original row in the Run being inspected.
+         */
+        position: AgentHistoryRequestContextInput_HistoryRowAddress;
+        attemptId: AgentHistoryRequestContextInput_ModelAttemptId;
+        section: AgentHistoryRequestContextInput_AgentHistoryRequestContextSection;
+        cursor?: string | null;
+      };
+      output:
+        | {
+            section: 'overview';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            stepId: AgentHistoryRequestContextOutput_StepId;
+            attemptId: AgentHistoryRequestContextOutput_ModelAttemptId;
+            purpose: AgentHistoryRequestContextOutput_ModelPurpose;
+            parameters: AgentHistoryRequestContextOutput_AgentHistoryRequestContextParameters;
+            breakdown: AgentHistoryRequestContextOutput_PreparedContextBreakdown;
+            estimatedInputTokens: number;
+            contextWindow?: number | null;
+            inputLimit?: number | null;
+            declaredWindow?: number | null;
+            messageCount: number;
+            toolCount: number;
+            systemEstimatedTokens: number;
+            systemPrompt?: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemPrompt | null;
+            compaction?: AgentHistoryRequestContextOutput_AgentHistoryRequestCompactionInfo | null;
+            usage?: AgentHistoryRequestContextOutput_ModelUsage | null;
+            outcome?: AgentHistoryRequestContextOutput_UsageOutcome | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            section: 'messages';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            totalCount: number;
+            messages: AgentHistoryRequestContextOutput_AgentHistoryRequestContextMessage[];
+            nextCursor?: string | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            section: 'tools';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            totalCount: number;
+            toolCatalogDigest: string;
+            tools: AgentHistoryRequestContextOutput_AgentHistoryRequestContextTool[];
+            nextCursor?: string | null;
+            [k: string]: unknown | undefined;
+          };
+    };
     historyRequests: {
       mode: 'query';
       input: {
@@ -6470,6 +6042,21 @@ export interface ServiceMethods {
         next?: number | null;
         runTerminated: boolean;
         [k: string]: unknown | undefined;
+      };
+    };
+    historyTranscript: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        position: Runtime.HistoryRowAddress;
+        transcriptId: string;
+        offset: number;
+      };
+      output: {
+        offset: number;
+        totalBytes: number;
+        text: string;
       };
     };
     hostPermissions: {
@@ -6703,7 +6290,30 @@ export interface ServiceMethods {
       input: Runtime.AgentMcpConfigurationChange;
       output: Runtime.AgentMcpConfigurationResult;
     };
-    markBotRead: {
+    manageMemory: {
+      mode: 'mutation';
+      input: {
+        action: AgentManageMemoryInput_ManageMemoryAction;
+        id?: string | null;
+        content?: string | null;
+        pinned?: boolean | null;
+        expiresInDays?: number | null;
+        expiresDate?: string | null;
+        clearExpiry?: boolean;
+        pinnedOnly?: boolean;
+        query?: string | null;
+        limit?: number | null;
+      };
+      output: {
+        ok: boolean;
+        id?: string | null;
+        pinned?: boolean | null;
+        expiresAt?: number | null;
+        counts: AgentManageMemoryOutput_MemoryCounts;
+        entries?: AgentManageMemoryOutput_ManageMemoryListItem[] | null;
+      };
+    };
+    markBakaRead: {
       mode: 'mutation';
       /**
        * Acknowledge only the outbox sequence actually exposed in the foreground UI.
@@ -6715,17 +6325,17 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The registered Bot Session, including while archived or awaiting replacement.
+         * The registered Baka Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
         /**
-         * On the unscoped outbox, the Session that openBot would reuse.
+         * On the unscoped outbox, the Session that openBaka would reuse.
          */
         activeSessionId?: string | null;
         /**
-         * Whether the Session that was read is, or once was, a Bot Session.
+         * Whether the Session that was read is, or once was, a Baka Session.
          */
-        isBot: boolean;
+        isBaka: boolean;
         /**
          * Highest sequence recorded so far; 0 when empty.
          */
@@ -6733,24 +6343,24 @@ export interface ServiceMethods {
         /**
          * Updates existing messages without advancing the unread cursor.
          */
-        discoveryLink?: AgentMarkBotReadOutput_AgentBotDiscoveryLink | null;
+        discoveryLink?: AgentMarkBakaReadOutput_AgentBakaDiscoveryLink | null;
         /**
          * Updates an existing message's inline choice resolution without advancing the unread cursor.
          */
-        choiceResolution?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate | null;
+        choiceResolution?: AgentMarkBakaReadOutput_AgentBakaChoiceResolutionUpdate | null;
         /**
          * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
          * resolutions (including dismissals) so watch coalescing applies multiple cards losslessly.
          */
-        choiceResolutions?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate[];
+        choiceResolutions?: AgentMarkBakaReadOutput_AgentBakaChoiceResolutionUpdate[];
         /**
          * Currently open choice cards (unresolved), ordered by sequence.
          */
-        openChoices?: AgentMarkBotReadOutput_AgentBotOpenChoice[];
+        openChoices?: AgentMarkBakaReadOutput_AgentBakaOpenChoice[];
         /**
          * @maxItems 100
          */
-        messages: AgentMarkBotReadOutput_AgentBotMessage[];
+        messages: AgentMarkBakaReadOutput_AgentBakaMessage[];
         /**
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
@@ -6782,86 +6392,26 @@ export interface ServiceMethods {
     memories: {
       mode: 'query';
       input: {
-        scope: Runtime.MemoryScope;
-        after?: string | null;
-        limit: number;
+        filter?: AgentMemoriesInput_MemoriesFilter;
+        query?: string | null;
+        includeExpired?: boolean;
+        offset?: number;
+        limit?: number | null;
       };
       output: {
-        records: AgentMemoriesOutput_MemoryRecord[];
-        next?: string | null;
+        entries: AgentMemoriesOutput_MemoryRecord[];
+        total: number;
+        nextOffset?: number | null;
+        pinnedCount?: number;
+        maxPinned?: number;
       };
     };
     memory: {
       mode: 'query';
       input: {
-        scope: Runtime.MemoryScope;
         id: string;
       };
       output: AgentMemoryOutput_MemoryRecord | null;
-    };
-    memoryEvidence: {
-      mode: 'query';
-      input: {
-        scope: Runtime.MemoryScope;
-        id: string;
-        assertion: number;
-        after?: number | null;
-        limit: number;
-      };
-      output: {
-        evidence: AgentMemoryEvidenceOutput_MemoryEvidence[];
-        next?: number | null;
-      };
-    };
-    memoryHistory: {
-      mode: 'query';
-      input: {
-        scope: Runtime.MemoryScope;
-        id: string;
-        after?: number | null;
-        limit: number;
-      };
-      output: {
-        versions: AgentMemoryHistoryOutput_MemoryVersion[];
-        next?: number | null;
-      };
-    };
-    memorySection: {
-      mode: 'query';
-      input: {
-        scope: AgentMemorySectionInput_MemoryScope;
-        section: AgentMemorySectionInput_MemorySection;
-        after?: string | null;
-        limit: number;
-      };
-      output: {
-        records: AgentMemorySectionOutput_MemoryRecord[];
-        next?: string | null;
-      };
-    };
-    memorySource: {
-      mode: 'query';
-      input: {
-        sessionId: string;
-        sequence: number;
-        itemIndex: number;
-        start: number;
-        end: number;
-        quote: string;
-      };
-      output: {
-        sessionId: string;
-        sequence: number;
-        itemIndex: number;
-        factId: string;
-        fingerprint: string;
-        /**
-         * UTF-8 byte offsets into the immutable message text.
-         */
-        start: number;
-        end: number;
-        quote: string;
-      };
     };
     metadata: {
       mode: 'mutation';
@@ -6883,15 +6433,15 @@ export interface ServiceMethods {
       input: Runtime.AgentSessionRead;
       output: Runtime.AgentObservation;
     };
-    openBot: {
+    openBaka: {
       mode: 'mutation';
       /**
-       * Open this installation's Bot Session, creating it on first use.
+       * Open this installation's Baka Session, creating it on first use.
        */
       input: {
         /**
-         * Deprecated wire field retained for client compatibility; ignored on Bot creation
-         * because the Bot workspace is always fixed to the user's home directory.
+         * Deprecated wire field retained for client compatibility; ignored on Baka creation
+         * because the Baka workspace is always fixed to the user's home directory.
          */
         workspace?: Runtime.AgentWorkspaceSelection | null;
         title?: string | null;
@@ -6904,7 +6454,7 @@ export interface ServiceMethods {
           }
         | {
             kind: 'rejected';
-            reason: AgentOpenBotOutput_AgentBotRejection;
+            reason: AgentOpenBakaOutput_AgentBakaRejection;
           };
     };
     pendingInteractions: {
@@ -7324,47 +6874,6 @@ export interface ServiceMethods {
       input: Runtime.RecallQuery;
       output: Runtime.AgentRecallPage;
     };
-    reconcileMemories: {
-      mode: 'mutation';
-      input: {
-        scope: AgentReconcileMemoriesInput_MemoryScope;
-        writes: AgentReconcileMemoriesInput_MemoryWrite[];
-        resolution?: AgentReconcileMemoriesInput_MemoryResolution | null;
-      };
-      output:
-        | {
-            kind: 'committed';
-            results: AgentReconcileMemoriesOutput_MemoryResult[];
-          }
-        | {
-            kind: 'retryable';
-            reason: string;
-          };
-    };
-    rememberConversation: {
-      mode: 'mutation';
-      /**
-       * The Host derives the instruction, model and source range from the calling Run.
-       */
-      input: {
-        scope?: AgentRememberConversationInput_ConversationMemoryScope;
-        mode?: AgentRememberConversationInput_ConversationMemoryMode;
-      };
-      output:
-        | {
-            kind: 'committed';
-            results: AgentRememberConversationOutput_MemoryResult[];
-          }
-        | {
-            kind: 'retryable';
-            reason: string;
-          };
-    };
-    requestMemoryExtraction: {
-      mode: 'mutation';
-      input: {};
-      output: boolean;
-    };
     requestSystemPermission: {
       mode: 'mutation';
       input: {
@@ -7409,10 +6918,10 @@ export interface ServiceMethods {
       input: Runtime.AgentInteractionRespond;
       output: Runtime.AgentInteractionResult;
     };
-    respondBotChoice: {
+    respondBakaChoice: {
       mode: 'mutation';
       /**
-       * Submit the user's decision for a Bot inline choice card.
+       * Submit the user's decision for a Baka inline choice card.
        */
       input: {
         sessionId: string;
@@ -7422,14 +6931,14 @@ export interface ServiceMethods {
         note?: string | null;
       };
       /**
-       * Atomic settlement outcome for `agent.respondBotChoice`.
+       * Atomic settlement outcome for `agent.respondBakaChoice`.
        */
       output:
         | {
             kind: 'resolved';
             sequence: number;
             choiceId: string;
-            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            resolution: AgentRespondBakaChoiceOutput_AgentBakaChoiceResolution;
             messageId: string;
             choiceResolutionRevision: number;
           }
@@ -7437,12 +6946,12 @@ export interface ServiceMethods {
             kind: 'already_resolved';
             sequence: number;
             choiceId: string;
-            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            resolution: AgentRespondBakaChoiceOutput_AgentBakaChoiceResolution;
             choiceResolutionRevision?: number | null;
           }
         | {
             kind: 'rejected';
-            reason: AgentRespondBotChoiceOutput_AgentSendRejection;
+            reason: AgentRespondBakaChoiceOutput_AgentSendRejection;
           };
     };
     restoreSessionCheckpoint: {
@@ -7682,6 +7191,7 @@ export interface ServiceMethods {
         view: unknown;
         legalActions: unknown[];
         events?: unknown[];
+        droppedEventCount?: number | null;
       };
     };
     roomSpaceSend: {
@@ -8061,7 +7571,7 @@ export interface ServiceMethods {
         view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
-         * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
+         * Opaque pagination token from beforeCursor, afterCursor or a source page's next.
          */
         cursor?: string | null;
         /**
@@ -8078,17 +7588,9 @@ export interface ServiceMethods {
          */
         row?: AgentSessionReadInput_AgentSessionRowLookup | null;
       };
-      output: {
-        session: AgentSessionReadOutput_AgentSessionSummary;
-        systemPrompt?: string | null;
-        run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
-        pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
-        queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
-        queueRevision?: number | null;
-        liveOutputPreview?: string | null;
-        room?: AgentSessionReadOutput_AgentRoomOverview | null;
-        transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
-      };
+      output:
+        | AgentSessionReadOutput_AgentSessionReadOutput
+        | AgentSessionReadOutput_AgentSessionSourcePage;
     };
     sessionSend: {
       mode: 'mutation';
@@ -8140,21 +7642,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentSessionRead;
       output: boolean;
-    };
-    setAutomaticMemory: {
-      mode: 'mutation';
-      input: {
-        sessionId: string;
-        enabled: boolean;
-      };
-      output: {
-        enabled: boolean;
-        epoch: number;
-        settledThrough: number;
-        pendingThrough?: number | null;
-        receipts: AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt[];
-        nextBeforeSequence?: number | null;
-      };
     };
     setCompactionPrompt: {
       mode: 'mutation';
@@ -8269,6 +7756,11 @@ export interface ServiceMethods {
         prompt: string | null;
       };
     };
+    testExternalAcpAgent: {
+      mode: 'mutation';
+      input: Runtime.AgentExternalAcpTestRead;
+      output: Runtime.AgentExternalAcpTestResult;
+    };
     testScheduleScript: {
       mode: 'mutation';
       input: {
@@ -8324,7 +7816,7 @@ export interface ServiceMethods {
       input: Runtime.AgentWatch;
       output: Runtime.AgentDeliveryPage;
     };
-    watchBotOutbox: {
+    watchBakaOutbox: {
       mode: 'subscription';
       input: {
         /**
@@ -8345,8 +7837,8 @@ export interface ServiceMethods {
          */
         limit?: number;
         /**
-         * Read this Session's records instead of the current Bot's, so a Bot that was
-         * replaced can still be read. Reading grants nothing: only the current Bot
+         * Read this Session's records instead of the current Baka's, so a Baka that was
+         * replaced can still be read. Reading grants nothing: only the current Baka
          * speaks.
          */
         sessionId?: string | null;
@@ -8354,17 +7846,17 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The registered Bot Session, including while archived or awaiting replacement.
+         * The registered Baka Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
         /**
-         * On the unscoped outbox, the Session that openBot would reuse.
+         * On the unscoped outbox, the Session that openBaka would reuse.
          */
         activeSessionId?: string | null;
         /**
-         * Whether the Session that was read is, or once was, a Bot Session.
+         * Whether the Session that was read is, or once was, a Baka Session.
          */
-        isBot: boolean;
+        isBaka: boolean;
         /**
          * Highest sequence recorded so far; 0 when empty.
          */
@@ -8372,24 +7864,24 @@ export interface ServiceMethods {
         /**
          * Updates existing messages without advancing the unread cursor.
          */
-        discoveryLink?: AgentWatchBotOutboxOutput_AgentBotDiscoveryLink | null;
+        discoveryLink?: AgentWatchBakaOutboxOutput_AgentBakaDiscoveryLink | null;
         /**
          * Updates an existing message's inline choice resolution without advancing the unread cursor.
          */
-        choiceResolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        choiceResolution?: AgentWatchBakaOutboxOutput_AgentBakaChoiceResolutionUpdate | null;
         /**
          * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
          * resolutions (including dismissals) so watch coalescing applies multiple cards losslessly.
          */
-        choiceResolutions?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        choiceResolutions?: AgentWatchBakaOutboxOutput_AgentBakaChoiceResolutionUpdate[];
         /**
          * Currently open choice cards (unresolved), ordered by sequence.
          */
-        openChoices?: AgentWatchBotOutboxOutput_AgentBotOpenChoice[];
+        openChoices?: AgentWatchBakaOutboxOutput_AgentBakaOpenChoice[];
         /**
          * @maxItems 100
          */
-        messages: AgentWatchBotOutboxOutput_AgentBotMessage[];
+        messages: AgentWatchBakaOutboxOutput_AgentBakaMessage[];
         /**
          * Durable, monotonic acknowledgement of messages actually shown to the user.
          */
@@ -8575,7 +8067,7 @@ export interface ServiceMethods {
         storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsAssistantPreferencesOutput_DictationPolicy;
-        botChoiceAutoExpire: SettingsAssistantPreferencesOutput_BotChoiceAutoExpire;
+        bakaChoiceAutoExpire: SettingsAssistantPreferencesOutput_BakaChoiceAutoExpire;
       };
     };
     catalogModels: {
@@ -9322,7 +8814,7 @@ export interface ServiceMethods {
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsWatchAssistantPreferencesOutput_DictationPolicy;
-        botChoiceAutoExpire: SettingsWatchAssistantPreferencesOutput_BotChoiceAutoExpire;
+        bakaChoiceAutoExpire: SettingsWatchAssistantPreferencesOutput_BakaChoiceAutoExpire;
       };
     };
     watchModelShares: {
@@ -10477,24 +9969,16 @@ export interface AgentAttachmentDescriptorOutput_AgentAttachmentDescriptor {
   bytes: number;
   isImage: boolean;
 }
-export interface AgentAutomaticMemoryOutput_AutomaticMemoryReceipt {
-  afterSequence: number;
-  throughSequence: number;
-  outcome: AgentAutomaticMemoryOutput_AutomaticMemoryOutcome;
-  result?: AgentAutomaticMemoryOutput_MemoryBatchResult | null;
-  operationId?: string | null;
-  attempts: number;
-}
 /**
- * Most recent discovery association added after a Bot message was published.
+ * Most recent discovery association added after a Baka message was published.
  */
-export interface AgentBotOutboxOutput_AgentBotDiscoveryLink {
+export interface AgentBakaOutboxOutput_AgentBakaDiscoveryLink {
   revision: number;
   messageId: string;
   turnId?: string | null;
-  discovery: AgentBotOutboxOutput_AgentDiscoveryPublication;
+  discovery: AgentBakaOutboxOutput_AgentDiscoveryPublication;
 }
-export interface AgentBotOutboxOutput_AgentDiscoveryPublication {
+export interface AgentBakaOutboxOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
@@ -10502,17 +9986,17 @@ export interface AgentBotOutboxOutput_AgentDiscoveryPublication {
 /**
  * Most recent inline choice resolution written in place without advancing the unread cursor.
  */
-export interface AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+export interface AgentBakaOutboxOutput_AgentBakaChoiceResolutionUpdate {
   revision: number;
   sequence: number;
   turnId?: string | null;
   choiceId: string;
-  resolution: AgentBotOutboxOutput_AgentBotChoiceResolution;
+  resolution: AgentBakaOutboxOutput_AgentBakaChoiceResolution;
 }
 /**
- * Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
-export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
+export interface AgentBakaOutboxOutput_AgentBakaChoiceResolution {
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -10529,44 +10013,44 @@ export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
   /**
    * Present when this card was closed without a user decision (optional reason stored in `note`).
    */
-  dismissedBy?: AgentBotOutboxOutput_AgentBotChoiceDismissActor | null;
+  dismissedBy?: AgentBakaOutboxOutput_AgentBakaChoiceDismissActor | null;
 }
 /**
- * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ * Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
  */
-export interface AgentBotOutboxOutput_AgentBotOpenChoice {
+export interface AgentBakaOutboxOutput_AgentBakaOpenChoice {
   sequence: number;
   turnId?: string | null;
   at: number;
-  choices: AgentBotOutboxOutput_AgentBotChoicePrompt;
+  choices: AgentBakaOutboxOutput_AgentBakaChoicePrompt;
 }
 /**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
+ * Non-blocking structured decision prompt attached to a Baka outbox message.
  */
-export interface AgentBotOutboxOutput_AgentBotChoicePrompt {
+export interface AgentBakaOutboxOutput_AgentBakaChoicePrompt {
   id: string;
   prompt: string;
-  mode: AgentBotOutboxOutput_AgentBotChoiceMode;
-  options: AgentBotOutboxOutput_AgentBotChoiceOption[];
+  mode: AgentBakaOutboxOutput_AgentBakaChoiceMode;
+  options: AgentBakaOutboxOutput_AgentBakaChoiceOption[];
   allowOther?: boolean;
-  resolution?: AgentBotOutboxOutput_AgentBotChoiceResolution | null;
+  resolution?: AgentBakaOutboxOutput_AgentBakaChoiceResolution | null;
 }
 /**
- * One selectable option inside a `BotChoicePrompt`.
+ * One selectable option inside a `BakaChoicePrompt`.
  */
-export interface AgentBotOutboxOutput_AgentBotChoiceOption {
+export interface AgentBakaOutboxOutput_AgentBakaChoiceOption {
   id: string;
   label: string;
   description?: string | null;
 }
 /**
- * One message the Bot deliberately sent to its user.
+ * One message the Baka deliberately sent to its user.
  */
-export interface AgentBotOutboxOutput_AgentBotMessage {
+export interface AgentBakaOutboxOutput_AgentBakaMessage {
   /**
-   * Original investigation behind this publication, independent of later Bot Turns.
+   * Original investigation behind this publication, independent of later Baka Turns.
    */
-  discovery?: AgentBotOutboxOutput_AgentDiscoveryPublication | null;
+  discovery?: AgentBakaOutboxOutput_AgentDiscoveryPublication | null;
   /**
    * Monotonic position in the outbox, starting at 1.
    */
@@ -10583,11 +10067,11 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
   /**
    * Optional attachments delivered alongside or instead of text.
    */
-  attachments?: AgentBotOutboxOutput_AgentBotAttachment[];
+  attachments?: AgentBakaOutboxOutput_AgentBakaAttachment[];
   /**
    * Optional non-blocking inline choice card attached to this message.
    */
-  choices?: AgentBotOutboxOutput_AgentBotChoicePrompt | null;
+  choices?: AgentBakaOutboxOutput_AgentBakaChoicePrompt | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -10597,49 +10081,38 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+  /**
+   * Worker Session whose completion or result this message reports, when known
+   * from structured attribution (never guessed from text, title, or ordering).
+   */
+  workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Baka session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
- * One attachment delivered by the Bot inside a `SendUser` message.
- * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ * One attachment delivered by the Baka inside a `SendUser` message.
+ * Always owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).
  */
-export interface AgentBotOutboxOutput_AgentBotAttachment {
+export interface AgentBakaOutboxOutput_AgentBakaAttachment {
   id: string;
   name: string;
   mimeType: string;
   bytes: number;
-  kind: AgentBotOutboxOutput_AttachmentKind;
+  kind: AgentBakaOutboxOutput_AttachmentKind;
 }
-export interface AgentChangeMemoryInput_MemoryEvidenceReference {
-  sessionId: string;
-  sequence: number;
-  itemIndex: number;
-  factId: string;
-  fingerprint: string;
-  /**
-   * UTF-8 byte offsets into the immutable message text.
-   */
-  start: number;
-  end: number;
-  quote: string;
-}
-export interface AgentChangeMemoryInput_MemoryMetadata {
-  kind: AgentChangeMemoryInput_MemoryKind;
-  statement: AgentChangeMemoryInput_MemoryStatement;
-  temporal: AgentChangeMemoryInput_MemoryTemporal;
-}
-export interface AgentChangeMemoryInput_MemoryResolution {
-  sessionId?: string | null;
-  model: AgentChangeMemoryInput_ModelSelection;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentChangeMemoryInput_ModelSelection {
-  hostRootId?: string | null;
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
+export interface AgentChangeMemoryOutput_MemoryRecord {
+  id: string;
+  content: string;
+  pinned: boolean;
+  source: AgentChangeMemoryOutput_MemorySource;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  expiresAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface AgentChangeSessionGroupOutput_AgentSessionGroup {
   id: string;
@@ -11092,9 +10565,9 @@ export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
   bytes: number;
 }
 /**
- * Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
-export interface AgentDismissBotChoiceOutput_AgentBotChoiceResolution {
+export interface AgentDismissBakaChoiceOutput_AgentBakaChoiceResolution {
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -11111,32 +10584,12 @@ export interface AgentDismissBotChoiceOutput_AgentBotChoiceResolution {
   /**
    * Present when this card was closed without a user decision (optional reason stored in `note`).
    */
-  dismissedBy?: AgentDismissBotChoiceOutput_AgentBotChoiceDismissActor | null;
+  dismissedBy?: AgentDismissBakaChoiceOutput_AgentBakaChoiceDismissActor | null;
 }
 export interface AgentExternalUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
   unit?: string | null;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentExtractMemoriesInput_ModelSelection {
-  hostRootId?: string | null;
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-export interface AgentExtractMemoriesInput_MemoryExtractionRange {
-  /**
-   * Exclusive lower bound of the authorized history range.
-   */
-  afterSequence: number;
-  /**
-   * Inclusive upper bound identifying an exact committed history boundary.
-   */
-  throughSequence: number;
 }
 export interface AgentGitCompareOutput_AgentGitCompare {
   baseOid: string | null;
@@ -11441,6 +10894,133 @@ export interface AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspac
   warning: AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentHistoryCheckpointLoadReceiptOutput_AgentHistoryCheckpointObject;
 }
+/**
+ * Sanitized model request parameters for display only. Never exposes
+ * provider credentials, HTTP headers, endpoint URLs, or raw body_overlay.
+ */
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextParameters {
+  modelId: string;
+  providerId?: string | null;
+  connectionSlug: string;
+  serviceTier?: string | null;
+  thinkingLevel?: AgentHistoryRequestContextOutput_ThinkingLevel | null;
+  toolMode?: string | null;
+  toolChoice?: string | null;
+  maxOutputTokens?: number | null;
+  protocol: string;
+  wireFormat?: string | null;
+  operation?: string | null;
+  requestCompression?: string | null;
+  [k: string]: unknown | undefined;
+}
+/**
+ * Host-prepared adapter input, not provider tokenization or HTTP wire bytes.
+ */
+export interface AgentHistoryRequestContextOutput_PreparedContextBreakdown {
+  system: AgentHistoryRequestContextOutput_ContextBucket;
+  user: AgentHistoryRequestContextOutput_ContextBucket;
+  assistant: AgentHistoryRequestContextOutput_ContextBucket;
+  /**
+   * Messages with the tool role; assistant-embedded results stay in assistant.
+   */
+  tool: AgentHistoryRequestContextOutput_ContextBucket;
+  toolSchemas: AgentHistoryRequestContextOutput_ContextBucket;
+  counts: AgentHistoryRequestContextOutput_ContextCounts;
+}
+export interface AgentHistoryRequestContextOutput_ContextBucket {
+  /**
+   * UTF-8 text and compact JSON payload bytes counted by the Host heuristic.
+   * Excludes file encodings, message metadata, request-level provider options
+   * and synthetic framing overhead. Tool definitions are counted in full.
+   */
+  contentBytes: number;
+  /**
+   * Heuristic: separately rounded text/JSON bytes / 3, plus message/tool
+   * framing and 1024 per media part. Never provider-measured tokens.
+   */
+  estimatedTokens: number;
+}
+export interface AgentHistoryRequestContextOutput_ContextCounts {
+  messages: number;
+  media: number;
+  toolCalls: number;
+  /**
+   * Result parts across both tool and assistant roles.
+   */
+  toolResults: number;
+  tools: number;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSystemPrompt {
+  rendered: string;
+  blocks: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlock[];
+  sources: AgentHistoryRequestContextOutput_AgentHistoryRequestSourceRevision[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlock {
+  kind: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlockKind;
+  label: string;
+  text: string;
+  bytes: number;
+  estimatedTokens: number;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSourceRevision {
+  kind: string;
+  name: string;
+  packageId: string;
+  entryId: string;
+  revision: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestCompactionInfo {
+  previousCheckpointId?: string | null;
+  compactionRecoveryOf?: AgentHistoryRequestContextOutput_ModelAttemptId | null;
+  summaryRepairOf?: AgentHistoryRequestContextOutput_ModelAttemptId | null;
+  isCompactionRequest: boolean;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_ModelUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextMessage {
+  index: number;
+  role: AgentHistoryRequestContextOutput_AgentHistoryRequestContextRole;
+  isPinnedMemory?: boolean;
+  isNativeCheckpoint?: boolean;
+  parts: AgentHistoryRequestContextOutput_AgentHistoryRequestContextPart[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata {
+  opaqueType: string;
+  origin?: string | null;
+  digest: string;
+  bytes: number;
+  replayable: boolean;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor {
+  mediaType: string;
+  bytes?: number | null;
+  width?: number | null;
+  height?: number | null;
+  handling: string;
+  detail?: string | null;
+  mediaRef?: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaRef | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextTool {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  contractDigest?: string | null;
+  estimatedTokens: number;
+  [k: string]: unknown | undefined;
+}
 export interface AgentHistoryRequestsOutput_AgentHistoryRequest {
   order: AgentHistoryRequestsOutput_HistoryOrder;
   stepId: AgentHistoryRequestsOutput_StepId;
@@ -11610,25 +11190,35 @@ export interface AgentLoadedHistoryCheckpointToolImageInput_AgentCheckpointInspe
   sourceSessionId: string;
   operationId: string;
 }
-/**
- * The exact assertion and management revision admitted to a Run, in projection order.
- */
 export interface AgentLoadedMemoriesOutput_LoadedMemory {
-  scope: string;
   id: string;
-  revision: number;
-  assertion: number;
+  content: string;
+  kind: AgentLoadedMemoriesOutput_LoadedMemoryKind;
+}
+export interface AgentManageMemoryOutput_MemoryCounts {
+  pinned: number;
+  maxPinned: number;
+  hot: number;
+  total: number;
+}
+export interface AgentManageMemoryOutput_ManageMemoryListItem {
+  id: string;
+  content: string;
+  pinned: boolean;
+  source: AgentManageMemoryOutput_MemorySource;
+  createdAt: number;
+  expiresAt?: number | null;
 }
 /**
- * Most recent discovery association added after a Bot message was published.
+ * Most recent discovery association added after a Baka message was published.
  */
-export interface AgentMarkBotReadOutput_AgentBotDiscoveryLink {
+export interface AgentMarkBakaReadOutput_AgentBakaDiscoveryLink {
   revision: number;
   messageId: string;
   turnId?: string | null;
-  discovery: AgentMarkBotReadOutput_AgentDiscoveryPublication;
+  discovery: AgentMarkBakaReadOutput_AgentDiscoveryPublication;
 }
-export interface AgentMarkBotReadOutput_AgentDiscoveryPublication {
+export interface AgentMarkBakaReadOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
@@ -11636,17 +11226,17 @@ export interface AgentMarkBotReadOutput_AgentDiscoveryPublication {
 /**
  * Most recent inline choice resolution written in place without advancing the unread cursor.
  */
-export interface AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate {
+export interface AgentMarkBakaReadOutput_AgentBakaChoiceResolutionUpdate {
   revision: number;
   sequence: number;
   turnId?: string | null;
   choiceId: string;
-  resolution: AgentMarkBotReadOutput_AgentBotChoiceResolution;
+  resolution: AgentMarkBakaReadOutput_AgentBakaChoiceResolution;
 }
 /**
- * Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
-export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
+export interface AgentMarkBakaReadOutput_AgentBakaChoiceResolution {
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -11663,44 +11253,44 @@ export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
   /**
    * Present when this card was closed without a user decision (optional reason stored in `note`).
    */
-  dismissedBy?: AgentMarkBotReadOutput_AgentBotChoiceDismissActor | null;
+  dismissedBy?: AgentMarkBakaReadOutput_AgentBakaChoiceDismissActor | null;
 }
 /**
- * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ * Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
  */
-export interface AgentMarkBotReadOutput_AgentBotOpenChoice {
+export interface AgentMarkBakaReadOutput_AgentBakaOpenChoice {
   sequence: number;
   turnId?: string | null;
   at: number;
-  choices: AgentMarkBotReadOutput_AgentBotChoicePrompt;
+  choices: AgentMarkBakaReadOutput_AgentBakaChoicePrompt;
 }
 /**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
+ * Non-blocking structured decision prompt attached to a Baka outbox message.
  */
-export interface AgentMarkBotReadOutput_AgentBotChoicePrompt {
+export interface AgentMarkBakaReadOutput_AgentBakaChoicePrompt {
   id: string;
   prompt: string;
-  mode: AgentMarkBotReadOutput_AgentBotChoiceMode;
-  options: AgentMarkBotReadOutput_AgentBotChoiceOption[];
+  mode: AgentMarkBakaReadOutput_AgentBakaChoiceMode;
+  options: AgentMarkBakaReadOutput_AgentBakaChoiceOption[];
   allowOther?: boolean;
-  resolution?: AgentMarkBotReadOutput_AgentBotChoiceResolution | null;
+  resolution?: AgentMarkBakaReadOutput_AgentBakaChoiceResolution | null;
 }
 /**
- * One selectable option inside a `BotChoicePrompt`.
+ * One selectable option inside a `BakaChoicePrompt`.
  */
-export interface AgentMarkBotReadOutput_AgentBotChoiceOption {
+export interface AgentMarkBakaReadOutput_AgentBakaChoiceOption {
   id: string;
   label: string;
   description?: string | null;
 }
 /**
- * One message the Bot deliberately sent to its user.
+ * One message the Baka deliberately sent to its user.
  */
-export interface AgentMarkBotReadOutput_AgentBotMessage {
+export interface AgentMarkBakaReadOutput_AgentBakaMessage {
   /**
-   * Original investigation behind this publication, independent of later Bot Turns.
+   * Original investigation behind this publication, independent of later Baka Turns.
    */
-  discovery?: AgentMarkBotReadOutput_AgentDiscoveryPublication | null;
+  discovery?: AgentMarkBakaReadOutput_AgentDiscoveryPublication | null;
   /**
    * Monotonic position in the outbox, starting at 1.
    */
@@ -11717,11 +11307,11 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
   /**
    * Optional attachments delivered alongside or instead of text.
    */
-  attachments?: AgentMarkBotReadOutput_AgentBotAttachment[];
+  attachments?: AgentMarkBakaReadOutput_AgentBakaAttachment[];
   /**
    * Optional non-blocking inline choice card attached to this message.
    */
-  choices?: AgentMarkBotReadOutput_AgentBotChoicePrompt | null;
+  choices?: AgentMarkBakaReadOutput_AgentBakaChoicePrompt | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -11731,108 +11321,49 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+  /**
+   * Worker Session whose completion or result this message reports, when known
+   * from structured attribution (never guessed from text, title, or ordering).
+   */
+  workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Baka session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
- * One attachment delivered by the Bot inside a `SendUser` message.
- * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ * One attachment delivered by the Baka inside a `SendUser` message.
+ * Always owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).
  */
-export interface AgentMarkBotReadOutput_AgentBotAttachment {
+export interface AgentMarkBakaReadOutput_AgentBakaAttachment {
   id: string;
   name: string;
   mimeType: string;
   bytes: number;
-  kind: AgentMarkBotReadOutput_AttachmentKind;
+  kind: AgentMarkBakaReadOutput_AttachmentKind;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
-  assertion: number;
   id: string;
-  revision: number;
-  mode: AgentMemoriesOutput_MemoryMode;
-  state: AgentMemoriesOutput_MemoryState;
-  body: string;
-  metadata: AgentMemoriesOutput_MemoryMetadata;
+  content: string;
+  pinned: boolean;
+  source: AgentMemoriesOutput_MemorySource;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  expiresAt?: number | null;
   createdAt: number;
-  modifiedAt: number;
-}
-export interface AgentMemoriesOutput_MemoryMetadata {
-  kind: AgentMemoriesOutput_MemoryKind;
-  statement: AgentMemoriesOutput_MemoryStatement;
-  temporal: AgentMemoriesOutput_MemoryTemporal;
+  updatedAt: number;
 }
 export interface AgentMemoryOutput_MemoryRecord {
-  assertion: number;
   id: string;
-  revision: number;
-  mode: AgentMemoryOutput_MemoryMode;
-  state: AgentMemoryOutput_MemoryState;
-  body: string;
-  metadata: AgentMemoryOutput_MemoryMetadata;
+  content: string;
+  pinned: boolean;
+  source: AgentMemoryOutput_MemorySource;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  expiresAt?: number | null;
   createdAt: number;
-  modifiedAt: number;
-}
-export interface AgentMemoryOutput_MemoryMetadata {
-  kind: AgentMemoryOutput_MemoryKind;
-  statement: AgentMemoryOutput_MemoryStatement;
-  temporal: AgentMemoryOutput_MemoryTemporal;
-}
-export interface AgentMemoryEvidenceOutput_MemoryEvidence {
-  id: number;
-  source: AgentMemoryEvidenceOutput_MemorySource;
-}
-export interface AgentMemoryEvidenceOutput_MemoryEvidenceReference {
-  sessionId: string;
-  sequence: number;
-  itemIndex: number;
-  factId: string;
-  fingerprint: string;
-  /**
-   * UTF-8 byte offsets into the immutable message text.
-   */
-  start: number;
-  end: number;
-  quote: string;
-}
-export interface AgentMemoryHistoryOutput_MemoryVersion {
-  revision: number;
-  body: string;
-  metadata: AgentMemoryHistoryOutput_MemoryMetadata;
-  source: AgentMemoryHistoryOutput_MemorySource;
-  generation: AgentMemoryHistoryOutput_MemoryGeneration;
-  corrects?: number | null;
-}
-export interface AgentMemoryHistoryOutput_MemoryMetadata {
-  kind: AgentMemoryHistoryOutput_MemoryKind;
-  statement: AgentMemoryHistoryOutput_MemoryStatement;
-  temporal: AgentMemoryHistoryOutput_MemoryTemporal;
-}
-export interface AgentMemoryHistoryOutput_MemoryEvidenceReference {
-  sessionId: string;
-  sequence: number;
-  itemIndex: number;
-  factId: string;
-  fingerprint: string;
-  /**
-   * UTF-8 byte offsets into the immutable message text.
-   */
-  start: number;
-  end: number;
-  quote: string;
-}
-export interface AgentMemorySectionOutput_MemoryRecord {
-  assertion: number;
-  id: string;
-  revision: number;
-  mode: AgentMemorySectionOutput_MemoryMode;
-  state: AgentMemorySectionOutput_MemoryState;
-  body: string;
-  metadata: AgentMemorySectionOutput_MemoryMetadata;
-  createdAt: number;
-  modifiedAt: number;
-}
-export interface AgentMemorySectionOutput_MemoryMetadata {
-  kind: AgentMemorySectionOutput_MemoryKind;
-  statement: AgentMemorySectionOutput_MemoryStatement;
-  temporal: AgentMemorySectionOutput_MemoryTemporal;
+  updatedAt: number;
 }
 export interface AgentPrepareCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;
@@ -12020,45 +11551,6 @@ export interface AgentReadPatchOutput_AgentWorkspacePatch {
   baseCommit: string;
   bytes: number;
 }
-export interface AgentReconcileMemoriesInput_MemoryWrite {
-  edit: AgentReconcileMemoriesInput_MemoryEdit;
-  /**
-   * A verified conversation source grants automatic extraction authority only.
-   */
-  evidence?: AgentReconcileMemoriesInput_MemoryEvidenceReference | null;
-}
-export interface AgentReconcileMemoriesInput_MemoryEvidenceReference {
-  sessionId: string;
-  sequence: number;
-  itemIndex: number;
-  factId: string;
-  fingerprint: string;
-  /**
-   * UTF-8 byte offsets into the immutable message text.
-   */
-  start: number;
-  end: number;
-  quote: string;
-}
-export interface AgentReconcileMemoriesInput_MemoryMetadata {
-  kind: AgentReconcileMemoriesInput_MemoryKind;
-  statement: AgentReconcileMemoriesInput_MemoryStatement;
-  temporal: AgentReconcileMemoriesInput_MemoryTemporal;
-}
-export interface AgentReconcileMemoriesInput_MemoryResolution {
-  sessionId?: string | null;
-  model: AgentReconcileMemoriesInput_ModelSelection;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentReconcileMemoriesInput_ModelSelection {
-  hostRootId?: string | null;
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
   grant: AgentRequestSystemPermissionOutput_SystemPermissionGrant;
   effective: boolean;
@@ -12067,9 +11559,9 @@ export interface AgentResolveRevealTargetInput_WorkspacePath {
   bytesBase64: string;
 }
 /**
- * Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
-export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
+export interface AgentRespondBakaChoiceOutput_AgentBakaChoiceResolution {
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -12086,7 +11578,7 @@ export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
   /**
    * Present when this card was closed without a user decision (optional reason stored in `note`).
    */
-  dismissedBy?: AgentRespondBotChoiceOutput_AgentBotChoiceDismissActor | null;
+  dismissedBy?: AgentRespondBakaChoiceOutput_AgentBakaChoiceDismissActor | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;
@@ -12847,6 +12339,17 @@ export interface AgentSessionReadInput_AgentSessionRowLookup {
   position: AgentSessionReadInput_HistoryRowAddress;
   field?: AgentSessionReadInput_HistoryField;
 }
+export interface AgentSessionReadOutput_AgentSessionReadOutput {
+  session: AgentSessionReadOutput_AgentSessionSummary;
+  systemPrompt?: string | null;
+  run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
+  pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
+  queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
+  queueRevision?: number | null;
+  liveOutputPreview?: string | null;
+  room?: AgentSessionReadOutput_AgentRoomOverview | null;
+  transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
+}
 export interface AgentSessionReadOutput_AgentSessionSummary {
   hostCapabilities?: AgentSessionReadOutput_HostCapabilities;
   id: string;
@@ -13096,6 +12599,13 @@ export interface AgentSessionReadOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionReadOutput_AgentRoomActor[];
 }
+export interface AgentSessionReadOutput_AgentSessionSourcePage {
+  role: AgentSessionReadOutput_AgentSessionSourceRole;
+  offset: number;
+  totalBytes: number;
+  text: string;
+  next: AgentSessionReadOutput_AgentSessionSourceNext | null;
+}
 export interface AgentSessionSendInput_AgentExecutorSelection {
   hostRootId?: string | null;
   executor: string;
@@ -13108,14 +12618,6 @@ export interface AgentSessionSendInput_ExecutorSettings {
   model?: string | null;
   thinkingLevel?: AgentSessionSendInput_ExecutorEffort | null;
   runtime?: string | null;
-}
-export interface AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt {
-  afterSequence: number;
-  throughSequence: number;
-  outcome: AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome;
-  result?: AgentSetAutomaticMemoryOutput_MemoryBatchResult | null;
-  operationId?: string | null;
-  attempts: number;
 }
 export interface AgentSetProjectMcpDecisionInput_AgentWorkspace {
   /**
@@ -13157,15 +12659,15 @@ export interface AgentSystemPermissionStatusOutput_AgentSystemPermissionState {
   effective: boolean;
 }
 /**
- * Most recent discovery association added after a Bot message was published.
+ * Most recent discovery association added after a Baka message was published.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotDiscoveryLink {
+export interface AgentWatchBakaOutboxOutput_AgentBakaDiscoveryLink {
   revision: number;
   messageId: string;
   turnId?: string | null;
-  discovery: AgentWatchBotOutboxOutput_AgentDiscoveryPublication;
+  discovery: AgentWatchBakaOutboxOutput_AgentDiscoveryPublication;
 }
-export interface AgentWatchBotOutboxOutput_AgentDiscoveryPublication {
+export interface AgentWatchBakaOutboxOutput_AgentDiscoveryPublication {
   recordId: string;
   workerSessionId: string;
   workerTurnId: string;
@@ -13173,17 +12675,17 @@ export interface AgentWatchBotOutboxOutput_AgentDiscoveryPublication {
 /**
  * Most recent inline choice resolution written in place without advancing the unread cursor.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceResolutionUpdate {
   revision: number;
   sequence: number;
   turnId?: string | null;
   choiceId: string;
-  resolution: AgentWatchBotOutboxOutput_AgentBotChoiceResolution;
+  resolution: AgentWatchBakaOutboxOutput_AgentBakaChoiceResolution;
 }
 /**
- * Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
  */
-export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
+export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceResolution {
   selectedOptionIds: string[];
   selectedLabels: string[];
   note?: string | null;
@@ -13200,44 +12702,44 @@ export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
   /**
    * Present when this card was closed without a user decision (optional reason stored in `note`).
    */
-  dismissedBy?: AgentWatchBotOutboxOutput_AgentBotChoiceDismissActor | null;
+  dismissedBy?: AgentWatchBakaOutboxOutput_AgentBakaChoiceDismissActor | null;
 }
 /**
- * Currently open Bot choice card indexed in sequence order for O(1) action-queue reads.
+ * Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotOpenChoice {
+export interface AgentWatchBakaOutboxOutput_AgentBakaOpenChoice {
   sequence: number;
   turnId?: string | null;
   at: number;
-  choices: AgentWatchBotOutboxOutput_AgentBotChoicePrompt;
+  choices: AgentWatchBakaOutboxOutput_AgentBakaChoicePrompt;
 }
 /**
- * Non-blocking structured decision prompt attached to a Bot outbox message.
+ * Non-blocking structured decision prompt attached to a Baka outbox message.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotChoicePrompt {
+export interface AgentWatchBakaOutboxOutput_AgentBakaChoicePrompt {
   id: string;
   prompt: string;
-  mode: AgentWatchBotOutboxOutput_AgentBotChoiceMode;
-  options: AgentWatchBotOutboxOutput_AgentBotChoiceOption[];
+  mode: AgentWatchBakaOutboxOutput_AgentBakaChoiceMode;
+  options: AgentWatchBakaOutboxOutput_AgentBakaChoiceOption[];
   allowOther?: boolean;
-  resolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolution | null;
+  resolution?: AgentWatchBakaOutboxOutput_AgentBakaChoiceResolution | null;
 }
 /**
- * One selectable option inside a `BotChoicePrompt`.
+ * One selectable option inside a `BakaChoicePrompt`.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
+export interface AgentWatchBakaOutboxOutput_AgentBakaChoiceOption {
   id: string;
   label: string;
   description?: string | null;
 }
 /**
- * One message the Bot deliberately sent to its user.
+ * One message the Baka deliberately sent to its user.
  */
-export interface AgentWatchBotOutboxOutput_AgentBotMessage {
+export interface AgentWatchBakaOutboxOutput_AgentBakaMessage {
   /**
-   * Original investigation behind this publication, independent of later Bot Turns.
+   * Original investigation behind this publication, independent of later Baka Turns.
    */
-  discovery?: AgentWatchBotOutboxOutput_AgentDiscoveryPublication | null;
+  discovery?: AgentWatchBakaOutboxOutput_AgentDiscoveryPublication | null;
   /**
    * Monotonic position in the outbox, starting at 1.
    */
@@ -13254,11 +12756,11 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
   /**
    * Optional attachments delivered alongside or instead of text.
    */
-  attachments?: AgentWatchBotOutboxOutput_AgentBotAttachment[];
+  attachments?: AgentWatchBakaOutboxOutput_AgentBakaAttachment[];
   /**
    * Optional non-blocking inline choice card attached to this message.
    */
-  choices?: AgentWatchBotOutboxOutput_AgentBotChoicePrompt | null;
+  choices?: AgentWatchBakaOutboxOutput_AgentBakaChoicePrompt | null;
   /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
@@ -13268,17 +12770,27 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+  /**
+   * Worker Session whose completion or result this message reports, when known
+   * from structured attribution (never guessed from text, title, or ordering).
+   */
+  workerSessionId?: string | null;
+  /**
+   * Optional user message ID in this Baka session that this message explicitly replies to.
+   * Host-validated at publish time; omitted for ordinary adjacent Q&A.
+   */
+  replyToMessageId?: string | null;
 }
 /**
- * One attachment delivered by the Bot inside a `SendUser` message.
- * Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+ * One attachment delivered by the Baka inside a `SendUser` message.
+ * Always owned by the Baka Session itself (zero-byte projected via `CopyArtifact`).
  */
-export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
+export interface AgentWatchBakaOutboxOutput_AgentBakaAttachment {
   id: string;
   name: string;
   mimeType: string;
   bytes: number;
-  kind: AgentWatchBotOutboxOutput_AttachmentKind;
+  kind: AgentWatchBakaOutboxOutput_AttachmentKind;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
   hostCapabilityCeiling?: AgentWatchRolesOutput_HostCapabilities | null;
@@ -13395,6 +12907,7 @@ export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   id: string;
@@ -14074,6 +13587,7 @@ export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
   computerRisk: boolean;
+  dynamicEffort: boolean;
 }
 export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
   id: string;
@@ -14184,7 +13698,7 @@ export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   accountId: string;
   generation: number;
   inboxSequence?: number | null;
-  botOutboxSequence: number;
+  bakaOutboxSequence: number;
   chunkIndex: number;
   conversationId: string;
   senderId: string;

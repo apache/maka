@@ -22,6 +22,7 @@ import test from 'node:test';
 import type { HistoryRow } from '../app/state/chat';
 import {
   groupHistoryTurns,
+  workerReceipt,
   detailsKey,
   detailsVisible,
   messageDetails,
@@ -92,12 +93,40 @@ test('Baka publications follow the last live segment once, without moving reply 
   });
   const turns = groupHistoryTurns(
     [row('before', '1'), row('steer', '1', 'user'), row('after', '1'), imported],
-    new Map([['1', [{ key: 'bot/7/3', text: 'Published' }]]]),
+    new Map([['1', [{ key: 'baka/7/3', text: 'Published' }]]]),
   );
   assert.deepEqual(
     turns.map(({ key }) => key),
-    ['before', 'steer', 'after', 'bot/7/3', 'imported'],
+    ['before', 'steer', 'after', 'baka/7/3', 'imported'],
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
-  assert.equal(turns[3].botText, 'Published');
+  assert.equal(turns[3].bakaText, 'Published');
+});
+
+test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {
+  const notice = row('notice', '1', 'user');
+  const path = 'maka://session/child/attachments/shot';
+  const runtime = 'maka://runtime/attachments/preview';
+  const local = 'attachment:notes';
+  notice.text = `SessionRead(...)
+
+<worker_result>
+See [report](${path}), ![preview](${runtime}) and [notes](${local})
+</worker_result>
+
+<worker_artifacts>
+- shot (image/png, 10 bytes): ${path}
+</worker_artifacts>`;
+  assert.equal(workerReceipt(notice), undefined);
+  Object.assign(notice.first, {
+    origin: { kind: 'session_completion', sessionId: 'child', messageId: 'm' },
+  });
+  assert.deepEqual(workerReceipt(notice), {
+    sessionId: 'child',
+    excerpt: 'See report, preview and notes',
+  });
+  notice.text += `\n\n<failure_reason>\nDisconnected\n${path}\n${runtime}\n${local}\n</failure_reason>`;
+  assert.equal(workerReceipt(notice)?.excerpt, 'Disconnected');
+  notice.text = 'SessionRead(...)';
+  assert.equal(workerReceipt(notice)?.excerpt, undefined);
 });

@@ -31,6 +31,12 @@ struct MakaActivity: ActivityAttributes {
         var observedAt: Date
         var finished: Bool
         var offlineWaiting: Bool?
+        var expiresAt: Date { observedAt.addingTimeInterval(MakaActivity.freshness) }
+
+        func isVisible(at now: Date, stale: Bool) -> Bool {
+            finished || (!stale && now < expiresAt)
+        }
+
         var hasWaiting: Bool { waiting > 0 || offlineWaiting == true }
         var historicalOnly: Bool { offlineWaiting == true && running + waiting == 0 }
     }
@@ -50,16 +56,15 @@ enum MiniValue: Equatable {
 
 @available(iOS 16.1, *)
 enum ActivityMessage: Identifiable, Equatable {
-    case running(Int), waiting(Int), finished, stale, staleWaiting
+    case running(Int), waiting(Int), finished, staleWaiting
 
-    enum Kind { case running, waiting, finished, stale, staleWaiting }
+    enum Kind { case running, waiting, finished, staleWaiting }
 
     var id: Kind {
         switch self {
         case .running: .running
         case .waiting: .waiting
         case .finished: .finished
-        case .stale: .stale
         case .staleWaiting: .staleWaiting
         }
     }
@@ -67,7 +72,7 @@ enum ActivityMessage: Identifiable, Equatable {
     var count: Int? {
         switch self {
         case .running(let count), .waiting(let count): count
-        case .finished, .stale, .staleWaiting: nil
+        case .finished, .staleWaiting: nil
         }
     }
 
@@ -78,17 +83,15 @@ enum ActivityMessage: Identifiable, Equatable {
         case .waiting(1): "%lld session is waiting"
         case .waiting: "%lld sessions are waiting"
         case .finished: "No active sessions"
-        case .stale: "Activity expired"
         case .staleWaiting: "Attention was needed at last sync"
         }
     }
 }
 
 @available(iOS 16.1, *)
-func activityMessages(state: MakaActivity.ContentState, stale: Bool, historicalWaiting: Bool) -> [ActivityMessage] {
+func activityMessages(state: MakaActivity.ContentState, historicalWaiting: Bool) -> [ActivityMessage] {
     if state.finished { return [.finished] }
-    if historicalWaiting || state.historicalOnly || (stale && state.hasWaiting) { return [.staleWaiting] }
-    if stale { return [.stale] }
+    if historicalWaiting || state.historicalOnly { return [.staleWaiting] }
     var messages: [ActivityMessage] = []
     if state.waiting > 0 { messages.append(.waiting(state.waiting)) }
     else if state.offlineWaiting == true { messages.append(.staleWaiting) }

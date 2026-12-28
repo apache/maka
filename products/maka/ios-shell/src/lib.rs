@@ -181,28 +181,54 @@ mod ios_platform {
         ) -> BoxFuture<Result<PreviewResult, JsError>> {
             Box::pin(async move {
                 if cancel.is_cancelled() {
+                    if let Some(gallery) = &gallery {
+                        gallery.closed.cancel();
+                    }
                     return Ok(PreviewResult(None));
                 }
                 let (name, editable) = match item {
                     PreviewItem::Document(name) => (name, false),
                     PreviewItem::Markup(name) => (name.into(), true),
                 };
+                let mut gallery = match gallery {
+                    Some(g) => {
+                        let loading = StagedFile::write(
+                            format!("{}.txt", g.loading),
+                            ImageData::new(g.loading.clone()),
+                        )
+                        .await?;
+                        Some((g, loading))
+                    }
+                    None => None,
+                };
                 let file = media::ios::quick_look::stage_document(name, blob).await?;
                 let path = file.path().to_owned();
                 let mut files = std::collections::VecDeque::from([(
-                    gallery.as_ref().map_or(0, |g| g.index),
+                    gallery.as_ref().map_or(0, |(g, _)| g.index),
                     file,
                 )]);
                 let result = media::ios::quick_look::show(
                     &path,
                     editable,
                     cancel.clone(),
-                    gallery.map(|g| (g, &mut files)),
+                    gallery
+                        .as_mut()
+                        .map(|(g, pending)| (g, &mut files, pending.path())),
                 )
                 .await;
+                let loading = gallery.map(|(g, loading)| {
+                    // Mark normal dismissal before dropping the receiver, not after file cleanup.
+                    if result.is_ok() {
+                        g.closed.cancel();
+                    }
+                    loading
+                });
                 blocking(move || {
                     use std::io::Read;
 
+                    if let Some(loading) = loading {
+                        loading.close().map_err(error)?;
+                    }
                     for (_, file) in files {
                         file.close().map_err(error)?;
                     }

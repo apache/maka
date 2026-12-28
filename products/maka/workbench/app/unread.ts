@@ -31,18 +31,18 @@ export type UnreadSessionLike = {
   activity?: 'idle' | 'working' | 'waiting';
 };
 
-export type UnreadBotLike = {
-  isBot: boolean;
+export type UnreadBakaLike = {
+  isBaka: boolean;
   sessionId?: string | null;
   through: number;
   readThrough: number;
 };
 
 export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
-  /** Non-archived, non-Bot sessions with unread activity. */
+  /** Non-archived, non-Baka sessions with unread activity. */
   sessions: readonly T[];
-  /** Bot outbox cursor when Bot has unread items. */
-  bot: { sessionId: string; through: number } | null;
+  /** Baka outbox cursor when Baka has unread items. */
+  baka: { sessionId: string; through: number } | null;
   /** Total unread count driving both the app badge and sidebar controls. */
   count: number;
 };
@@ -53,22 +53,22 @@ type SessionLineageLike = {
   ancestorIds?: readonly string[];
 };
 
-export function isBotFamilySession(
+export function isBakaFamilySession(
   session: SessionLineageLike,
-  botSessionId: string | null | undefined,
+  bakaSessionId: string | null | undefined,
   parents?: ReadonlyMap<string, string | null>,
 ): boolean {
-  if (!botSessionId) return false;
-  if (session.id === botSessionId || session.parentSessionId === botSessionId) return true;
-  if (session.ancestorIds?.includes(botSessionId)) return true;
+  if (!bakaSessionId) return false;
+  if (session.id === bakaSessionId || session.parentSessionId === bakaSessionId) return true;
+  if (session.ancestorIds?.includes(bakaSessionId)) return true;
   if (!parents || !session.parentSessionId) return false;
-  return descendsFrom(session.id, botSessionId, parents, session.ancestorIds);
+  return descendsFrom(session.id, bakaSessionId, parents, session.ancestorIds);
 }
 
 /**
  * Filter app-wide active/unread rows to notification-eligible conversations:
- * root or pinned conversations plus waiting non-Bot children. Bot itself alerts
- * exclusively through its outbox, and Bot workers report back to Bot.
+ * root or pinned conversations plus waiting non-Baka children. Baka itself alerts
+ * exclusively through its outbox, and Baka workers report back to Baka.
  */
 export function filterNotificationSessions<
   T extends SessionLineageLike & {
@@ -76,13 +76,13 @@ export function filterNotificationSessions<
     pinned?: boolean;
     activity?: 'idle' | 'working' | 'waiting';
   },
->(sessions: readonly T[], botSessionId: string | null | undefined): T[] {
-  const parents = botSessionId
+>(sessions: readonly T[], bakaSessionId: string | null | undefined): T[] {
+  const parents = bakaSessionId
     ? new Map(sessions.map((session) => [session.id, session.parentSessionId ?? null]))
     : undefined;
   return sessions.filter((session) => {
     if (session.archived) return false;
-    if (isBotFamilySession(session, botSessionId, parents)) return false;
+    if (isBakaFamilySession(session, bakaSessionId, parents)) return false;
     return (
       session.parentSessionId == null || session.pinned === true || session.activity === 'waiting'
     );
@@ -95,17 +95,17 @@ export function filterNotificationSessions<
  */
 export function collectUnread<T extends UnreadSessionLike>(
   sessions: readonly T[] | null | undefined,
-  bot: UnreadBotLike | null | undefined,
+  baka: UnreadBakaLike | null | undefined,
 ): UnreadSummary<T> {
-  const botSessionId = bot?.sessionId ?? null;
+  const bakaSessionId = baka?.sessionId ?? null;
   const list = sessions ?? [];
-  const parents = botSessionId
+  const parents = bakaSessionId
     ? new Map(list.map((session) => [session.id, session.parentSessionId ?? null]))
     : undefined;
   const unreadSessions: T[] = [];
   for (const session of list) {
     if (session.archived) continue;
-    if (isBotFamilySession(session, botSessionId, parents)) continue;
+    if (isBakaFamilySession(session, bakaSessionId, parents)) continue;
     if (
       session.parentSessionId != null &&
       session.pinned !== true &&
@@ -118,14 +118,14 @@ export function collectUnread<T extends UnreadSessionLike>(
       unreadSessions.push(session);
     }
   }
-  const unreadBot =
-    bot && bot.isBot && bot.sessionId && bot.through > bot.readThrough
-      ? { sessionId: bot.sessionId, through: bot.through }
+  const unreadBaka =
+    baka && baka.isBaka && baka.sessionId && baka.through > baka.readThrough
+      ? { sessionId: baka.sessionId, through: baka.through }
       : null;
   return {
     sessions: unreadSessions,
-    bot: unreadBot,
-    count: unreadSessions.length + (unreadBot ? 1 : 0),
+    baka: unreadBaka,
+    count: unreadSessions.length + (unreadBaka ? 1 : 0),
   };
 }
 

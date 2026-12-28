@@ -32,6 +32,7 @@ pub mod fold;
 pub mod interactions;
 pub mod memory;
 mod migrate_v101;
+mod migrate_v115;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -376,7 +377,7 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         version: 51,
         description: "current memory recall and restricted evidence",
         sql: include_str!("../migrations/0051_memory_recall.sql"),
-        configure: Some(memory::recall::configure_writer),
+        configure: Some(memory::configure_legacy_v51),
         data: None,
     },
     maka_event_log::migration::Migration {
@@ -693,6 +694,18 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "index Recall user origins for chat history",
         include_str!("../migrations/0112_recall_user_origin.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        114,
+        "replace legacy scoped memory tables with Baka Memory v2",
+        include_str!("../migrations/0114_baka_memory_v2.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        115,
+        "rename bot to baka",
+        include_str!("../migrations/0115_rename_bot_to_baka.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v115::migrate),
 ];
 
 fn v87_session_is_quiescent(
