@@ -2342,7 +2342,9 @@ export interface KeyBindingOptions {
    * (`onPress`), and other bindings of those keys give way to it; a
    * `forFocus` binding takes them first. Bind it while your view has the
    * focus (`onFocus`) and remove it as the focus leaves (`onBlur`): a tile
-   * whose Space flips its switch and whose Return opens it. */
+   * whose Space flips its switch and whose Return opens it. On the desktops
+   * it fires only in that view's window, which keeps its focus while another
+   * window has the keyboard. */
   forFocus?: boolean;
   /** What the binding takes from the control with the keyboard focus
    * (default false: a focused component's own binding of the keystroke and
@@ -2367,7 +2369,8 @@ export interface KeyBindingOptions {
   overFocused?: boolean | "pointer";
   /** Where the binding fires. By default it fires in the window it is bound
    * in (a component inside `<Window>`), and in every window when it is bound
-   * in the app root. `"app"`: every window, even when bound inside one.
+   * in the app root (a `forFocus` binding: in the window of the view with
+   * the focus). `"app"`: every window, even when bound inside one.
    * `"window"`: only the window it is bound in; binding it in the app root
    * is an error. */
   scope?: "app" | "window";

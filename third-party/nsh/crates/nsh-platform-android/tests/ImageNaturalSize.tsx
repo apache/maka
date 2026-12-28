@@ -25,7 +25,8 @@ function AssetB() {
 function App() {
   const alt = signal(false);
   return (
-    <View testID="root" style={{ position: "absolute", left: 0, top: 0, width: 390, height: 844, backgroundColor: "#ffffff" }}>
+    // As wide as the window: the test takes the screenshot's scale from it.
+    <View testID="root" style={{ position: "absolute", left: 0, top: 0, right: 0, height: 844, backgroundColor: "#ffffff" }}>
       <View testID="box_none_small" style={{ position: "absolute", left: 10, top: 16, width: 190, height: 84, backgroundColor: "#eef2f8" }}>
         <Image testID="im_none_small" src={U60} onLoad={(e) => console.log("ONLOAD_SIZE " + e.size.width + "x" + e.size.height)} fadeDuration={0} style={{ position: "absolute", left: 1, top: 1, width: 188, height: 82, objectFit: "none" }} />
       </View>

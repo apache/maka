@@ -1063,7 +1063,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back: storage.back,
               returnToRoot: storage.returnToRoot,
               backLabel: storage.backLabel,
-              busy: storage.busy,
+              busy: operations.navigationBusy,
             },
             () => (
               <StorageSettings
@@ -1139,12 +1139,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             remoteAccess,
             props,
             {
-              title: () => tr('Remote Access'),
-              nested: () => false,
+              title: remoteAccess.title,
+              nested: remoteAccess.nested,
               navigation: remoteAccess.navigation,
               back: remoteAccess.back,
+              returnToRoot: remoteAccess.returnToRoot,
+              revealTarget: remoteAccess.revealTarget,
               leave: remoteAccess.leave,
-              busy: remoteAccess.busy,
+              busy: remoteAccess.anyBusy,
             },
             () => <RemoteAccessSettings owner={remoteAccess} />,
           ),

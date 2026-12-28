@@ -161,6 +161,12 @@ final class CanvasBox extends Box {
         painter.paintSuffix(canvas, w, h, density, shadowLayers);
     }
 
+    /** The fonts its text is drawn with changed: draws it again. */
+    void fontsChanged() {
+        prefixStale = true;
+        invalidateInside();
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();

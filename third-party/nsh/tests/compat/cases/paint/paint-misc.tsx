@@ -36,6 +36,7 @@ const CURSORS = [
   "e-resize",
   "s-resize",
   "w-resize",
+  "vertical-text",
 ] as const;
 
 function App() {

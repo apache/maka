@@ -13,7 +13,7 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::encode::{Out, css_color, css_transform};
+use crate::encode::{Out, css_color, css_transform, inline_transform};
 
 #[derive(Default)]
 struct Gestures {
@@ -971,7 +971,7 @@ fn emit_view(
         if !same {
             sent.transform = Some(overrides);
             let statics = statics.get(&view).copied().unwrap_or(Transform::IDENTITY);
-            let css = css_transform(&statics, |i| overrides[i]);
+            let css = inline_transform(&statics, |i| overrides[i]);
             out.animation(view, "transform", css.trim_end());
         }
     }

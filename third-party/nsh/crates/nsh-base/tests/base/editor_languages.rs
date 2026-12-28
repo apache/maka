@@ -10,9 +10,9 @@ use std::time::Duration;
 use nsh_base::{
     diff_view,
     editor::{
-        Editor, EditorApi, EditorCompletionItem, EditorCompletionRequest, EditorHighlighter,
-        EditorLanguage, EditorText, EditorTextEdit, EditorToken, EditorTokens, editor,
-        register_highlighter, register_language,
+        Editor, EditorApi, EditorChange, EditorCompletionItem, EditorCompletionRequest,
+        EditorHighlighter, EditorLanguage, EditorText, EditorTextEdit, EditorToken, EditorTokens,
+        editor, register_highlighter, register_language,
     },
 };
 use nsh_core::{
@@ -147,7 +147,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         false => editor()
             .language(language)
             .default_value(props.text.clone())
-            .on_change(move |text: &SharedString| value.set(text.to_string()))
+            .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
             .completion(props.completion)
             .on_completion_request(move |e: &EditorCompletionRequest| {
                 if let Some(api) = ed.api::<EditorApi>() {

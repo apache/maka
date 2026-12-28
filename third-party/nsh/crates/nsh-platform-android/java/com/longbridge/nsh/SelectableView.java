@@ -548,11 +548,14 @@ final class SelectableView implements SelectionHandle.Owner {
         return out;
     }
 
-    /** The texts' content boxes in the area (dp: x, y, width, height each); updates {@link #origins}. */
+    /**
+     * The texts' content boxes and horizontal selection margins in the area
+     * (dp: x, y, width, height, leftMargin, rightMargin each); updates {@link #origins}.
+     */
     private float[] frames() {
         int n = texts.size();
         if (origins.length != n * 2) origins = new float[n * 2];
-        float[] out = new float[n * 4];
+        float[] out = new float[n * 6];
         float d = mounter.density;
         view.getLocationOnScreen(at);
         for (int i = 0; i < n; i++) {
@@ -561,10 +564,12 @@ final class SelectableView implements SelectionHandle.Owner {
             float x = at2[0] - at[0] + t.contentX(), y = at2[1] - at[1] + t.contentY();
             origins[i * 2] = x;
             origins[i * 2 + 1] = y;
-            out[i * 4] = x / d;
-            out[i * 4 + 1] = y / d;
-            out[i * 4 + 2] = t.contentWidth() / d;
-            out[i * 4 + 3] = t.contentHeight() / d;
+            out[i * 6] = x / d;
+            out[i * 6 + 1] = y / d;
+            out[i * 6 + 2] = t.contentWidth() / d;
+            out[i * 6 + 3] = t.contentHeight() / d;
+            out[i * 6 + 4] = t.selectionMarginLeft;
+            out[i * 6 + 5] = t.selectionMarginRight;
         }
         return out;
     }

@@ -347,6 +347,7 @@ mod tests {
     use objc2_ui_kit::{NSValueUIGeometryExtensions, UIView};
 
     use super::*;
+    use crate::test_tree::TestTree;
 
     const STIFFNESS: f64 = 503.5;
 
@@ -516,17 +517,32 @@ mod tests {
             damping: 40.0,
             ..Spring::default()
         };
+        let tree = TestTree::new();
         let reverse = |t: Transition| {
             let view = UIView::new(mtm);
             let layer = view.layer();
+            tree.hold(&layer);
             layer.setTransform(moved(300.0, 0.0));
             // So soft that a busy machine still finds it moving.
-            let old = spring(4.4, &matrix(moved(0.0, 0.0)), &matrix(moved(300.0, 0.0)));
-            old.setStiffness(5.0);
-            old.setBeginTime(CACurrentMediaTime() - 0.4);
-            CATransaction::begin();
+            let old = spring(0.44, &matrix(moved(0.0, 0.0)), &matrix(moved(300.0, 0.0)));
+            old.setStiffness(0.05);
+            old.setDuration(100.0);
+            old.setBeginTime(CACurrentMediaTime() - 4.0);
             layer.addAnimation_forKey(&old, Some(ns_string!("transform")));
-            crate::interaction::transition(&view, &t, || layer.setTransform(moved(0.0, 0.0)));
+            // On screen, where the transition takes it on from.
+            CATransaction::flush();
+            CATransaction::begin();
+            let decor = crate::decor::Decor::default();
+            let old_style = nsh_core::ViewStyle::default();
+            let new_style = nsh_core::ViewStyle {
+                transition: Some(t),
+                ..Default::default()
+            };
+            let changes = crate::interaction::style_changes(&layer, &decor, &old_style, &new_style);
+            layer.setTransform(moved(0.0, 0.0));
+            for change in changes {
+                change.start();
+            }
             // SAFETY: a plain getter.
             let new = unsafe { layer.animationForKey(ns_string!("transform")) }.expect("runs");
             CATransaction::commit();
@@ -541,8 +557,8 @@ mod tests {
         late.delay = 100.0;
         (curve.spring, curve.duration) = (None, 300.0);
         let v = reverse(on).expect("a spring");
-        // 0.8 of the old way a second, and fewer the later this runs.
-        assert!((-10.0..-0.05).contains(&v), "goes on where it went: {v}");
+        // A third of the way back a second, and less the later this runs.
+        assert!((-10.0..-0.005).contains(&v), "goes on where it went: {v}");
         assert_eq!(reverse(late), Some(0.0));
         assert_eq!(reverse(curve), None);
     }

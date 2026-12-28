@@ -6,6 +6,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { BASE, type Lang } from '../lib/site';
 import { frameBar, hasPlayer } from '../lib/demo.js';
+import { builtEffects, hasEffectsPlayer, PLAYER } from '../lib/effects';
 import Button from './ui/Button.astro';
 import Select from './ui/Select.astro';
 import Toggle from './ui/Toggle.astro';
@@ -21,6 +22,8 @@ const demos = readdirSync(join(process.cwd(), 'demos'))
   .map((f) => f.slice(0, -4))
   .sort((a, b) => (a === 'counter' ? -1 : b === 'counter' ? 1 : a.localeCompare(b)));
 const player = `${BASE}play/index.html?playground&theme=dark`;
+// An effect runs on the player its page has.
+const effectsPlayer = hasEffectsPlayer() && builtEffects().length > 0 ? `${PLAYER}index.html?playground&theme=dark` : undefined;
 const t = zh
   ? {
       title: '在线试用',
@@ -62,7 +65,7 @@ const t = zh
     };
 ---
 
-<section class="playground" data-playground data-player={player} data-has-player={hasPlayer() ? '' : undefined} data-copy={JSON.stringify(t)}>
+<section class="playground" data-playground data-player={player} data-effects-player={effectsPlayer} data-has-player={hasPlayer() ? '' : undefined} data-copy={JSON.stringify(t)}>
   <header class="playground__head">
     <div>
       <h1>{t.title}</h1>

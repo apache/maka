@@ -379,10 +379,7 @@ fn invoked(number: u32, button: Option<String>) {
             crate::window::reopen(&surface);
         } else if let Some(window) = surface.root.root().and_downcast::<gtk::Window>() {
             // An embedding host's window holds the view.
-            if let Some(token) = token {
-                window.set_startup_id(&token);
-            }
-            window.present();
+            crate::window::present_with(&window, token);
         }
     }
     if button.is_some() {

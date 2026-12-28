@@ -24,8 +24,8 @@ pub mod entries;
 mod read;
 use maka_agent_facts::read::ReadInput;
 pub use read::{
-    FileInfo, ListInput, OpenFile, PinnedFile, PinnedReader, ReadAuthorization, ReadDirectory,
-    ReadError, ReadInput as ReadViewInput, ReadRange, ReadRoot, Reader, Symlinks,
+    FileInfo, FileRevision, ListInput, OpenFile, PinnedFile, PinnedReader, ReadAuthorization,
+    ReadDirectory, ReadError, ReadInput as ReadViewInput, ReadRange, ReadRoot, Reader, Symlinks,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

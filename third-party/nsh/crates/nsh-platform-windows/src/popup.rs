@@ -285,6 +285,15 @@ fn scale_of(surface: &Surface, root: NodeId, hwnd: HWND) -> f32 {
     }
 }
 
+/// What a popup's last presented frame drew: its view stamp, the surface's
+/// whole-window stamp, and its host's client origin in screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Drawn {
+    view: u64,
+    whole: u64,
+    host_origin: (i32, i32),
+}
+
 /// An overlay shown beyond its window, and its popup window.
 struct Popup {
     view: NshView,
@@ -299,10 +308,10 @@ struct Popup {
     rect: Cell<RECT>,
     scale: Cell<f32>,
     /// The change stamp of the view its last frame drew
-    /// ([`NshView::changes`]) and the surface's whole-window change then
-    /// ([`Surface::whole_change`]); none before its first frame, or when it
-    /// must be drawn again whatever changed.
-    drawn: Cell<Option<(u64, u64)>>,
+    /// ([`NshView::changes`]), the surface's whole-window change then
+    /// ([`Surface::whole_change`]), and the host client origin in screen pixels;
+    /// none before its first frame, or when it must be drawn again whatever changed.
+    drawn: Cell<Option<Drawn>>,
     /// It was shown (after its first frame).
     shown: Cell<bool>,
 }
@@ -440,8 +449,10 @@ fn overlay_in(surface: &Surface, hwnd: HWND) -> Option<NodeId> {
         .map(|p| p.view.id())
 }
 
-/// Keeps a popup for each overlay shown beyond its visible host window.
-/// After each batch and each move of a window.
+/// Opens a popup for each overlay a shown window's root view shows beyond
+/// it, places the open ones where their overlays draw now, and closes the
+/// ones whose overlay left its root view, is no longer beyond it, or whose
+/// window hid. After each batch and each move of a window.
 pub(crate) fn sync(surface: &Rc<Surface>) {
     if surface.popups.list.borrow().is_empty() && !any_beyond(surface) {
         return;
@@ -471,28 +482,42 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         close(&popup);
     }
     for (view, host) in wanted {
-        if surface.popups.list.borrow().iter().any(|p| p.view == view) {
-            continue;
-        }
-        let scale = host.scale(surface);
-        let needed = needed_rect(&view, client_origin(host.hwnd), scale);
-        if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale) {
-            surface.popups.list.borrow_mut().push(popup);
+        let open_one = surface
+            .popups
+            .list
+            .borrow()
+            .iter()
+            .find(|p| p.view == view)
+            .cloned();
+        match open_one {
+            Some(popup) => follow(surface, &popup),
+            None => {
+                let scale = host.scale(surface);
+                let needed = needed_rect(&view, client_origin(host.hwnd), scale);
+                if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale)
+                {
+                    surface.popups.list.borrow_mut().push(popup);
+                }
+            }
         }
     }
 }
 
-fn frame_rect(popup: &Popup, origin: POINT, scale: f32) -> RECT {
-    let needed = needed_rect(&popup.view, origin, scale);
+/// Moves and sizes `popup` to cover what its overlay draws now, when its
+/// rectangle no longer does (or is much larger than it); it is drawn whole
+/// again then.
+fn follow(surface: &Surface, popup: &Popup) {
+    let scale = popup.host.scale(surface);
+    let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
     let current = popup.rect.get();
-    if (popup.scale.get() - scale).abs() <= f32::EPSILON
-        && contains(&current, &needed)
-        && (popup.view.state().props.overlay_closing || !much_larger(&current, &needed))
-    {
-        current
-    } else {
-        roomy(needed, scale)
+    let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
+    if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
+        return;
     }
+    let rect = roomy(needed, scale);
+    popup.rect.set(rect);
+    place(popup.hwnd, rect);
+    popup.drawn.set(None);
 }
 
 /// A window showed, hid, moved, or changed display, scale or work area:
@@ -504,20 +529,30 @@ pub(crate) fn window_moved(surface: &Rc<Surface>) {
         tell_areas(surface, &hosts(surface));
     }
     sync(surface);
-    for popup in surface.popups.list.borrow().iter() {
-        popup.drawn.set(None);
-        // SAFETY: the popup owns this HWND on the UI thread. The main HWND
-        // can be hidden when an AppWindow hosts the popup.
-        if let Err(err) = unsafe {
+    let hwnds: Vec<HWND> = surface
+        .popups
+        .list
+        .borrow()
+        .iter()
+        .filter(|popup| {
+            let origin = client_origin(popup.host.hwnd);
+            popup
+                .drawn
+                .get()
+                .is_none_or(|drawn| drawn.host_origin != (origin.x, origin.y))
+        })
+        .map(|popup| popup.hwnd)
+        .collect();
+    for hwnd in hwnds {
+        // SAFETY: posts a custom wake message to a popup window owned by this thread.
+        let _ = unsafe {
             PostMessageW(
-                Some(popup.hwnd),
+                Some(hwnd),
                 crate::window::WM_NSH_PAINT,
                 WPARAM(0),
                 LPARAM(0),
             )
-        } {
-            log::error!("cannot request popup paint: {err}");
-        }
+        };
     }
 }
 
@@ -553,15 +588,19 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         let Some(popup) = surface.popups.list.borrow().get(i).cloned() else {
             break;
         };
-        let stamp = popup.view.changes();
-        if popup.drawn.get() == Some((stamp, whole)) {
+        let origin = client_origin(popup.host.hwnd);
+        let stamp = Drawn {
+            view: popup.view.changes(),
+            whole,
+            host_origin: (origin.x, origin.y),
+        };
+        if popup.drawn.get() == Some(stamp) {
             continue;
         }
         // A layout animation or a transition moves and sizes the overlay
         // frame by frame, with no batch: the popup follows.
-        let origin = client_origin(popup.host.hwnd);
-        let scale = popup.host.scale(surface);
-        let r = frame_rect(&popup, origin, scale);
+        follow(surface, &popup);
+        let r = popup.rect.get();
         let size = (
             (r.right - r.left).max(1) as u32,
             (r.bottom - r.top).max(1) as u32,
@@ -575,8 +614,8 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
                 swap: &mut popup.swap.borrow_mut(),
                 target_scale: &popup.target_scale,
                 size,
-                scale,
-                inset: inset(&popup.view, origin, r, scale),
+                scale: popup.scale.get(),
+                inset: inset(&popup.view, origin, r, popup.scale.get()),
                 origin_hwnd,
             },
         );
@@ -588,13 +627,7 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
         }
-        // SetWindowPos also moves and clips the previous swap-chain image
-        // while DXGI defers a frame.
-        popup.scale.set(scale);
-        if popup.rect.replace(r) != r {
-            place(popup.hwnd, r);
-        }
-        popup.drawn.set(Some((stamp, whole)));
+        popup.drawn.set(Some(stamp));
         if !popup.shown.replace(true) {
             // SAFETY: a plain call on a window of this thread.
             let _ = unsafe { ShowWindow(popup.hwnd, SW_SHOWNOACTIVATE) };
@@ -1017,7 +1050,6 @@ fn register() {
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
             lpfnWndProc: Some(popup_proc),
             hInstance: crate::window::instance(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1269,7 +1301,11 @@ mod tests {
             .first()
             .cloned()
             .expect("popup opened");
-        popup.drawn.set(Some((7, 3)));
+        popup.drawn.set(Some(Drawn {
+            view: 7,
+            whole: 3,
+            host_origin: (0, 0),
+        }));
 
         // Hold a mutable borrow on `popup.swap` (as `popup_frame` does during TDR)
         // and confirm `device_lost` resets state without panicking.
@@ -1434,6 +1470,122 @@ mod tests {
         // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
         let hit_none_again = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
         assert_eq!(hit_none_again, LRESULT(HTTRANSPARENT as isize));
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn window_moved_wakes_popup_only_when_host_origin_changes_or_popup_needs_paint() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, MSG, PM_REMOVE, PeekMessageW, SWP_NOSIZE,
+        };
+
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+
+        let overlay = NshView::new(45, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+
+        let drain_paint = |hwnd: HWND| -> usize {
+            let mut count = 0;
+            let mut msg = MSG::default();
+            // SAFETY: inspects and drains queued WM_NSH_PAINT for this thread's test popup.
+            while unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    crate::window::WM_NSH_PAINT,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+            {
+                count += 1;
+            }
+            count
+        };
+
+        let initial_origin = client_origin(view.hwnd());
+        popup.drawn.set(Some(Drawn {
+            view: popup.view.changes(),
+            whole: surface.whole_change(),
+            host_origin: (initial_origin.x, initial_origin.y),
+        }));
+        let _ = drain_paint(popup.hwnd);
+
+        // No host movement and no invalidation: window_moved must not wake the popup.
+        window_moved(&surface);
+        assert_eq!(drain_paint(popup.hwnd), 0);
+
+        // Small host move within the popup's roomy padding: popup.rect stays unchanged,
+        // but host origin shifted so window_moved must post WM_NSH_PAINT.
+        let rect_before = popup.rect.get();
+        let mut host_rect = RECT::default();
+        // SAFETY: queries and moves this thread's test host window.
+        unsafe {
+            GetWindowRect(view.hwnd(), &mut host_rect).unwrap();
+            SetWindowPos(
+                view.hwnd(),
+                None,
+                host_rect.left + 5,
+                host_rect.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        // SetWindowPos delivers WM_WINDOWPOSCHANGED -> popup::window_moved synchronously.
+        let shifted_origin = client_origin(view.hwnd());
+        assert_ne!(shifted_origin, initial_origin);
+        assert_eq!(popup.rect.get(), rect_before);
+        assert!(drain_paint(popup.hwnd) >= 1);
+
+        // Once drawn at the shifted origin, another idle window_moved does not wake again.
+        popup.drawn.set(Some(Drawn {
+            view: popup.view.changes(),
+            whole: surface.whole_change(),
+            host_origin: (shifted_origin.x, shifted_origin.y),
+        }));
+        window_moved(&surface);
+        assert_eq!(drain_paint(popup.hwnd), 0);
+
+        // Large host move beyond the popup's roomy padding: follow() relocates popup.rect
+        // and clears drawn, and window_moved must post WM_NSH_PAINT.
+        // SAFETY: moves this thread's test host window.
+        unsafe {
+            SetWindowPos(
+                view.hwnd(),
+                None,
+                host_rect.left + 205,
+                host_rect.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_ne!(popup.rect.get(), rect_before);
+        assert!(popup.drawn.get().is_none());
+        assert!(drain_paint(popup.hwnd) >= 1);
 
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test host window owned by this thread.

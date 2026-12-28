@@ -23,6 +23,7 @@ import {
   getByPath,
   nestedToFlat,
   parseSpecStreamLine,
+  validateSpec,
   type Spec,
   type StateModel,
   type StateStore,
@@ -346,19 +347,18 @@ export class SpecSession {
       };
     },
   });
-  lastSource = '';
-
+  private lastSource = '';
   private hasIngested = false;
   private lastStreaming = false;
   private committedLines: string[] = [];
   private committedPatchCount = 0;
+  private malformedLine: number | undefined;
   private committedDoc: Record<string, unknown> = {};
   private hadSpecState = false;
   private initialState: StateModel = {};
   private syncedSpecState: StateModel = {};
   private readonly touchedPaths = new Set<string>();
   private frame: SpecFrame = { kind: 'loading' };
-  private readonly frameListeners = new Set<() => void>();
 
   private setStateSnapshot(next: StateModel): void {
     if (this.stateSnapshot === next) return;
@@ -366,17 +366,6 @@ export class SpecSession {
     for (const listener of this.stateListeners) {
       listener();
     }
-  }
-
-  getFrame(): SpecFrame {
-    return this.frame;
-  }
-
-  subscribeFrame(listener: () => void): () => void {
-    this.frameListeners.add(listener);
-    return () => {
-      this.frameListeners.delete(listener);
-    };
   }
 
   userSet(path: string, value: unknown): void {
@@ -432,12 +421,9 @@ export class SpecSession {
     this.hasIngested = true;
     this.lastSource = source;
     this.lastStreaming = streaming;
-    const nextFrame = this.compile(source, streaming);
-    this.frame = nextFrame;
-    for (const listener of this.frameListeners) {
-      listener();
-    }
-    return nextFrame;
+    const compiled = this.compile(source, streaming);
+    this.frame = streaming && compiled.kind === 'error' ? { kind: 'loading' } : compiled;
+    return this.frame;
   }
 
   private compile(source: string, streaming: boolean): SpecFrame {
@@ -457,6 +443,7 @@ export class SpecSession {
     if (!prefixMatches) {
       this.committedLines = [];
       this.committedPatchCount = 0;
+      this.malformedLine = undefined;
       this.committedDoc = {};
     }
 
@@ -467,6 +454,12 @@ export class SpecSession {
         if (patch) {
           applySpecStreamPatch(this.committedDoc, patch);
           this.committedPatchCount++;
+        } else if (
+          this.malformedLine === undefined &&
+          line.trim() &&
+          !line.trimStart().startsWith('//')
+        ) {
+          this.malformedLine = i;
         }
         this.committedLines.push(line);
       }
@@ -489,19 +482,15 @@ export class SpecSession {
             ? { kind: 'loading' }
             : { kind: 'error', reason: 'Invalid JSONL spec patch stream' };
         }
-      } else if (!streaming && tailLine.trim() && !tailPatch && !tailLine.trim().startsWith('//')) {
-        return {
-          kind: 'error',
-          reason: `Malformed spec patch line: ${tailLine.trim().slice(0, 80)}`,
-        };
-      }
-
-      if (isPlainObject(workingDoc.state)) {
-        this.hadSpecState = true;
-        this.syncSpecState(workingDoc.state);
-      } else if (this.hadSpecState) {
-        this.hadSpecState = false;
-        this.syncSpecState({});
+      } else if (!streaming) {
+        const badLine =
+          this.malformedLine ??
+          (!tailPatch && tailLine.trim() && !tailLine.trimStart().startsWith('//')
+            ? completeLines.length
+            : undefined);
+        if (badLine !== undefined) {
+          return { kind: 'error', reason: `Malformed spec patch at line ${badLine + 1}` };
+        }
       }
 
       const rootKey = typeof workingDoc.root === 'string' ? workingDoc.root : '';
@@ -532,6 +521,17 @@ export class SpecSession {
         }
       }
 
+      if (!streaming) {
+        const error = validateSpec(spec).issues.find((issue) => issue.severity === 'error');
+        if (error) return { kind: 'error', reason: error.message };
+      }
+      if (isPlainObject(workingDoc.state)) {
+        this.hadSpecState = true;
+        this.syncSpecState(workingDoc.state);
+      } else if (this.hadSpecState) {
+        this.hadSpecState = false;
+        this.syncSpecState({});
+      }
       return { kind: 'ready', spec };
     } catch (error) {
       return {
@@ -595,4 +595,104 @@ export class SpecSession {
       this.setStateSnapshot(nextSnapshot);
     }
   }
+}
+
+export interface SpecRetryTarget {
+  index: number;
+  count: number;
+}
+
+export interface SpecRetryControl {
+  canSend(): boolean;
+  busy?(): boolean;
+  send(prompt: string): boolean | Promise<boolean>;
+}
+
+export interface SpecRetryState {
+  canRetry(): boolean;
+  busy(): boolean;
+  trigger(): Promise<boolean>;
+}
+
+const MAX_SPEC_RETRY_REASON_CHARS = 160;
+
+export function summarizeSpecErrorReason(reason: string): string {
+  const firstLine =
+    reason
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean) ?? '';
+  if (!firstLine) return '';
+  const withoutDump = firstLine.replace(/\s*[:=-]?\s*(?:\{\s*"|\[\s*\{).*$/, '');
+  const plain = withoutDump
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[`<>\[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[:;,-]+$/, '')
+    .trim();
+  if (plain.length <= MAX_SPEC_RETRY_REASON_CHARS) return plain;
+  return `${plain.slice(0, MAX_SPEC_RETRY_REASON_CHARS - 1).trimEnd()}…`;
+}
+
+export function specReplyExcerpt(markdown: string, fallback: string): string {
+  for (const segment of splitSpecMarkdown(markdown)) {
+    if (segment.kind !== 'markdown') continue;
+    const summary = summarizeSpecErrorReason(segment.text);
+    if (summary) return summary;
+  }
+  return fallback;
+}
+
+export function buildSpecRetryFollowUp(
+  reason: string,
+  options?: {
+    target?: SpecRetryTarget;
+    format?(summary: string, target?: SpecRetryTarget): string;
+  },
+): string {
+  const summary = summarizeSpecErrorReason(reason);
+  const target =
+    options?.target && options.target.count > 1 && options.target.index >= 1
+      ? options.target
+      : undefined;
+  if (options?.format) return options.format(summary, target);
+  if (target) {
+    return summary
+      ? `Interface #${target.index} of ${target.count} failed to render (${summary}). Please regenerate interface #${target.index} as a valid \`spec\` block.`
+      : `Interface #${target.index} of ${target.count} failed to render. Please regenerate interface #${target.index} as a valid \`spec\` block.`;
+  }
+  return summary
+    ? `The previous interface failed to render (${summary}). Please regenerate it as a valid \`spec\` block.`
+    : 'The previous interface failed to render. Please regenerate it as a valid `spec` block.';
+}
+
+export function createSpecRetryState(options: {
+  reason(): string;
+  target?(): SpecRetryTarget | undefined;
+  retrySpec?: SpecRetryControl;
+  format?(summary: string, target?: SpecRetryTarget): string;
+  onSubmittingChange?(submitting: boolean): void;
+}): SpecRetryState {
+  let submitting = false;
+  const canRetry = () => Boolean(options.retrySpec?.canSend());
+  const busy = () => submitting || Boolean(options.retrySpec?.busy?.());
+  const trigger = async (): Promise<boolean> => {
+    const retry = options.retrySpec;
+    if (!retry || !canRetry() || busy()) return false;
+    submitting = true;
+    options.onSubmittingChange?.(true);
+    try {
+      const prompt = buildSpecRetryFollowUp(options.reason(), {
+        target: options.target?.(),
+        format: options.format,
+      });
+      return await retry.send(prompt);
+    } finally {
+      submitting = false;
+      options.onSubmittingChange?.(false);
+    }
+  };
+  return { canRetry, busy, trigger };
 }

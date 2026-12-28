@@ -64,7 +64,7 @@ test('a click with no pointer presses the view it lands on; the click of a press
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

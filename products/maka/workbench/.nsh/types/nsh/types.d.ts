@@ -1144,6 +1144,8 @@ export interface HostProps {
 export interface IOSHostProps {
   /** The system material of a backdrop blur (iOS, default `ultraThin`). */
   backdropMaterial?: BackdropMaterial;
+  /** SF Symbol for the iOS Large Content Viewer, with the accessibility label as its title. */
+  largeContentSymbol?: string;
   /** The scroll view the view floats over and the edge of it the view sits at (iOS 26: that scroll view's edge effect takes its shape from the view); `None`: none. */
   scrollEdgeElement?: ScrollEdgeElement;
 }
@@ -1261,6 +1263,8 @@ export interface ScrollingHostProps {
   scrollsToTop?: boolean;
   /** A mouse wheel's notches glide to where they point, eased in and out over 100–200 ms as Chromium's do, a run of notches one motion (default false: the platform's own, which lands at once on macOS and Linux and glides briefly on Windows). The desktops (macOS, Windows, Linux, GPUI); iOS and Android scroll with the system's views, the web with the browser's (both ignore it), as they do when the system reduces motion. */
   smoothWheel?: boolean;
+  /** A mouse wheel scrolls with momentum: a notch moves at once and eases to rest, a fast run goes farther by the notch and coasts on a little once it stops, and turning back stops it (default false). In place of `smoothWheel`'s glide, on the same platforms and likewise not while the system reduces motion. */
+  wheelMomentum?: boolean;
   /** How far a mouse wheel's line scrolls, in points (0, the default: the platform's own, 10 on macOS, 16 on Windows, a notch's length after the view's on Linux). A line is the platform's: a notch on Linux, a third of one on Windows (the system's default), about one per notch on macOS, which accelerates quick runs. The desktops; ignored where `smoothWheel` is. */
   wheelLineHeight?: number;
   /** Room around the content. */

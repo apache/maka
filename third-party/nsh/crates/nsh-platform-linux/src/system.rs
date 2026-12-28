@@ -10,8 +10,9 @@
 //! ([`end_batch`]), so views mounted later never cover them.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws): the
 //!   XDG desktop portal's `org.freedesktop.appearance color-scheme` (what
 //!   GTK itself follows), live; before it answers, and without a portal,
 //!   GTK's own `gtk-interface-color-scheme` (GTK 4.20+) or
@@ -593,7 +594,12 @@ fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = SYSTEM
         .with(|s| s.borrow().portal_accent.flatten())
         .map(|accent| AdaptiveColor::new(accent, accent));
@@ -643,10 +649,18 @@ fn update(surface: &Surface, appearance: Appearance) {
     }
 }
 
-/// The surface's environment changed (from the system or a test): GTK's
-/// theme and the root's background follow its scheme.
+/// Whether the surface shows in dark: the app's appearance, else the
+/// system's as the engine was last told.
+pub(crate) fn dark(surface: &Surface) -> bool {
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
+}
+
+/// The surface's environment or the app's appearance changed (from the
+/// system, the app or a test): GTK's theme and the root's background follow
+/// the scheme shown.
 pub(crate) fn environment_applied(surface: &Surface) {
-    let dark = surface.environment.get().color_scheme == ColorScheme::Dark;
+    let dark = dark(surface);
     let root = &surface.root;
     // The main window's content: a `colorScheme` it fixes, else the app's.
     let (add, remove) = if crate::window::main_dark(surface) {
@@ -1129,7 +1143,7 @@ fn screen_reader(proxy: &gio::DBusProxy) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
@@ -1191,7 +1205,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(c, surface, command));
         }
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::Tokens(tokens) => {
             set_menu_tokens(tokens);
             surface
@@ -2105,8 +2119,15 @@ fn read_clipboard_files(surface: &Rc<Surface>, id: u32) {
 /// system again). The environment, GTK's theme (hosted widgets, dialogs)
 /// and the root's background follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, self::appearance());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        surface.nav.borrow().refresh_background(surface);
+        environment_applied(surface);
     }
 }
 

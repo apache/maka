@@ -247,7 +247,6 @@ fn launch_interactive_pty(
     executor
         .interactive_pty()
         .map(|(source, command)| (command, source, true, cwd_str))
-        .map_err(Into::into)
 }
 
 fn resolve_terminal_launch_cwd(

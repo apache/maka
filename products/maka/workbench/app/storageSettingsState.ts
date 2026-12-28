@@ -211,6 +211,7 @@ export function createStorageSettings(
   const selectedCheckpoints = signal<ReadonlySet<string>>(new Set());
 
   let alive = true;
+  let cleanupMutating = false;
   let overviewSeq = 0;
   let lifecyclePreviewSeq = 0;
   let sessionsSeq = 0;
@@ -473,7 +474,7 @@ export function createStorageSettings(
       confirm.set(null);
       confirmError.set('');
     });
-    void loadOverview(true);
+    if (!cleanupMutating || !overview()) void loadOverview(true);
   };
 
   const returnToRoot = () => {
@@ -483,7 +484,7 @@ export function createStorageSettings(
       confirm.set(null);
       confirmError.set('');
     });
-    void loadOverview(true);
+    if (!cleanupMutating || !overview()) void loadOverview(true);
   };
 
   const setSessionFilter = (next: StorageSessionFilter) => {
@@ -561,18 +562,34 @@ export function createStorageSettings(
     }
   };
 
+  const runCleanupMutation = async (
+    operation: () => Promise<void>,
+    options?: { background?: boolean },
+  ) => {
+    cleanupMutating = true;
+    try {
+      await operations.run(operation, options);
+    } finally {
+      cleanupMutating = false;
+    }
+  };
+
   const runCleanupAction = async (
     action: StorageCleanupAction,
     options?: { silentToast?: boolean },
   ): Promise<StorageCleanupResult | null> => {
+    if (!alive || cleaning() || operations.busy()) return null;
     let result: StorageCleanupResult | null = null;
     cleaning.set(true);
     try {
-      await operations.run(async () => {
-        result = (await operations.mutate('settings', 'storageCleanup', {
-          action,
-        })) as StorageCleanupResult;
-      });
+      await runCleanupMutation(
+        async () => {
+          result = (await operations.mutate('settings', 'storageCleanup', {
+            action,
+          })) as StorageCleanupResult;
+        },
+        { background: true },
+      );
       if (alive && result) {
         await refreshActiveView(true);
         if (!options?.silentToast) {
@@ -660,7 +677,7 @@ export function createStorageSettings(
 
   const executeConfirm = () => {
     const req = confirm();
-    if (!req || cleaning()) return;
+    if (!req || cleaning() || operations.busy()) return;
     void (async () => {
       cleaning.set(true);
       confirmError.set('');
@@ -668,7 +685,7 @@ export function createStorageSettings(
         if (req.kind === 'delete_sessions') {
           let removed = 0;
           let skipped = 0;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             for (const item of req.items) {
               const reply = roomResult<Output<'agent', 'changeSession'>>(
                 (
@@ -721,7 +738,7 @@ export function createStorageSettings(
           let removed = 0;
           let skipped = 0;
           const bytesBefore = overview()?.totalBytes ?? 0;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             const { items: targets } = await host.query('settings', 'storageArchivedSessions', {});
             for (const item of targets) {
               const reply = roomResult<Output<'agent', 'changeSession'>>(
@@ -775,7 +792,7 @@ export function createStorageSettings(
             .filter((i) => i.dirty || i.gitState !== 'clean')
             .map((i) => i.id);
           let res: StorageCleanupResult | null = null;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             res = (await operations.mutate('settings', 'storageCleanup', {
               action: {
                 kind: 'remove_worktrees',
@@ -798,7 +815,7 @@ export function createStorageSettings(
           }
         } else if (req.kind === 'purge_checkpoints') {
           let res: StorageCleanupResult | null = null;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             res = (await operations.mutate('settings', 'storageCleanup', {
               action: {
                 kind: 'purge_checkpoints',
@@ -820,7 +837,7 @@ export function createStorageSettings(
           }
         } else if (req.kind === 'remove_orphan_plugin') {
           let res: StorageCleanupResult | null = null;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             res = (await operations.mutate('settings', 'storageCleanup', {
               action: {
                 kind: 'remove_orphan_plugin_dir',
@@ -839,7 +856,7 @@ export function createStorageSettings(
           }
         } else if (req.kind === 'apply_storage_lifecycle') {
           let res: StorageCleanupResult | null = null;
-          await operations.run(async () => {
+          await runCleanupMutation(async () => {
             res = (await operations.mutate('settings', 'storageCleanup', {
               action: {
                 kind: 'apply_storage_lifecycle',
@@ -911,10 +928,12 @@ export function createStorageSettings(
       if (plugin) return `plugins:${plugin.packageId}`;
       return category() ?? 'overview';
     },
-    busy: () => cleaning() || operations.navigationBusy(),
+    busy: () => cleaning() || operations.busy(),
     activate() {
-      void refreshActiveView(Boolean(overview()));
-      void loadLifecyclePolicy(lifecycleRevision() !== null);
+      if (!cleanupMutating || !overview()) void refreshActiveView(Boolean(overview()));
+      if (!cleanupMutating || lifecycleRevision() === null) {
+        void loadLifecyclePolicy(lifecycleRevision() !== null);
+      }
     },
     deactivate() {
       ++overviewSeq;
@@ -922,7 +941,7 @@ export function createStorageSettings(
       hoveredCategory.set(null);
     },
     refresh() {
-      if (active() && !cleaning()) {
+      if (active() && !cleanupMutating) {
         void refreshActiveView(true);
         void loadLifecyclePolicy(true);
       }

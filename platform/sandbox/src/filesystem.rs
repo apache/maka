@@ -218,15 +218,17 @@ impl Compiled {
     /// Authority inherited before this rule applies. An exact rule can override
     /// a subtree grant at the same path; a subtree rule inherits only its parents.
     pub fn inherited_access(&self, rule: &Rule) -> Access {
-        if self.policy.rules.is_empty() {
-            return self.policy.default;
-        }
-        match rule.scope {
-            Scope::Exact => self.path_access(&rule.path, false),
-            Scope::Subtree => rule.path.parent().map_or(self.policy.default, |parent| {
-                self.path_access(parent, false)
-            }),
-        }
+        self.policy
+            .rules
+            .iter()
+            .filter(|ancestor| {
+                ancestor.scope == Scope::Subtree
+                    && crate::path::within(&rule.path, &ancestor.path)
+                    && (rule.scope == Scope::Exact
+                        || !crate::path::compare(&rule.path, &ancestor.path).is_eq())
+            })
+            .max_by_key(|ancestor| ancestor.path.components().count())
+            .map_or(self.policy.default, |ancestor| ancestor.access)
     }
     /// Directory mutations affect descendants too. Unknown future glob matches
     /// cannot authorize moving a subtree; callers must keep those names in place.
@@ -235,51 +237,22 @@ impl Compiled {
             && self.access(path).intersect(access) == access
             && self.path_access(path, false).intersect(access) == access
             && self
-                .descendants(path)
+                .policy
+                .rules
+                .iter()
+                .filter(|rule| crate::path::within(&rule.path, path))
                 .all(|rule| rule.access.intersect(access) == access)
     }
-
-    fn descendants(&self, path: &Path) -> impl Iterator<Item = &Rule> {
-        let rules = &self.policy.rules;
-        let start = rules.partition_point(|rule| crate::path::compare(&rule.path, path).is_lt());
-        rules[start..]
-            .iter()
-            .take_while(move |rule| crate::path::within(&rule.path, path))
-    }
-
     fn path_access(&self, path: &Path, exact: bool) -> Access {
-        let mut rules = self.policy.rules.as_slice();
-        const LINEAR_LIMIT: usize = 8;
-        if rules.len() <= LINEAR_LIMIT {
-            return rules
-                .iter()
-                .rfind(|rule| match rule.scope {
-                    Scope::Subtree => crate::path::within(path, &rule.path),
-                    Scope::Exact => exact && crate::path::compare(path, &rule.path).is_eq(),
-                })
-                .map_or(self.policy.default, |rule| rule.access);
-        }
-        for ancestor in path.ancestors() {
-            let end =
-                rules.partition_point(|rule| !crate::path::compare(&rule.path, ancestor).is_gt());
-            rules = &rules[..end];
-            let Some((rule, rest)) = rules.split_last() else {
-                break;
-            };
-            if rule.scope == Scope::Exact {
-                if exact && crate::path::compare(&rule.path, path).is_eq() {
-                    return rule.access;
-                }
-                rules = rest;
-            }
-            if let Some(rule) = rules.last()
-                && rule.scope == Scope::Subtree
-                && crate::path::within(path, &rule.path)
-            {
-                return rule.access;
-            }
-        }
-        self.policy.default
+        self.policy
+            .rules
+            .iter()
+            .filter(|rule| match rule.scope {
+                Scope::Subtree => crate::path::within(path, &rule.path),
+                Scope::Exact => exact && crate::path::compare(path, &rule.path).is_eq(),
+            })
+            .max_by_key(|rule| (rule.path.components().count(), rule.scope, rule.access))
+            .map_or(self.policy.default, |rule| rule.access)
     }
 }
 
@@ -296,7 +269,7 @@ pub(crate) fn compile_glob(pattern: &str) -> Result<globset::Glob, Error> {
 }
 
 #[cfg(test)]
-mod lookup_tests {
+mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -330,19 +303,11 @@ mod lookup_tests {
         #[test]
         fn lookup_matches_longest_matching_rule(
             default in 0..3usize,
-            wide in any::<bool>(),
             rules in prop::collection::vec((0..10usize, any::<bool>(), 0..3usize), 0..48),
         ) {
             let paths = ["", "a", "a/b", "a//b/", "a/b/c", "a/d", "ab", "A", "é", "e\u{301}"];
             let modes = [Access::Read, Access::Write, Access::Deny];
             let mut policy = Policy::uniform(modes[default]);
-            if wide {
-                for i in 0..16 {
-                    let branch = root().join(format!("a/c{i}"));
-                    policy.rules.push(Rule::subtree(&branch, Access::Read));
-                    policy.rules.push(Rule::exact(branch, Access::Write));
-                }
-            }
             for (i, exact, mode) in rules {
                 let path = root().join(paths[i]);
                 policy.rules.push(if exact {
@@ -383,15 +348,6 @@ mod lookup_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn root() -> PathBuf {
-        PathBuf::from(if cfg!(windows) { "C:/" } else { "/" })
     }
 
     #[test]

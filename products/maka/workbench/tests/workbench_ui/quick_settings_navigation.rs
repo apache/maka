@@ -20,7 +20,7 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
+    EventKind, EventPayload, PayloadValue, ROOT_ID, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::{point, px},
@@ -912,9 +912,49 @@ fn launcher_scopes_wire_library_calculator_alias_only_scopes_and_ime_guard() {
 }
 
 #[test]
+fn calculator_keeps_the_expression_for_retry_when_copy_fails() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/quick-scopes.tsx",
+        Size::new(px(720.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            clipboard_write_result: true,
+            ..Environment::default()
+        },
+        false,
+    );
+    app.wait_for("text:ready:yes").unwrap();
+    app.type_text("text:Search tools or ask Maka", "calc ")
+        .unwrap();
+    app.type_text("text:24 * 7, 10 km to mi", "24 * 7").unwrap();
+    app.wait_for("text:168").unwrap();
+
+    for written in [false, true] {
+        app.press_key("enter").unwrap();
+        assert_eq!(app.screen().clipboard(), Some("168"));
+        app.engine().control().dispatch_event(
+            ROOT_ID,
+            EventKind::ClipboardWrite,
+            EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+        );
+        if !written {
+            app.wait_until("clipboard response", Duration::from_secs(3), |screen| {
+                screen.shows("scoped:none") || screen.shows("Could not copy to the clipboard.")
+            })
+            .unwrap();
+            assert!(app.shows("scoped:calc"));
+            assert!(app.shows("24 * 7"));
+            assert!(app.shows("168"));
+        }
+    }
+    app.wait_for("text:scoped:none").unwrap();
+}
+
+#[test]
 fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "zzzz-unmatched")
         .unwrap();
@@ -967,7 +1007,7 @@ fn launcher_renders_multiple_row_fallbacks_without_empty_state_and_runs_on_enter
 #[test]
 fn launcher_places_fallbacks_after_regular_matches_and_clears_on_scope_or_empty_input() {
     let mut app = quick_fallbacks_app();
-    app.wait_for("text:Maka Bot").unwrap();
+    app.wait_for("text:Maka Baka").unwrap();
 
     app.type_text("text:Search tools or ask Maka", "alpha")
         .unwrap();
@@ -1790,6 +1830,63 @@ fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
         "unexpected mass view teardown on sibling catalog update: {delete_count} deletes",
     );
 
+    // Open the row actions menu, begin a press on "Open to the side", tick an
+    // unrelated sibling session, and verify the same menu item NodeId stays
+    // mounted and completes activation.
+    app.hover(row_a).unwrap();
+    app.wait_until(
+        "row A actions return on hover",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .view_style(actions_a)
+                .ok()
+                .flatten()
+                .is_some_and(|style| style.opacity > 0.5)
+        },
+    )
+    .unwrap();
+    app.press(actions_a).unwrap();
+    let open_beside = "role:menuitem[Open to the side]";
+    app.wait_for(open_beside).unwrap();
+    let item_id = app.screen().press_target(open_beside).unwrap().unwrap();
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::PressDown,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+
+    app.send_host_event(
+        "catalog-tick",
+        serde_json::json!({
+            "id": "s-working",
+            "activity": "working",
+            "title": "Working review (active again)"
+        }),
+    )
+    .unwrap();
+    app.wait_for("text:Working review (active again)").unwrap();
+
+    assert_eq!(
+        app.screen().press_target(open_beside).unwrap(),
+        Some(item_id),
+        "open session menu item NodeId changed across sibling catalog update",
+    );
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::PressUp,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+    app.engine().control().dispatch_event(
+        item_id,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::Press(Default::default()),
+    );
+    app.settle();
+    app.wait_for("text:beside:s-alpha").unwrap();
+
     app.press(row_a).unwrap();
     app.wait_for("text:selected:s-alpha").unwrap();
 }
@@ -2140,4 +2237,118 @@ fn pinned_section_header_aligns_left_with_projects_header() {
         (pinned_x - (projects_x + 18.0)).abs() <= 0.5,
         "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
     );
+}
+
+#[test]
+fn sidebar_baka_entry_does_not_render_baka_worker_rows() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-baka-no-children.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Baka entry stays visible with its live status and open-choice badge.
+    app.wait_for("role:button[Baka · Waiting for you]").unwrap();
+    app.wait_for("text:Baka").unwrap();
+    app.wait_for("text:2").unwrap();
+
+    // Regular conversations and their nested waiting child remain unaffected.
+    app.wait_for("role:button[Open conversation Main task]")
+        .unwrap();
+    app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
+        .unwrap();
+
+    // Baka worker sub-sessions and overflow rows must NOT render under sidebar Baka.
+    for title in [
+        "Review #8702",
+        "Approve #8703",
+        "Worker three",
+        "Worker six",
+    ] {
+        assert!(
+            !app.screen().shows(title),
+            "sidebar must not render Baka worker row {title:?}; texts={:?}",
+            app.screen().texts()
+        );
+    }
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("more")),
+        "sidebar must not render a Baka worker overflow row; texts={:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn role_select_refreshes_roles_and_clears_project_role_on_workspace_switch() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/role-select.tsx",
+        Size::new(px(960.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    // Start in Project A: both personal roles and Project A's role appear.
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("role:button[project a helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+
+    // Select Project A's project-scoped role, gate Project B's first watchRoles snapshot,
+    // then switch workspace to Project B: stale Project A roles must clear immediately
+    // and never appear while Project B is still loading.
+    app.press("role:button[project a helper]").unwrap();
+    app.wait_for("text:selected:project-a-helper").unwrap();
+    app.send_host_event("fixture.gate", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-b"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-b").unwrap();
+    app.wait_for("text:selected:none").unwrap();
+
+    app.press("role:button[Role]").unwrap();
+    app.wait_for("text:Loading…").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "stale project A role must not be selectable before project B snapshot arrives"
+    );
+    assert!(
+        !app.screen().shows("maka regular"),
+        "previous workspace roles must clear while new workspace snapshot is pending"
+    );
+
+    // Release Project B's first snapshot: Project B's roles and personal roles appear.
+    app.send_host_event("fixture.release", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("role:button[project b helper]").unwrap();
+    app.wait_for("role:button[maka regular]").unwrap();
+    assert!(
+        !app.screen().shows("project a helper"),
+        "project A role must not appear after switching workspace to project B"
+    );
+    assert!(
+        !app.screen().shows("Loading…"),
+        "loading indicator must clear once project B snapshot arrives"
+    );
+
+    // Selecting a personal (user-scoped) role must persist across workspace switches.
+    app.press("role:button[maka regular]").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+    app.send_host_event("fixture.workspace", serde_json::json!("/tmp/project-a"))
+        .unwrap();
+    app.wait_for("text:workspace:/tmp/project-a").unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
 }

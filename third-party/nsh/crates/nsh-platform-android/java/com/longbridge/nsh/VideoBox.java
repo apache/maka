@@ -22,7 +22,7 @@ import java.util.Objects;
 /**
  * `<video>`: a {@code MediaPlayer} drawing into a {@code TextureView} (which,
  * unlike a SurfaceView, transforms, clips and animates like any view).
- * `controls` attaches the platform's {@code MediaController}.
+ * `controls` adds a control bar inside it ({@link VideoControls}).
  */
 @SuppressLint("ViewConstructor")
 final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureListener,
@@ -61,7 +61,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** Pauses it, as the controller does, when its sound would move to the speaker. */
     private final NoisyAudio noisy;
     private int videoWidth, videoHeight;
-    private MediaController controller;
+    private VideoControls controller;
     private final Runnable progress = this::progress;
 
     VideoBox(Context context, Mounter mounter, NshView host, int id) {
@@ -113,12 +113,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             showPoster();
         }
         if (controls && controller == null) {
-            controller = new MediaController(getContext());
-            controller.setMediaPlayer(this);
-            controller.setAnchorView(this);
-        } else if (!controls && controller != null) {
-            controller.hide();
-            controller = null;
+            controller = new VideoControls(getContext(), this);
+            container().addView(controller);
+            controller.place(getWidth(), getHeight());
+        } else if (!controls) {
+            removeController();
         }
         if (!Objects.equals(source, this.source) || reopen) {
             // A seek is for the source it was asked of.
@@ -128,6 +127,12 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         } else {
             apply(toggled);
         }
+    }
+
+    private void removeController() {
+        if (controller == null) return;
+        controller.remove();
+        controller = null;
     }
 
     private void open() {
@@ -316,6 +321,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         super.onSizeChanged(w, h, oldw, oldh);
         fit();
         fillPoster(w, h);
+        if (controller != null) controller.place(w, h);
         if (posterVisible && poster.getDrawable() == null) showPoster();
     }
 
@@ -402,6 +408,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private void playingChanged() {
         updateFocus();
         keepAwake();
+        if (controller != null) controller.update();
     }
 
     /**
@@ -489,10 +496,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         paused = true;
         muted = true;
         repeat = false;
-        if (controller != null) {
-            controller.hide();
-            controller = null;
-        }
+        removeController();
         MediaPlayer p = player;
         if (p != null && prepared) {
             p.setVolume(0, 0);

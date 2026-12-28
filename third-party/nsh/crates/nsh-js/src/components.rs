@@ -876,7 +876,9 @@ fn component_heard(
     let data = Owned(cx, crate::classes::from_raw(data));
     // One handler batch, as for a view's listener (#6525): the
     // effects its writes queue run once, after it.
-    let threw = crate::reactive::call_listener(cx, handler.1, data.1);
+    let threw = crate::keymap::in_event_of(cx, host, || {
+        crate::reactive::call_listener(cx, handler.1, data.1)
+    });
     // Its effects ran at the batch's end: what error boundaries
     // caught shows now, an uncaught error becomes this call's.
     let failed = crate::reactive::finish_listener(cx);

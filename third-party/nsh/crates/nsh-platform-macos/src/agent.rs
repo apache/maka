@@ -857,13 +857,11 @@ impl Native for MacNative {
             };
             let appearance = NSAppearance::appearanceNamed(name);
             window.setAppearance(appearance.as_deref());
-            // Every window of the app's own follows, those it opens later
-            // too (they inherit the application's), but for a window with
-            // a color scheme of its own.
             NSApplication::sharedApplication(MainThreadMarker::from(window))
                 .setAppearance(appearance.as_deref());
-            crate::window::set_appearance(surface, appearance.as_deref());
-            crate::popup::set_appearance(surface, appearance.as_deref());
+            // Every window of the app's own follows, those it opens later
+            // too, unless the app forces an appearance.
+            crate::system::simulate_system_scheme(surface, dark);
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

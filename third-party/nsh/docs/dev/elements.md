@@ -26,7 +26,7 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 
 On Android the same elements map to `Box` (ViewGroup), `TextBox`, `ImageBox`, `ScrollBox` (ScrollView), `InputBox` (EditText),
 `StackBox` (pages with a Toolbar, predictive back, a flight layer for a `shared` page's heroes), `ModalHost` (a Dialog),
-`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es.
+`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, `VideoControls` in it); both are `WidgetBox`es.
 Every host element and `nsh/base` component is typed in `.nsh/types/nsh/types.d.ts` and the declarations of the runtime's
 modules and `nsh/base` (made from the Rust tables: `tooling.md`).
 
@@ -334,7 +334,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   chart, a slider, a list that moves its selection) sets it on a view that takes no presses, so a pressable around it
   (a card that opens a page) keeps its presses; it must not listen to `onPress` just to be focusable, which would
   swallow them. `focusable={false}` keeps a pressable out: a backdrop that closes a popover, rows a list moves between
-  with the arrow keys. A disabled view is never a stop; inputs that edit always are. A stop hears `onFocus` /
+  with the arrow keys. A disabled view is never a stop; inputs that edit always are. A
+  focused input that is disabled, itself or by a view around it, is blurred by the core (`Core::blur_disabled_input`):
+  UIKit, Android and AppKit leave its field editing. A stop hears `onFocus` /
   `onBlur` (`EventKind::Focus` / `Blur`, as inputs do) when the keyboard focus reaches and leaves it: AppKit's first
   responder, the browser's `:focus-visible`; the headless driver's Tab moves it the same way there. Any view hears `onFocusIn` / `onFocusOut` (`EventKind::FocusIn` / `FocusOut`, raised by the core as the view enters and leaves `focus-within`; Rust's `ElementRef::on_focus_in` / `on_focus_out`) when the focus comes into it from outside and leaves it, not as it moves between the views inside: a panel notes where its focus was and puts it back later with `ref.focus()`. Return and Space
   press the focused stop only when it takes presses; a stop that takes none hears its keys through the keymap (`on_key`
@@ -406,8 +408,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
-  headless driver walks links (`Screen::tab_stops`), the TUI and the web (`linkStops`, the browser's ring on the link's
-  elements) too; macOS, Windows, Linux and GPUI follow in a later change, drawing their focus cue over the link's rects.
+  headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
+  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
+  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
+  change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -510,7 +514,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   stack's swipe back inside a drawer does. iOS: a `PanGate` recognizer on the view (`touch.rs`); the pans of the scroll views around
   it must wait for it to fail (`shouldBeRequiredToFailByGestureRecognizer:`), so a vertical drag scrolls once it passes
   `failOffsetY` and a horizontal one never scrolls. The scroll views inside it that cannot scroll along its one axis
-  (`PanActivation::axis`; content and `alwaysBounce…`) wait too: UIScrollView's pan begins after its slop along the
+  (`PanActivation::axis`; content and `alwaysBounce…`, except non-edge horizontal `PanGate`/`ActivatedPan` pans,
+  which ignore `alwaysBounceHorizontal` and hold back inner scroll views that are disabled, do not overflow, or
+  are at an edge in an accepted direction—yielding early past `PanActivation::MIN_DISTANCE` or at activation when
+  the drag moves toward remaining scroll room, and failing at touchdown on a text `SelectionHandle`) wait too: UIScrollView's pan begins after its slop along the
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
@@ -527,6 +534,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
+  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
+  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
+  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`
@@ -557,10 +567,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
-  `toolbar` are semantic-group containers named by their label (never one element hiding their content), no level; Android a toggle
+  `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
+  `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
+  (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
   `setContentInvalid`, roles without a widget class in the
-  role description, no level; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
+  role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
   (`UIA_LandmarkTypePropertyId`), `Tree` / `TreeItem` control types, a heading's `HeadingLevel1`…`9`, a tree item's
   `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
@@ -590,7 +602,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
   `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
-  `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
+  `MountItem::AccessibilityLabel`. Android tells services of a drawn text's change itself (`TextBox.reportText`, as
+  `TextView.setText` does): TalkBack speaks a live region from that event alone. It tells TalkBack when new props
+  change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,
   current, a value's text, invalid, with them the checked word) is a content change of that type, sent on every API
   level (before 30 the description is the node's extras entry androidx reads); a checked or pressed change or a

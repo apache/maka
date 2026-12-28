@@ -78,12 +78,20 @@ fn navigated(view: &NshView) -> bool {
 /// Runs `f` on the view's [`Live`] (made if needed) and makes sure it
 /// ticks while something animates.
 fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
+    let now = surface.clock() * 1000.0;
     let mut s = view.state_mut();
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
+    let deadline = live.deadline(now).map(|ms| ms / 1000.0);
     if live.ticking() {
-        // A transition can join an already capped keyframe animation.
-        surface.uncap();
+        // A transition can join an already capped or endless keyframe
+        // animation.
+        if let Some(at) = deadline {
+            drop(s);
+            surface.note_frame_deadline(at);
+        } else {
+            surface.uncap();
+        }
     } else if live.idle() {
         s.live = None;
     } else {
@@ -93,7 +101,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // Whether any tick of this run changed hit-test geometry (frame,
         // transform or clip-path), so settling schedules one coalesced repick.
         let mut geometry_moved = false;
-        surface.on_frame(move |surface, now| {
+        surface.on_frame_at(deadline, move |surface, now| {
             let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if !matches!(next, Next::Done)
                 && let Some(hz) = view

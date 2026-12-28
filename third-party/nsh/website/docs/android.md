@@ -235,7 +235,8 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | Method | Description |
 |---|---|
 | `NshView(Context context)`, `NshView(Context context, boolean trace)` | Creates an empty view. `trace` logs the time of every commit. |
-| `setErrorListener(ErrorListener listener)` | Receives fatal app errors (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setErrorListener(ErrorListener listener)` | Receives the app's errors as text (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setAppErrorListener(AppErrorListener listener)` | Receives the same errors with their parts, as an `NshAppError`: `kind` (`LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE`, `ASSET`), `message`, `stack` (`null` without one) and `isFatal()`, true when the app did not start or was stopped. An app that threw an uncaught exception keeps running. Load another build from it: `nsh.setAppErrorListener(error -> { if (error.isFatal()) showFallback(); })`. With `setErrorListener` set too, both are called. |
 | `setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes)` | VM limits of the apps loaded next; 0 keeps a default. |
 | `setGrantedCapabilities(String json)` | The most the apps loaded next may do, as JSON in the form of `nsh.json`'s `capabilities`; `null` grants what each app declares. Returns `false` (and is ignored) for an invalid grant. |
 | `setLocale(Locale locale)` | The app's language and region in place of the user's: `Intl`, `locale()` and the components follow it at once, and the apps loaded later start in it. `null` follows the system's. |
@@ -615,18 +616,23 @@ config of the app may override it). The release `nsh.aar` does not.
 - **Safe area.** The view reports as insets only the parts of the system bars and the keyboard that overlap it, so an
   `NshView` below a toolbar gets no top inset. For edge-to-edge content, draw behind the system bars and let the app use
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
-  its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
-  open modal windows follow the new density too.
+  `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
+  Sticky views and open modal windows follow the new density too.
+- **Screenshots.** Where the window the view is in has `FLAG_SECURE`, the dialogs and alerts the app opens over it are
+  kept out of screenshots, recordings and Recents too. They take the flag as they open: set it before.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 
 ## See also

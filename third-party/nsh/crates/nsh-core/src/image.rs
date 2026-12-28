@@ -44,7 +44,7 @@ pub mod loader;
 mod memory;
 mod natural;
 #[cfg(not(target_arch = "wasm32"))]
-pub use decoded::{Decoded, Decoder, Done, Frames, Images, Key, Request, Target, Want};
+pub use decoded::{Decoded, Decoder, Done, Frames, Images, Key, KeyedDone, Request, Target, Want};
 pub use memory::{Budget, Lease, MemoryCache, bucket, budget, default_budget, wanted};
 pub use natural::Natural;
 

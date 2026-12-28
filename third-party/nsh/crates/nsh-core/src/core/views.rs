@@ -138,7 +138,7 @@ pub(super) struct RegionState {
     placeholder_index: Option<Box<FxHashMap<SharedString, usize>>>,
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
-    fill: Option<&'static str>,
+    pub(super) fill: Option<&'static str>,
     /// The branch of a `when` or a `catch_error` its elements are of, as
     /// applied.
     branch: Option<bool>,

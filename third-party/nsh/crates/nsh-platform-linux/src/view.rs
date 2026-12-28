@@ -1029,6 +1029,9 @@ mod imp {
             {
                 return false;
             }
+            if let Some(moved) = crate::key_focus::tab_through_overlays(&view, direction) {
+                return moved;
+            }
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
                 crate::native::Traversal::Within => return self.parent_focus(direction),

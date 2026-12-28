@@ -635,8 +635,8 @@ pub enum DataTableEvent {
     #[args(range)]
     VisibleColumnsChange(DataTableRange),
     /// The rows in view came within `loadMoreThreshold` of the last while
-    /// `hasMore` and not `loading`: load more (once for each number of
-    /// rows).
+    /// `hasMore` and not `loading`: load more (once until the
+    /// number of rows changes).
     LoadMore,
     /// The scrolling body after layout and whenever its offset, content
     /// size or viewport changes. All three are in logical points, excluding

@@ -7,6 +7,9 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "support/display.rs"]
+mod display;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/editor.rs"]
 mod editor;
 #[cfg(target_os = "macos")]
@@ -50,7 +53,12 @@ fn main() {
     rich_editor::run();
     editor::run();
     other_thread::run();
-    initial_disabled::run();
+    // Reads through hit tests alone.
+    if display::asleep() {
+        println!("accessibility initial disabled: skipped, the display is asleep");
+    } else {
+        initial_disabled::run();
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -585,12 +585,6 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
             .args(["--target", WASM])
             .current_dir(root);
         web_build_flags(&mut command);
-        // The C code of the dependencies (zstd) needs an `ar` that knows
-        // WebAssembly objects.
-        let ar = format!("AR_{}", WASM.replace('-', "_"));
-        if env::var_os(&ar).is_none() && env::var_os("AR").is_none() {
-            command.env(&ar, "llvm-ar");
-        }
         crate::ui::cargo(&mut command, "the web runtime")?;
         // Both kinds build to the same file: each keeps a copy of its own.
         let built = out.join("nsh_platform_web.wasm");
@@ -1003,7 +997,8 @@ fn note_build_outside_checkout(bin: &Path) {
     ));
 }
 
-/// Selects the browser entropy provider for all dependencies of a web build.
+/// Selects the browser entropy provider and `wasm32` C toolchain (`clang` /
+/// `llvm-ar`) for all dependencies of a web build.
 /// Cargo config arrays merge, preserving the workspace's stack link argument.
 pub(crate) fn web_build_flags(command: &mut Command) {
     append_web_flags(
@@ -1012,6 +1007,50 @@ pub(crate) fn web_build_flags(command: &mut Command) {
         env::var_os("RUSTFLAGS")
             .or_else(|| env::var_os("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")),
     );
+    append_web_c_toolchain(command, cfg!(windows), |name| env::var_os(name));
+}
+
+/// Names the C compiler and archiver of the C code in the dependencies
+/// (zstd): both must know WebAssembly. A variable the `cc` crate reads
+/// wins, then `PATH`. LLVM's installer on Windows leaves its `bin` off
+/// `PATH`, so it is looked for in `LIBCLANG_PATH` and `Program Files`.
+fn append_web_c_toolchain(
+    command: &mut Command,
+    windows: bool,
+    var: impl Fn(&str) -> Option<OsString>,
+) {
+    let var = |name: &str| var(name).filter(|value| !value.is_empty());
+    let set = |tool: &str| {
+        ["_wasm32-unknown-unknown", "_wasm32_unknown_unknown", ""]
+            .iter()
+            .any(|target| var(&format!("{tool}{target}")).is_some())
+            || var(&format!("TARGET_{tool}")).is_some()
+    };
+    let off_path = |file: &str| {
+        let path = var("PATH").unwrap_or_default();
+        if !windows || env::split_paths(&path).any(|dir| dir.join(file).is_file()) {
+            return None;
+        }
+        let programs = ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(var)
+            .map(|dir| Path::new(&dir).join("LLVM").join("bin"));
+        var("LIBCLANG_PATH")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(programs)
+            .map(|dir| dir.join(file))
+            .find(|tool| tool.is_file())
+    };
+    if !set("CC")
+        && let Some(clang) = off_path("clang.exe")
+    {
+        command.env("CC_wasm32_unknown_unknown", clang);
+    }
+    if !set("AR") {
+        let ar = off_path("llvm-ar.exe").unwrap_or_else(|| "llvm-ar".into());
+        command.env("AR_wasm32_unknown_unknown", ar);
+    }
 }
 
 fn append_web_flags(command: &mut Command, encoded: Option<OsString>, plain: Option<OsString>) {
@@ -1617,6 +1656,263 @@ mod tests {
         assert!(
             web.ends_with("resolves no two-face for wasm32-unknown-unknown"),
             "{web}"
+        );
+    }
+
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            use std::fs;
+            let dir = std::env::temp_dir().join(format!("nsh-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, rel: &str) -> std::path::PathBuf {
+            rel.split('/')
+                .fold(self.0.clone(), |path, part| path.join(part))
+        }
+
+        fn touch(&self, rel: &str) -> std::path::PathBuf {
+            let path = self.path(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"").unwrap();
+            path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cmd_env(command: &std::process::Command, key: &str) -> Option<std::ffi::OsString> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, value)| value.map(ToOwned::to_owned))
+    }
+
+    #[test]
+    fn web_c_toolchain_finds_windows_llvm_in_program_files_and_libclang_path() {
+        use std::{ffi::OsString, process::Command};
+
+        let scratch = ScratchDir::new("web-llvm-pf");
+        let pf = scratch.0.join("pf");
+        let pf_x86 = scratch.0.join("pf-x86");
+        let run = |windows: bool, env: &[(&str, OsString)]| {
+            let mut cmd = Command::new("cargo");
+            super::append_web_c_toolchain(&mut cmd, windows, |name| {
+                env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
+            });
+            cmd
+        };
+
+        let cmd = run(true, &[]);
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+        assert_eq!(cmd_env(&cmd, "PATH"), None);
+
+        let clang_x86 = scratch.touch("pf-x86/LLVM/bin/clang.exe");
+        let ar_x86 = scratch.touch("pf-x86/LLVM/bin/llvm-ar.exe");
+        let cmd = run(true, &[("ProgramFiles(x86)", pf_x86.as_os_str().into())]);
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_x86.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_x86.into())
+        );
+
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+        let cmd = run(
+            true,
+            &[
+                ("ProgramFiles", pf.as_os_str().into()),
+                ("ProgramFiles(x86)", pf_x86.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.clone().into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.clone().into())
+        );
+
+        let clang_bin = scratch.touch("custom/bin/clang.exe");
+        let ar_bin = scratch.touch("custom/bin/llvm-ar.exe");
+        let cmd = run(
+            true,
+            &[
+                ("LIBCLANG_PATH", scratch.path("custom/bin").into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_bin.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_bin.into())
+        );
+
+        let only_dll = scratch.touch("only-libclang/libclang.dll");
+        let cmd = run(
+            true,
+            &[
+                ("LIBCLANG_PATH", only_dll.parent().unwrap().into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
+        );
+
+        let cmd = run(
+            false,
+            &[
+                ("LIBCLANG_PATH", scratch.path("custom/bin").into()),
+                ("ProgramFiles", pf.as_os_str().into()),
+            ],
+        );
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+    }
+
+    #[test]
+    fn web_c_toolchain_prefers_tools_already_on_path() {
+        use std::process::Command;
+
+        let scratch = ScratchDir::new("web-llvm-path");
+        let pf = scratch.0.join("pf");
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+        let path_bin = scratch.0.join("path-bin");
+        scratch.touch("path-bin/clang.exe");
+        scratch.touch("path-bin/llvm-ar.exe");
+        let path = std::env::join_paths([scratch.0.join("empty"), path_bin]).unwrap();
+
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "PATH" => Some(path.clone()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None);
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some("llvm-ar".into())
+        );
+
+        // `cc` spawns `clang` via `Command`, which only finds `.exe` on PATH.
+        let shim_bin = scratch.0.join("shim-bin");
+        scratch.touch("shim-bin/clang.cmd");
+        let shim_path = std::env::join_paths([shim_bin]).unwrap();
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "PATH" => Some(shim_path.clone()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
+        );
+    }
+
+    #[test]
+    fn web_c_toolchain_respects_cc_and_ar_environment_overrides() {
+        use std::process::Command;
+
+        let scratch = ScratchDir::new("web-llvm-overrides");
+        let pf = scratch.0.join("pf");
+        let clang_pf = scratch.touch("pf/LLVM/bin/clang.exe");
+        let ar_pf = scratch.touch("pf/LLVM/bin/llvm-ar.exe");
+
+        for cc_var in [
+            "CC_wasm32_unknown_unknown",
+            "CC_wasm32-unknown-unknown",
+            "TARGET_CC",
+            "CC",
+        ] {
+            let mut cmd = Command::new("cargo");
+            super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+                key if key == cc_var => Some("custom-clang".into()),
+                "ProgramFiles" => Some(pf.as_os_str().into()),
+                _ => None,
+            });
+            assert_eq!(cmd_env(&cmd, "CC_wasm32_unknown_unknown"), None, "{cc_var}");
+            assert_eq!(
+                cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+                Some(ar_pf.clone().into())
+            );
+        }
+
+        for ar_var in [
+            "AR_wasm32_unknown_unknown",
+            "AR_wasm32-unknown-unknown",
+            "TARGET_AR",
+            "AR",
+        ] {
+            for windows in [true, false] {
+                let mut cmd = Command::new("cargo");
+                super::append_web_c_toolchain(&mut cmd, windows, |name| match name {
+                    key if key == ar_var => Some("custom-ar".into()),
+                    "ProgramFiles" => Some(pf.as_os_str().into()),
+                    _ => None,
+                });
+                assert_eq!(
+                    cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+                    None,
+                    "{ar_var} (windows={windows})"
+                );
+                assert_eq!(
+                    cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+                    windows.then(|| clang_pf.clone().into())
+                );
+            }
+        }
+
+        // Empty values and HOST_* variables do not suppress lookup.
+        let mut cmd = Command::new("cargo");
+        super::append_web_c_toolchain(&mut cmd, true, |name| match name {
+            "CC" | "AR" => Some("".into()),
+            "HOST_CC" | "HOST_AR" => Some("host-tool".into()),
+            "ProgramFiles" => Some(pf.as_os_str().into()),
+            _ => None,
+        });
+        assert_eq!(
+            cmd_env(&cmd, "CC_wasm32_unknown_unknown"),
+            Some(clang_pf.into())
+        );
+        assert_eq!(
+            cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
+            Some(ar_pf.into())
         );
     }
 }

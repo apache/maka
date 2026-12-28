@@ -76,7 +76,8 @@ HTTP requests through the same network stack as JS's `fetch` (the browser's here
 
 The build needs the Rust target and a clang that compiles to WebAssembly, as the runtime's own build does:
 `rustup target add wasm32-unknown-unknown`, plus `clang` and `llvm-ar` (on macOS, an LLVM toolchain such as
-Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`).
+Homebrew's `llvm`, through `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`). On Windows, LLVM installed in
+`C:\Program Files\LLVM\` is found without adding it to `PATH`.
 
 ### Browser APIs from Rust
 

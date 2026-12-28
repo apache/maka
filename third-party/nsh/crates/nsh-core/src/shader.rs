@@ -453,7 +453,8 @@ pub fn crossfade() -> Option<Shader> {
     CROSSFADE
         .get_or_init(|| {
             compile_source(
-                "fn shade(uv: vec2f) -> vec4f {\n    return mix(sample_from(uv), sample_to(uv), nsh.progress);\n}\n",
+                // Mix premultiplied color so fading to transparent does not darken toward black.
+                "fn shade(uv: vec2f) -> vec4f {\n    let a = sample_from(uv);\n    let b = sample_to(uv);\n    let alpha = mix(a.a, b.a, nsh.progress);\n    let color = mix(a.rgb * a.a, b.rgb * b.a, nsh.progress);\n    return vec4f(color / max(alpha, 0.0001), alpha);\n}\n",
             )
             .map_err(|e| log::warn!(target: "js", "the cross-fade: {e}"))
             .ok()

@@ -1025,6 +1025,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   .doc-code-copy:hover { background: color-mix(in srgb, var(--foreground) 7%, var(--code-surface)); }
   .doc-code-copy:hover, .doc-code-copy[data-copied] { color: var(--foreground); }
   .doc-code-copy[data-copied] { color: var(--success); }
+  .doc-code-copy[data-failed] { width: auto; padding-inline: 0.4rem; color: var(--destructive); font: 500 0.75rem/1 var(--font-sans); }
   .doc-code-copy svg { width: 0.95rem; height: 0.95rem; }
 
   /* Code tabs (remark-code-tabs.js): the same ground as a code block, with a row of tabs on it. */

@@ -1,8 +1,9 @@
-import { type CanvasRenderingContext2D, effect, type JSX, type PanActivation, Text, type TouchProps, untracked, View } from "nsh";
+import { type CanvasRenderingContext2D, effect, type JSX, type PanActivation, signal, Text, type TouchProps, untracked, View, type ViewProps } from "nsh";
 import { Animated, createAnimatedValue, Easing, type AnimatedNode } from "nsh";
 import { PanResponder } from "nsh";
 import { alpha, colors, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
-import type { Quote } from "./market";
+import { LucideIcon } from "../../icons";
+import { grouped, type Quote, sectorColor, signed, type Stock, toneOf } from "./market";
 
 /**
  * A background that flashes green or red when the quote changes and fades
@@ -84,12 +85,14 @@ export function LiveDot(props: { running: () => boolean; size?: number }) {
 }
 
 /**
- * Touch handlers for a chart that scrubs horizontally: the platform gives
+ * Handlers for a chart that reads out where the pointer is: a mouse by
+ * resting over it, a finger by scrubbing sideways. The platform gives
  * the chart the finger only once it has moved sideways (`panActivation`,
  * decided natively), so vertical drags still scroll the page. `at(x)` gets
- * the position along the chart, then `null` when the finger lifts.
+ * the position along the chart, then `null` when the finger lifts or the
+ * mouse leaves.
  */
-export function scrub(at: (x: number | null) => void): TouchProps & { panActivation: PanActivation } {
+export function scrub(at: (x: number | null) => void): TouchProps & Pick<ViewProps, "onMouseMove" | "onMouseLeave"> & { panActivation: PanActivation } {
   const handlers = PanResponder.create({
     onPanResponderGrant: (e) => at(e.locationX),
     onPanResponderMove: (e) => at(e.locationX),
@@ -97,7 +100,7 @@ export function scrub(at: (x: number | null) => void): TouchProps & { panActivat
     onPanResponderTerminate: () => at(null),
     onPanResponderTerminationRequest: () => false,
   }).panHandlers;
-  return { ...handlers, panActivation: { activeOffsetX: 6, failOffsetY: 8 } };
+  return { ...handlers, panActivation: { activeOffsetX: 6, failOffsetY: 8 }, onMouseMove: (e) => at(e.position.x), onMouseLeave: () => at(null) };
 }
 
 /** Diagonal stripes over a rectangle (projections, zones). */
@@ -131,6 +134,14 @@ export function dashed(cx: CanvasRenderingContext2D, x0: number, x1: number, y: 
 }
 
 export { alpha };
+
+/** The step of a round scale (1, 2 or 5 times a power of ten) with about `lines` lines over `span`. */
+export function stepOf(span: number, lines = 4) {
+  const raw = span / lines;
+  const power = 10 ** Math.floor(Math.log10(raw || 1));
+  const lead = raw / power;
+  return power * (lead < 1.5 ? 1 : lead < 3.5 ? 2 : lead < 7.5 ? 5 : 10);
+}
 
 /** Grid lines of charts: the hairline color, a step darker on the light page. */
 export const grid = () => colors.line;
@@ -194,36 +205,158 @@ export function calm(rate: number) {
 }
 
 /**
- * A flat section of a screen: a title with a faint note (or a control) on
- * the right, the content below, a hairline above all but the first. In the
- * terminal the hairline is a row of its own, the title on the row below it
- * and the content right under the title.
+ * A section of a page: a quiet frame with the title, a faint note and a
+ * control on its top band, the content on the card's surface inside it, and
+ * an optional line (`foot`) on the band below. `flush` content reaches the
+ * surface's edges (rows, grids of cells); `head` replaces the title's row.
+ * While `grow` holds it takes the height left in its column.
+ * In the terminal a hairline on a row of its own (all but the `first`), the
+ * title on the row below it and the content right under the title.
  */
-export function Block(props: { title?: string; note?: JSX.Element; right?: JSX.Element; first?: boolean; gap?: number; children: JSX.Element }) {
+export function Block(props: {
+  title?: string;
+  note?: JSX.Element;
+  right?: JSX.Element;
+  head?: JSX.Element;
+  foot?: JSX.Element;
+  first?: boolean;
+  flush?: boolean;
+  gap?: number;
+  grow?: boolean;
+  children: JSX.Element;
+}) {
+  if (terminal) {
+    return (
+      <View style={{ borderTopWidth: props.first ? 0 : 1, borderTopColor: colors.line, paddingHorizontal: TERMINAL_COLUMN, paddingTop: props.first ? 0 : TERMINAL_ROW - 1, paddingBottom: TERMINAL_ROW }}>
+        <If when={props.title}>
+          {/* The title stays whole: a note with no room beside it goes to the row below. */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: TERMINAL_GAP, minHeight: TERMINAL_ROW }}>
+            <Text style={{ flexGrow: 1, flexShrink: 0, fontSize: 15, fontWeight: "600", color: colors.text }}>{props.title}</Text>
+            <If when={props.note}>
+              <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
+            </If>
+            {props.right}
+          </View>
+        </If>
+        {props.head}
+        {props.children}
+        {props.foot}
+      </View>
+    );
+  }
   return (
-    <View
-      style={[
-        { borderTopWidth: props.first ? 0 : 1, borderTopColor: colors.line },
-        terminal
-          ? { paddingHorizontal: TERMINAL_COLUMN, paddingTop: props.first ? 0 : TERMINAL_ROW - 1, paddingBottom: TERMINAL_ROW }
-          : { paddingHorizontal: 16, paddingVertical: 14, gap: props.gap ?? 10 },
-      ]}
-    >
-      <If when={props.title}>
-        {/* A terminal keeps the title whole: a note with no room beside it
-            goes to the row below. */}
-        <View style={{ flexDirection: "row", flexWrap: terminal ? "wrap" : "nowrap", alignItems: "center", ...(terminal ? { columnGap: TERMINAL_GAP } : { gap: 8 }), minHeight: terminal ? TERMINAL_ROW : 22 }}>
-          <Text style={{ flexGrow: 1, flexShrink: terminal ? 0 : 1, flexBasis: terminal ? "auto" : 0, fontSize: 15, fontWeight: "600", color: colors.text }}>{props.title}</Text>
-          <If when={props.note}>
-            <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
+    <View style={{ flexGrow: props.grow ? 1 : 0, borderRadius: FRAME, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: alpha(colors.text, 0.025), padding: 3 }}>
+      <If when={props.title || props.head}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingStart: 13, paddingEnd: 8, paddingVertical: 5 }}>
+          <If when={props.head} else={
+            <>
+              <Text role="header" style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>{props.title}</Text>
+              <Text style={{ flex: 1, numberOfLines: 1, fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
+              {props.right}
+            </>
+          }>
+            {props.head}
           </If>
-          {props.right}
         </View>
       </If>
-      {props.children}
+      <View style={{ flexGrow: props.grow ? 1 : 0, borderRadius: FRAME - 4, borderCurve: "continuous", borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface, overflow: "hidden", ...(props.flush ? {} : { padding: 13, gap: props.gap ?? 10 }) }}>
+        {props.children}
+      </View>
+      <If when={props.foot}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 34, paddingHorizontal: 13 }}>{props.foot}</View>
+      </If>
     </View>
   );
 }
+
+/** A frame's corners; its surface's follow them, 4 points in. */
+const FRAME = 14;
+
+/** A stock's mark: its first letter on a tile in its sector's color. */
+export function Mark(props: { stock: Stock; size?: number }) {
+  const size = props.size ?? 32;
+  const color = () => sectorColor(props.stock.sector);
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size * 0.28,
+        borderCurve: "continuous",
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: alpha(color(), 0.13),
+      }}
+    >
+      <Text style={{ fontSize: Math.round(size * 0.42), fontWeight: "600", color: color() }}>{props.stock.code[0]}</Text>
+    </View>
+  );
+}
+
+/** A change in percent on a tint of its direction, an arrow before it. */
+export function Delta(props: { value: number; size?: "small" | "regular" }) {
+  const small = props.size === "small";
+  // Rounded as it is read: "+0.00%" has no direction.
+  const value = () => Number(props.value.toFixed(2));
+  const text = () => `${signed(value())}%`;
+  if (terminal) return <Text style={{ color: toneOf(value()) }}>{text()}</Text>;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 3,
+        height: small ? 20 : 24,
+        paddingHorizontal: small ? 5 : 7,
+        borderRadius: 6,
+        borderCurve: "continuous",
+        backgroundColor: alpha(toneOf(value()), 0.12),
+      }}
+    >
+      <If when={value() !== 0}>
+        <LucideIcon name={value() < 0 ? "arrow-down-right" : "arrow-up-right"} size={small ? 11 : 13} tint={toneOf(value())} />
+      </If>
+      <Text style={{ fontSize: small ? 12 : 13, fontWeight: "600", color: toneOf(value()), fontVariant: ["tabular-nums"] }}>{text()}</Text>
+    </View>
+  );
+}
+
+/** Figures in cells split by hairlines, `columns` to a row, each a label over its value. */
+export function Cells(props: { columns: number; cells: { label: string; value: () => string; tone?: () => string }[] }) {
+  const rows = () => Array.from({ length: Math.ceil(props.cells.length / props.columns) }, (_, r) => props.cells.slice(r * props.columns, (r + 1) * props.columns));
+  return (
+    <View>
+      <Each of={rows()}>
+        {(row, r) => (
+          <View style={{ flexDirection: "row", borderTopWidth: r() && !terminal ? 1 : 0, borderTopColor: colors.line }}>
+            <Each of={row()}>
+              {(cell, c) => (
+                <View style={terminal ? { flex: 1 } : { flex: 1, minWidth: 0, gap: 3, paddingVertical: 10, paddingStart: 13, paddingEnd: 4, borderStartWidth: c() ? 1 : 0, borderStartColor: colors.line }}>
+                  <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted }}>{cell().label}</Text>
+                  <Text style={{ numberOfLines: 1, fontSize: 14, fontWeight: "600", color: cell().tone?.() ?? colors.text, fontVariant: ["tabular-nums"] }}>{cell().value()}</Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+/** Whether the account's amounts are hidden, as in a shared room: its dollars
+ * and its share counts, which give the dollars away. Percentages stay. */
+export const amountsHidden = signal(false);
+const MASK = "••••";
+
+/** `$1,234.56`, or dots while amounts are hidden. */
+export const usd = (value: number, decimals = 2) => (amountsHidden() ? MASK : `${value < 0 ? "-" : ""}$${grouped(Math.abs(value), decimals)}`);
+/** `+$1,234.56`: an explicit sign. */
+export const usdSigned = (value: number, decimals = 2) => (amountsHidden() ? MASK : `${value < 0 ? "-" : "+"}$${grouped(Math.abs(value), decimals)}`);
+/** A count of the account's shares, `1,200`. */
+export const sharesOf = (count: number) => (amountsHidden() ? MASK : grouped(count, 0));
+/** `$354.4K`. */
+export const usdShort = (value: number) => (amountsHidden() ? MASK : `$${(value / 1000).toFixed(1)}K`);
 
 /** A quiet header for columns ("Price", "Size"). */
 export function Head(props: { label: string; width?: number; flex?: number; align?: "left" | "right" | "center" }) {

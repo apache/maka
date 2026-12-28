@@ -1969,3 +1969,41 @@ fn a_value_the_app_sets_turns_to_its_month_after_a_pick() {
     see(&mut app, "M10/2026");
     see(&mut app, "10-5*");
 }
+
+/// A value is the app's data, a server's perhaps: any date there is shows
+/// without a panic, and the months still turn from the last ones.
+#[test]
+fn a_value_at_the_end_of_the_dates_shows() {
+    for (value, turn) in [
+        (NaiveDate::MAX, "label:Next month"),
+        (NaiveDate::MIN, "label:Previous month"),
+    ] {
+        for (range, months) in [(false, 1), (false, 2), (true, 2)] {
+            let value = if range {
+                Date::Range(Some(value), Some(value))
+            } else {
+                value.into()
+            };
+            let mut app = start(HarnessProps {
+                value,
+                range,
+                months,
+                ..props()
+            });
+            for _ in 0..30 {
+                app.press(turn).unwrap();
+            }
+            app.settle();
+            // Set after it was mounted too.
+            let mut app = start(HarnessProps {
+                controlled: true,
+                range,
+                months,
+                value,
+                ..props()
+            });
+            app.press("label:Reset").unwrap();
+            app.settle();
+        }
+    }
+}

@@ -359,6 +359,18 @@ final class Decor extends Drawable {
         return !hasOuterShadows() && !hasVisibleOutline();
     }
 
+    /** How far past its view's bounds this decoration may draw, its outer shadows and its outline (px). */
+    int reach() {
+        float reach = hasVisibleOutline() ? Math.max(0, outlineOffset) + outlineWidth : 0;
+        for (int n = 0; n < boxShadowColors.length; n++) {
+            int i = n * 5;
+            if (boxShadows[i + 4] != 0 || Color.alpha(boxShadowColors[n]) == 0) continue;
+            reach = Math.max(reach, Math.max(Math.abs(boxShadows[i]), Math.abs(boxShadows[i + 1]))
+                    + Math.max(0, boxShadows[i + 3]) + boxShadows[i + 2] * 2);
+        }
+        return reach == 0 ? 0 : (int) Math.ceil(reach) + 2;
+    }
+
     /** Whether this decoration draws anything of its own. */
     boolean hasAnyDecoration() {
         return Color.alpha(fill) > 0
@@ -830,10 +842,12 @@ final class Decor extends Drawable {
      * (Skia caches it by subpixel position), and clip it by the box's path:
      * while boxes as large as the screen slid, their shadows, a 1 px inset
      * rim included, took most of each frame. Each layer is drawn once into
-     * small bitmaps instead ({@link #drawCachedShadow}).
+     * small bitmaps instead ({@link #drawCachedShadow}). So it is into a
+     * backdrop's picture, which the RenderThread draws: 30 cards scrolling
+     * under blurs took it 21 ms a frame on a Pixel 10 Pro, 10 ms from bitmaps.
      */
     private static boolean cachedShadows(Canvas canvas) {
-        return canvas.isHardwareAccelerated();
+        return canvas.isHardwareAccelerated() || Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
     }
 
     /** Shadow bitmaps, shared by boxes that look the same. */
@@ -1739,7 +1753,9 @@ final class Decor extends Drawable {
             away = Math.cos(rx) * Math.cos(ry) < 0;
         }
         int visibility = away ? View.INVISIBLE : View.VISIBLE;
-        if (view.getVisibility() != visibility) view.setVisibility(visibility);
+        if (view.getVisibility() == visibility) return;
+        view.setVisibility(visibility);
+        if (view.getParent() instanceof View) Box.changedEmpty((View) view.getParent());
     }
 
     private Path outlineProviderPath;

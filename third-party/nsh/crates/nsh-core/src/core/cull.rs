@@ -305,6 +305,7 @@ impl<M: TextEngine> Core<M> {
             containing,
             rounded: l,
             frame,
+            selection_margins,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, true);
         let frame = if hidden {
             // As `Core::emit_frames_in` does for a made cell: a cell waiting
@@ -329,7 +330,15 @@ impl<M: TextEngine> Core<M> {
             }
             frame
         };
+        let selection_margins = if hidden {
+            (crate::Points::ZERO, crate::Points::ZERO)
+        } else {
+            selection_margins
+        };
         let node = &mut self.nodes[key as usize];
+        if node.kind == Kind::Text && node.rare().selection_margins != selection_margins {
+            node.rare_mut().selection_margins = selection_margins;
+        }
         if node.frame != frame {
             let (resized, has_fractions, parent, id, has_layout_event) = (
                 node.frame.size != frame.size,

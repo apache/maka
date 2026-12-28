@@ -981,6 +981,20 @@ pub(crate) fn is_root_focus(responder: &UIView) -> bool {
     responder.tag() == nsh_core::ROOT_ID as isize
 }
 
+/// What a responder that takes hardware keys but edits no text answers
+/// `inputView` with: an empty view, so no software keyboard comes up for
+/// it. Without it one does while a system menu is open on iOS 27: the
+/// menu's selecting by typing takes text for the first responder, and
+/// UIKit then gives that responder the keyboard (#7850).
+///
+/// A responder with no input view of its own answers with the next
+/// responder's, a hosted view that takes text included, so `view` answers only
+/// while it is the first responder itself.
+pub(crate) fn no_software_keyboard(view: &UIView) -> Option<Retained<UIView>> {
+    view.isFirstResponder()
+        .then(|| UIView::new(MainThreadMarker::from(view)))
+}
+
 /// Whether `view` or any view below it is the first responder. A native
 /// input's field editor and a hosted view's content are views in the tree,
 /// so a transfer to either counts before the root is restored.

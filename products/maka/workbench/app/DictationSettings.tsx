@@ -26,10 +26,14 @@ import {
 } from './dictationPreferences';
 import {
   blockedReasonMessageKey,
+  defaultLanguagePlaceholder,
+  defaultModelPlaceholder,
   hasRelevantLoopback,
   isLoopbackDestination,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
+  proprietaryProtocolLabelKey,
+  protocolSupportsModelAndHints,
   resolveExpectedTextRevision,
   savedTextDraft,
   type DictationChoice,
@@ -113,11 +117,11 @@ export function createDictationDraft() {
     }
   };
 
-  const isOpenAiProtocol = () => {
+  const supportsModelAndHints = () => {
     const currentStatus = dictation.status();
     const protocol =
       currentStatus?.policy.target?.protocol ?? currentStatus?.resolved?.protocol ?? null;
-    return protocol === 'openai_audio_transcriptions';
+    return protocolSupportsModelAndHints(protocol);
   };
 
   const canSave = () => !dictation.busy() && dirty();
@@ -145,7 +149,7 @@ export function createDictationDraft() {
     try {
       const outcome = await dictation.saveTextFields(
         {
-          ...(isOpenAiProtocol() ? { model: model() } : {}),
+          ...(supportsModelAndHints() ? { model: model() } : {}),
           language: language(),
           prompt: prompt(),
         },
@@ -230,9 +234,11 @@ export function DictationSettings(props: {
     const hostLabel = current?.endpointHost ?? activeChoice()?.endpointHost ?? null;
     const dest = current?.audioDestination ?? activeChoice()?.audioDestination ?? null;
     if (!hostLabel || !dest) return undefined;
-    return isLoopbackDestination(dest)
+    const base = isLoopbackDestination(dest)
       ? tr('Local · {host}', { host: hostLabel })
       : tr('Cloud · {host}', { host: hostLabel });
+    const protoKey = proprietaryProtocolLabelKey(activeProtocol());
+    return protoKey ? `${base} · ${tr(protoKey)}` : base;
   };
 
   const blockedMessage = (): string | null => {
@@ -245,9 +251,22 @@ export function DictationSettings(props: {
   const activeProtocol = () =>
     policy().target?.protocol ?? resolved()?.protocol ?? activeChoice()?.defaultProtocol ?? null;
 
-  const isOpenAiProtocol = () => activeProtocol() === 'openai_audio_transcriptions';
+  const supportsModelAndHints = () => protocolSupportsModelAndHints(activeProtocol());
 
-  const modelPlaceholder = () => activeChoice()?.defaultModel ?? 'whisper-1';
+  const modelPlaceholder = () =>
+    activeChoice()?.defaultModel ?? defaultModelPlaceholder(activeProtocol());
+
+  const modelDescription = () =>
+    activeProtocol() === 'volcengine_asr_flash'
+      ? tr('Volcengine speech resource ID, such as volc.bigasr.auc_turbo.')
+      : undefined;
+
+  const languageDescription = () =>
+    activeProtocol() === 'volcengine_asr_flash'
+      ? tr('Optional regional language code, such as zh-CN, en-US, or ja-JP.')
+      : tr('Optional language code, such as en or zh.');
+
+  const languagePlaceholder = () => defaultLanguagePlaceholder(activeProtocol());
 
   const advancedSummary = () => {
     const parts: string[] = [];
@@ -389,10 +408,11 @@ export function DictationSettings(props: {
               </SettingsAnchor>
             </If>
 
-            <If when={isOpenAiProtocol()}>
+            <If when={supportsModelAndHints()}>
               <SettingsAnchor id="dictation-model">
                 <SettingsInput
                   label={tr('Model')}
+                  description={modelDescription()}
                   placeholder={modelPlaceholder()}
                   value={draft.model()}
                   change={(value) => draft.model.set(value)}
@@ -411,8 +431,8 @@ export function DictationSettings(props: {
               <If when={advancedOpen()}>
                 <SettingsInput
                   label={tr('Language')}
-                  description={tr('Optional language code, such as en or zh.')}
-                  placeholder="en"
+                  description={languageDescription()}
+                  placeholder={languagePlaceholder()}
                   value={draft.language()}
                   change={(value) => draft.language.set(value)}
                   onSubmit={() => {

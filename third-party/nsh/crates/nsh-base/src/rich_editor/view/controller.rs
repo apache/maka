@@ -18,6 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
+    element::KeyBindingHandle,
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -30,7 +31,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
-    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
+    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, VisualStart, VisualStep, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -408,6 +409,17 @@ fn sink_context_limit() -> usize {
     if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
 }
 
+/// What Left or Right does in right-to-left text ([`Rv::visual_move`]).
+enum VisualMove {
+    /// Out of the textblock: one step in the stored order from the caret
+    /// `from`, at the end the move leaves it by.
+    Step { from: Selection, dir: i32 },
+    /// To this position of the textblock.
+    To(usize),
+    /// Onto a chip, which selects it.
+    Select(Selection),
+}
+
 #[derive(Clone, Copy)]
 enum ScrollTarget {
     Selection,
@@ -496,6 +508,9 @@ impl Drop for SlotMeasure {
         }
     }
 }
+
+/// A key the editor binds that fires once while held, and its binding.
+type OnceKey = (Rc<KeyEvent>, KeyBindingHandle);
 
 #[derive(Clone)]
 pub(crate) struct Rv {
@@ -605,6 +620,10 @@ pub(crate) struct Rv {
     pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
+    /// The bindings of the keys that fire once, while they are bound, to pass
+    /// on those the editor has no use for. A held key's repeats would fire
+    /// the app's binding again.
+    once_keys: Rc<RefCell<Vec<OnceKey>>>,
     /// A press on a table's handle or grip being dragged.
     pub(crate) table_gesture: Rc<RefCell<Option<TableGesture>>>,
     /// What that drag shows: a column's or row's new size, a drop line.
@@ -722,6 +741,7 @@ impl Rv {
             window_resize: Rc::default(),
             window_settled: signal(0),
             blink_task: Rc::default(),
+            once_keys: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
             table_preview: signal(None),
@@ -823,13 +843,16 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
+            let once_keys = rv.once_keys.clone();
+            cleanup(move || once_keys.borrow_mut().clear());
             for spec in keys::key_table(editable.get())
                 .into_iter()
                 .filter(|spec| !spec.copy)
             {
                 let rv = rv.clone();
-                let event = spec.event.clone();
-                on_key_with(
+                let event = Rc::new(spec.event);
+                let once = (!spec.repeat).then(|| (rv.once_keys.clone(), event.clone()));
+                let handle = nsh_core::element::on_key_with_handle(
                     &spec.keystroke,
                     KeyOptions {
                         when: When::Always,
@@ -839,6 +862,9 @@ impl Rv {
                     },
                     move |_| rv.key(&event),
                 );
+                if let Some((once_keys, event)) = once {
+                    once_keys.borrow_mut().push((event, handle));
+                }
             }
         });
         // Copy, bound again as the selection empties or fills: with nothing
@@ -2274,7 +2300,7 @@ impl Rv {
 
     /// What the view does with a key no node view or plugin handled: the
     /// base keymap, the clipboard keys, deleting, Escape, then the caret
-    /// movement. A key a JS plugin captured and handed back comes here
+    /// movement; what is left goes on to the app's bindings. A key a JS plugin captured and handed back comes here
     /// ([`Self::hand_back_later`]).
     fn key_default(&self, event: &KeyEvent) {
         let state = self.session.state();
@@ -2311,13 +2337,15 @@ impl Rv {
         // Escape no plugin, node view or keymap took collapses a selection
         // to its head. With nothing to collapse, a terminal's focus leaves
         // the editor, so it is no trap there (Tab then goes on after it);
-        // the other platforms keep Escape as it was. It stays bound for the
-        // plugins' own Escape (a suggestion's).
+        // elsewhere the key goes on to the app's bindings. It is bound at all
+        // for the plugins' own Escape (a suggestion's).
         if plain && event.key == "Escape" {
             let sel = state.selection();
             if sel.empty() {
                 if crate::terminal::is_terminal() {
                     self.blur();
+                } else {
+                    self.pass_on(event);
                 }
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
@@ -2333,6 +2361,17 @@ impl Rv {
         }
         if let Some(m) = keys::movement(event) {
             self.move_caret(m);
+        } else {
+            self.pass_on(event);
+        }
+    }
+
+    /// A key the editor has no use for goes on to the app's bindings (its
+    /// Command+S): the editor binds every key a plugin may take.
+    fn pass_on(&self, event: &KeyEvent) {
+        let keys = self.once_keys.borrow();
+        if let Some((_, binding)) = keys.iter().find(|(key, _)| **key == *event) {
+            binding.pass_on();
         }
     }
 
@@ -2449,10 +2488,27 @@ impl Rv {
         let state = self.session.state();
         let doc = state.doc().clone();
         let sel = state.selection().clone();
+        let anchor = sel.anchor();
         let vertical = matches!(m.unit, Unit::Line | Unit::Page);
         if !vertical {
             self.goal_x.set(None);
         }
+        let (sel, m) = match self.visual_move(&doc, &sel, m) {
+            None => (sel, m),
+            Some(VisualMove::Step { from, dir }) => (from, Move { dir, ..m }),
+            Some(VisualMove::Select(next)) => return self.set_selection(next, true),
+            Some(VisualMove::To(pos)) => {
+                let (Ok(a), Ok(p)) = (doc.resolve(anchor), doc.resolve(pos)) else {
+                    return;
+                };
+                let next = if m.extend {
+                    TextSelection::between(&a, &p, Some(m.dir))
+                } else {
+                    TextSelection::new(p.clone(), p).into()
+                };
+                return self.set_selection(next, true);
+            }
+        };
         if !m.extend
             && matches!(m.unit, Unit::Char | Unit::Line)
             && let Some(gap) = self.gap_step(&doc, &sel, m)
@@ -2551,7 +2607,6 @@ impl Rv {
             return;
         };
         let next = if m.extend {
-            let anchor = sel.anchor();
             match (doc.resolve(anchor), doc.resolve(pos)) {
                 (Ok(a), Ok(h)) => TextSelection::between(&a, &h, Some(m.dir)),
                 _ => return,
@@ -2568,6 +2623,66 @@ impl Rv {
             }
         };
         self.set_selection(next, true);
+    }
+
+    /// Left or Right on Linux in a textblock with right-to-left text: the
+    /// caret goes the way the key points on screen, as in `GtkTextView`.
+    /// The text views of the other platforms go through the text in its
+    /// stored order there, as every platform's do in other text (`None`).
+    fn visual_move(&self, doc: &Node, sel: &Selection, m: Move) -> Option<VisualMove> {
+        if m.unit != Unit::Char || os() != Os::Linux {
+            return None;
+        }
+        let head = sel.resolved_head();
+        let geo = self.geo.borrow();
+        if !head.parent().inline_content() || !geo.moves_on_screen(head.pos) {
+            return None;
+        }
+        let right = m.dir > 0;
+        let caret = |pos: usize| -> Option<Selection> {
+            let p = doc.resolve(pos).ok()?;
+            Some(TextSelection::new(p.clone(), p).into())
+        };
+        let visual = if sel.as_node().is_some() && !m.extend {
+            VisualStart::Chip(sel.from())
+        } else if sel.as_text().is_some() && (m.extend || sel.empty()) {
+            VisualStart::Caret(head.pos, sel.affinity())
+        } else {
+            // Without Shift a range collapses to its start or end, as in
+            // `GtkTextView`.
+            return None;
+        };
+        let start = head.start(head.depth);
+        let stops: Vec<usize> = boundaries(&inline_text(head.parent()))
+            .into_iter()
+            .map(|b| start + b)
+            .collect();
+        // What Left and Right select on their way, as `inline_node_beside`
+        // does in the stored order.
+        let mut chips = Vec::new();
+        if !m.extend {
+            let mut at = start;
+            for node in head.parent().content().iter() {
+                if !node.is_text()
+                    && node.is_atom()
+                    && NodeSelection::is_selectable(node)
+                    && self.node_view(node.ty().name()).is_some()
+                {
+                    chips.push(at);
+                }
+                at += node.node_size();
+            }
+        }
+        let step_from = |pos: usize, dir| {
+            let from = caret(pos)?;
+            Some(VisualMove::Step { from, dir })
+        };
+        match geo.visual_step(visual, right, &stops, &chips)? {
+            VisualStep::Out { forward: true } => step_from(head.end(head.depth), 1),
+            VisualStep::Out { forward: false } => step_from(start, -1),
+            VisualStep::Chip(at) => Some(VisualMove::Select(NodeSelection::create(doc, at))),
+            VisualStep::To(pos) => Some(VisualMove::To(pos)),
+        }
     }
 
     /// prosemirror-gapcursor's arrow handler: from the edge of a textblock
@@ -2936,7 +3051,9 @@ impl Rv {
     /// rules), plain text through `transform_pasted_text` and
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
-    /// as it is; HTML that parses to nothing falls back to the text.
+    /// as it is; HTML that parses to nothing falls back to the text. With
+    /// nothing to paste, `handle_paste` is asked with an empty slice (a
+    /// terminal pastes that when the clipboard has only an image).
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
@@ -2973,7 +3090,7 @@ impl Rv {
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {
-        if !self.editable() || (text.is_empty() && html.is_empty()) {
+        if !self.editable() {
             return;
         }
         let state = self.session.state();
@@ -2989,17 +3106,21 @@ impl Rv {
             }
             return;
         }
-        let Some(mut slice) = parse_paste(&state, text, html, false) else {
-            return;
-        };
-        for plugin in state.plugins() {
-            slice = plugin.transform_pasted(&state, slice);
+        let mut pasted = parse_paste(&state, text, html, false);
+        if let Some(slice) = &mut pasted {
+            for plugin in state.plugins() {
+                *slice = plugin.transform_pasted(&state, std::mem::take(slice));
+            }
         }
-        if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
+        let empty = Slice::empty();
+        let slice = pasted.as_ref().unwrap_or(&empty);
+        if self.some_hook(&state, |p, d| p.handle_paste(&state, slice, d)) {
             self.sync_state();
             return;
         }
-        self.insert_paste(&state, slice);
+        if let Some(slice) = pasted {
+            self.insert_paste(&state, slice);
+        }
     }
 
     /// Text dropped on the editor at `page` (the root view's coordinates):
@@ -3067,14 +3188,14 @@ impl Rv {
                     None
                 }
             };
-            let Some(mut slice) = parse_paste(&state, text, html, false) else {
-                return;
-            };
+            let parsed = parse_paste(&state, text, html, false);
+            let nothing = parsed.is_none();
+            let mut slice = parsed.unwrap_or_else(Slice::empty);
             let plugins: Vec<Plugin> = state.plugins().to_vec();
-            for plugin in &plugins {
+            for plugin in plugins.iter().filter(|_| !nothing) {
                 slice = match paste_hooks(plugin).and_then(|h| h.transform) {
                     Some(hook) => {
-                        let answered = hook.call_async(SliceJson(slice.to_json())).await;
+                        let answered = hook.call_async(SliceJson::of(&slice)).await;
                         if changed(self) {
                             continue 'paste;
                         }
@@ -3093,7 +3214,7 @@ impl Rv {
                 let handled = match paste_hooks(plugin).and_then(|h| h.handle) {
                     Some(hook) => {
                         let answered = hook
-                            .call_async((SliceJson(slice.to_json()), clipboard.clone()))
+                            .call_async((SliceJson::of(&slice), clipboard.clone()))
                             .await;
                         let handled = answer(answered, "handlePaste").unwrap_or(false);
                         // What a hook that handled the paste changed is its
@@ -3120,7 +3241,9 @@ impl Rv {
                     return;
                 }
             }
-            self.insert_paste(&state, slice);
+            if !nothing {
+                self.insert_paste(&state, slice);
+            }
             return;
         }
         log::warn!(

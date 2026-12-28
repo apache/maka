@@ -59,7 +59,7 @@ export interface AlertDialogOptions {
   closeOnEscape?: boolean | null;
   /** A press outside it closes it without an action (default: false for an alert, true for an action sheet). */
   closeOnBackdropPress?: boolean | null;
-  /** A text field in the alert, its text reported as `value` (an alert only: `show` rejects it in an action sheet). Return chooses the last `"default"` action. Where the platform's alert has no text field (Windows, Linux, the terminal, GPUI), the alert shows without one and `value` is `null`. */
+  /** A text field in the alert, its text reported as `value` (an alert only: `show` rejects it in an action sheet). Return chooses the last `"default"` action. Where the platform's alert has no text field (Linux, the terminal, GPUI), the alert shows without one and `value` is `null`. */
   input?: AlertDialogInput | null;
 }
 
@@ -924,6 +924,14 @@ export interface EditorBounds {
   bounds: Bounds;
   /** In the root view (the surface, or the dialog the editor is in): an `Overlay`'s `anchor`. */
   pageBounds: Bounds;
+}
+
+/** A change of an editor's text (`onChange`). */
+export interface EditorChange {
+  /** The whole new text. */
+  value: string;
+  /** The edits that turn the text before into `value`, the last in the text first: applied one after another, each range is still where it was. The text before is the last one reported, or the `value` the app set since. Every caret and every match replaced has an edit of its own (those that touch are one), undo and redo are edits too, and an input method's text is one once it is committed. */
+  edits: (EditorEdit)[];
 }
 
 /** Tailwind classes of an `Editor`'s parts (`classes={{ gutter: "bg-muted", lineNumber: "text-xs" }}`), after the part's own styles: at equal rank they win. */
@@ -2461,6 +2469,8 @@ export interface TextViewClasses {
   heading5?: string | null;
   /** Level 6 headings. */
   heading6?: string | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: string | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: string | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -2842,6 +2852,8 @@ export interface TextViewStyles {
   heading5?: StyleProp<TextStyle> | null;
   /** Level 6 headings. */
   heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
   /** Quotations (a column of their blocks, a line at their side) and alerts. */
   blockquote?: StyleProp<TextStyle> | null;
   /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
@@ -4005,7 +4017,7 @@ export interface DataTableProps<T = any> extends Omit<ComponentHostProps, "ref" 
   onVisibleRowsChange?: (event: { range: DataTableRange }) => void;
   /** The scrolling columns in view changed. */
   onVisibleColumnsChange?: (event: { range: DataTableRange }) => void;
-  /** The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`: load more (once for each number of rows). */
+  /** The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`: load more (once until the number of rows changes). */
   onLoadMore?: () => void;
   /** The scrolling body after layout and whenever its offset, content size or viewport changes. All three are in logical points, excluding headers and fixed columns, even when the scroll bars are scaled. */
   onScroll?: (event: { offset: Point; contentSize: Size; size: Size }) => void;
@@ -4617,8 +4629,8 @@ export interface EditorProps extends Omit<ComponentHostProps, "ref" | "accessibi
   inlineCompletionDelay?: number;
   /** What a paste does: `Insert` (default) inserts the pasted text after reporting `onPaste`; `Report` inserts nothing, for the app to handle what `onPaste` reports. Images and files are never inserted. */
   pasteBehavior?: PasteBehavior;
-  /** The text changed (the whole new text). */
-  onChange?: (event: { value: string }) => void;
+  /** The text changed: the whole new text, and the edits that made it. */
+  onChange?: (event: EditorChange) => void;
   /** The selections changed: every one, the primary (newest) last. */
   onSelectionChange?: (event: { selections: (EditorSelection)[] }) => void;
   /** The editor took the focus. */
@@ -5951,7 +5963,7 @@ export interface TextViewRef {
   readonly node: ViewRef;
   /** The selected part of a `selectable` view, in `options.format`: its text as a copy gives it (`plain`, the default), or the selected nodes as Markdown or HTML (the source as written when all of it is selected). Empty when nothing is selected; inside another `selectable` view, the outer view holds the selection and this view's is empty. */
   selectedText(options?: TextSelectionOptions | null): Promise<string>;
-  /** Scrolls a virtualized `TextView` (`sourceId` or `contentStyle`) so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
+  /** Scrolls a virtualized `TextView` so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
   scrollToBlock(blockIndex: number, options?: TextViewScrollToBlockOptions | null): Promise<boolean>;
   /** Last laid-out top of a heading block in this document, in points. None before layout, for other blocks, or in virtualized documents (use `scrollToBlock` there). */
   headingOffset(blockIndex: number): Promise<number | null>;
@@ -5985,6 +5997,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   styles?: TextViewStyles;
   /** Padding and spacing of the native document rows, in points. Supplying a value replaces the complete content layout. */
   contentStyle?: ListContentStyle | null;
+  /** Whether blocks virtualize in parent-viewport mode (`ListViewport::Parent`). Defaults to `true` when `source_id` or `content_style` is set, and `false` otherwise (a regular flex-column layout that sizes naturally inside shrink-to-fit containers). Set `false` to keep intrinsic sizing while retaining `source_id` text anchors and `content_style` spacing. */
+  virtualized?: boolean | null;
   /** Its mounted texts share one selection for copying (a long press, or a drag with a pointer), joined by a surrounding selectable View. */
   selectable?: boolean;
   /** Ranges of its plain text (`TextView.plainText`, in UTF-16 code units) to show as search matches: a background behind their glyphs (the `searchMatch` part, a translucent amber), their text and layout as they are. A find bar's results. Ranges in code blocks, formulas and images count but are not drawn; overlapping ranges keep what the ones before leave. They are the text's they were given with: once the text changes they show no more, until new ones are given. */
@@ -6041,7 +6055,7 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   onMarksMatch?: (event: TextViewMarksMatchEvent) => void;
   /** The top-level headings of the parsed document changed: emitted once parsing completes and only when the outline changes. */
   onHeadingsChange?: (event: TextViewHeadingsEvent) => void;
-  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s with `sourceId` or `contentStyle`). */
+  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s). */
   onVisibleBlocksChange?: (event: TextViewVisibleBlocksEvent) => void;
   /** An item of the context menu was chosen (after a built-in one did its part): its id, and the link's URL when it was opened on one. */
   onContextMenuSelect?: (event: TextViewContextMenuSelectEvent) => void;
@@ -6895,7 +6909,7 @@ export declare class RichEditorPlugin {
   appendTransaction(hook: (trs: (RichTransactionJSON)[], state: RichEditorStateJSON) => RichTransactionJSON | null): RichEditorPlugin;
   /** Changes pasted content before it is inserted (ProseMirror's `transformPasted`): each plugin's in turn. A paste through a JS hook goes in once the hooks answered, a JS turn later. */
   transformPasted(hook: (slice: RichSliceJSON) => RichSliceJSON): RichEditorPlugin;
-  /** Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`): `true` when it did (the editor inserts nothing), with what the clipboard held. */
+  /** Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`): `true` when it did (the editor inserts nothing), with what the clipboard held. The slice has no `content` when there is nothing to insert, such as an image pasted in a terminal. */
   handlePaste(hook: (slice: RichSliceJSON, clipboard: RichClipboardContent) => boolean): RichEditorPlugin;
   /** Consumes `keys` (`"ArrowUp"`, `"Enter"`, `"Mod-k"`) while the plugin is capturing and tells `handler` which one was pressed, after. A handler that returns `false` hands the key back: the editor does with it what it does with a key no plugin takes, unless the document or selection changed meanwhile. */
   captureKeys(keys: (string)[], handler: (key: string) => unknown): RichEditorPlugin;

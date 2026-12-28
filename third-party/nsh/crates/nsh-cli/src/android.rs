@@ -387,6 +387,10 @@ pub(crate) struct Apk<'a> {
     /// mapped to their owning crate. Entries absent from this map have
     /// explicit app provenance and take precedence over AAR libraries.
     pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
+    /// The features the app and its crates declare (`android.features`),
+    /// each once: the app's own word on one overrides crates and AAR
+    /// libraries.
+    pub(crate) features: &'a [crate::package::AndroidFeature],
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -1303,12 +1307,27 @@ fn manifest_xml(
         Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
         Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
+    // Back as Android 13's callbacks, whose attribute the manifest of an app
+    // that targets an earlier level does not compile with: the runtime then
+    // takes it as the back key.
+    let back = if apk.target_sdk >= 33 {
+        "\n        android:enableOnBackInvokedCallback=\"true\""
+    } else {
+        ""
+    };
     let backup = if apk.backup {
         ""
     } else if data_extraction_rules(apk) {
         r#" android:allowBackup="false" android:dataExtractionRules="@xml/nsh_data_extraction_rules""#
     } else {
         r#" android:allowBackup="false""#
+    };
+    // The bold text setting is Android 12's, and its value one the manifest
+    // of an app that targets an earlier level does not compile with.
+    let bold_text = if apk.target_sdk >= 31 {
+        "|fontWeightAdjustment"
+    } else {
+        ""
     };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
@@ -1354,9 +1373,28 @@ fn manifest_xml(
             xml
         })
         .collect();
+    // With libraries they are in `additions.top`, merged with theirs.
+    let features: String = if additions.merged_crate_permissions {
+        String::new()
+    } else {
+        apk.features
+            .iter()
+            .map(|feature| {
+                let required = if feature.required {
+                    ""
+                } else {
+                    " android:required=\"false\""
+                };
+                format!(
+                    "\n    <uses-feature android:name=\"{}\"{required} />",
+                    xml_attribute(&feature.name)
+                )
+            })
+            .collect()
+    };
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
-        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{}",
+        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
     // A link opens the running app (`onNewIntent`), not another activity in
@@ -1475,8 +1513,7 @@ fn manifest_xml(
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
-        android:extractNativeLibs="{extract}"
-        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="{extract}"{back}
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
         <!-- Serves the app's own files to the apps that open them
@@ -1488,7 +1525,7 @@ fn manifest_xml(
             android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -2857,6 +2894,7 @@ mod tests {
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
             permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
@@ -3682,7 +3720,7 @@ mod tests {
             android:grantUriPermissions="true" />
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -4028,6 +4066,21 @@ mod tests {
         assert!(!super::data_extraction_rules(&old));
     }
 
+    #[test]
+    fn back_callbacks_are_declared_from_the_level_that_has_them() {
+        for (target_sdk, declared) in [(28, false), (32, false), (33, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            assert_eq!(
+                manifest.contains(r#"android:enableOnBackInvokedCallback="true""#),
+                declared,
+                "{target_sdk}: {manifest}"
+            );
+        }
+    }
+
     fn text(files: &[super::ResFile], dir: &str) -> String {
         let file = files
             .iter()
@@ -4036,6 +4089,23 @@ mod tests {
         match &file.contents {
             super::ResContents::Text(text) => text.clone(),
             super::ResContents::Copy(path) => panic!("res/{dir} copies {}", path.display()),
+        }
+    }
+
+    /// `aapt2` refuses a `configChanges` value the target's SDK lacks.
+    #[test]
+    fn bold_text_is_handled_from_the_level_that_has_it() {
+        for (target_sdk, handled) in [(28, false), (30, false), (31, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            let changes = if handled {
+                "|fontScale|fontWeightAdjustment|locale|"
+            } else {
+                "|fontScale|locale|"
+            };
+            assert!(manifest.contains(changes), "{target_sdk}: {manifest}");
         }
     }
 

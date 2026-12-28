@@ -114,10 +114,10 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
-            "openBot" => handler_rpc(&mut args, |owner, input, context| async move {
+            "openBaka" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .open_bot(decode(input)?, operation, context.scope())
+                    .open_baka(decode(input)?, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
@@ -351,83 +351,13 @@ impl Handler for Agent {
             "executorSetup" => handler_rpc(&mut args, |owner, input, context| async move {
                 owner.executor_setup(decode(input)?, context).await
             }),
-            "changeMemory" => handler_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .change_memory(
-                        decode(input)?,
-                        operation,
-                        context.scope(),
-                        context
-                            .operation_scope()
-                            .ok_or("agent_mutation_required")?
-                            .clone(),
-                    )
-                    .await?
-                    .complete(&context)
-            }),
-            "reconcileMemories" => handler_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .reconcile_memories(
-                        decode(input)?,
-                        operation,
-                        context.scope(),
-                        context
-                            .operation_scope()
-                            .ok_or("agent_mutation_required")?
-                            .clone(),
-                    )
-                    .await?
-                    .complete(&context)
-            }),
-            "setAutomaticMemory" => handler_rpc(&mut args, |owner, input, context| async move {
+            "changeMemory" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .set_automatic_memory(decode(input)?, context.scope())
-                    .await?
-                    .complete(&context)
+                encode(owner.change_memory(decode(input)?, context.scope()).await?)
             }),
-            "requestMemoryExtraction" => {
-                handler_rpc(&mut args, |owner, input, context| async move {
-                    let _: RequestMemoryExtraction = decode(input)?;
-                    context.operation().ok_or("agent_mutation_required")?;
-                    owner
-                        .mark_automatic_memory(context.scope())
-                        .await?
-                        .complete(&context)
-                })
-            }
-            "rememberConversation" => handler_rpc(&mut args, |owner, input, context| async move {
-                let request = decode(input)?;
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .remember_conversation(
-                        request,
-                        operation,
-                        context.scope(),
-                        context
-                            .operation_scope()
-                            .ok_or("agent_mutation_required")?
-                            .clone(),
-                    )
-                    .await?
-                    .complete(&context)
-            }),
-            "extractMemories" => handler_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .extract_memories(
-                        decode(input)?,
-                        operation,
-                        context.scope(),
-                        context
-                            .operation_scope()
-                            .ok_or("agent_mutation_required")?
-                            .clone(),
-                    )
-                    .await?
-                    .complete(&context)
+            "manageMemory" => json_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                encode(owner.manage_memory(decode(input)?, context.scope()).await?)
             }),
             "saveRole" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
@@ -579,6 +509,12 @@ impl Handler for Agent {
             "historyRequests" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::requests(&owner, context.scope(), decode(input)?).await?)
             }),
+            "historyRequestContext" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(history::request_context(&owner, context.scope(), decode(input)?).await?)
+            }),
+            "historyTranscript" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(history::transcript(&owner, context.scope(), decode(input)?).await?)
+            }),
             "historyImages" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::images(&owner, context.scope(), decode(input)?).await?)
             }),
@@ -665,11 +601,15 @@ impl Handler for Agent {
                 )
             }),
             "sessionRead" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .session_read_tool(decode(input)?, context.scope())
-                        .await?,
-                )
+                let input: SessionReadInput = decode(input)?;
+                encode(match input.view {
+                    SessionTranscriptView::Source => SessionReadResult::Source(
+                        history::session_source(&owner, context.scope(), input).await?,
+                    ),
+                    _ => SessionReadResult::Overview(Box::new(
+                        owner.session_read_tool(input, context.scope()).await?,
+                    )),
+                })
             }),
             "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_space_observe(decode(input)?, &context).await?)
@@ -882,8 +822,27 @@ impl Handler for Agent {
                 )
             }),
             "externalAcpCandidates" => json_rpc(&mut args, |owner, input, context| async move {
-                let _: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
-                encode(owner.external_acp_candidates(context.scope()).await?)
+                let input: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
+                encode(
+                    owner
+                        .external_acp_candidates(input.probe, context.scope())
+                        .await?,
+                )
+            }),
+            "testExternalAcpAgent" => json_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                let input: maka_agent_api::external::ExternalAcpTestRead = decode(input)?;
+                encode(
+                    owner
+                        .test_external_acp_agent(
+                            input,
+                            context.caller().and_then(
+                                maka_host_runtime::application::Caller::authenticated_root,
+                            ),
+                            context.scope(),
+                        )
+                        .await?,
+                )
             }),
             "externalUsageLimits" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::external::ExternalUsageLimitsRead = decode(input)?;
@@ -989,42 +948,10 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
-            // automation
-            "automaticMemory" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .automatic_memory(decode(input)?, context.scope())
-                        .await?,
-                )
-            }),
-            "memorySource" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.memory_source(decode(input)?, context.scope()).await?)
-            }),
             "loadedMemories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
                         .loaded_memories(decode(input)?, context.scope())
-                        .await?,
-                )
-            }),
-            "memoryEvidence" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .memory_evidence(decode(input)?, context.scope())
-                        .await?,
-                )
-            }),
-            "memoryHistory" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .memory_history(decode(input)?, context.scope())
-                        .await?,
-                )
-            }),
-            "memorySection" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .memory_section(decode(input)?, context.scope())
                         .await?,
                 )
             }),
@@ -1166,46 +1093,46 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
-            "markBotRead" => json_rpc(&mut args, |owner, input, context| async move {
+            "markBakaRead" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                encode(owner.mark_bot_read(decode(input)?).await?)
+                encode(owner.mark_baka_read(decode(input)?).await?)
             }),
-            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+            "respondBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceRespond = decode(input).map_err(HandlerError::from)?;
                 let operation = context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .respond_bot_choice(input, operation, context.scope())
+                    .respond_baka_choice(input, operation, context.scope())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "dismissBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
-                let input: BotChoiceDismiss = decode(input).map_err(HandlerError::from)?;
+            "dismissBakaChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaChoiceDismiss = decode(input).map_err(HandlerError::from)?;
                 context
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 owner
-                    .dismiss_bot_choice(input, context.scope())
+                    .dismiss_baka_choice(input, context.scope())
                     .await
                     .map_err(HandlerError::from)?
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
-            "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.bot_outbox(&decode(input)?).await?)
+            "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.baka_outbox(&decode(input)?).await?)
             }),
-            "watchBotOutbox" => json_rpc(&mut args, |owner, input, context| async move {
-                let input: BotOutboxRead = decode(input)?;
-                let mut changes = owner.bot_changes();
+            "watchBakaOutbox" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: BakaOutboxRead = decode(input)?;
+                let mut changes = owner.baka_changes();
                 let mut through = None;
                 loop {
                     changes.borrow_and_update();
-                    let page = owner.bot_outbox(&input).await?;
+                    let page = owner.baka_outbox(&input).await?;
                     let observed = (
                         page.session_id.clone(),
                         page.active_session_id.clone(),
@@ -1223,8 +1150,8 @@ impl Handler for Agent {
                     }
                     tokio::select! {
                         biased;
-                        _ = context.scope().cancellation.cancelled() => return Err("bot_observation_cancelled".into()),
-                        result = changes.changed() => result.map_err(|_| "bot_observation_closed")?,
+                        _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                        result = changes.changed() => result.map_err(|_| "baka_observation_closed")?,
                     }
                 }
             }),

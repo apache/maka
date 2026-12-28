@@ -1133,6 +1133,29 @@ fn a_parked_memo_runs_when_it_is_read() {
     check_links();
 }
 
+#[test]
+fn a_running_memo_is_not_parked() {
+    let a = signal(1);
+    let memo = Rc::new(Cell::new(None));
+    let parked = Rc::new(Cell::new(false));
+    let (this, result) = (memo.clone(), parked.clone());
+    let m = computed(move || {
+        if let Some(id) = this.get() {
+            result.set(park(Test, id));
+        }
+        get(a) * 10
+    });
+    graph().set_handle(m);
+    memo.set(Some(m));
+    set(a, 2);
+    assert!(!parked.get());
+    assert_eq!(get(m), 20);
+    check_links();
+    dispose(Test, m);
+    graph().drop_handle(m).unwrap().free(Test);
+    check_links();
+}
+
 /// The graph's links and arena invariants hold: every edge has its back edge,
 /// no edge names a freed slot, only computations have sources, `Kind::Free`
 /// matches `Lifecycle::Free`, the free list matches freed slots, and

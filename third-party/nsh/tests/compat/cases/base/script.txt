@@ -5154,6 +5154,20 @@ tap id:query
 expect Offset: 12
 covers [nsh/base] Editor
 
+# base-editor-edits
+tap id:case-base-editor-edits
+expect Edits: none
+# Two carets, the last in the text first.
+tap id:carets
+expect Edits: 2:3-2:3=! 0:3-0:3=!
+# Undo reports what it took back.
+tap id:undo
+expect Edits: 2:3-2:4=- 0:3-0:4=-
+# One edit for every match replaced.
+tap id:replace-all
+expect Edits: 2:0-2:3=quux 0:0-0:3=quux
+covers [nsh/base] Editor
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
@@ -5503,6 +5517,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Unicode spaces: true Plan bold
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png

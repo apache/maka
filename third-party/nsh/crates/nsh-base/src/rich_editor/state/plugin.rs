@@ -213,7 +213,9 @@ pub trait PluginSpec: Send + Sync {
         false
     }
 
-    /// Handles a paste of `slice`; `true` when it did.
+    /// Handles a paste of `slice`; `true` when it did. The slice is empty
+    /// when the paste held nothing the editor can insert, such as an image
+    /// pasted in a terminal.
     fn handle_paste(
         &self,
         state: &EditorState,

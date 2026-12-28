@@ -447,6 +447,59 @@ fn state_persists() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A damaged or missing state file is read from its second copy, so neither the builds
+/// accepted nor the revocations are lost. With both damaged, the store does
+/// not open: starting over would accept what it refused.
+#[test]
+fn damaged_state_is_read_from_its_second_copy() {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let k = keys(&["*"]);
+    let v5 = build(&contents("a.b", 5), &k.release, &k.cert).unwrap();
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
+    let p = store.verify(&v5, BYTECODE).unwrap();
+    store
+        .update_revocations(revoke(&k.root, 7, &[], &[]))
+        .unwrap();
+    store.accept(&p).unwrap();
+
+    let (state, copy) = (dir.join("nsh-trust.json"), dir.join("nsh-trust.json.bak"));
+    let whole = std::fs::read(&state).unwrap();
+    for damaged in [&whole[..whole.len() / 2], b"", b"\0\0\xff"] {
+        std::fs::write(&state, damaged).unwrap();
+        let mut store = TrustStore::open(&dir).unwrap();
+        store.add_root(k.root.public());
+        assert_eq!(store.accepted_build("a.b"), Some(5));
+        assert!(matches!(
+            store.update_revocations(revoke(&k.root, 7, &[], &[])),
+            Err(Error::StaleRevocations { have: 7, .. })
+        ));
+    }
+
+    std::fs::remove_file(&state).unwrap();
+    let store = TrustStore::open(&dir).unwrap();
+    assert_eq!(store.accepted_build("a.b"), Some(5));
+
+    // The next change writes both again.
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
+    store
+        .update_revocations(revoke(&k.root, 8, &[], &[]))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        std::fs::read(&copy).unwrap()
+    );
+
+    std::fs::write(&state, b"{").unwrap();
+    std::fs::write(&copy, b"{").unwrap();
+    assert!(matches!(TrustStore::open(&dir), Err(Error::State(_))));
+    std::fs::remove_file(&state).unwrap();
+    assert!(matches!(TrustStore::open(&dir), Err(Error::State(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn asset_paths_stay_inside_the_assets_directory() {
     let k = keys(&["*"]);

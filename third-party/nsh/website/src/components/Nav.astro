@@ -6,7 +6,8 @@ import Button from './ui/Button.astro';
 import { BASE, GPUI_KIT_URL, REPO_URL, url, type Lang } from '../lib/site';
 import { label, machineLocales } from '../lib/locales';
 import { SECTIONS, sectionHrefs } from '../lib/sections';
-import { currentVersion, isLatestVersion, latestVersion, siteVersions, versionHref, versionPath } from '../lib/versions';
+import { builtEffects } from '../lib/effects';
+import { currentVersion, isLatestVersion, latestVersion, rootHasEffects, siteVersions, versionHref, versionPath } from '../lib/versions';
 
 export interface Props {
   lang?: Lang;
@@ -45,6 +46,9 @@ const pagePath = versionPath(currentPath, BASE).replace(isMachinePage ? new RegE
 const currentLabel = siteVersions.find((version) => version.id === currentVersion)?.label ?? currentVersion;
 const appsHref = isLatestVersion ? url(isZh ? 'zh-CN/apps' : 'apps') : isZh ? '/zh-CN/apps' : '/apps';
 const directoryHref = isLatestVersion ? url(isZh ? 'zh-CN/directory' : 'directory') : isZh ? '/zh-CN/directory' : '/directory';
+// The Effects are the latest release's and main's: other versions lead to the root's.
+const hasEffects = builtEffects().length > 0;
+const effectsHref = hasEffects ? url(isZh ? 'zh-CN/effects' : 'effects') : isZh ? '/zh-CN/effects' : '/effects';
 const releasesHref = isLatestVersion ? url(isZh ? 'zh-CN/releases' : 'releases') : isZh ? '/zh-CN/releases' : '/releases';
 // App Stories and the release notes are the same in every version: the menu
 // there stays on them.
@@ -100,6 +104,15 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
       >
         {isZh ? '示例应用' : 'Gallery'}
       </a>
+      {(hasEffects || rootHasEffects) && (
+        <a
+          href={effectsHref}
+          class:list={['site-nav__link', { active: activeSection === 'effects' }]}
+          aria-current={activeSection === 'effects' ? 'true' : undefined}
+        >
+          Effects
+        </a>
+      )}
       <a
         href={appsHref}
         class:list={['site-nav__link', { active: activeSection === 'apps' }]}

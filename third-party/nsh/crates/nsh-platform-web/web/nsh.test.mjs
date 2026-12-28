@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, PLUGIN_SANDBOX_CSP, buildPluginSandboxSrcdoc, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -6257,6 +6257,146 @@ test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
   ]);
 });
 
+test("canvas icons share a timer and start only a batch per frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (el) => started.push(el);
+    const icons = Array.from({ length: 80 }, (_, id) => ({ id }));
+    for (const icon of icons) player.queueStill(icon);
+    const changing = icons[0];
+    const removed = icons[1];
+    now = 250;
+    player.cancelStill(changing);
+    player.queueStill(changing);
+    player.cancelStill(removed);
+    now = 500;
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    frame(now);
+    assert.ok(started.length > 0 && started.length < 78);
+    for (let i = 0; i < icons.length && pending(); i++) frame(now);
+    assert.deepEqual(started, icons.slice(2));
+    now = 750;
+    t.mock.timers.tick(250);
+    frame(now);
+    assert.equal(started.at(-1), changing, "the redrawn icon gets its full rest");
+
+    player.queueStill(changing);
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    player.stop();
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a slow canvas readback leaves the remaining icons for another frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (icon) => {
+      started.push(icon.id);
+      now += icon.cost;
+    };
+    for (const [id, cost] of [2, 2, 9, 1].entries()) player.queueStill({ id, cost });
+    now = 500;
+    t.mock.timers.tick(500);
+    frame(now);
+    assert.deepEqual(started, [0, 1], "yield when the readbacks use up the frame budget");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2], "one expensive readback still makes progress");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2, 3]);
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a canvas icon ignores a late read or decode and stays live on failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { player } = fakePlayer();
+  const { document, devicePixelRatio, FileReader } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, devicePixelRatio, FileReader }));
+  globalThis.devicePixelRatio = 2;
+  const reads = [], decodes = [];
+  globalThis.FileReader = class {
+    readAsDataURL() {
+      this.result = "data:image/png;base64,AAAA";
+      reads.push(this);
+    }
+  };
+  globalThis.document = {
+    createElement: () => ({ decode: () => new Promise((resolve, reject) => decodes.push({ resolve, reject })) }),
+  };
+  const cx = new Proxy({}, { get: () => () => {} });
+  const icon = { _slots: [], _ops: [["fillRect", 0, 0, 8, 8]], _frame: [0, 0, 16, 16] };
+  const canvas = icon._canvas = {
+    parentNode: icon, isConnected: true, getContext: () => cx,
+    toBlob: (done) => done(new Blob(["icon"])), replaceWith: t.mock.fn(),
+  };
+  const draw = async (ms = 500) => {
+    player.draw(icon);
+    now += ms;
+    panFrames(({ frame }) => {
+      t.mock.timers.tick(ms);
+      frame(now);
+    });
+    await Promise.resolve();
+  };
+  for (let i = 0; i < 4; i++) await draw(250);
+  assert.equal(reads.length, 0);
+  await draw();
+  await draw();
+  reads[0].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 0, "a late read cannot start decoding");
+  reads[1].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 1);
+  await draw();
+  reads[2].onload();
+  await Promise.resolve();
+  decodes[0].resolve();
+  await Promise.resolve();
+  assert.ok(icon._settling, "a late decode leaves the newer job alone");
+  decodes[1].reject(new Error("blocked image"));
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  await draw();
+  reads[3].onerror();
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  assert.equal(canvas.replaceWith.mock.callCount(), 0);
+  assert.equal(canvas.width, 32);
+
+  globalThis.devicePixelRatio = 1.5;
+  for (const width of [64, 14.3, 15]) {
+    icon._frame[2] = width;
+    await draw();
+  }
+  icon._frame[2] = 16;
+  icon._slots = [1];
+  await draw();
+  icon._slots = [];
+  icon._ops = [["fillText", "a", 0, 0]];
+  await draw();
+  assert.equal(reads.length, 4, "large, fractional, animated and text drawings stay live");
+
+  icon._ops = [["fillRect", 0, 0, 8, 8]];
+  await draw();
+  player.stop();
+  reads[4].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 2, "a stopped player drops an unfinished picture");
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];
@@ -6316,6 +6456,457 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
     globalThis.getComputedStyle = savedStyle;
   }
   assert.deepEqual(drawn, ["clean"]);
+});
+
+test("paintTree composites a tinted image through source-in without filling its CSS mask background", () => {
+  const { player } = fakePlayer();
+  const scratchOps = [];
+  const resizes = [];
+  let created = 0;
+  const scratchCx = {
+    globalAlpha: 1,
+    globalCompositeOperation: "source-over",
+    fillStyle: "",
+    imageSmoothingEnabled: true,
+    setTransform(...args) { scratchOps.push(["setTransform", ...args]); },
+    clearRect(...args) { scratchOps.push(["clearRect", ...args]); },
+    drawImage(target, ...args) {
+      scratchOps.push(["drawImage", target.name, this.globalCompositeOperation, this.imageSmoothingEnabled, ...args]);
+    },
+    fillRect(...args) {
+      scratchOps.push(["fillRect", this.globalCompositeOperation, this.fillStyle, ...args]);
+    },
+  };
+  let sw = 0, sh = 0;
+  const scratchCanvas = {
+    name: "scratch",
+    get width() { return sw; },
+    set width(v) { sw = v; resizes.push(["w", v]); },
+    get height() { return sh; },
+    set height(v) { sh = v; resizes.push(["h", v]); },
+    getContext: (kind) => (kind === "2d" ? scratchCx : null),
+  };
+
+  const makeImg = (name, props = {}) => ({
+    name,
+    tagName: "IMG",
+    src: "https://app.example/icon@2x.png",
+    currentSrc: "https://app.example/icon@2x.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 40,
+    naturalHeight: 20,
+    _density: 2,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+    ...props,
+  });
+
+  const img1 = makeImg("icon1");
+  const tinted1 = {
+    _kind: "image",
+    _tint: "rgb(255, 64, 32)",
+    _src: img1.src,
+    _fit: "none",
+    _position: "right 4px bottom 2px",
+    _pixelated: true,
+    _loaded: true,
+    _img: img1,
+    children: [img1],
+    classList: { contains: () => false },
+    contains: (n) => n === img1,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+  };
+  // An `<Image>` with `tintColor` but no `src` has no `_tintClass`: its own view background still paints.
+  const emptyImg = makeImg("empty", { src: "", currentSrc: "", complete: false, naturalWidth: 0, naturalHeight: 0 });
+  const emptyTinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: "",
+    _loaded: false,
+    _img: emptyImg,
+    children: [emptyImg],
+    classList: { contains: () => false },
+    contains: (n) => n === emptyImg,
+    getBoundingClientRect: () => ({ left: 80, top: 0, width: 20, height: 10 }),
+  };
+
+  const destOps = [];
+  let path = null;
+  let clipped = null;
+  const makeDestCx = (withTransform) => {
+    const cx = {
+      globalAlpha: 1,
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      ...(withTransform ? { getTransform: () => ({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 }) } : {}),
+      save() { destOps.push(["save"]); },
+      restore() { clipped = null; destOps.push(["restore"]); },
+      beginPath() { path = null; },
+      roundRect(x, y, w, h, radii) { path = [x, y, w, h, radii]; },
+      fill() { destOps.push(["fill", this.fillStyle, path]); },
+      clip() { clipped = path; destOps.push(["clip", path]); },
+      drawImage(target, ...args) {
+        destOps.push(["drawImage", target.name, this.globalAlpha, this.imageSmoothingEnabled, clipped, ...args]);
+      },
+    };
+    return cx;
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      created += 1;
+      return scratchCanvas;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 2;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === tinted1 ? "0.5" : "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    // `_tintClass` sets `background-color: el._tint` on `tinted1` in the DOM.
+    backgroundColor: el === tinted1 ? tinted1._tint : el === emptyTinted ? "rgb(10, 20, 30)" : "transparent",
+    overflowX: "clip",
+    overflowY: "clip",
+    borderTopLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(makeDestCx(true), { children: [tinted1, emptyTinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1);
+    assert.deepEqual(resizes, [["w", 100], ["h", 80]]);
+    // `tinted1` never fills its solid `_tintClass` background; `emptyTinted` (no `_src`) keeps its own view background.
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "fill"),
+      [["fill", "rgb(10, 20, 30)", [80, 0, 20, 10, [0, 0, 0, 0]]]],
+    );
+    // 40x20 @2x is 20x10 pt; in a 50x40 box at `right 4px bottom 2px`: x = 30 - 4 = 26, y = 30 - 2 = 28.
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon1", "source-over", false, 26, 28, 20, 10],
+      ["fillRect", "source-in", "rgb(255, 64, 32)", 0, 0, 50, 40],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 0.5, false, [10, 20, 50, 40, [12, 12, 12, 12]], 0, 0, 100, 80, 10, 20, 50, 40]],
+    );
+
+    // A second paint with a smaller contain-fitted image and a mock `cx` without `getTransform`
+    // reuses and clears the scratch canvas in place at `devicePixelRatio`.
+    scratchOps.length = 0;
+    destOps.length = 0;
+    resizes.length = 0;
+    const img2 = makeImg("icon2", { _density: 1, naturalWidth: 40, naturalHeight: 20 });
+    const tinted2 = {
+      _kind: "image",
+      _tint: "rgba(0, 128, 255, 0.75)",
+      _src: img2.src,
+      _fit: "contain",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img2,
+      children: [img2],
+      classList: { contains: () => false },
+      contains: (n) => n === img2,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 30, height: 30 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted2] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1, "reuses the scratch canvas");
+    assert.deepEqual(resizes, [], "cleared in place without reallocating");
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 1, 0, 0, 1, 0, 0],
+      ["clearRect", 0, 0, 100, 80],
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon2", "source-over", true, 0, 7.5, 30, 15],
+      ["fillRect", "source-in", "rgba(0, 128, 255, 0.75)", 0, 0, 30, 30],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 1, true, [0, 0, 30, 30, [0, 0, 0, 0]], 0, 0, 60, 60, 0, 0, 30, 30]],
+    );
+
+    // `scale-down` matches `applyTint` (fits as `contain` even when larger than the natural size).
+    scratchOps.length = 0;
+    destOps.length = 0;
+    const img3 = makeImg("icon3", { _density: 1, naturalWidth: 48, naturalHeight: 24 });
+    const tinted3 = {
+      _kind: "image",
+      _tint: "rgb(10, 20, 30)",
+      _src: img3.src,
+      _fit: "scale-down",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img3,
+      children: [img3],
+      classList: { contains: () => false },
+      contains: (n) => n === img3,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 60, height: 50 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted3] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon3", "source-over", true, 0, 10, 60, 30],
+      ["fillRect", "source-in", "rgb(10, 20, 30)", 0, 0, 60, 50],
+    ]);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree uses a separate main-memory scratch canvas for tinted images in steady pictures", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeCanvas = (label) => {
+    const ops = [];
+    const cx = {
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      setTransform() {},
+      clearRect() {},
+      drawImage(target) { ops.push(["drawImage", target.name]); },
+      fillRect() {},
+      save() {},
+      restore() {},
+    };
+    return {
+      name: label,
+      width: 0,
+      height: 0,
+      ops,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+  };
+  const img = {
+    name: "icon",
+    tagName: "IMG",
+    src: "https://app.example/icon.png",
+    currentSrc: "https://app.example/icon.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 20,
+    naturalHeight: 20,
+    _density: 1,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const tinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: img.src,
+    _fit: "contain",
+    _position: "",
+    _loaded: true,
+    _img: img,
+    children: [img],
+    classList: { contains: () => false },
+    contains: (n) => n === img,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const makeDest = (steady) => {
+    const draws = [];
+    return {
+      draws,
+      cx: {
+        canvas: { _steady: steady },
+        globalAlpha: 1,
+        fillStyle: "",
+        save() {},
+        restore() {},
+        beginPath() {},
+        roundRect() {},
+        clip() {},
+        fill() {},
+        drawImage(target) { draws.push(target); },
+      },
+    };
+  };
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.location,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.document = {
+    createElement: () => {
+      const c = makeCanvas(`c${created.length}`);
+      created.push(c);
+      return c;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el === tinted ? tinted._tint : "transparent",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeDest(false);
+    player.paintTree(gpuDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    const steadyDest = makeDest(true);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+
+    assert.equal(created.length, 2);
+    assert.equal(gpuDest.draws[0], player._tintCanvas);
+    assert.equal(steadyDest.draws[0], player._steadyTintCanvas);
+    assert.equal(steadyDest.draws[1], player._steadyTintCanvas, "reuses the steady scratch canvas");
+    assert.notEqual(player._tintCanvas, player._steadyTintCanvas);
+    assert.equal(player._steadyTintCanvas._steady, true);
+    assert.deepEqual(player._steadyTintCanvas.options, { willReadFrequently: true });
+    assert.equal(player._tintCanvas.options, undefined);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.location,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("unloaded and cross-origin tinted images neither paint a solid tint block nor taint the picture", () => {
+  const { player } = fakePlayer();
+  const scratchDraws = [];
+  const scratchCanvas = {
+    name: "scratch",
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      setTransform() {},
+      clearRect() {},
+      drawImage(img) { scratchDraws.push(img.name); },
+      fillRect() {},
+    }),
+  };
+  const makeTinted = (name, src, { loaded, complete, naturalWidth, crossOrigin = null, ph = null }) => {
+    const img = {
+      name,
+      tagName: "IMG",
+      src,
+      currentSrc: src,
+      crossOrigin,
+      complete,
+      naturalWidth,
+      naturalHeight: naturalWidth,
+      children: [],
+      classList: { contains: (c) => c === "nsh-hidden" },
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+    return {
+      _kind: "image",
+      _tint: "rgb(255, 0, 128)",
+      _src: src,
+      _fit: "cover",
+      _position: "",
+      _loaded: loaded,
+      _img: img,
+      _ph: ph,
+      children: ph ? [ph, img] : [img],
+      classList: { contains: () => false },
+      contains: (n) => n === img || n === ph,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+  };
+  const placeholder = {
+    name: "placeholder",
+    tagName: "IMG",
+    src: "https://app.example/ph.png",
+    currentSrc: "https://app.example/ph.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 24,
+    naturalHeight: 24,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+  };
+
+  const pending = makeTinted("pending", "https://app.example/pending.png", {
+    loaded: false,
+    complete: false,
+    naturalWidth: 0,
+    ph: placeholder,
+  });
+  const broken = makeTinted("broken", "https://app.example/broken.png", {
+    loaded: false,
+    complete: true,
+    naturalWidth: 0,
+  });
+  const foreign = makeTinted("foreign", "https://cdn.example/foreign.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+  });
+  const cors = makeTinted("cors", "https://cdn.example/cors.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+    crossOrigin: "anonymous",
+  });
+
+  const fills = [];
+  const destDraws = [];
+  const cx = {
+    globalAlpha: 1,
+    fillStyle: "",
+    save() {},
+    restore() {},
+    beginPath() {},
+    roundRect() {},
+    clip() {},
+    fill() { fills.push(this.fillStyle); },
+    drawImage(target) { destDraws.push(target.name); },
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = { createElement: () => scratchCanvas };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el._tint ?? "transparent",
+    objectFit: "cover",
+    objectPosition: "50% 50%",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(cx, { children: [pending, broken, foreign, cors] }, { left: 0, top: 0 }, 1, null, null, 0);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+  assert.deepEqual(fills, [], "no solid tint background is filled");
+  assert.deepEqual(scratchDraws, ["cors"], "only the loaded CORS-allowed tinted image touches the scratch canvas");
+  assert.deepEqual(destDraws, ["placeholder", "scratch"], "the pending image's placeholder still paints, followed by the CORS tinted image");
 });
 
 test("one painting stops at several views and gives each what painting up to it gives", () => {
@@ -7952,6 +8543,95 @@ test("a back that pops a page the app gives an address to is the stack's alone, 
   assert.deepEqual(calls.splice(0), [["event", "onUrlScheme", { url: "https://a.test/inbox?tab=b", page: true, change: "back" }]]);
 });
 
+test("a back a page refuses gives its entry back at once, with its address, and moves nothing", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  // A page of `popOnBack={false}`, with one it covers.
+  let answer = () => {};
+  const asked = [];
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set(["onBackRequest"]) };
+  player.event = (id, name, payload) => {
+    if (name !== "onBackRequest") return calls.push(["event", name, payload]);
+    asked.push(id);
+    answer();
+  };
+  player.back = () => (player.goBack(screen), true);
+  const top = () => [at(), entries()[at()].url, entries()[at()].state.nsh];
+  calls.length = 0;
+  // Whatever the app's turn schedules comes after the entry.
+  const soon = player.syncHistorySoon;
+  player.syncHistorySoon = () => {};
+  user(-1);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a", 1]);
+  t.mock.timers.tick(2000);
+  assert.equal(calls.filter(([kind]) => kind === "event").length, 0, "the app's address did not move");
+  player.syncHistorySoon = soon;
+  // The user agrees later: the app's own pop goes back over it.
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(top(), [0, "https://a.test/inbox", 0]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+
+  // An address the app sets as it refuses is the entry's.
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  answer = () => player.setPageUrl("https://a.test/inbox?message=a&asked");
+  user(-1);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a&asked", 1]);
+  // Back over two pages asks the top one once.
+  app.depth = 2;
+  player.syncHistory();
+  asked.length = 0;
+  answer = () => {};
+  user(-2);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.equal(top()[2], 2);
+  // An app that pops the page as it is asked went back.
+  calls.length = 0;
+  answer = () => app.depth--;
+  user(-1);
+  assert.equal(top()[2], 1);
+  assert.ok(!calls.some(([kind]) => kind === "push"));
+});
+
+test("a page that opens a dialog as it refuses a back keeps its address under the dialog's entry", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set() };
+  // "Discard your changes?", opened in `onBackPress`.
+  player.back = () => (player.goBack(screen), (app.depth = 2), true);
+  calls.length = 0;
+  user(-1);
+  assert.deepEqual(entries().map((e) => [e.url, e.state.nsh]), [
+    ["https://a.test/inbox", 0],
+    ["https://a.test/inbox?message=a", 1],
+    ["https://a.test/inbox?message=a", 2],
+  ]);
+  // The user keeps editing: the dialog goes.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual([at(), location.href], [1, "https://a.test/inbox?message=a"]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+});
+
+test("a back a dialog only hears gives its entry back with its address", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?dialog");
+  const modal = { _id: 9, _modal: { closeOnEscape: false } };
+  player.back = () => (player.requestClose(modal), true);
+  calls.length = 0;
+  user(-1);
+  assert.equal(entries()[at()].url, "https://a.test/inbox?dialog");
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls.filter(([kind]) => kind === "event"), [["event", "onRequestClose", { reason: "cancel" }]]);
+});
+
 test("a forward to a page the stack no longer has is still a link (open), not a change", (t) => {
   const { player, calls, app, user } = historyPlayer(t);
   app.depth = 1;
@@ -8897,6 +9577,258 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   // A text without copy texts copies its runs.
   el._copyTexts = null;
   assert.equal(player.selectedText(root, reaching(0, 2)), "Area is  here,\n next");
+});
+
+test("a copy keeps an attachment-only text's copy text alone and between paragraphs", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeText = (top, copyTexts = null) => ({
+    _copyTexts: copyTexts,
+    getBoundingClientRect: () => ({ top, bottom: top + 20 }),
+    style: {},
+    classList: { contains: () => false },
+  });
+  const p1 = makeText(0);
+  const formula = makeText(30, [[0, "$$\nx^2 + 1\n$$", 0, 0]]);
+  const p2 = makeText(60);
+  const r1 = { _run: 0, _start: 0, textContent: "First.", parentNode: p1, contains: (n) => n === r1, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: formula, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const r2 = { _run: 0, _start: 0, textContent: "Second.", parentNode: p2, contains: (n) => n === r2, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const runs = [r1, rm, r2];
+  const area = {
+    contains: (n) => n === area || runs.includes(n) || [p1, formula, p2].includes(n),
+    querySelectorAll: () => runs,
+    childNodes: [p1, formula, p2],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 100 }),
+    offsetWidth: 300,
+    offsetHeight: 100,
+  };
+  p1.parentNode = area;
+  formula.parentNode = area;
+  p2.parentNode = area;
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+  const order = [p1, r1, formula, rm, p2, r2];
+  const pos = (n, o) => (n === area ? (o === 0 ? -1 : Infinity) : order.indexOf(n) * 1000 + o);
+  class Range {
+    setStart(n, o) { [this.startContainer, this.startOffset] = [n, o]; }
+    setEnd(n, o) { [this.endContainer, this.endOffset] = [n, o]; }
+    intersectsNode(n) {
+      const i = order.indexOf(n) * 1000;
+      const len = n.textContent?.length ?? 0;
+      return i <= pos(this.endContainer, this.endOffset) && i + len >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document = { createRange: () => new Range() };
+  const rangeOf = (sc, so, ec, eo) => {
+    const r = new Range();
+    r.setStart(sc, so);
+    r.setEnd(ec, eo);
+    return r;
+  };
+  // Formula block selected alone.
+  const alone = rangeOf(formula, 0, formula, 0);
+  assert.equal(player.selectedText(area, alone), "$$\nx^2 + 1\n$$");
+  // Formula block between two paragraphs (blank lines preserved).
+  const across = rangeOf(r1, 0, r2, 7);
+  assert.equal(player.selectedText(area, across), "First.\n\n$$\nx^2 + 1\n$$\n\nSecond.");
+  // `selectionStart` for the second paragraph counts the formula block copy.
+  const toSecond = rangeOf(r2, 0, r2, 7);
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => toSecond });
+  assert.equal(player.selectionStart(area), "First.\n\n$$\nx^2 + 1\n$$\n\n".length);
+});
+
+test("copyOnlySpan maps multi-line attachment slots to real UTF-16 offsets", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeChild = (i) => ({ id: i, children: [], classList: { contains: () => false } });
+  const c0 = makeChild(0), c1 = makeChild(1), c2 = makeChild(2);
+  const el = {
+    _copyTexts: [[0, "one", 0, 0, 0], [2, "two", 0, 0, 1], [4, "three", 0, 0, 2]],
+    children: [c0, c1, c2],
+    getBoundingClientRect: () => ({ top: 0, bottom: 60 }),
+    querySelectorAll: () => [rm],
+    contains: (n) => n === el || n === rm || slots.includes(n),
+    style: {},
+    classList: { contains: () => false },
+  };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: el, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  c0.parentNode = el; c1.parentNode = el; c2.parentNode = el;
+  el.children.push(rm);
+  player.root = el;
+  player.selectableText = () => el;
+  player.areaOf = () => el;
+  const slots = [c0, c1, c2];
+  const makeRange = (start, end) => ({
+    startContainer: slots[start], startOffset: 0,
+    endContainer: slots[end], endOffset: 1,
+    intersectsNode: (n) => n === el || (slots.indexOf(n) >= start && slots.indexOf(n) <= end),
+    compareBoundaryPoints(how, other) {
+      if (how === 0) return start - other.start;
+      return end - other.end;
+    },
+  });
+  globalThis.document = {
+    createRange: () => ({
+      start: 0, end: 0, collapsed: false,
+      selectNode(n) { const i = slots.indexOf(n); this.start = i; this.end = i; this.collapsed = false; },
+      setStart(n) { this.start = slots.indexOf(n); this.collapsed = this.start > this.end; },
+      setEnd(n) { this.end = slots.indexOf(n); this.collapsed = this.start > this.end; },
+    }),
+  };
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "onetwo");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "twothree");
+  // The selection starts after the copies of the attachments before it.
+  for (const [from, to, start] of [[0, 1, 0], [1, 1, 3], [1, 2, 3], [2, 2, 6]]) {
+    const range = makeRange(from, to);
+    globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => range });
+    assert.equal(player.selectionStart(el), start);
+  }
+  // When slot 1 has no copyText, explicit 5-tuple slot indexes still map accurately.
+  el._copyTexts = [[0, "one", 0, 0, 0], [4, "three", 0, 0, 2]];
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "one");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "three");
+});
+
+test("mendTextSelection does not scan or measure all runs in a large area gap", (t) => {
+  const saved = ["document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let rectCalls = 0;
+  let queryCalls = 0;
+  const area = {
+    children: [],
+    classList: { contains: (c) => c === "nsh-area" },
+    contains: (n) => n === area,
+    querySelector: () => null,
+    querySelectorAll: () => { queryCalls++; throw new Error("must not scan .nsh-area"); },
+    getBoundingClientRect: () => { rectCalls++; return { left: 0, top: 0, right: 300, bottom: 30000 }; },
+    closest: (sel) => (sel === ".nsh-area" ? area : null),
+  };
+  const { player } = fakePlayer();
+  player.root = area;
+  player.areaOf = () => area;
+  player.areaGap = () => true;
+  player.selectableText = () => null;
+  player.textDrag = { from: [10, 500], to: [200, 520], synthetic: false };
+  globalThis.document = { elementFromPoint: () => area };
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0 });
+  assert.equal(player.mendTextSelection(), false);
+  assert.equal(queryCalls, 0);
+  assert.equal(rectCalls, 0);
+});
+
+test("mendTextSelection keeps native text anchor, ignores unmoved scrolls, and cleans up scroll listener", (t) => {
+  const saved = ["document", "getSelection", "window"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let added = 0;
+  let removed = 0;
+  let onScroll = null;
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === "scroll") { added++; onScroll = fn; } },
+    removeEventListener: (type) => { if (type === "scroll") { removed++; onScroll = null; } },
+  };
+  const p1Text = { nodeType: 3, data: "alpha beta gamma", isConnected: true };
+  const p2Text = { nodeType: 3, data: "delta epsilon", isConnected: true };
+  const p1 = {
+    contains: (n) => n === p1 || n === p1Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  const p2 = {
+    contains: (n) => n === p2 || n === p2Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  let atFrom = p1Text;
+  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 11, focusNode: p1Text, focusOffset: 16 };
+  let setCalls = 0;
+  selState.setBaseAndExtent = (a, ao, f, fo) => {
+    setCalls++;
+    selState.anchorNode = a; selState.anchorOffset = ao;
+    selState.focusNode = f; selState.focusOffset = fo;
+  };
+  globalThis.getSelection = () => selState;
+  globalThis.document = {
+    elementFromPoint: (x, y) => (y < 50 ? atFrom : p2),
+  };
+  const { player } = fakePlayer();
+  player.root = { contains: (n) => [p1, p2, p1Text, p2Text].includes(n) };
+  player.editable = () => true;
+  player.selectableText = (el) => (el === p1Text || el === p1 ? p1 : el === p2Text || el === p2 ? p2 : null);
+  player.areaOf = () => null;
+  player.areaGap = () => false;
+  player.areaSelectionChanged = () => {};
+
+  // 1. Native text press stores no anchor and ignores scroll before moving.
+  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 80, clientY: 10, target: p1Text });
+  assert.equal(added, 1);
+  assert.equal(player.textDrag.anchor, null);
+  onScroll?.();
+  assert.equal(setCalls, 0);
+  assert.equal(selState.anchorOffset, 11);
+  assert.equal(selState.focusOffset, 16);
+
+  // Browser moves anchor to the end of the double-clicked word (16) while
+  // dragging left; mendTextSelection keeps the browser's anchor.
+  selState.anchorOffset = 16;
+  selState.focusOffset = 0;
+  player.textDragPointer({ pointerType: "mouse", type: "pointermove", button: 0, buttons: 1, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(selState.anchorNode, p1Text);
+  assert.equal(selState.anchorOffset, 16);
+  assert.equal(selState.focusOffset, 0);
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(removed, 1);
+  assert.equal(player.textDrag, null);
+});
+
+test("a click beside a formula in its text's element selects nothing", (t) => {
+  const saved = ["document", "getSelection", "window", "getComputedStyle"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  const view = { children: [], classList: { contains: () => false }, isConnected: true,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 40 }) };
+  const run = { _copyOnly: true, textContent: "", classList: { contains: (c) => c === "nsh-run" } };
+  const formula = { nodeType: 1, children: [run, view], childNodes: [run, view], isConnected: true,
+    querySelector: () => run, contains: (n) => [formula, run, view].includes(n) };
+  view.parentNode = run.parentNode = formula;
+  let set = 0;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { elementFromPoint: () => formula };
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: formula, anchorOffset: 0, focusNode: formula, focusOffset: 0, setBaseAndExtent: () => { set++; } });
+  const { player } = fakePlayer();
+  player.root = formula;
+  player.editable = () => true;
+  player.selectableText = () => formula;
+  player.areaSelectionChanged = () => {};
+  const at = { pointerType: "mouse", button: 0, clientX: 200, clientY: 20, target: formula };
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.mendTextSelection();
+  player.textDragPointer({ ...at, type: "pointerup", buttons: 0 });
+  assert.equal(set, 0);
+  // Dragged over it, the formula is selected.
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.textDragPointer({ ...at, type: "pointermove", buttons: 1, clientX: 20 });
+  assert.equal(set, 1);
+  player.clearTextDrag();
 });
 
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
@@ -13504,4 +14436,450 @@ test("pluginSandbox Player.stop() aborts listeners, disconnects observers, remov
   assert.equal(child.trapped, true);
   assert.equal(child.wasm, null);
   assert.equal(child.takesKeys(), false);
+});
+
+test("cursive edge joiners wrap DOM runs and links while keeping aria-label and copied selections clean", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.document = runDocument("https://site.test/app/");
+  globalThis.document.createTextNode = (s) => ({ nodeType: 3, data: String(s) });
+
+  const { player } = fakePlayer();
+  player.siteBase = "https://site.test/app/";
+  player.styleClass = () => null;
+  player.lineBreaks = () => {};
+  player.installLinkHover = () => {};
+
+  // 1. `op_t` + `replaceRuns`: DOM text gets synthetic U+200D at joined edges,
+  // while `_textLabel` and `aria-label` stay free of synthetic joiners.
+  const attrs = new Map();
+  let frag = null;
+  const el = {
+    _id: 9,
+    _animation: {},
+    attrs,
+    style: {},
+    children: [],
+    childNodes: [],
+    classList: { toggle() {} },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    querySelectorAll: () => [],
+    insertBefore(f) {
+      frag = f;
+      el.children = f.childNodes;
+      el.childNodes = f.childNodes;
+    },
+  };
+  player.view = () => el;
+  // `[x, y, text, style, start, parts, after, height, rtl, spread, join]`
+  const joinedRuns = [
+    [80, 0, "ال", 0, 0, null, null, null, true, null, 2],
+    [0, 0, "قطار", 1, 2, null, null, null, true, null, 1],
+  ];
+  player.op_t(["t", 9, 0, 0, 104, 24, joinedRuns, [null, null], true, null]);
+  assert.equal(el._textLabel, "القطار");
+  assert.equal(attrs.get("aria-label"), "القطار");
+  assert.equal(frag.childNodes[0].textContent, "ال\u200d");
+  assert.equal(frag.childNodes[0]._join, 2);
+  assert.equal(frag.childNodes[1].textContent, "\u200dقطار");
+  assert.equal(frag.childNodes[1]._join, 1);
+
+  // 2. `updateRuns` updates synthetic joiners in place and clears them when unjoined.
+  const makeLiveSpan = (text, join) => {
+    const node = { nodeType: 3, data: ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : ""), nextSibling: null };
+    return {
+      className: "nsh-run nsh-rtl",
+      style: {},
+      firstChild: node,
+      nextSibling: null,
+      _join: join,
+      classList: { contains: (c) => c === "nsh-run" },
+      remove() {},
+    };
+  };
+  const spans = [makeLiveSpan("ال", 2), makeLiveSpan("قطار", 1)];
+  spans[0].nextSibling = spans[1];
+  const liveEl = {
+    _animation: {},
+    children: spans,
+    childNodes: spans,
+    querySelectorAll: () => spans,
+  };
+  assert.equal(
+    player.updateRuns(
+      liveEl,
+      0,
+      0,
+      [
+        [93, 0, "ا", 0, 0, null, null, null, true],
+        [0, 0, "لقطار", 1, 1, null, null, null, true],
+      ],
+      [null, null],
+      null,
+      null,
+    ),
+    true,
+  );
+  assert.equal(spans[0].firstChild.data, "ا");
+  assert.equal(spans[0]._join, 0);
+  assert.equal(spans[1].firstChild.data, "لقطار");
+  assert.equal(spans[1]._join, 0);
+
+  // 3. `fillRun` with inline links places synthetic U+200D at the outer edges of
+  // edge link elements while interpreting `[from, to]` in clean text coordinates.
+  const runEdgeLinks = globalThis.document.createElement("span");
+  fillRun(
+    runEdgeLinks,
+    "قطار",
+    [[0, 2, 0], [2, 4, 1]],
+    [
+      { node: 20, events: new Set(["onPress"]), address: "https://site.test/a" },
+      { node: 21, events: new Set(["onPress"]), address: null },
+    ],
+    3,
+  );
+  assert.equal(runEdgeLinks._join, 3);
+  assert.equal(runEdgeLinks.textContent, "\u200dقطار\u200d");
+  assert.equal(runEdgeLinks.childNodes[0].localName, "a");
+  assert.equal(runEdgeLinks.childNodes[0].textContent, "\u200dقط");
+  assert.equal(runEdgeLinks.childNodes[1].localName, "span");
+  assert.equal(runEdgeLinks.childNodes[1].textContent, "ار\u200d");
+
+  const runMidLink = globalThis.document.createElement("span");
+  fillRun(
+    runMidLink,
+    "قطار",
+    [[1, 3, 0]],
+    [{ node: 22, events: new Set(["onPress"]), address: "https://site.test/b" }],
+    3,
+  );
+  assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
+  assert.equal(runMidLink.childNodes[0], "\u200dق");
+  assert.equal(runMidLink.childNodes[1].textContent, "طا");
+  assert.equal(runMidLink.childNodes[2], "ر\u200d");
+
+  // 4. `selectedText` and `selectionStart` strip synthetic leading/trailing U+200D,
+  // preserve user-authored emoji ZWJs (`👨‍👩‍👧‍👦`), and keep `_copyTexts` aligned.
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const parent = {
+    _copyTexts: [[2, "[icon]", 0, 0]],
+    getBoundingClientRect: () => ({ top: 0, bottom: 24 }),
+  };
+  const copyRuns = [
+    { _run: 0, _start: 0, _join: 2, textContent: "ال\u200d", parentNode: parent },
+    { _run: 1, _start: 3, _join: 3, textContent: "\u200dق\u200d", parentNode: parent },
+    { _run: 2, _start: 4, _join: 1, _after: "\n", textContent: "\u200dطار 👨‍👩‍👧‍👦", parentNode: parent },
+  ];
+  for (const r of copyRuns) r.contains = (node) => node === r;
+  const area = {
+    contains: (node) => node === area || copyRuns.includes(node),
+    querySelectorAll: () => copyRuns,
+    childNodes: copyRuns,
+  };
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+
+  const pos = (node, off) => (node === area ? (off === 0 ? -1 : Infinity) : copyRuns.indexOf(node) * 1000 + off);
+  class Range {
+    setStart(node, offset) { [this.startContainer, this.startOffset] = [node, offset]; }
+    setEnd(node, offset) { [this.endContainer, this.endOffset] = [node, offset]; }
+    intersectsNode(run) {
+      const base = copyRuns.indexOf(run) * 1000;
+      return base <= pos(this.endContainer, this.endOffset)
+        && base + run.textContent.length >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document.createRange = () => new Range();
+  let selRange = new Range();
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: copyRuns[0], getRangeAt: () => selRange });
+
+  // Full selection strips every synthetic joiner, keeps `[icon]` and keeps all 3 ZWJs in `👨‍👩‍👧‍👦`.
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[2], copyRuns[2].textContent.length);
+  assert.equal(player.selectedText(area, selRange), "ال[icon]قطار 👨‍👩‍👧‍👦\n");
+  assert.equal(player.selectionStart(area), 0);
+
+  // Partial selection starting at `'ل'` (DOM offset 1 in run 0) and ending after `'ط'`
+  // (DOM offset 2 in run 2, after its leading synthetic U+200D).
+  parent._copyTexts = null;
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 1);
+  selRange.setEnd(copyRuns[2], 2);
+  assert.equal(player.selectedText(area, selRange), "لقط");
+  assert.equal(player.selectionStart(area), 1);
+
+  // Starting after the leading synthetic U+200D of run 2, it is not counted in the start.
+  selRange = new Range();
+  selRange.setStart(copyRuns[2], 2);
+  selRange.setEnd(copyRuns[2], 4);
+  assert.equal(player.selectedText(area, selRange), "ار");
+  assert.equal(player.selectionStart(area), 4);
+
+  // Ending right before a trailing synthetic U+200D still counts as the end of the run (`_after`).
+  copyRuns[0]._after = " ";
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[0], 2);
+  assert.equal(player.selectedText(area, selRange), "ال ");
+});
+
+test("textDrag and its temporary mending class clear on pointerup, pointercancel, blur, released move and reset", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const savedGetSelection = globalThis.getSelection;
+  const winListeners = new Map();
+  const addWin = (type, fn, opts) => {
+    const list = winListeners.get(type) ?? [];
+    list.push([fn, Boolean(typeof opts === "boolean" ? opts : opts?.capture)]);
+    winListeners.set(type, list);
+  };
+  const removeWin = (type, fn, opts) => {
+    const capture = Boolean(typeof opts === "boolean" ? opts : opts?.capture);
+    const list = winListeners.get(type);
+    if (!list) return;
+    winListeners.set(type, list.filter(([f, c]) => !(f === fn && c === capture)));
+  };
+  const emitWin = (type, event = {}) => {
+    for (const [fn] of [...(winListeners.get(type) ?? [])]) fn(event);
+  };
+  const scrollListeners = () => (winListeners.get("scroll") ?? []).filter(([, c]) => c).length;
+  const makeNode = (classes = [], parent = null) => {
+    const set = new Set(classes);
+    const listeners = [];
+    const node = {
+      parentElement: parent,
+      listeners,
+      classList: {
+        add: (...names) => { for (const n of names) set.add(n); },
+        remove: (...names) => { for (const n of names) set.delete(n); },
+        contains: (name) => set.has(name),
+      },
+      addEventListener: (type, fn) => listeners.push([type, fn]),
+      append() {},
+      querySelector: () => null,
+      closest(sel) {
+        const parts = sel.split(",").map((s) => s.trim());
+        for (let cur = this; cur; cur = cur.parentElement) {
+          for (const p of parts) {
+            if (p.startsWith(".") && cur.classList?.contains(p.slice(1))) return cur;
+          }
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const root = makeNode(["nsh-root"]);
+  const textEl = makeNode(["nsh-selectable"], root);
+  const runEl = makeNode(["nsh-run"], textEl);
+  const fieldEl = makeNode(["nsh-field"], root);
+  root.contains = (el) => el === root || el === textEl || el === runEl || el === fieldEl;
+  textEl.querySelector = (sel) => (sel === ":scope > .nsh-run" ? runEl : null);
+
+  let hitEl = textEl;
+  let efpCalls = 0;
+  let caretHit = null;
+  let lastSelection = null;
+  globalThis.window = { addEventListener: addWin, removeEventListener: removeWin };
+  globalThis.document = {
+    addEventListener: () => {},
+    createElement: (tag) => fakeElement(tag),
+    elementFromPoint: () => { efpCalls++; return hitEl; },
+    caretPositionFromPoint: () => caretHit,
+  };
+  const sel = {
+    rangeCount: 1,
+    anchorNode: runEl,
+    anchorOffset: 0,
+    focusNode: runEl,
+    focusOffset: 0,
+    setBaseAndExtent(a, ao, f, fo) {
+      this.anchorNode = a; this.anchorOffset = ao;
+      this.focusNode = f; this.focusOffset = fo;
+      lastSelection = [a, ao, f, fo];
+    },
+  };
+  globalThis.getSelection = () => sel;
+  runEl.contains = (n) => n === runEl;
+  try {
+    const { player } = fakePlayer();
+    player.root = root;
+    player.installFileDrop = () => {};
+    player.pointers = new Map();
+    player.mouseTracked = new Set();
+    player.wheelTracked = new Set();
+    player.views = new Map();
+    player.stop = () => {};
+    player.audioDispose = () => {};
+    player.askBeforeLeaving = () => {};
+    player.watchPageEnd = () => {};
+    player.resetHistory = () => {};
+    let mends = 0;
+    player.mendTextSelection = () => { mends++; return false; };
+
+    player.installInput();
+
+    const startDrag = () => {
+      fire(root, "pointerdown", {
+        type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1,
+        clientX: 10, clientY: 10, target: runEl,
+      });
+      assert.deepEqual(player.textDrag, { from: [10, 10], to: [10, 10], anchor: null });
+      assert.equal(scrollListeners(), 1, "active drag attaches capture scroll listener");
+    };
+
+    // Pressing on an input field does not start a text drag.
+    fire(root, "pointerdown", {
+      type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1,
+      clientX: 5, clientY: 5, target: fieldEl,
+    });
+    assert.equal(player.textDrag, null);
+    assert.equal(scrollListeners(), 0);
+
+    // Moving over blank text background sets .nsh-mending and mends once,
+    // reusing e.target without calling elementFromPoint when e.target is a DOM node;
+    // moving back onto a run removes .nsh-mending.
+    startDrag();
+    efpCalls = 0;
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 300, clientY: 40, target: textEl });
+    assert.equal(efpCalls, 0, "mousemove with DOM target skips elementFromPoint");
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    assert.equal(player._mendingText, textEl);
+    assert.equal(mends, 1);
+
+    // A scroll while pointer stays over blank space mends again; a scroll that
+    // brings a run under the stationary pointer clears .nsh-mending.
+    hitEl = textEl;
+    emitWin("scroll", {});
+    assert.equal(mends, 2);
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    hitEl = runEl;
+    caretHit = { offsetNode: runEl, offset: 4 };
+    runEl.getBoundingClientRect = () => ({ left: 0, top: 20, right: 200, bottom: 46 });
+    emitWin("scroll", {});
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(player._mendingText, null);
+    assert.deepEqual(lastSelection, [runEl, 0, runEl, 4], "exiting mending over a run advances focus to it");
+
+    // Non-mouse pointercancel does not cancel an active mouse textDrag.
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 320, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("pointercancel", { type: "pointercancel", pointerType: "touch" });
+    assert.notEqual(player.textDrag, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    assert.equal(scrollListeners(), 1);
+
+    // Mouse pointercancel clears textDrag, .nsh-mending and the scroll listener without mending.
+    const beforeCancelMends = mends;
+    emitWin("pointercancel", { type: "pointercancel", pointerType: "mouse" });
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+    assert.equal(mends, beforeCancelMends);
+
+    // Window blur clears textDrag, .nsh-mending and the scroll listener.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 330, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("blur", {});
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+
+    // A move with the primary button no longer held (missed pointerup) clears textDrag.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 340, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("pointermove", { type: "pointermove", pointerType: "mouse", buttons: 0, clientX: 350, clientY: 40 });
+    assert.equal(player.textDrag, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+
+    // Reset clears any in-flight textDrag, .nsh-mending and the scroll listener.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 360, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    player.reset();
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedGetSelection === undefined) delete globalThis.getSelection;
+    else globalThis.getSelection = savedGetSelection;
+  }
+});
+
+test("dragAnchor caches the initial caret, honors Shift-click, and invalidates on detached or shortened DOM", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  let efpCalls = 0;
+  globalThis.document = { elementFromPoint: () => { efpCalls++; return null; } };
+  try {
+    const { player } = fakePlayer();
+    const textNode = { nodeType: 3, data: "hello world", isConnected: true };
+    const root = { contains: (n) => n === textNode };
+    player.root = root;
+
+    // A cached live text node is returned without re-querying elementFromPoint.
+    const drag = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.deepEqual(player.dragAnchor(drag), [textNode, 5]);
+    assert.equal(efpCalls, 0);
+
+    // Shortening the text node past the cached offset invalidates the cache.
+    textNode.data = "hi";
+    assert.equal(player.dragAnchor(drag), null);
+    assert.equal(drag.anchor, null);
+
+    // Detaching the node (e.g. replaceRuns during a drag) invalidates the cache.
+    textNode.data = "hello world";
+    textNode.isConnected = false;
+    const drag2 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag2), null);
+    assert.equal(drag2.anchor, null);
+
+    // A node removed from this player's root also invalidates the cache.
+    textNode.isConnected = true;
+    player.root = { contains: () => false };
+    const drag3 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag3), null);
+    assert.equal(drag3.anchor, null);
+
+    // Shift+pointerdown in blank space leaves anchor null so existing selection anchor stays intact.
+    const blankEl = {
+      closest: (s) => (s.includes(".nsh-selectable") ? blankEl : null),
+      querySelector: (s) => (s === ":scope > .nsh-run" ? {} : null),
+    };
+    player.root = { contains: (n) => n === blankEl };
+    player.editable = () => true;
+    player.textDragPointer({
+      type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1, shiftKey: true,
+      clientX: 300, clientY: 20, target: blankEl,
+    });
+    assert.equal(player.textDrag.anchor, null);
+    player.clearTextDrag();
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
 });

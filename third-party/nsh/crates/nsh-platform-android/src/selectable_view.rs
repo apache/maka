@@ -27,8 +27,8 @@ use nsh_core::{
     Points,
     geometry::{Bounds, Point, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of,
-        reading_order, reorder,
+        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame,
+        marker_of, reading_order, reorder,
     },
 };
 
@@ -44,6 +44,7 @@ struct Area {
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
     frames: Vec<Bounds<Points>>,
+    hit_frames: Vec<Bounds<Points>>,
     /// Every line the area shows, when it mounts only those in view, and
     /// its token (`encode.rs`; 0 none). Held here: the core may already
     /// have the next one, which the views do not show yet.
@@ -63,6 +64,7 @@ struct Texts<'a, 'local> {
     continues: &'a [bool],
     markers: &'a [Option<String>],
     frames: &'a [Bounds<Points>],
+    hit_frames: &'a [Bounds<Points>],
     document: Option<&'a SelectionDocument>,
     lines: &'a [Option<u32>],
     env: RefCell<&'a mut JNIEnv<'local>>,
@@ -80,6 +82,13 @@ impl SelectionTexts for Texts<'_, '_> {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.frames.get(i).copied().unwrap_or_default()
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.hit_frames
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| self.frame(i))
     }
 
     fn key(&self, i: usize) -> u64 {
@@ -173,7 +182,7 @@ unsafe fn area<'a>(handle: jlong) -> &'a mut Area {
     unsafe { &mut *(handle as *mut Area) }
 }
 
-/// Frames as Java sends them: x, y, width, height per text (points).
+/// Frames as Java sends them: x, y, width, height per item (points).
 fn read_frames(env: &JNIEnv<'_>, frames: &JFloatArray<'_>, out: &mut Vec<Bounds<Points>>) {
     out.clear();
     let len = env.get_array_length(frames).unwrap_or(0).max(0) as usize;
@@ -190,6 +199,27 @@ fn read_frames(env: &JNIEnv<'_>, frames: &JFloatArray<'_>, out: &mut Vec<Bounds<
     );
 }
 
+/// Text frames as Java sends them: x, y, width, height, left_margin, right_margin per text (dp).
+fn read_text_frames(
+    env: &JNIEnv<'_>,
+    frames: &JFloatArray<'_>,
+    out_frames: &mut Vec<Bounds<Points>>,
+    out_hit_frames: &mut Vec<Bounds<Points>>,
+) {
+    out_frames.clear();
+    out_hit_frames.clear();
+    let len = env.get_array_length(frames).unwrap_or(0).max(0) as usize;
+    let mut values = vec![0.0f32; len];
+    if env.get_float_array_region(frames, 0, &mut values).is_err() {
+        return;
+    }
+    for f in values.as_chunks::<6>().0 {
+        let frame = bounds(point(px(f[0]), px(f[1])), size(px(f[2]), px(f[3])));
+        out_frames.push(frame);
+        out_hit_frames.push(expand_hit_frame(frame, (px(f[4]), px(f[5]))));
+    }
+}
+
 /// Runs `f` with the area's model and its texts.
 fn with_texts<'local, R>(
     env: &mut JNIEnv<'local>,
@@ -204,6 +234,7 @@ fn with_texts<'local, R>(
         continues,
         markers,
         frames,
+        hit_frames,
         document,
         lines,
         ..
@@ -214,6 +245,7 @@ fn with_texts<'local, R>(
         continues,
         markers,
         frames,
+        hit_frames,
         document: document.as_ref(),
         lines,
         env: RefCell::new(env),
@@ -312,9 +344,11 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeSetTexts<'local>
         shown.clear();
     }
     area.lines = shown.into_iter().map(|l| u32::try_from(l).ok()).collect();
-    read_frames(&env, &frames, &mut area.frames);
+    read_text_frames(&env, &frames, &mut area.frames, &mut area.hit_frames);
     // Frames for every text, even if Java's array falls short.
     area.frames.resize(area.contents.len(), Bounds::default());
+    area.hit_frames
+        .resize(area.contents.len(), Bounds::default());
     let mut at = Vec::new();
     read_frames(&env, &chrome_frames, &mut at);
     area.markers = (0..area.contents.len())
@@ -365,8 +399,10 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeGesture<'local>(
 ) -> jboolean {
     // SAFETY: Java passes its live handle, on the UI thread.
     let area = unsafe { area(handle) };
-    read_frames(&env, &frames, &mut area.frames);
+    read_text_frames(&env, &frames, &mut area.frames, &mut area.hit_frames);
     area.frames.resize(area.contents.len(), Bounds::default());
+    area.hit_frames
+        .resize(area.contents.len(), Bounds::default());
     let at = point(px(x), px(y));
     with_texts(&mut env, &this, area, |model, texts| match kind {
         SELECT_WORD => model.select_word_at(texts, at),

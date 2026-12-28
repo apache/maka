@@ -296,10 +296,19 @@ impl<M: TextEngine> Core<M> {
     /// props stay: the views they name (`Accessibility::controls`) may be made
     /// only after the focus. The copy names such a view too early, so a
     /// platform looks it up when the batch is done or when asked, and skips
-    /// one that is not there.
+    /// one that is not there. A focus to an input that is disabled as the
+    /// commit ends is dropped, as on the web: AppKit, UIKit and Android
+    /// would let it be typed in ([`Self::blur_disabled_input`]).
     pub(super) fn ready_focused(&mut self) {
         let mut at = 0;
         while let Some(item) = self.mount.get(at) {
+            if self
+                .focused_by(item)
+                .is_some_and(|to| self.refuses_focus(to))
+            {
+                self.mount.remove(at);
+                continue;
+            }
             if let MountItem::Command {
                 id,
                 command: Command::Focus | Command::FocusInPlace,
@@ -360,8 +369,10 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
+            // One to a disabled input goes nowhere (`ready_focused`).
             let inside = |this: &Self, id: NodeId| {
-                this.key(id).is_ok_and(|key| this.is_ancestor(modal, key))
+                this.key(id)
+                    .is_ok_and(|key| this.is_ancestor(modal, key) && !this.refuses_focus(key))
             };
             let asked = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && inside(self, *to)
@@ -404,6 +415,114 @@ impl<M: TextEngine> Core<M> {
             // A modal is a focus scope of its own: what disables the view
             // it came from does not disable its controls.
             if node.kind == Kind::Modal {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
+    /// The view `item` of the batch gives the keyboard focus to.
+    fn focused_by(&self, item: &MountItem) -> Option<Key> {
+        match item {
+            MountItem::Command {
+                id,
+                command: Command::Focus | Command::FocusInPlace,
+            } => self.key(*id).ok(),
+            _ => None,
+        }
+    }
+
+    /// Blurs the input with the keyboard focus when it, or a view around
+    /// it, is disabled: a disabled input takes no text (#7828). AppKit,
+    /// UIKit and Android leave the native field focused and editing,
+    /// whatever its view says. Asked as a view is disabled and as the focus
+    /// comes, which may be after that (a dialog closing gives it back).
+    /// Before the commit's own focuses, so those stay; one to an input that
+    /// takes it needs no blur, and a phone's keyboard stays up between the
+    /// two. One in another window does: AppKit has a first responder in
+    /// each.
+    pub(super) fn blur_disabled_input(&mut self) {
+        let Some(key) = self.focused_input().filter(|&k| self.input_disabled(k)) else {
+            return;
+        };
+        let mut first = None;
+        for (at, item) in self.mount.iter().enumerate() {
+            let to = self
+                .focused_by(item)
+                .or_else(|| self.auto_focused_by(item, &self.mount[..at]));
+            let Some(to) = to else {
+                continue;
+            };
+            if self.window_of(to) == self.window_of(key) && self.takes_text_now(to) {
+                return;
+            }
+            first.get_or_insert(at);
+        }
+        let blur = MountItem::Command {
+            id: self.nodes[key as usize].id,
+            command: Command::Blur,
+        };
+        self.mount.insert(first.unwrap_or(self.mount.len()), blur);
+    }
+
+    /// The input `item` of the batch makes with `autoFocus`: it takes the
+    /// focus as it appears, with no command. Later configs repeat the prop,
+    /// so one made in `before`, the items ahead of it.
+    pub(super) fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
+        let MountItem::Input { id, config } = item else {
+            return None;
+        };
+        let made = |m: &MountItem| matches!(m, MountItem::Create { id: made, .. } if made == id);
+        (config.auto_focus && before.iter().any(made))
+            .then(|| self.key(*id).ok())
+            .flatten()
+    }
+
+    /// Whether `key` is an input that takes the focus and text at once.
+    pub(super) fn takes_text_now(&self, key: Key) -> bool {
+        let input = self.nodes[key as usize].input.as_ref();
+        input.is_some_and(|input| input.config.editable) && self.shows_now(key)
+    }
+
+    /// Whether `key` can take the focus at once, as far as it shows. One
+    /// hidden or out of the tree does not: Android keeps the focus where it
+    /// is until the view shows, and it may never.
+    pub(super) fn shows_now(&self, mut key: Key) -> bool {
+        if self.out_of_window(key) {
+            return false;
+        }
+        // A popup or a dialog is not in the view the app put it in, so
+        // `visibility: hidden` there leaves it shown.
+        let mut inside = true;
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if (inside && node.view_style.hidden)
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+            {
+                return false;
+            }
+            inside &= !matches!(node.kind, Kind::Modal | Kind::Overlay);
+            key = node.parent;
+        }
+        true
+    }
+
+    /// Whether `key` is an input that takes no focus, as it is disabled.
+    pub(super) fn refuses_focus(&self, key: Key) -> bool {
+        self.nodes[key as usize].kind == Kind::Input && self.input_disabled(key)
+    }
+
+    /// Whether `key` or a view around it is disabled. A popup or a dialog
+    /// is not in the view the app put it in, as on the platforms: its
+    /// search field keeps the focus while the page under it is disabled.
+    fn input_disabled(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0 {
+                return true;
+            }
+            if matches!(node.kind, Kind::Modal | Kind::Overlay) {
                 break;
             }
             key = node.parent;

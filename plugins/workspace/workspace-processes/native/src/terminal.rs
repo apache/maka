@@ -548,7 +548,7 @@ mod visibility_filter_tests {
                 session_id,
                 "proc_model-1",
                 ShellVisibility::Model,
-                basis.clone(),
+                basis,
                 &cwd,
             ))
             .await
@@ -572,7 +572,7 @@ mod visibility_filter_tests {
                 session_id,
                 "proc_user-1",
                 ShellVisibility::User,
-                basis.clone(),
+                basis,
                 &cwd,
             ))
             .await

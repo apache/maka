@@ -28,12 +28,18 @@ pub(super) struct InstructionUpdate {
     pub text: String,
 }
 
+/// Minimum token drop (combined with >50% reduction) treated as external-executor
+/// internal compaction, triggering an instruction/hot-memory resend on the next turn.
+pub(super) const EXTERNAL_COMPACTION_MIN_DROP_TOKENS: u64 = 8_000;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Session {
     native_session: Option<String>,
     instructions_digest: Option<String>,
     last_delivered_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_context_used: Option<u64>,
 }
 
 /// The session checkpoint follows the native conversation. Task bindings still
@@ -86,6 +92,31 @@ impl ProtocolSession {
             resource: owner.descriptor(),
             snapshot: owner.snapshot().cloned(),
         })
+    }
+    #[cfg(test)]
+    pub(super) fn for_test(
+        storage: Storage,
+        binding: Arc<dyn TaskBinding>,
+        raw: CancellationToken,
+        native_session: Option<String>,
+        dir: PathBuf,
+    ) -> Self {
+        Self {
+            session: Session {
+                native_session,
+                instructions_digest: None,
+                last_delivered_run: None,
+                last_context_used: None,
+            },
+            storage,
+            key: "native-session/test".into(),
+            revision: None,
+            run: RunId::new(),
+            observation: runtime::Observation::new(binding, raw),
+            command_basis: "test-basis".into(),
+            resource: Descriptor { resource_ref: dir },
+            snapshot: None,
+        }
     }
     pub fn observation(&self) -> runtime::Observation {
         self.observation.clone()
@@ -158,6 +189,34 @@ impl ProtocolSession {
     pub fn replace_session(&mut self, id: String) {
         self.session.native_session = Some(id);
         self.session.instructions_digest = None;
+        self.session.last_context_used = None;
+    }
+
+    /// Records the context-window token usage observed during a turn. When usage drops
+    /// sharply (`final_used < baseline / 2` and drop >= 8,000 tokens), assumes the external
+    /// executor compacted internally and clears `instructions_digest` so the next turn
+    /// re-delivers current instructions and Baka active memories.
+    pub async fn observe_context_usage(
+        &mut self,
+        peak_used: u64,
+        final_used: u64,
+    ) -> Result<bool, Error> {
+        if final_used == 0 {
+            return Ok(false);
+        }
+        let baseline = self.session.last_context_used.unwrap_or(0).max(peak_used);
+        let cliff_dropped = baseline >= EXTERNAL_COMPACTION_MIN_DROP_TOKENS
+            && final_used < baseline / 2
+            && baseline.saturating_sub(final_used) >= EXTERNAL_COMPACTION_MIN_DROP_TOKENS;
+        if cliff_dropped {
+            self.session.instructions_digest = None;
+        }
+        let changed = cliff_dropped || self.session.last_context_used != Some(final_used);
+        self.session.last_context_used = Some(final_used);
+        if changed {
+            self.revision = Some(self.save(&self.session).await?);
+        }
+        Ok(cliff_dropped)
     }
     async fn save(&self, session: &Session) -> Result<u64, Error> {
         let receipt = self
@@ -195,4 +254,51 @@ fn instruction_digest(instructions: Option<&str>) -> String {
 
 fn persistence(error: impl std::fmt::Display) -> Error {
     Error::Persistence(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn should_invalidate(prev: Option<u64>, peak: u64, final_used: u64) -> bool {
+        if final_used == 0 {
+            return false;
+        }
+        let baseline = prev.unwrap_or(0).max(peak);
+        baseline >= EXTERNAL_COMPACTION_MIN_DROP_TOKENS
+            && final_used < baseline / 2
+            && baseline.saturating_sub(final_used) >= EXTERNAL_COMPACTION_MIN_DROP_TOKENS
+    }
+
+    #[test]
+    fn context_usage_cliff_drop_triggers_instruction_resync() {
+        // Normal growth: never invalidates
+        assert!(!should_invalidate(Some(10_000), 14_000, 14_000));
+        // Small dip (< 50% or < 8,000 drop): never invalidates
+        assert!(!should_invalidate(Some(20_000), 20_000, 13_000));
+        assert!(!should_invalidate(Some(10_000), 10_000, 4_000));
+        // Cliff drop (> 50% AND >= 8,000 tokens): invalidates instructions_digest
+        assert!(should_invalidate(Some(24_000), 8_000, 8_000));
+        // Mid-turn compaction cliff (peak 30k -> final 9k): invalidates instructions_digest
+        assert!(should_invalidate(Some(12_000), 30_000, 9_000));
+    }
+
+    #[test]
+    fn instruction_digest_tracks_active_memory_changes() {
+        let mut session = Session::default();
+        let digest1 = instruction_digest(Some("Base\n\n[m_11111111 | 2026-12-20] Rule A"));
+        session.instructions_digest = Some(digest1.clone());
+        assert_eq!(
+            session.instructions_digest.as_deref(),
+            Some(digest1.as_str())
+        );
+        // Same instructions => same digest (zero resend during warm chat)
+        assert_eq!(
+            instruction_digest(Some("Base\n\n[m_11111111 | 2026-12-20] Rule A")),
+            digest1
+        );
+        // Refreshed memory snapshot => different digest (triggers delta resend)
+        let digest2 = instruction_digest(Some("Base\n\n[m_11111111 | 2026-12-20] Rule B"));
+        assert_ne!(digest1, digest2);
+    }
 }

@@ -345,7 +345,7 @@ impl Model {
     /// ending with CRLF ends before its `\r`, so a selection never splits
     /// the line break (typing over it would leave a bare `\n`).
     pub fn line_at(&self, at: usize) -> (usize, usize) {
-        let at = at.min(self.text.len());
+        let at = floor(&self.text, at);
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
         let mut end = self.text[at..]
             .find('\n')
@@ -373,7 +373,7 @@ impl Model {
     /// The UTF-16 offset in the shown text (`secure`: one bullet per
     /// character) of text offset `at`.
     pub fn to_display(&self, at: usize, secure: bool) -> u32 {
-        let mut u = display_units(&self.text[..at.min(self.text.len())], secure);
+        let mut u = display_units(&self.text[..floor(&self.text, at)], secure);
         if let Some(c) = &self.composition
             && at > self.caret
         {
@@ -757,6 +757,18 @@ mod tests {
         assert_eq!(utf16_to_byte(s, 3), 5);
         assert_eq!(utf16_to_byte(s, 4), 6);
         assert_eq!(utf16_to_byte(s, 99), 6);
+    }
+
+    /// An offset inside a character is read as its start, as everywhere.
+    #[test]
+    fn offsets_inside_a_character_are_its_start() {
+        let m = model("é\n中文");
+        assert_eq!(m.line_at(1), m.line_at(0));
+        assert_eq!(m.line_at(5), (3, 9));
+        assert_eq!(m.to_display(1, false), 0);
+        assert_eq!(m.to_display(4, false), 2);
+        assert_eq!(m.to_display(8, true), 3);
+        assert_eq!(m.to_display(99, false), 4);
     }
 
     #[test]

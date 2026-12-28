@@ -98,7 +98,9 @@ pub(crate) struct State {
     pending_fits: Vec<usize>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
-    /// The row count `onLoadMore` fired for last.
+    /// The row count `onLoadMore` fired at, until the count changes. Not also
+    /// until `hasMore` turns true again: an app that turns it off during a load
+    /// would repeat a failing one without end.
     load_more_at: Option<usize>,
 }
 
@@ -840,11 +842,10 @@ impl Dt {
     pub(crate) fn geo(&self) -> Geo {
         self.layout_rev.get();
         let size = self.viewport.get();
-        let (width, height) = (size.width.0.max(0.0), size.height.0.max(0.0));
+        let width = size.width.0.max(0.0);
         let row_height = self.row_height();
         let header = self.header_row_height() * self.header_levels() as f32;
         let lead = self.lead_width();
-        let rows = self.row_count();
         let (fixed, end, scroll_width) = {
             let st = self.st.borrow();
             (
@@ -853,10 +854,7 @@ impl Dt {
                 st.columns.scroll_width(),
             )
         };
-        let y = Axis::new(
-            rows as f64 * row_height as f64,
-            (height - header).max(0.0) as f64,
-        );
+        let y = self.rows_axis();
         // What the hit layer's scroll view keeps beside its content for its
         // bar (a terminal's column): none until laid out.
         let bar = self
@@ -880,6 +878,26 @@ impl Dt {
             cx,
             cy,
             bar,
+        }
+    }
+
+    /// The rows' axis (tracked), whatever the table is scrolled to.
+    pub(super) fn rows_axis(&self) -> Axis {
+        self.layout_rev.get();
+        let height = self.viewport.get().height.0.max(0.0);
+        let header = self.header_row_height() * self.header_levels() as f32;
+        Axis::new(
+            self.row_count() as f64 * f64::from(self.row_height()),
+            f64::from((height - header).max(0.0)),
+        )
+    }
+
+    /// Whether the rows or the columns are longer than a scroll view can
+    /// hold (tracked).
+    pub(super) fn scaled(&self) -> bool {
+        self.rows_axis().scaled() || {
+            let st = self.st.borrow();
+            st.columns.len() > 0 && Axis::new(st.columns.scroll_width(), 0.0).scaled()
         }
     }
 
@@ -965,6 +983,9 @@ impl Dt {
                     let cols_changed = st.reported_cols.as_ref() != Some(&cols);
                     if cols_changed {
                         st.reported_cols = Some(cols.clone());
+                    }
+                    if st.load_more_at != Some(total) {
+                        st.load_more_at = None;
                     }
                     let near = has_more && !loading && total > 0 && rows.end + threshold >= total;
                     let load = near && st.load_more_at != Some(total);

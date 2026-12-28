@@ -23,9 +23,12 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use serde_json::Value;
 
 use super::block_image;
-use crate::rich_editor::model::{
-    AttrParse, AttrType, Attrs, ContentMatch, DomElement, DomNode, Fragment, Mark, MarkType, Node,
-    NodeType, ParseRule, ResolvedPos, RuleInput, Schema, Slice, Whitespace,
+use crate::rich_editor::{
+    model::{
+        AttrParse, AttrType, Attrs, ContentMatch, DomElement, DomNode, Fragment, Mark, MarkType,
+        Node, NodeType, ParseRule, ResolvedPos, RuleInput, Schema, Slice, Whitespace,
+    },
+    tables::{MAX_COLSPAN, TableMap},
 };
 
 /// Elements that are blocks in HTML: content around them is not inline.
@@ -79,7 +82,8 @@ const OPT_PRESERVE_WS: u8 = 1;
 const OPT_PRESERVE_WS_FULL: u8 = 2;
 const OPT_OPEN_LEFT: u8 = 4;
 
-/// Deeper elements are dropped: the walk is recursive.
+/// Deeper elements are dropped, and a slice's context goes no deeper: the
+/// walks over both, and dropping them, are recursive.
 const MAX_DEPTH: usize = 256;
 
 fn is_ws(c: char) -> bool {
@@ -407,7 +411,8 @@ impl DomParser {
         if self.normalize_lists {
             normalize_lists(&mut body);
         }
-        propagate_colgroup_widths(&mut body);
+        let mut left = TableMap::MAX_SLOTS;
+        propagate_colgroup_widths(&mut body, &mut left);
         body
     }
 
@@ -698,8 +703,9 @@ fn strip_insert_whitespace(el: &mut DomElement) {
 /// Propagates `<colgroup> > <col width="...">` values onto each row's
 /// `<td>`/`<th>` elements that lack an explicit `colwidth` or `data-colwidth`
 /// attribute (Tiptap's `parseColgroupWidth`), without crossing into nested
-/// tables.
-fn propagate_colgroup_widths(el: &mut DomElement) {
+/// tables. `left` is how many widths may still be written: a table with more
+/// slots has no map to use them.
+fn propagate_colgroup_widths(el: &mut DomElement, left: &mut usize) {
     if el.tag == "table" {
         let mut col_widths: Vec<Option<String>> = Vec::new();
         for child in &el.children {
@@ -710,43 +716,67 @@ fn propagate_colgroup_widths(el: &mut DomElement) {
                     if let DomNode::Element(c) = col
                         && c.tag == "col"
                     {
-                        col_widths.push(c.attr("width").map(str::to_owned));
+                        // Written once per cell: a number, not whatever
+                        // the page has there.
+                        let width = c
+                            .attr("width")
+                            .and_then(|w| w.trim().parse::<f64>().ok())
+                            .filter(|w| *w > 0.0 && w.is_finite());
+                        col_widths.push(width.map(|w| w.to_string()));
                     }
                 }
             }
         }
         if col_widths.iter().any(Option::is_some) {
-            apply_colgroup_to_rows(&mut el.children, &col_widths);
+            apply_colgroup_to_rows(&mut el.children, &col_widths, left);
         }
     }
     for child in &mut el.children {
         if let DomNode::Element(e) = child {
-            propagate_colgroup_widths(e);
+            propagate_colgroup_widths(e, left);
         }
     }
 }
 
-fn apply_colgroup_to_rows(children: &mut [DomNode], col_widths: &[Option<String>]) {
+/// Gives each cell the widths of the columns it spans, 0 for one without.
+fn apply_colgroup_to_rows(
+    children: &mut [DomNode],
+    col_widths: &[Option<String>],
+    left: &mut usize,
+) {
     for child in children {
         let DomNode::Element(el) = child else {
             continue;
         };
         match el.tag.as_str() {
-            "thead" | "tbody" | "tfoot" => apply_colgroup_to_rows(&mut el.children, col_widths),
+            "thead" | "tbody" | "tfoot" => {
+                apply_colgroup_to_rows(&mut el.children, col_widths, left);
+            }
             "tr" => {
-                let mut cell_index = 0;
+                let mut col: usize = 0;
                 for cell in &mut el.children {
                     let DomNode::Element(cell_el) = cell else {
                         continue;
                     };
                     if matches!(cell_el.tag.as_str(), "td" | "th") {
+                        let span = cell_el
+                            .attr("colspan")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .map_or(1, |n| n.clamp(1, MAX_COLSPAN));
+                        let width = |i: usize| col_widths.get(i).and_then(Option::as_deref);
                         if cell_el.attr("data-colwidth").is_none()
                             && cell_el.attr("colwidth").is_none()
-                            && let Some(Some(width)) = col_widths.get(cell_index)
+                            && span <= *left
+                            && (col..col + span).any(|i| width(i).is_some())
                         {
-                            cell_el.attrs.push(("data-colwidth".into(), width.clone()));
+                            let widths: Vec<&str> =
+                                (col..col + span).map(|i| width(i).unwrap_or("0")).collect();
+                            cell_el
+                                .attrs
+                                .push(("data-colwidth".into(), widths.join(",")));
+                            *left -= span;
                         }
-                        cell_index += 1;
+                        col += span;
                     }
                 }
             }
@@ -1830,7 +1860,7 @@ fn slice_data(data: &str) -> Option<(usize, usize, usize, &str)> {
 /// outermost first), each opening it one deeper (ProseMirror's
 /// `addContext`). Context that is no JSON array leaves the slice as it
 /// is; a type the schema lacks, or one with required attributes, stops
-/// the wrapping.
+/// the wrapping, as does [`MAX_DEPTH`].
 fn add_context(slice: Slice, context: &str, schema: &Schema) -> Slice {
     if slice.size() == 0 {
         return slice;
@@ -1845,7 +1875,7 @@ fn add_context(slice: Slice, context: &str, schema: &Schema) -> Slice {
     } = slice;
     // From the innermost pair out: `array.length - 2`, `- 4`, ...
     let mut i = array.len();
-    while i >= 2 {
+    while i >= 2 && open_start.max(open_end) < MAX_DEPTH {
         i -= 2;
         let Some(ty) = array[i].as_str().and_then(|name| schema.node_type(name)) else {
             break;

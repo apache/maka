@@ -34,7 +34,7 @@ pub struct AlertDialogOptions {
     /// A text field in the alert, its text reported as `value` (an alert
     /// only: `show` rejects it in an action sheet). Return chooses the
     /// last `"default"` action. Where the platform's alert has no text
-    /// field (Windows, Linux, the terminal, GPUI), the alert shows without
+    /// field (Linux, the terminal, GPUI), the alert shows without
     /// one and `value` is `null`.
     pub input: Option<AlertDialogInput>,
 }

@@ -1,5 +1,6 @@
 package com.longbridge.nsh;
 
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -9,9 +10,11 @@ import android.os.Build;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 /** System UI driven from JS: the status bar, alerts and action sheets. */
 final class SystemUi {
@@ -23,6 +26,22 @@ final class SystemUi {
             context = ((ContextWrapper) context).getBaseContext();
         }
         return null;
+    }
+
+    /**
+     * Keeps {@code window}, about to show over {@code app}, out of screenshots, recordings and Recents where the
+     * window {@code app} is in is kept out of them ({@code FLAG_SECURE}): the flag is each window's own. That window
+     * is the activity's, or a dialog of the host's.
+     */
+    static void matchSecure(View app, Window window) {
+        ViewGroup.LayoutParams at = app.getRootView().getLayoutParams();
+        if (!(at instanceof WindowManager.LayoutParams)) {
+            // In no window yet: an activity made again shows its dialogs anew before its own window.
+            Activity activity = activity(app.getContext());
+            if (activity == null) return;
+            at = activity.getWindow().getAttributes();
+        }
+        window.setFlags(((WindowManager.LayoutParams) at).flags, WindowManager.LayoutParams.FLAG_SECURE);
     }
 
     /**
@@ -57,6 +76,38 @@ final class SystemUi {
         } else {
             LegacySystemBars.statusBar(window.getDecorView(), darkIcons, hidden);
         }
+    }
+
+    /** Whether the status bar is hidden over the window {@code view} is in. */
+    static boolean statusBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.statusBars());
+        return LegacySystemBars.statusBarHidden(view);
+    }
+
+    /**
+     * Whether {@code view}'s window hides the bar of {@code type} (API 30+): one the device does not have is not
+     * visible either.
+     */
+    @TargetApi(30)
+    private static boolean hides(View view, int type) {
+        WindowInsets insets = view.getRootWindowInsets();
+        return insets != null && !insets.isVisible(type)
+                && !insets.getInsetsIgnoringVisibility(type).equals(android.graphics.Insets.NONE);
+    }
+
+    /**
+     * Hides the navigation bar over {@code window} where the window {@code under} is in hides it, a swipe showing it
+     * the same way: the bars follow the window with the focus.
+     */
+    static void matchNavigationBar(View under, Window window) {
+        if (Build.VERSION.SDK_INT < 30) {
+            LegacySystemBars.matchNavigationBar(under, window.getDecorView());
+            return;
+        }
+        WindowInsetsController from = under.getWindowInsetsController(), to = window.getInsetsController();
+        if (from == null || to == null || !hides(under, WindowInsets.Type.navigationBars())) return;
+        to.setSystemBarsBehavior(from.getSystemBarsBehavior());
+        to.hide(WindowInsets.Type.navigationBars());
     }
 
     /**
@@ -208,8 +259,11 @@ final class SystemUi {
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
-        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
-        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
+        if (shown.getWindow() != null) {
+            matchSecure(mounter.host, shown.getWindow());
+            // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+            AppFocus.watch(shown.getWindow().getDecorView());
+        }
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);

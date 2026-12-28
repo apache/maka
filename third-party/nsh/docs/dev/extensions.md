@@ -156,7 +156,7 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
     source maps, and per-extension trial isolation.
   - Each runtime-activated extension starts its own `TRIAL_PERIOD` (10s) timer on `Driver`: surviving the trial (or a
     clean shutdown) cryptographically re-verifies `trying-<identity>.nshpkg` against its exact `(id, build, sha256)`
-    trial receipt before accepting the build in `updates/trust/`, atomically promoting it to `current.nshpkg`, cleaning
+    trial receipt before atomically promoting it to `current.nshpkg`, accepting the build in `updates/trust/`, cleaning
     previous asset hashes, and transitioning `state` to `"running"`. A thrown `activate`, an uncaught/fatal error from
     its module, a failed receipt re-check, or a crash during the trial deletes `trying-<identity>.nshpkg` and its failed
     extracted assets, leaving any previous `current.nshpkg` intact and never marking the failed trial `"running"`.
@@ -172,7 +172,8 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
 
 ### Trial and rollback, per extension
 
-- Each extension has its own `next` / `trying` / `current` and its own floor in the trust store (keyed by its id).
+- Each extension has its own `next` / `trying` / `current` and its own floor in the trust store (keyed by its id): the
+  newest build installed, a shipped one included once a launch ran it.
 - It fails its trial when `activate` throws, or when a fatal error's stack is in its module (errors are attributed by
   module name, which the extension's code entry carries); a crash during its trial deletes `trying`, as for packages.
   Its failure never fails the app's own trial.

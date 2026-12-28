@@ -7,7 +7,8 @@ use nsh_core::Color;
 use nsh_engine::{Bundle, Root};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::Retained, runtime::AnyObject,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -15,9 +16,10 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIColor, UIInterfaceOrientationMask, UIResponder,
-    UIScene, UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
+    UIApplication, UIApplicationDelegate, UIApplicationShortcutItem, UIColor,
+    UIInterfaceOrientationMask, UIResponder, UIScene, UISceneConfiguration,
+    UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIUserInterfaceStyle, UIView,
+    UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     UIWindowSceneSessionRoleApplication,
 };
 
@@ -68,6 +70,8 @@ pub struct AppOptions {
     /// parameters, events to them and handlers of their calls and posts
     /// ([`SurfaceOptions::host`]). A new one by default.
     pub host: nsh_engine::HostChannel,
+    /// Home Screen quick action types accepted as links by this app.
+    pub shortcut_urls: &'static [&'static str],
     /// Runtime for app work. When omitted NSH owns the runtime.
     pub runtime: Option<tokio::runtime::Handle>,
     /// Per-surface UI sets override (`None` uses the process default).
@@ -94,6 +98,7 @@ static LAUNCH: Mutex<Option<(AppSource, AppOptions)>> = Mutex::new(None);
 struct AppState {
     _window: Retained<UIWindow>,
     view: AppView,
+    shortcut_urls: &'static [&'static str],
 }
 
 enum Scene {
@@ -166,6 +171,9 @@ define_class!(
                 return;
             };
             connect(self.mtm(), scene);
+            if let Some(item) = options.shortcutItem() {
+                perform_shortcut(&item);
+            }
             // The link that launched the app, if one did.
             // SAFETY: a documented property, a set of `UIOpenURLContext`;
             // nil when no link launched the app (iOS 27 returns nil, not an
@@ -201,8 +209,35 @@ define_class!(
         }
     }
 
-    unsafe impl UIWindowSceneDelegate for SceneDelegate {}
+    unsafe impl UIWindowSceneDelegate for SceneDelegate {
+        #[unsafe(method(windowScene:performActionForShortcutItem:completionHandler:))]
+        fn perform_action(
+            &self,
+            _scene: &UIWindowScene,
+            item: &UIApplicationShortcutItem,
+            completion: &block2::DynBlock<dyn Fn(Bool)>,
+        ) {
+            completion.call((Bool::new(perform_shortcut(item)),));
+        }
+    }
 );
+
+fn perform_shortcut(item: &UIApplicationShortcutItem) -> bool {
+    let url = item.r#type().to_string();
+    APP.with(|app| {
+        let app = app.borrow();
+        let Scene::Connected(app) = &*app else {
+            log::warn!("shortcut dropped: no app runs");
+            return false;
+        };
+        if !app.shortcut_urls.contains(&url.as_str()) {
+            log::warn!("unknown shortcut type: {url}");
+            return false;
+        }
+        app.view.url_scheme(url);
+        true
+    })
+}
 
 const WHITE_BACKDROP: Color = Color::rgba(255, 255, 255, 255);
 
@@ -397,6 +432,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
         }
         *scene = Scene::Connected(AppState {
             _window: window,
+            shortcut_urls: options.shortcut_urls,
             view,
         });
     });
@@ -768,5 +804,39 @@ mod tests {
         assert_eq!(window.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(controller.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(presented.overrideUserInterfaceStyle(), Style::Unspecified);
+    }
+
+    /// The engine hears the scheme around the surface, not the one the app
+    /// forces on it, so an app that follows the system again shows it on its
+    /// next turn.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn the_environment_keeps_the_systems_scheme_under_the_apps() {
+        use nsh_core::{platform::ColorScheme, prelude::*};
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let window = UIWindow::new(mtm);
+        let controller = UIViewController::new(mtm);
+        window.setRootViewController(Some(&controller));
+        window.setOverrideUserInterfaceStyle(Style::Dark);
+        window.setHidden(false);
+        let around = controller.view().unwrap();
+        let app = nsh_engine::Root::of::<EmptyApp>();
+        let surface = crate::Surface::new(mtm, app, CGRect::ZERO, Default::default()).unwrap();
+        around.addSubview(surface.view());
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            let view = surface.view();
+            let root = view.downcast_ref::<crate::surface::RootView>().unwrap();
+            root.with_app_appearance(|| set_appearance(appearance, view));
+            assert_eq!(surface.system_scheme(), ColorScheme::Dark, "{appearance:?}");
+        }
+        set_appearance(Appearance::Light, surface.view());
+        assert_eq!(surface.view().overrideUserInterfaceStyle(), Style::Light);
+        set_appearance(Appearance::System, surface.view());
+        window.setHidden(true);
     }
 }

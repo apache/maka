@@ -93,7 +93,7 @@ public final class DevActivity extends Activity {
             try {
                 view.runPackage(trust.openPackage(new java.io.File(pkg)));
             } catch (NshPackage.RefusedException e) {
-                view.reportError(e.getMessage());
+                view.reportLoadError(e.getMessage());
             }
             return;
         }

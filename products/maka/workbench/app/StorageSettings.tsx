@@ -1479,6 +1479,15 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
       <SettingsSection title={tr('Protected data')}>
         <SettingsRow
           line={false}
+          label={tr('Core runtime database')}
+          description={tr('Shared content store, event log & database indexes')}
+          trailing={
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {details().dbstatPending ? '…' : formatStorageBytes(details().databaseCoreBytes)}
+            </Text>
+          }
+        />
+        <SettingsRow
           label={tr('Configuration & credentials')}
           description={tr('Settings, model connections & vault')}
           trailing={

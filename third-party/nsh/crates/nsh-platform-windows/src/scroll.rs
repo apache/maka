@@ -17,13 +17,16 @@
 //! [`ViewState::child_origin`] places each child at the mirror image of
 //! its frame, and keys are mirrored here.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use nsh_core::{
     Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -40,11 +43,16 @@ use crate::{
 struct Host<'a> {
     surface: &'a Rc<Surface>,
     view: &'a NshView,
+    started: Cell<bool>,
 }
 
 impl<'a> Host<'a> {
     fn new(surface: &'a Rc<Surface>, view: &'a NshView) -> Self {
-        Self { surface, view }
+        Self {
+            surface,
+            view,
+            started: Cell::new(false),
+        }
     }
 }
 
@@ -134,7 +142,10 @@ impl ScrollHost for Host<'_> {
     }
 
     fn start_ticking(&self) {
+        self.started.set(true);
         let view = self.view.clone();
+        // The first frame comes by now even without frames: it pulls back
+        // an offset past the end of the content.
         self.surface.on_frame(move |surface, now| {
             let host = Host::new(surface, &view);
             if !view.attached() {
@@ -397,23 +408,19 @@ pub(crate) fn config(
     replaced: bool,
     mirrored: bool,
 ) {
-    shared::config(
-        &Host::new(surface, view),
-        horizontal,
-        indicator,
-        replaced,
-        mirrored,
-    );
+    run(surface, view, |host| {
+        shared::config(host, horizontal, indicator, replaced, mirrored);
+    });
 }
 
 /// `ScrollContent`.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
-    shared::content(&Host::new(surface, view), size);
+    run(surface, view, |host| shared::content(host, size));
 }
 
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    shared::resized(&Host::new(surface, view));
+    run(surface, view, shared::resized);
     // Its own bar sits on its visible part, which its size changes too (the
     // shared logic only pins it again when the offset moves).
     if has_bar(view) {
@@ -463,7 +470,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
     let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
-    shared::behavior(&Host::new(surface, view), behavior);
+    run(surface, view, |host| shared::behavior(host, behavior));
     // The fade is drawn from the behavior alone: the shared logic has
     // nothing to move or lay out for it, so it is redrawn here.
     if fade.is_some_and(|f| f != behavior.fading_edge) {
@@ -473,12 +480,26 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
 
 /// `Refreshing`.
 pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool) {
-    shared::refreshing(&Host::new(surface, view), refreshing);
+    run(surface, view, |host| shared::refreshing(host, refreshing));
+}
+
+/// Runs `f` on `view`'s [`Host`], waking [`Surface::keep_deadline`] when a
+/// finite scroll motion joins an already-ticking drawing-only client (such as
+/// a fade or refresh spinner).
+fn run<'a, R>(surface: &'a Rc<Surface>, view: &'a NshView, f: impl FnOnce(&Host<'a>) -> R) -> R {
+    let host = Host::new(surface, view);
+    let out = f(&host);
+    if !host.started.get()
+        && let Some(ms) = shared::deadline(&host, host.now())
+    {
+        surface.note_frame_deadline(ms / 1000.0);
+    }
+    out
 }
 
 /// `scrollTo` and `scrollToEnd`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
-    shared::command(&Host::new(surface, view), command);
+    run(surface, view, |host| shared::command(host, command));
 }
 
 // Input.
@@ -506,7 +527,9 @@ pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y
 
 /// The pinch around `(x, y)` ended: past the limits it springs back.
 pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
-    shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
+    run(surface, view, |host| {
+        shared::pinch_end(host, point(Points(x), Points(y)));
+    });
 }
 
 /// A pointer went down in `view`: a running glide or snap after a fling stops
@@ -529,7 +552,7 @@ pub(crate) fn drag_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 
 /// The drag ended with a velocity (points per second): a glide follows.
 pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
-    shared::drag_end(&Host::new(surface, view), vx, vy);
+    run(surface, view, |host| shared::drag_end(host, vx, vy));
 }
 
 /// The scroll view left the tree: cancel any active drag, thumb, wheel, or
@@ -649,7 +672,7 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 
 /// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    shared::thumb_end(&Host::new(surface, view));
+    run(surface, view, shared::thumb_end);
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
@@ -774,39 +797,46 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    run(surface, view, |host| {
+        shared::wheel(host, point(Points(dx), Points(dy)));
+    });
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them), `line`
+/// points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), and gliding on a `smoothWheel` or `wheelMomentum`
+/// view unless the system reduces motion. `None` once it glides, else the
+/// notch for the platform's own wheel to take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
-    let host = Host::new(surface, view);
-    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
-    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
-        shared::wheel_smooth(&host, d);
-        return None;
-    }
-    Some((d.x.0, d.y.0))
+    run(surface, view, |host| {
+        let d = shared::wheel_line(host, point(Points(dx), Points(dy)), line);
+        if !surface.environment.get().reduce_motion && shared::smooth_wheel(host) {
+            shared::wheel_smooth(host, d, notches);
+            return None;
+        }
+        Some((d.x.0, d.y.0))
+    })
 }
 
 /// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    run(surface, view, |host| {
+        shared::wheel_step(host, point(Points(dx), Points(dy)));
+    });
 }
 
 /// The touchpad scroll ended, its system glide spent: a snapping view
 /// settles on its nearest snap point.
 pub(crate) fn wheel_settle(surface: &Rc<Surface>, view: &NshView) {
-    shared::wheel_settle(&Host::new(surface, view));
+    run(surface, view, shared::wheel_settle);
 }
 
 // The keyboard.
@@ -852,7 +882,9 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
         } else {
             (bounds.1 - oy - moved_y, bounds.3)
         };
-        let moved = shared::reveal(&Host::new(surface, &view), Points(start), Points(len)).0;
+        let moved = run(surface, &view, |host| {
+            shared::reveal(host, Points(start), Points(len)).0
+        });
         if horizontal {
             moved_x += moved;
         } else {
@@ -899,7 +931,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
-    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
+    run(surface, &view, |host| {
+        shared::desktop_key_scroll(host, m, horizontal);
+    });
     true
 }
 

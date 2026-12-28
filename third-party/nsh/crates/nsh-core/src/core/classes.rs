@@ -813,6 +813,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_focus_within(&mut self) {
         self.focus_moved = false;
         self.blur_held = false;
+        self.disabled_focus = true;
         let focus = self
             .focus
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
@@ -965,6 +966,7 @@ impl<M: TextEngine> Core<M> {
             node.states &= !state::DISABLED;
         }
         if node.states != before {
+            self.disabled_focus |= disabled;
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }

@@ -184,6 +184,24 @@ pub(super) fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
+/// Restores a whole-pixel width that `f32` inset arithmetic left a hair
+/// short (`(64.0 + 32.0 + 2.0 / 1.75) - (32.0 + 2.0 / 1.75)` is
+/// `63.999996`, and `30` pixels less `padding` and `border` at `1.25` is
+/// `23.999998`), so a text measured to fit `k` pixels does not wrap in the
+/// box sized for it.
+pub(super) fn snap_to_pixel(value: Points, ratio: f32) -> Points {
+    if !value.0.is_finite() || value.0 <= 0.0 || ratio <= 0.0 {
+        return value;
+    }
+    let pixels = f64::from(value.0) * f64::from(ratio);
+    let whole = pixels.ceil();
+    if whole - pixels < 1.0e-3 {
+        Points(((whole / f64::from(ratio)) as f32).max(value.0))
+    } else {
+        value
+    }
+}
+
 /// Whether a scroll view with `behavior` centers content smaller than its
 /// viewport: a zoomable one with `centerContent` ([`ScrollState::centered`]).
 ///
@@ -236,6 +254,9 @@ pub(super) struct FrameGeometry {
     pub(super) rounded: taffy::Layout,
     /// Its frame in its parent's view.
     pub(super) frame: Bounds<Points>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box (`(Points::ZERO, Points::ZERO)` for other nodes).
+    pub(super) selection_margins: (Points, Points),
 }
 
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
@@ -865,7 +886,7 @@ pub(super) fn min_content_width<M: TextEngine>(
                     part.attachments.push(attachment);
                 }
             }
-            let hash = part.layout_hash();
+            let hash = part.layout_hash_for(engine.shapes_across_paint_spans());
             let measured = cache.get(hash, None).unwrap_or_else(|| {
                 cache.prepares += 1;
                 let measured = engine.measure(&engine.prepare(&part), None);
@@ -1047,8 +1068,13 @@ pub(super) fn measure_leaf<M: TextEngine>(
         let border = style
             .border
             .resolve_or_zero(input.parent_size.width, resolve);
-        let width = output.size.width - padding.left - padding.right - border.left - border.right;
-        if let Some(baseline) = text_baseline(engine, cache, cx, width.max(0.0)) {
+        let mut width =
+            (output.size.width - padding.left - padding.right - border.left - border.right)
+                .max(0.0);
+        if !cache.on_grid() {
+            width = snap_to_pixel(Points(width), cache.pixel_ratio()).0;
+        }
+        if let Some(baseline) = text_baseline(engine, cache, cx, width) {
             output.baselines.first = Some(padding.top + border.top + baseline.0);
         }
     }
@@ -1301,7 +1327,18 @@ pub(super) fn measure_content<M: TextEngine>(
                 size
             });
             let field_width = field.map(|size| size.width.0);
-            let max_width = match (known.width, available.width, field_width) {
+            let ratio = cache.pixel_ratio();
+            let on_grid = cache.on_grid();
+            let snap = |w: f32| {
+                if on_grid {
+                    w
+                } else {
+                    snap_to_pixel(Points(w), ratio).0
+                }
+            };
+            let known_width = known.width.map(snap);
+            let available_width = available.width.map_definite_value(snap);
+            let max_width = match (known_width, available_width, field_width) {
                 _ if cx.text.no_wrap => None,
                 (Some(known), _, _) => Some(known),
                 (None, AvailableSpace::Definite(w), Some(field)) => Some(field.min(w)),
@@ -1315,7 +1352,7 @@ pub(super) fn measure_content<M: TextEngine>(
                 (None, AvailableSpace::MaxContent, None) => None,
             };
             // A text sized by its content wraps within its maximum width.
-            let max_width = match (known.width, max.width) {
+            let max_width = match (known_width, max.width) {
                 (None, Some(limit)) if !cx.text.no_wrap => {
                     Some(max_width.map_or(limit, |w| w.min(limit)))
                 }

@@ -21,6 +21,7 @@ mod data;
 mod definition;
 mod diagnostics;
 mod display;
+mod edit_log;
 mod fold;
 mod fold_set;
 pub(crate) mod highlight;
@@ -47,7 +48,7 @@ pub use completion::{
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
 };
 pub use data::{
-    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorBlock, EditorBlockPlacement, EditorChange, EditorDecoration, EditorDiagnostic,
     EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
     EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
@@ -238,9 +239,9 @@ pub struct EditorProps {
 /// The events of an [`Editor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum EditorEvent {
-    /// The text changed (the whole new text).
-    #[args(value)]
-    Change(SharedString),
+    /// The text changed: the whole new text, and the edits that made it.
+    #[args(event)]
+    Change(EditorChange),
     /// The selections changed: every one, the primary (newest) last.
     #[args(selections)]
     SelectionChange(Vec<EditorSelection>),

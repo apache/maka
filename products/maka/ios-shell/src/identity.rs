@@ -17,14 +17,10 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
 use maka_remote_client::DeviceIdentity;
+#[cfg(target_os = "ios")]
 use std::path::Path;
-
-#[cfg(not(target_os = "ios"))]
-pub fn load(support_dir: &Path) -> Result<DeviceIdentity, String> {
-    DeviceIdentity::load_or_create(&support_dir.join("device.ed25519"))
-        .map_err(|err| err.to_string())
-}
 
 #[cfg(target_os = "ios")]
 pub fn load(support_dir: &Path) -> Result<DeviceIdentity, String> {

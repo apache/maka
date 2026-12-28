@@ -1178,3 +1178,201 @@ async fn codex_catalog_skips_imported_session_placeholder_title_and_keeps_forked
     assert_eq!(fs_page.entries[0].title, "Forked rollout prompt");
     assert_eq!(fs_page.entries[0].cwd.as_deref(), Some("/work/fork"));
 }
+
+#[tokio::test]
+async fn deepseek_harness_discovers_only_current_root_logs_and_reads_both_encodings() {
+    use maka_agent_facts::import::Content;
+    use maka_session_import::source::{Location, Selection, Source};
+    let directory = tempfile::tempdir().unwrap();
+    let log = |id: &str, version: u64, depth: u64| {
+        let result = json!({
+            "toolCallId": "c1", "content": [{"type": "text", "text": "ok"}], "isError": false
+        });
+        let tool_message = if version == 0 {
+            let mut wrapper = result;
+            wrapper["type"] = json!("tool-result");
+            json!({"role": "user", "content": [wrapper]})
+        } else {
+            result
+        };
+        [
+            json!({"type": "session", "id": id, "version": version, "delegationDepth": depth, "cwd": "/repo"}),
+            json!({"type": "turn/start", "data": {"turn": 1}}),
+            json!({"type": "user/message", "data": {
+                "source": {"kind": "runtime-context"},
+                "content": [{"type": "text", "text": "injected"}]
+            }}),
+            json!({"type": "user/message", "time": 1_700_000_000_000u64, "data": {
+                "id": "u1", "source": {"kind": "user"},
+                "content": [{"type": "text", "text": "Find the bug"}]
+            }}),
+            json!({"type": "session/title", "data": {"title": "Issue triage"}}),
+            json!({"type": "assistant/message", "data": {"message": {
+                "id": "a1",
+                "content": [{"type": "tool-call", "id": "c1", "name": "Read", "arguments": "{}"}]
+            }}}),
+            json!({"type": "tool/call", "data": {"callId": "c1", "name": "Read", "arguments": "{}"}}),
+            json!({"type": "tool/result", "data": {"message": tool_message}}),
+            json!({"type": "assistant/message", "data": {"message": {
+                "id": "a2", "source": {"model": "deepseek"},
+                "content": [{"type": "text", "text": "Done"}]
+            }}}),
+        ]
+        .into_iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>()
+    };
+    let root = directory.path();
+    let current = "sessions/project/s1/session.v4.jsonl.zstd";
+    let bytes = log("s1", 4, 0);
+    let frames = bytes
+        .lines()
+        .flat_map(|s| zstd::encode_all(format!("{s}\n").as_bytes(), 1).unwrap())
+        .collect::<Vec<_>>();
+    write(root, current, &frames, 20);
+    write(
+        root,
+        "sessions/project/s1/session.jsonl",
+        log("s1", 0, 0).as_bytes(),
+        30,
+    );
+    write(
+        root,
+        "sessions/project/s2/session.jsonl",
+        log("s2", 0, 0).as_bytes(),
+        10,
+    );
+    write(
+        root,
+        "sessions/project/sub/session.jsonl",
+        log("sub", 0, 1).as_bytes(),
+        50,
+    );
+    write(
+        root,
+        "sessions/project/other/session.jsonl",
+        log("wrong", 0, 0).as_bytes(),
+        60,
+    );
+    write(
+        root,
+        "sessions/project/bad/session.v4.jsonl.zstd",
+        b"corrupt",
+        70,
+    );
+    let owner = owner();
+    let views = MockDesktopSource {
+        view: ReadRoot::open(root).await.unwrap().bind_scope(&owner),
+    };
+    let source = Source {
+        id: uuid::Uuid::new_v4(),
+        name: "DeepSeek Harness".into(),
+        location: Location::DeepseekHarness {
+            root: root.to_string_lossy().into_owned(),
+        },
+    };
+    let page = source
+        .catalog(
+            &views,
+            Query {
+                cwd: Some("/repo".into()),
+                text: "triage".into(),
+                ..query()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["s1", "s2"]
+    );
+    assert_eq!(page.entries[0].path, current);
+    for entry in page.entries {
+        let mut selection = Selection {
+            source_id: source.id,
+            source_revision: 1,
+            session_id: entry.id,
+            path: entry.path,
+        };
+        let history = source.read(&views, &selection).await.unwrap();
+        assert_eq!(history.records.len(), 4);
+        assert_eq!(history.records[0].timestamp, Some(1700000000000));
+        assert!(
+            matches!(&history.records[0].content, Content::User { text } if text == "Find the bug")
+        );
+        let Content::ToolCall { call_id, name, .. } = &history.records[1].content else {
+            panic!("expected a call")
+        };
+        assert_eq!(name, "Read");
+        assert!(
+            matches!(&history.records[2].content, Content::ToolResult { call_id: id, output, .. } if id == call_id && output == "ok")
+        );
+        assert!(
+            matches!(&history.records[3].content, Content::Assistant { text, .. } if text == "Done")
+        );
+        let mut sink = CountSink::default();
+        let exact = source
+            .read_exact(&views, &selection, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.messages, 4);
+        assert_eq!(exact.title, "Issue triage");
+        assert_eq!(exact.cwd.as_deref(), Some("/repo"));
+        assert_eq!(history.fingerprint, exact.fingerprint);
+        if selection.session_id == "s1" {
+            selection.path = "sessions/project/s1/session.jsonl".into();
+            assert!(source.read(&views, &selection).await.is_err());
+        }
+        selection.session_id = "wrong".into();
+        assert!(
+            source
+                .read_exact(&views, &selection, &mut sink)
+                .await
+                .is_err()
+        );
+    }
+    let sessions = root.join("sessions");
+    let direct = Source {
+        location: Location::DeepseekHarness {
+            root: sessions.to_string_lossy().into_owned(),
+        },
+        ..source
+    };
+    let views = MockDesktopSource {
+        view: ReadRoot::open(&sessions).await.unwrap().bind_scope(&owner),
+    };
+    let page = direct.catalog(&views, query()).await.unwrap();
+    assert!(page.entries.is_empty() && page.archive_status_unknown);
+    let page = direct
+        .catalog(
+            &views,
+            Query {
+                include_archived: true,
+                ..query()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.archive_status_unknown);
+    assert_eq!(page.entries.len(), 2);
+    let entry = &page.entries[0];
+    assert_eq!(entry.path, "project/s1/session.v4.jsonl.zstd");
+    let selection = Selection {
+        source_id: direct.id,
+        source_revision: 1,
+        session_id: entry.id.clone(),
+        path: entry.path.clone(),
+    };
+    let mut sink = CountSink::default();
+    direct
+        .read_exact(&views, &selection, &mut sink)
+        .await
+        .unwrap();
+    assert_eq!(sink.messages, 4);
+    owner.finish().await.unwrap();
+}
+
+mod deepseek_harness;

@@ -6288,6 +6288,11 @@ fn place_pad(
                     && l.anchor
                         .load()
                         .is_some_and(|v| std::ptr::eq(&*v, lifted.anchor.ns()))
+                    // Its overlay went into a panel of its own after the
+                    // batch that raised the pad above it (`crate::popup`),
+                    // or out of it again: following it there ends the
+                    // editing, as any other move does.
+                    && input.pad.window() == lifted.anchor.ns().window()
             }
             _ => false,
         }
@@ -6325,9 +6330,7 @@ fn place_pad(
         if let Some(lifted) = &target {
             let mut current = input.lift.borrow_mut();
             if let Some(current) = current.as_mut() {
-                // Its anchor can move without the pad: an overlay goes into
-                // a panel of its own after the batch that raised the pad
-                // above it (`crate::popup`), or out of it again.
+                // Its anchor can move without the pad, within the window.
                 let beside = crate::view::superview(&input.pad).is_some_and(|s| {
                     crate::view::superview(lifted.anchor.ns())
                         .is_some_and(|a| std::ptr::eq::<NSView>(&*a, &*s))
@@ -6358,8 +6361,9 @@ fn place_pad(
         fit_bounds();
         return;
     }
-    // Another host: move it, and put the field editor back if the move
-    // took the focus off the window.
+    // Another host, or the same one's overlay in another window: move it,
+    // and put the field editor back if the move took the focus off the
+    // window.
     let (focused, selection) = {
         let editor = input.editor.borrow();
         (editor.focused(), editor.selection())

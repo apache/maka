@@ -1117,23 +1117,27 @@ pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
+/// Pure decision helper for [`alt_graph`]: AltGr applies when Control+Alt
+/// without Meta is held with Right Alt (`VK_RMENU`) down and `ToUnicodeEx`
+/// translates the key to either a printed character or a dead key.
+/// Evaluates `translate` lazily so Left Alt chords never invoke `ToUnicodeEx`.
 fn is_alt_graph_translation(
     modifiers: crate::input::Modifiers,
     rmenu_down: bool,
-    actual: Translation,
+    translate: impl FnOnce() -> Translation,
 ) -> bool {
     modifiers.ctrl
         && modifiers.alt
         && !modifiers.meta
         && rmenu_down
-        && matches!(actual, Translation::Char(_) | Translation::Dead)
+        && matches!(translate(), Translation::Char(_) | Translation::Dead)
 }
 
-/// Whether `event` types its character (or composes a dead key) from the
-/// layout's AltGr level, as DOM's `getModifierState("AltGraph")` reports:
-/// Windows sends AltGr as Left Control plus Right Alt, without the Windows
-/// key, and the key translates to a character or dead key with those modifiers
-/// held. A Ctrl+Alt shortcut (left Alt, or a key with no AltGr output) is not.
+/// Whether `event` types its character or dead key from the layout's AltGr
+/// level, as the DOM's `getModifierState("AltGraph")` reports: Windows sends
+/// AltGr as Left Control plus Right Alt, without the Windows key, and the
+/// key translates to a character or dead key with those modifiers held. A
+/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr output) is not.
 pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if !(m.ctrl && m.alt && !m.meta) {
@@ -1141,7 +1145,7 @@ pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.
-    is_alt_graph_translation(m, state[0xA5] & 0x80 != 0, translation(event, &state))
+    is_alt_graph_translation(m, state[0xA5] & 0x80 != 0, || translation(event, &state))
 }
 
 /// What `ToUnicodeEx` produced for a key without changing the thread's
@@ -4891,59 +4895,28 @@ mod tests {
     }
 
     #[test]
-    fn alt_graph_and_logical_char_handle_dead_keys_and_dead_base_layers() {
+    fn alt_graph_recognizes_printable_and_dead_key_translations() {
         let altgr = crate::input::Modifiers {
             ctrl: true,
             alt: true,
             ..Default::default()
         };
-        // AltGr on a dead-base key (e.g. Spanish AltGr+VK_OEM_1 -> `[`) and
-        // Shift on a dead-base key (e.g. German Shift+^ -> `°`) both report their char.
-        assert_eq!(
-            logical_char_from(Translation::Char('['), || Translation::Dead, || None),
-            Some('[')
-        );
-        assert_eq!(
-            logical_char_from(Translation::Char('°'), || Translation::Dead, || None),
-            Some('°')
-        );
-        // Active dead key (plain or AltGr dead `~` / `` ` ``) reports None (never falls back to base).
-        assert_eq!(
-            logical_char_from(Translation::Dead, || Translation::Char('2'), || Some('2')),
-            None
-        );
-        assert_eq!(
-            logical_char_from(Translation::Dead, || Translation::Dead, || Some('^')),
-            None
-        );
-        // Plain Ctrl+A (control char -> Translation::None) still falls back to logical base `'a'`.
-        assert_eq!(
-            logical_char_from(Translation::None, || Translation::Char('a'), || Some('A')),
-            Some('a')
-        );
-
-        // AltGr recognizes both printed chars and AltGr dead keys (preventing ctrl+alt+* misfires).
-        assert!(is_alt_graph_translation(
-            altgr,
-            true,
-            Translation::Char('[')
-        ));
-        assert!(is_alt_graph_translation(altgr, true, Translation::Dead));
-        assert!(!is_alt_graph_translation(altgr, true, Translation::None));
-        // Left Alt (rmenu_down = false) or Meta held is never AltGr.
-        assert!(!is_alt_graph_translation(
-            altgr,
-            false,
-            Translation::Char('[')
-        ));
-        assert!(!is_alt_graph_translation(altgr, false, Translation::Dead));
+        assert!(is_alt_graph_translation(altgr, true, || Translation::Char(
+            '['
+        )));
+        assert!(is_alt_graph_translation(altgr, true, || Translation::Dead));
+        assert!(!is_alt_graph_translation(altgr, true, || Translation::None));
+        // Left Alt (rmenu_down = false) or Meta held must short-circuit without translating.
+        assert!(!is_alt_graph_translation(altgr, false, || {
+            panic!("Left Alt must not invoke translation")
+        }));
         assert!(!is_alt_graph_translation(
             crate::input::Modifiers {
                 meta: true,
                 ..altgr
             },
             true,
-            Translation::Char('['),
+            || panic!("Ctrl+Alt+Meta must not invoke translation"),
         ));
     }
 }

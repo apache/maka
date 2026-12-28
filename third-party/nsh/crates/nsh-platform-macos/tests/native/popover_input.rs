@@ -23,6 +23,14 @@
 //! `dismiss_keyboard()` ends the editing and leaves the keyboard in the
 //! panel while the popup stays open (#6943).
 //!
+//! A transformed popup's field has its pad beside the overlay instead of
+//! in it, so the overlay moves to the panel without the field and the pad
+//! follows on its own. That ended the field's editing with nothing to
+//! begin it again: the field showed its focus and typing reached nothing
+//! (#7437). It keeps the focus and its caret through that move, and through
+//! the one back into its input once the entrance ends. A popover closed in
+//! the middle of an input method's composition leaves no field behind.
+//!
 //! A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
 //! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
@@ -39,13 +47,16 @@ use nsh_base::{input, popover};
 use nsh_core::prelude::*;
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{
+        MainThreadMarker, MainThreadOnly, Message,
+        rc::{Retained, autoreleasepool},
+    },
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
-        NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSEventModifierFlags, NSEventType, NSResponder, NSTextField, NSTextInputClient, NSTextView,
+        NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSSize, NSString},
 };
 
 /// The window's content, 420 × 320 points.
@@ -120,15 +131,35 @@ static FIND_BLURS: AtomicUsize = AtomicUsize::new(0);
 /// Focus the field in the opening batch or on the first draw in its panel.
 #[component]
 fn Focused() -> impl IntoElement {
-    focused_page(false)
+    focused_page(false, Motion::None)
 }
 
 #[component]
 fn AutoFocused() -> impl IntoElement {
-    focused_page(true)
+    focused_page(true, Motion::None)
 }
 
-fn focused_page(auto: bool) -> impl IntoElement {
+#[component]
+fn FocusedTranslated() -> impl IntoElement {
+    focused_page(false, Motion::Translated)
+}
+
+#[component]
+fn FocusedEntering() -> impl IntoElement {
+    focused_page(false, Motion::Entering)
+}
+
+/// The transform of the focused popover's popup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Motion {
+    None,
+    /// Moved by [`SHIFT`] for as long as it is open.
+    Translated,
+    /// Scaled up as it enters: the pad goes home at the end.
+    Entering,
+}
+
+fn focused_page(auto: bool, motion: Motion) -> impl IntoElement {
     let open = signal(false);
     let find = element_ref();
     set_interval(Duration::from_millis(5), move || {
@@ -145,6 +176,13 @@ fn focused_page(auto: bool) -> impl IntoElement {
             .open(move || Some(open.get()))
             .placement(Placement::Bottom)
             .when(!auto, |pop| pop.on_open(move || find.focus()))
+            .map(|pop| match motion {
+                Motion::None => pop,
+                Motion::Translated => pop.popup_style(|s| s.translate_y(px(SHIFT))),
+                Motion::Entering => pop
+                    .popup_style(|s| s.transition())
+                    .popup_starting_style(|s| s.scale(0.95)),
+            })
             .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Find")))
             .child(
                 view().p(px(12.0)).bg(rgb(0xffffff)).child(
@@ -227,15 +265,18 @@ fn pump(ms: u64) {
     // SAFETY: AppKit's immutable default run-loop mode.
     let mode = unsafe { objc2_foundation::NSDefaultRunLoopMode };
     while Instant::now() < deadline {
-        if let Some(e) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-            objc2_app_kit::NSEventMask::Any,
-            Some(&NSDate::dateWithTimeIntervalSinceNow(0.005)),
-            mode,
-            true,
-        ) {
-            app.sendEvent(&e);
-        }
-        app.updateWindows();
+        // As `NSApplication::run` does each turn: a deleted view goes.
+        autoreleasepool(|_| {
+            if let Some(e) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                objc2_app_kit::NSEventMask::Any,
+                Some(&NSDate::dateWithTimeIntervalSinceNow(0.005)),
+                mode,
+                true,
+            ) {
+                app.sendEvent(&e);
+            }
+            app.updateWindows();
+        });
     }
 }
 
@@ -389,7 +430,13 @@ fn within(mut done: impl FnMut() -> bool) -> bool {
 /// at the end, the panel holds the window's focus (the keyboard, when the
 /// app is active), a typed key reaches the field and `dismiss_keyboard()`
 /// ends its editing.
-fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<String>) {
+fn check_focused(
+    mode: &str,
+    motion: Motion,
+    round: u32,
+    main: &NSWindow,
+    failures: &mut Vec<String>,
+) {
     let case = format!("{mode} popup, opening {round}");
     FIND_TEXT.lock().unwrap().clear();
     FIND_BLURS.store(0, Ordering::SeqCst);
@@ -417,6 +464,10 @@ fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<Str
     });
     if !edits_in_panel {
         failures.push(format!("{case}: the field is not edited in the panel"));
+    }
+    // A popup with a transform of its own keeps the pad raised beside it.
+    if field.isDescendantOf(&input) != (motion != Motion::Translated) {
+        failures.push(format!("{case}: the field is not where {motion:?} puts it"));
     }
     // The main window keeps no responder outside every window.
     if let Some(r) = main.firstResponder()
@@ -466,6 +517,60 @@ fn check_focused(mode: &str, round: u32, main: &NSWindow, failures: &mut Vec<Str
     pump(100);
 }
 
+/// Whether a window still holds a field, a hidden panel included (a spare
+/// one shows the next overlay).
+fn keeps_field() -> bool {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    autoreleasepool(|_| {
+        app.windows()
+            .iter()
+            .filter_map(|w| w.contentView())
+            .any(|v| find(&v, &|v| v.downcast_ref::<NSTextField>().is_some()).is_some())
+    })
+}
+
+/// Closes the focused popover while its field holds an input method's
+/// marked text: no window keeps the field.
+fn check_composing_close(mode: &str, main: &NSWindow, failures: &mut Vec<String>) {
+    FIND_OPEN.store(true, Ordering::SeqCst);
+    until(&format!("{mode} popup, composing: the editor"), || {
+        editor().is_some()
+    });
+    pump(300);
+    let Some(text) = editor()
+        .and_then(|field| field.currentEditor())
+        .and_then(|e| e.downcast::<NSTextView>().ok())
+    else {
+        failures.push(format!("{mode} popup, composing: the field is not edited"));
+        FIND_OPEN.store(false, Ordering::SeqCst);
+        return;
+    };
+    let marked = NSString::from_str("ni");
+    // SAFETY: NSTextInputClient's method, as an input method calls it; the
+    // replacement range is "not found".
+    unsafe {
+        text.setMarkedText_selectedRange_replacementRange(
+            &marked,
+            NSRange::new(2, 0),
+            NSRange::new(isize::MAX as usize, 0),
+        );
+    }
+    assert!(text.hasMarkedText());
+    FIND_OPEN.store(false, Ordering::SeqCst);
+    until(&format!("{mode} popup, composing: closing"), || {
+        view_with_id("find").is_none()
+    });
+    pump(300);
+    if let Some(r) = main.firstResponder()
+        && let Some(v) = r.downcast_ref::<NSView>()
+        && v.window().is_none()
+    {
+        failures.push(format!(
+            "{mode} popup, composing: the main window's first responder is in no window"
+        ));
+    }
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -509,14 +614,38 @@ pub(super) fn run() {
     pump(100);
     check("entering popup", &mut failures);
 
-    for (mode, root) in [
-        ("onOpen", platform::Root::of::<Focused>()),
-        ("autoFocus", platform::Root::of::<AutoFocused>()),
+    for (mode, motion, root) in [
+        ("onOpen", Motion::None, platform::Root::of::<Focused>()),
+        (
+            "autoFocus",
+            Motion::None,
+            platform::Root::of::<AutoFocused>(),
+        ),
+        (
+            "translated onOpen",
+            Motion::Translated,
+            platform::Root::of::<FocusedTranslated>(),
+        ),
+        (
+            "entering onOpen",
+            Motion::Entering,
+            platform::Root::of::<FocusedEntering>(),
+        ),
     ] {
         surface.load(platform::App::Rust(root));
         pump(100);
+        // A pool of its own: what a check reads keeps no deleted view.
         for round in 1..=2 {
-            check_focused(mode, round, &window, &mut failures);
+            autoreleasepool(|_| check_focused(mode, motion, round, &window, &mut failures));
+            if !within(|| !keeps_field()) {
+                failures.push(format!("{mode} popup, closed: a window keeps its field"));
+            }
+        }
+        autoreleasepool(|_| check_composing_close(mode, &window, &mut failures));
+        if !within(|| !keeps_field()) {
+            failures.push(format!(
+                "{mode} popup, closed while composing: a window keeps its field"
+            ));
         }
     }
 

@@ -10,6 +10,8 @@ export interface SelectApi {
   readonly value: string;
   /** Selects `value` without firing `change` (a page restoring its state). */
   set(value: string): void;
+  /** Adds an option to the end of the list, unless it has one of that value. */
+  offer(value: string, label: string): void;
 }
 
 const mounted = new WeakMap<HTMLElement, SelectApi>();
@@ -128,6 +130,17 @@ export function mountSelect(root: HTMLElement): SelectApi {
       return root.dataset.value ?? '';
     },
     set,
+    offer(value, label) {
+      const last = items.at(-1);
+      if (!last || items.some((item) => item.dataset.value === value)) return;
+      const item = last.cloneNode(true) as HTMLElement;
+      item.id = `${content.id}-offer-${items.length}`;
+      item.dataset.value = value;
+      item.setAttribute('aria-selected', 'false');
+      item.querySelector('[data-slot="select-item-text"]')!.textContent = label;
+      last.after(item);
+      items.push(item);
+    },
   };
   mounted.set(root, api);
   return api;

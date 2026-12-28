@@ -78,7 +78,7 @@ test('internal links reach a built page and anchor', () => {
       }
       // The player's hash names a demo, the playground's holds its state
       // (`#demo=`, `#code=`): no element.
-      if (hash && !path.startsWith('/play/') && !hash.includes('=') && file.endsWith('.html') && !idsOf(file).has(decodeURIComponent(hash))) broken.push(`${from} → ${href} (no #${hash})`);
+      if (hash && !/^\/(effects\/)?play\//.test(path) && !hash.includes('=') && file.endsWith('.html') && !idsOf(file).has(decodeURIComponent(hash))) broken.push(`${from} → ${href} (no #${hash})`);
     }
   }
   expect(broken).toEqual([]);

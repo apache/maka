@@ -1492,7 +1492,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
 
     assert_eq!(
         store
-            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .channel_proactive_targets(dep, ch, generation, "baka-s1".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -1526,7 +1526,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     };
     assert!(
         store
-            .channel_inbox_prepare(dep, ch, generation, alice_seq, "bot-s1".into(), 10)
+            .channel_inbox_prepare(dep, ch, generation, alice_seq, "baka-s1".into(), 10)
             .await
             .unwrap()
     );
@@ -1537,7 +1537,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 ch,
                 generation,
                 alice_seq,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 "m-alice-1".into(),
                 10,
             )
@@ -1607,7 +1607,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
 
     assert!(
         store
-            .channel_proactive_advance(dep, ch, generation, "bot-s1".into(), 11)
+            .channel_proactive_advance(dep, ch, generation, "baka-s1".into(), 11)
             .await
             .unwrap()
     );
@@ -1633,7 +1633,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     ));
     assert_eq!(
         store
-            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .channel_proactive_targets(dep, ch, generation, "baka-s1".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -1643,7 +1643,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     );
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 12)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s1".into(), 12)
             .await
             .unwrap(),
         Some(11)
@@ -1655,7 +1655,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 12,
                 "proactive for alice only".into(),
                 Vec::new(),
@@ -1669,7 +1669,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 13,
                 "proactive for both".into(),
                 Vec::new(),
@@ -1683,7 +1683,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 12,
                 "proactive for alice only".into(),
                 Vec::new(),
@@ -1741,7 +1741,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
 
     assert_eq!(
         store
-            .channel_proactive_targets(dep, ch, generation, "bot-s2".into())
+            .channel_proactive_targets(dep, ch, generation, "baka-s2".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -1751,7 +1751,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
     );
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s2".into(), 0)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s2".into(), 0)
             .await
             .unwrap(),
         Some(0)
@@ -1762,7 +1762,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
                 dep,
                 ch,
                 generation,
-                "bot-s2".into(),
+                "baka-s2".into(),
                 1,
                 "new bot session proactive".into(),
                 Vec::new(),
@@ -1778,7 +1778,7 @@ async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement
         panic!("expected ready for bot-s2");
     };
     assert_eq!(items.len(), 2);
-    assert!(items.iter().all(|item| item.bot_outbox_sequence == 1));
+    assert!(items.iter().all(|item| item.baka_outbox_sequence == 1));
     store.close().await.unwrap();
 
     let conn =
@@ -1860,7 +1860,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     ));
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, gen1, "bot-s1".into(), 5)
+            .channel_proactive_anchor(dep, ch, gen1, "baka-s1".into(), 5)
             .await
             .unwrap(),
         Some(5)
@@ -1871,7 +1871,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                 dep,
                 ch,
                 gen1,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 6,
                 "pending alert".into(),
                 Vec::new()
@@ -1895,7 +1895,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                 dep,
                 ch,
                 gen2,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 7,
                 "blocked".into(),
                 Vec::new()
@@ -1931,7 +1931,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     );
     assert_eq!(
         store
-            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .channel_proactive_targets(dep, ch, gen3, "baka-s1".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -1941,7 +1941,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     );
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, gen3, "bot-s1".into(), 20)
+            .channel_proactive_anchor(dep, ch, gen3, "baka-s1".into(), 20)
             .await
             .unwrap(),
         Some(20)
@@ -1952,7 +1952,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
                 dep,
                 ch,
                 gen3,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 21,
                 "after re-enable".into(),
                 Vec::new()
@@ -1988,7 +1988,7 @@ async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
     assert!(items.is_empty());
     assert_eq!(
         store
-            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .channel_proactive_targets(dep, ch, gen3, "baka-s1".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -2009,7 +2009,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
              DROP TABLE channel_inbox;
              DROP TABLE channel_pairings;
              DROP TABLE channel_accounts;
-             DELETE FROM _sqlx_migrations WHERE version IN (11, 13, 14);",
+             DELETE FROM _sqlx_migrations WHERE version IN (11, 13, 14, 20);",
         )
         .unwrap();
         conn.execute_batch(include_str!("../migrations/0010_channels.sql"))
@@ -2177,7 +2177,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     let upgraded = ConfigurationStore::for_root(owner).await.unwrap();
     assert_eq!(
         upgraded
-            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .channel_proactive_targets(dep, ch, 1, "baka-upgrade".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -2199,7 +2199,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     }
     assert_eq!(
         upgraded
-            .channel_proactive_targets(dep, ch, 1, "bot-upgrade".into())
+            .channel_proactive_targets(dep, ch, 1, "baka-upgrade".into())
             .await
             .unwrap(),
         Some(ProactiveTargets {
@@ -2209,7 +2209,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     );
     assert_eq!(
         upgraded
-            .channel_proactive_anchor(dep, ch, 1, "bot-upgrade".into(), 10)
+            .channel_proactive_anchor(dep, ch, 1, "baka-upgrade".into(), 10)
             .await
             .unwrap(),
         Some(10)
@@ -2220,7 +2220,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
                 dep,
                 ch,
                 1,
-                "bot-upgrade".into(),
+                "baka-upgrade".into(),
                 11,
                 "post-upgrade proactive".into(),
                 Vec::new(),
@@ -2327,7 +2327,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
     opt_in(&upgraded_empty, dep, ch, 1, "conv-seq", "u-seq", true).await;
     assert_eq!(
         upgraded_empty
-            .channel_proactive_anchor(dep, ch, 1, "bot-seq".into(), 0)
+            .channel_proactive_anchor(dep, ch, 1, "baka-seq".into(), 0)
             .await
             .unwrap(),
         Some(0)
@@ -2338,7 +2338,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
                 dep,
                 ch,
                 1,
-                "bot-seq".into(),
+                "baka-seq".into(),
                 1,
                 "monotonic id".into(),
                 Vec::new()
@@ -2422,7 +2422,7 @@ async fn proactive_targets(
     generation: u64,
 ) -> ProactiveTargets {
     store
-        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .channel_proactive_targets(dep, ch, generation, "baka-s1".into())
         .await
         .unwrap()
         .unwrap()
@@ -2447,7 +2447,7 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 1,
                 "private".into(),
                 Vec::new()
@@ -2466,7 +2466,7 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
     );
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 1)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s1".into(), 1)
             .await
             .unwrap(),
         Some(1)
@@ -2477,7 +2477,7 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 2,
                 "first".into(),
                 Vec::new()
@@ -2504,7 +2504,7 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
     );
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 10)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s1".into(), 10)
             .await
             .unwrap(),
         Some(10)
@@ -2516,7 +2516,7 @@ async fn proactive_delivery_is_opt_in_and_reanchors_after_toggle_or_reauth() {
                     dep,
                     ch,
                     generation,
-                    "bot-s1".into(),
+                    "baka-s1".into(),
                     seq,
                     text.into(),
                     Vec::new()
@@ -2598,7 +2598,7 @@ async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
     let (store, dep, ch, _, generation, _) = opted_in_channel(dir.path(), true).await;
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s1".into(), 0)
             .await
             .unwrap(),
         Some(0)
@@ -2617,7 +2617,7 @@ async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
                     dep,
                     ch,
                     generation,
-                    "bot-s1".into(),
+                    "baka-s1".into(),
                     seq,
                     text,
                     Vec::new()
@@ -2626,13 +2626,13 @@ async fn proactive_backlog_keeps_only_latest_messages_per_pairing() {
                 .unwrap()
         );
         let items = pending_items(&store, dep, ch, generation).await;
-        let mut sequences: Vec<_> = items.iter().map(|item| item.bot_outbox_sequence).collect();
+        let mut sequences: Vec<_> = items.iter().map(|item| item.baka_outbox_sequence).collect();
         sequences.dedup();
         let oldest = seq.saturating_sub(budget) + 1;
         assert_eq!(sequences, (oldest..=seq).collect::<Vec<_>>());
         let oversized_chunks = items
             .iter()
-            .filter(|item| item.bot_outbox_sequence == 3)
+            .filter(|item| item.baka_outbox_sequence == 3)
             .count();
         assert_eq!(
             oversized_chunks,
@@ -2660,7 +2660,7 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
     let (store, dep, ch, _, generation, inbound) = opted_in_channel(dir.path(), true).await;
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 0)
+            .channel_proactive_anchor(dep, ch, generation, "baka-s1".into(), 0)
             .await
             .unwrap(),
         Some(0)
@@ -2671,7 +2671,7 @@ async fn inbound_reply_uses_reply_target_rotated_by_proactive_delivery() {
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 1,
                 "alert".into(),
                 Vec::new()
@@ -2762,13 +2762,13 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
             .unwrap()
     );
     let respond_op =
-        maka_config::channels::derive_respond_operation_id(pending.operation_id, "bot-1", "req-1");
+        maka_config::channels::derive_respond_operation_id(pending.operation_id, "baka-1", "req-1");
     assert_ne!(respond_op, pending.operation_id);
     assert!(
         store
             .channel_inbox_authorized_respond_operation(
                 dep,
-                "bot-1".into(),
+                "baka-1".into(),
                 "req-1".into(),
                 respond_op,
             )
@@ -2779,7 +2779,7 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
         !store
             .channel_inbox_authorized_respond_operation(
                 dep,
-                "bot-1".into(),
+                "baka-1".into(),
                 "req-other".into(),
                 respond_op,
             )
@@ -2790,7 +2790,7 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
         !store
             .channel_inbox_authorized_respond_operation(
                 dep,
-                "bot-1".into(),
+                "baka-1".into(),
                 "req-1".into(),
                 pending.operation_id,
             )
@@ -2801,7 +2801,7 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
         !store
             .channel_inbox_authorized_respond_operation(
                 Uuid::new_v4(),
-                "bot-1".into(),
+                "baka-1".into(),
                 "req-1".into(),
                 respond_op,
             )
@@ -2816,7 +2816,7 @@ async fn channel_inbox_contains_operation_identifies_admitted_messages() {
         !store
             .channel_inbox_authorized_respond_operation(
                 dep,
-                "bot-1".into(),
+                "baka-1".into(),
                 "req-1".into(),
                 respond_op,
             )
@@ -2880,7 +2880,7 @@ async fn channel_interaction_enqueue_dedups_evicts_preserves_across_proactive_to
     };
     assert!(
         store
-            .channel_inbox_submitted(dep, ch, 1, first_seq, "bot-1".into(), "msg-1".into(), 0)
+            .channel_inbox_submitted(dep, ch, 1, first_seq, "baka-1".into(), "msg-1".into(), 0)
             .await
             .unwrap()
     );
@@ -3936,7 +3936,7 @@ async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
     assert_eq!(read_bytes, b"OggS-audio-data");
     assert!(
         store
-            .channel_inbox_submitted(dep, ch, 1, seq, "bot-1".into(), "msg-1".into(), 0)
+            .channel_inbox_submitted(dep, ch, 1, seq, "baka-1".into(), "msg-1".into(), 0)
             .await
             .unwrap()
     );
@@ -3964,7 +3964,7 @@ async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
     ));
     assert_eq!(
         store
-            .channel_proactive_anchor(dep, ch, 1, "bot-1".into(), 5)
+            .channel_proactive_anchor(dep, ch, 1, "baka-1".into(), 5)
             .await
             .unwrap(),
         Some(5)
@@ -3990,7 +3990,7 @@ async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
                 dep,
                 ch,
                 1,
-                "bot-1".into(),
+                "baka-1".into(),
                 6,
                 String::new(),
                 vec![outbound_att.clone()],
@@ -4159,7 +4159,7 @@ async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
                 dep,
                 ch,
                 1,
-                "bot-1".into(),
+                "baka-1".into(),
                 7,
                 "carryover text".into(),
                 vec![gen1_text_att.clone()],
@@ -4173,7 +4173,7 @@ async fn channel_media_attachment_roundtrip_fencing_and_cleanup() {
                 dep,
                 ch,
                 1,
-                "bot-1".into(),
+                "baka-1".into(),
                 8,
                 String::new(),
                 vec![gen1_only_att.clone()],
@@ -4346,13 +4346,13 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
     for (seq, msg) in [(seq1, "m-1"), (seq2, "m-2")] {
         assert!(
             store
-                .channel_inbox_prepare(dep, ch, generation, seq, "bot-s1".into(), 1)
+                .channel_inbox_prepare(dep, ch, generation, seq, "baka-s1".into(), 1)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .channel_inbox_submitted(dep, ch, generation, seq, "bot-s1".into(), msg.into(), 1)
+                .channel_inbox_submitted(dep, ch, generation, seq, "baka-s1".into(), msg.into(), 1)
                 .await
                 .unwrap()
         );
@@ -4387,7 +4387,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
     let bob_seq = admit("conv-b", "bob", "bob-1").await;
     assert!(
         store
-            .channel_inbox_prepare(dep, ch, generation, bob_seq, "bot-s1".into(), 1)
+            .channel_inbox_prepare(dep, ch, generation, bob_seq, "baka-s1".into(), 1)
             .await
             .unwrap()
     );
@@ -4398,7 +4398,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
                 ch,
                 generation,
                 bob_seq,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 "m-bob".into(),
                 1
             )
@@ -4424,7 +4424,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
     let new_bot_seq = admit("conv-a", "alice", "new-bot").await;
     assert!(
         store
-            .channel_inbox_prepare(dep, ch, generation, new_bot_seq, "bot-s2".into(), 1)
+            .channel_inbox_prepare(dep, ch, generation, new_bot_seq, "baka-s2".into(), 1)
             .await
             .unwrap()
     );
@@ -4435,7 +4435,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
                 ch,
                 generation,
                 new_bot_seq,
-                "bot-s2".into(),
+                "baka-s2".into(),
                 "m-s2".into(),
                 1
             )
@@ -4457,7 +4457,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
             .unwrap()
     );
 
-    // 4. Synthetic interactive notices (agent_message_id IS NULL, bot_outbox_sequence = 1)
+    // 4. Synthetic interactive notices (agent_message_id IS NULL, baka_outbox_sequence = 1)
     //    must NOT deduplicate against each other for the same recipient.
     let notice1 = admit("conv-a", "alice", "notice-1").await;
     let notice2 = admit("conv-a", "alice", "notice-2").await;
@@ -4503,7 +4503,7 @@ async fn channel_outbox_enqueue_deduplicates_submitted_bot_chunks_by_recipient_a
             (
                 it.sender_id.as_str(),
                 it.inbox_sequence.unwrap(),
-                it.bot_outbox_sequence,
+                it.baka_outbox_sequence,
                 it.text.as_str(),
             )
         })
@@ -4579,7 +4579,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
     for (seq, msg_id) in [(alice_seq, "m-alice"), (bob_seq, "m-bob")] {
         assert!(
             store
-                .channel_inbox_prepare(dep, ch, generation, seq, "bot-s1".into(), 1)
+                .channel_inbox_prepare(dep, ch, generation, seq, "baka-s1".into(), 1)
                 .await
                 .unwrap()
         );
@@ -4590,7 +4590,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
                     ch,
                     generation,
                     seq,
-                    "bot-s1".into(),
+                    "baka-s1".into(),
                     msg_id.into(),
                     1,
                 )
@@ -4599,7 +4599,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
         );
     }
 
-    // 1. Alice already received bot_outbox_sequence=2 via submitted inbox reply.
+    // 1. Alice already received baka_outbox_sequence=2 via submitted inbox reply.
     assert!(
         store
             .channel_outbox_enqueue(
@@ -4615,7 +4615,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
             .unwrap()
     );
 
-    // 2. Proactive enqueue runs for bot_outbox_sequence=2:
+    // 2. Proactive enqueue runs for baka_outbox_sequence=2:
     //    - Alice skips duplicate proactive insert, while her proactive cursor advances to 2;
     //    - Bob (not yet delivered) receives the proactive message normally.
     assert!(
@@ -4624,7 +4624,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 2,
                 "bot msg 2".into(),
                 Vec::new(),
@@ -4634,7 +4634,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
     );
 
     let targets_after_2 = store
-        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .channel_proactive_targets(dep, ch, generation, "baka-s1".into())
         .await
         .unwrap()
         .expect("proactive targets");
@@ -4659,7 +4659,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
             (
                 it.sender_id.as_str(),
                 it.inbox_sequence,
-                it.bot_outbox_sequence,
+                it.baka_outbox_sequence,
                 it.text.as_str(),
             )
         })
@@ -4672,7 +4672,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
         ]
     );
 
-    // 3. When ALL proactive subscribers already received bot_outbox_sequence=3 via inbox reply,
+    // 3. When ALL proactive subscribers already received baka_outbox_sequence=3 via inbox reply,
     //    proactive enqueue skips all inserts, advances all cursors to 3, and cleans up unreferenced
     //    staged outbound media.
     assert!(
@@ -4725,7 +4725,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
                 dep,
                 ch,
                 generation,
-                "bot-s1".into(),
+                "baka-s1".into(),
                 3,
                 "bot msg 3".into(),
                 vec![staged],
@@ -4734,7 +4734,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
             .unwrap()
     );
     let targets_after_3 = store
-        .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+        .channel_proactive_targets(dep, ch, generation, "baka-s1".into())
         .await
         .unwrap()
         .expect("proactive targets after 3");
@@ -4765,7 +4765,7 @@ async fn channel_proactive_enqueue_skips_already_delivered_reply_recipient_and_a
     assert_eq!(
         after_3
             .iter()
-            .filter(|it| it.bot_outbox_sequence == 3 && it.inbox_sequence.is_none())
+            .filter(|it| it.baka_outbox_sequence == 3 && it.inbox_sequence.is_none())
             .count(),
         0,
         "no duplicate proactive outbox rows should be inserted for seq 3: {after_3:?}"

@@ -31,12 +31,12 @@ import {
   windowSize,
 } from 'nsh';
 import {
-  BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
-  deriveBotChoiceViewportStrip,
-  type BotChoiceViewportStripState,
-  type BotChoiceVisibilitySnapshot,
-  type BotOpenChoiceLike,
-} from './botChoicesCore';
+  BAKA_CHOICE_DISMISS_ALL_CONFIRM_MS,
+  deriveBakaChoiceViewportStrip,
+  type BakaChoiceViewportStripState,
+  type BakaChoiceVisibilitySnapshot,
+  type BakaOpenChoiceLike,
+} from './bakaChoicesCore';
 import type {
   ComposerSession,
   ComposerShelfStatus,
@@ -519,27 +519,27 @@ export function ComposerDetails(props: {
   );
 }
 
-export interface BotChoiceViewportStripProps {
-  openChoices(): readonly BotOpenChoiceLike[];
-  visibility(): BotChoiceVisibilitySnapshot | null;
+export interface BakaChoiceViewportStripProps {
+  openChoices(): readonly BakaOpenChoiceLike[];
+  visibility(): BakaChoiceVisibilitySnapshot | null;
   lastFocusedKey?(): string | null;
-  onJumpChoice(choice: BotOpenChoiceLike): void;
+  onJumpChoice(choice: BakaOpenChoiceLike): void;
   onDismissAll?(): Promise<unknown> | void;
-  strip?(): BotChoiceViewportStripState;
+  strip?(): BakaChoiceViewportStripState;
 }
 
-export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
+export function BakaChoiceViewportStrip(props: BakaChoiceViewportStripProps) {
   const strip = computed(() => {
     if (props.strip) return props.strip();
     const snapshot = props.visibility();
     if (!snapshot) {
-      return deriveBotChoiceViewportStrip([], {
+      return deriveBakaChoiceViewportStrip([], {
         inChatView: true,
         loadedEntryKeys: new Set(),
         visibleRowKeys: new Set(),
       });
     }
-    return deriveBotChoiceViewportStrip(
+    return deriveBakaChoiceViewportStrip(
       props.openChoices(),
       snapshot,
       props.lastFocusedKey?.() ?? null,
@@ -582,8 +582,8 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
   const hasDismissAll = () => Boolean(props.onDismissAll) && strip().openCount > 0;
   const controlSize = () => (isTerminal() ? 16 : 22);
   const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
-  const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
-  const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
+  const pillLabel = () => tr('bakaChoice.pillCount', { count: strip().openCount });
+  const pendingCountLabel = () => tr('bakaChoice.pendingCount', { count: strip().openCount });
   const confirmDismissFill = () =>
     isTerminal() ? C.raised : `${C.danger.slice(0, 7)}${isDark() ? '2e' : '1a'}`;
   const confirmDismissHover = () =>
@@ -611,7 +611,7 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
       confirmResetTimer = setTimeout(() => {
         confirmResetTimer = undefined;
         if (alive) confirmingDismissAll.set(false);
-      }, BOT_CHOICE_DISMISS_ALL_CONFIRM_MS);
+      }, BAKA_CHOICE_DISMISS_ALL_CONFIRM_MS);
       return;
     }
     cancelDismissConfirm();
@@ -789,7 +789,7 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
                   flexShrink: 0,
                 }}
               >
-                {tr('botChoice.confirmDismissAll')}
+                {tr('bakaChoice.confirmDismissAll')}
               </Text>
             </If>
           </Button>

@@ -1203,18 +1203,13 @@ impl Nav {
             surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.default_back(surface)
-    }
-
-    /// Going back as without the app's listeners (`Command::Back`): a
-    /// stack inside the newest modal pops, else the modal asks to close,
-    /// else the innermost stack pops. Whether something took it.
-    fn default_back(&mut self, surface: &Rc<Surface>) -> bool {
         self.back_in(surface, ROOT_ID)
     }
 
     /// Going back in window `window` (the main one or one of the app's
-    /// own): its newest modal and its stacks only.
+    /// own) as without the app's listeners (`Command::Back`): a stack
+    /// inside its newest modal pops, else the modal asks to close, else its
+    /// innermost stack pops. Whether something took it.
     fn back_in(&mut self, surface: &Rc<Surface>, window: NodeId) -> bool {
         let newest = self.newest_in(surface, window);
         // A window of the app's own: only the stacks inside it.
@@ -1442,15 +1437,17 @@ pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let surface = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = surface.upgrade()
+            && crate::window::root_view(&surface, window).is_some()
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            nav.default_back(&surface);
+            nav.back_in(&surface, window);
         }
     });
 }

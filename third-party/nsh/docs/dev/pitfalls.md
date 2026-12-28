@@ -161,7 +161,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
   clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
   turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that
-  follows its end takes itself for no further than the end it last anchored to (`ListState::clamp_to_anchored_end`).
+  follows its end, a bottom-aligned one too, takes itself for no further than the end it last anchored to
+  (`ListState::clamp_to_anchored_end`).
   It sends no scroll for the growth itself: that would jump ahead of the frame's animation.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
@@ -535,6 +536,10 @@ Things that were found the hard way. Read the section of the area you change bef
   comes once (the text system repeats on its own), so a binding that repeats needs a timer of its own
   (`keymap.rs`). A press's `responder` is the first responder it went to: presses bubbling up to the root view from
   an input were matched there already.
+- **iOS 27, a system menu and the first responder**: an open menu selects its items by typing, and UIKit gives the
+  first responder the software keyboard for it, though that responder edits nothing (the root view, a focused view). A
+  responder that only takes hardware keys answers `inputView` with an empty view while it is the first responder
+  (`keyboard.rs`, `no_software_keyboard`); `tests/menu_keyboard` checks it (`nsh test --target ios`).
 
 - **iOS, the screen scale**: a `UIView` that draws nothing itself keeps a `contentScaleFactor` of 1 on a 3x screen, and a
   drawn one raises it while zoomed, so neither is the screen's scale. Images decoded at it came out at a third of their
@@ -554,6 +559,14 @@ Things that were found the hard way. Read the section of the area you change bef
   so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
   with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
   keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
+- **iOS, VoiceOver passes over everything in a view without an area or out of sight**, though the views in it overflow
+  it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
+  1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
+  (`native_view.rs` `cut_from_table` leaves out the rows a table keeps beyond its edges).
+- **iOS, VoiceOver's three-finger swipe asks each view up from the element** (`accessibilityScroll:`). A `DataTable`'s cells
+  are beside its scroll views, not in them, so UIKit finds nothing to scroll: a `grid` or `table` pages the scroll view
+  inside it (`native_view.rs` `page_inside`). A state is said only on an element, so what a selected row or cell holds
+  carries the selected trait (`in_selected`), except controls, which say their own.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
@@ -610,6 +623,12 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
+  adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
+  canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
+  it is made heavier twice. An input's paint then takes `typeface`: `TextView` thickens the glyphs of a registered font
+  where `TextLayouts` picks its heavier face, of another width than the engine measured.
+  `tests/bold-text/run.py` checks it on a device or emulator.
 - **Android, borders and paths on the render thread**: Skia draws a rectangle or a round rectangle (`drawRect`,
   `drawRoundRect`, a path made by `addRoundRect`) as an analytic op, but any other path (an outer-minus-inner ring, a
   continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
@@ -654,6 +673,10 @@ Things that were found the hard way. Read the section of the area you change bef
   on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
   frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
   handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
+- **Android, what the app shows in windows of its own**: a modal, an alert and a system menu are not in `NshView`'s tree,
+  so nothing takes them off with it, and once `destroy` cleared the handle nothing of the app can. `Mounter.closeModals`
+  does; a new kind of window goes there too, without an exit transition: the window it is over may go at once, and one
+  still on its way out then stays. `tests/destroyed-windows/run.py` checks alerts and menus on a device or emulator.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
@@ -693,6 +716,14 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
+  `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
+  accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
+  the name, the placeholder (while the field is empty or has no name) and the hint all go in the hint text, which is
+  also an empty field's text. The class stays `EditText` whatever the role, and the app's value is exposed only where
+  it is not the field's text (what a `Combobox` with `multiple` has chosen). A finger exploring the box's padding finds
+  the field, as a touch there does (`InputBox.dispatchHoverEvent`). An editor's hidden input keeps its `A11y` on the box, as its value is the whole document,
+  which a service would say at every key. `tests/input-accessibility/run.py` checks it on a device or emulator.
 - **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
   that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
   granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
@@ -703,6 +734,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
   scroll bar) stayed reachable with its scroller, content and spinner, 4 views per removed list (#6028).
   `ScrollBox.forgetSticky` drops its cells' entries; `tests/delete-forgets/run.py` checks it on a device or emulator.
+  Ids are unique within one app only: an app that replaces another in the same `NshView` (a reload, a package started in
+  place) counts from the start again, and no delete follows for the old views. `Mounter.forgetViews` drops all entries
+  as the app stops; before it, a view of the new app stood turned by the angle a spinner of the same id had stopped at.
+  So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
+  `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
+  focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -788,7 +825,15 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
   millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
   (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
-  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
+  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
+  (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
+  around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
+  (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
+  a skew and a shared element's scale are not in `getMatrix()`).
+  Box shadows go into the picture as the cached bitmaps a hardware canvas gets (`Decor.cachedShadows`): the
+  RenderThread draws it, and blurred each shadow layer again on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -839,8 +884,12 @@ Things that were found the hard way. Read the section of the area you change bef
   screen draws no frame.
 - **Android, a disabled view and the focus**: an `EditText` knows nothing of NSH's `disabled`, and a view that is made
   not focusable lets go only of its own focus. A field disabled while the user typed in it, or inside a view that was,
-  kept the focus and the text went on (#7828). `Mounter.releaseDisabledFocus` takes the focus from what a batch
-  disabled, as the batch ends: a field the batch focuses instead has it by then, and the keyboard stays up for it.
+  kept the focus and the text went on (#7828). The core blurs an input (`Core::blur_disabled_input`), but does not know
+  of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
+  disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
+  batch, and a blur before it makes the keyboard hide and come back.
+  A tap would focus a disabled field too, for the core to blur at once: its `EditText.requestFocus` refuses, by the
+  `disabled` prop of it and the views around it (`ViewProps::disabled`), not by an `accessibilityState` alone.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
@@ -881,6 +930,15 @@ Things that were found the hard way. Read the section of the area you change bef
   second enter. `ViewGroup` counts itself hovered whenever no child takes the hover, even while `box-none` ignores it,
   and when a child takes it sends the box a last move before the exit, so the move that would bring the listener in is
   held until the box's dispatch ends, and dropped if the exit follows. `tests/hover-routing/run.py` checks native and listener state on a device or emulator.
+- **Android, a table's rows and TalkBack**: `DataTable` draws its rows in a box that takes no pointer, under the scroll
+  view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
+  goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
+  the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
+  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
+  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
+  Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
   one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
   sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
@@ -919,6 +977,10 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, a window over a secure one**: `FLAG_SECURE` is each window's own. A modal's dialog and an alert are windows
+  beside the activity's, so over a host that forbids screenshots they were in them. `SystemUi.matchSecure` gives them
+  the flag of the window the view is in, which may be a dialog of the host's. A menu's popup is a child of that window,
+  and the system leaves it out with its parent. `tests/dialog-secure/run.py` checks all three on a device or emulator.
 - **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
   `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
   its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws
@@ -927,6 +989,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
   turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
   device or emulator.
+- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
+  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
+  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1499,7 +1565,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Child windows cover everything a window draws** (the "airspace" limit): web views are WebView2 composition
   controllers in the window's DirectComposition tree for this reason (`compose.rs`); native components that bring an
   `HWND` of their own still cover NSH content (one that brings a composition visual instead,
-  `NativeComponent::visual`, is stacked in order). Offscreen drawings of the window have no web views or composed
+  `NativeComponent::visual`, is stacked in order; an embedded `AppView` returned from `window()` likewise stacks in the
+  host's composition while its window keeps input, passing the pointer to the host where host content covers it). Offscreen drawings of the window have no web views or composed
   components: the test agent's screenshots capture them (`PrintWindow` with `PW_RENDERFULLCONTENT`). A window has one
   composition target below its child windows and one above them; a `Windows.UI.Composition` brush (the host backdrop
   of `windows={{ backdrop }}`) needs a target of its own, so NSH's tree moves above the child windows while one

@@ -2212,6 +2212,10 @@ impl Graph {
                 } else {
                     min
                 };
+                // An open side has no place to settle at.
+                if !to.is_finite() {
+                    continue;
+                }
                 if let Some(Node::DiffClamp { snapping, .. }) = self.node(i) {
                     snapping.set(Some(Snap {
                         from: out,
@@ -2236,13 +2240,15 @@ impl Graph {
     }
 
     /// The current `min..=max` of a `diffClamp` (`max` no lower than `min`).
+    /// A bound that is NaN does not limit, as in a decay.
     fn bounds(&self, min: &Arg, max: &Arg, depth: u32) -> (f32, f32) {
         let value = |o: &Arg| match o {
             Arg::Node(n) => self.eval_input(n, depth + 1).number(),
             Arg::Const(c) => *c,
         };
-        let min = value(min);
-        (min, value(max).max(min))
+        let or = |bound: f32, open: f32| if bound.is_nan() { open } else { bound };
+        let min = or(value(min), f32::NEG_INFINITY);
+        (min, or(value(max), f32::INFINITY).max(min))
     }
 
     /// Whether `node` reads `source`, directly or through other nodes
@@ -4202,6 +4208,48 @@ mod tests {
         assert_eq!(at(&mut g, 0.0), 0.0);
         g.set(1, -30.0, &mut f);
         assert_eq!(g.eval(3).number(), 330.0);
+    }
+
+    /// A bound that is no number does not limit a `diffClamp`, a constant or
+    /// a node, and one that snaps does not settle at it.
+    #[test]
+    fn a_diff_clamp_bound_that_is_no_number_does_not_limit() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2]);
+        let nan = Operand::Const(f32::NAN);
+        let ten = Operand::Const(10.0);
+        for (node, min, max, snap) in [
+            (10, nan, ten, false),
+            (11, ten, nan, false),
+            (12, nan, nan, false),
+            (13, Operand::Node(2), ten, false),
+            (14, nan, ten, true),
+        ] {
+            let input = 1;
+            g.apply(
+                AnimationOp::CreateDiffClamp {
+                    node,
+                    input,
+                    min,
+                    max,
+                    snap,
+                },
+                &mut f,
+            );
+        }
+        g.set(2, f32::NAN, &mut f);
+        for (value, out) in [
+            (0.0, [0.0, 10.0, 0.0, 0.0]),
+            (50.0, [10.0, 60.0, 50.0, 10.0]),
+            (-50.0, [-90.0, 10.0, -50.0, -90.0]),
+        ] {
+            g.set(1, value, &mut f);
+            for (node, out) in (10..).zip(out) {
+                assert_eq!(g.eval(node).number(), out, "{node} at {value}");
+            }
+        }
+        assert!(!g.settle(1));
     }
 
     /// A `diffClamp` whose bounds are nodes clamps at their current values

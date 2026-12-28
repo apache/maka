@@ -116,6 +116,22 @@ pub(crate) trait Hosted {
         false
     }
 
+    /// True for a composed item that also keeps a child window for its
+    /// input (an embedded `AppView`): the frame records its rectangle
+    /// with the drawn items as well, so [`Hosted::placed`] keeps the
+    /// window under its view, while its picture stacks in the window's
+    /// composition.
+    fn keeps_child_window(&self) -> bool {
+        false
+    }
+
+    /// True when the item's visuals clip to rounded clipping ancestors
+    /// (a web view's page, an embedded `AppView`'s tree): only then does
+    /// a frame collect them for the item.
+    fn wants_clips(&self) -> bool {
+        false
+    }
+
     /// As [`Hosted::composed`], scoped to the window `owner` currently being
     /// drawn so a component that falls back to software drawing in one window
     /// keeps its composed binding intact if its view returns to another window.
@@ -129,10 +145,15 @@ pub(crate) trait Hosted {
         None
     }
 
-    /// Where the last frame put a [`Hosted::composed`] item, or `None` when
-    /// it was not drawn.
-    fn compose_at(&self, at: Option<&crate::compose::Placement>) {
-        let _ = at;
+    /// Where the last frame put a [`Hosted::composed`] item (`clips`: its
+    /// clipping ancestors' rounded rectangles), or `None` when it was not
+    /// drawn.
+    fn compose_at(
+        &self,
+        at: Option<&crate::compose::Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) {
+        let _ = (at, clips);
     }
 
     /// As [`Hosted::compose_at`], qualified by the window `owner` whose frame
@@ -144,8 +165,9 @@ pub(crate) trait Hosted {
         &self,
         _owner: windows::Win32::Foundation::HWND,
         at: Option<&crate::compose::Placement>,
+        clips: &[crate::compose::RoundedClip],
     ) -> bool {
-        self.compose_at(at);
+        self.compose_at(at, clips);
         at.is_some()
     }
 

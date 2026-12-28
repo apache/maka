@@ -57,7 +57,6 @@ use nsh_core::{
         modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
-use nsh_engine::ColorScheme;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
 };
@@ -423,10 +422,6 @@ fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
             surface.event(page.id(), kind, transition_payload(closing));
         }
     }
-}
-
-fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
@@ -818,7 +813,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, crate::system::dark(surface)))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -1544,7 +1539,7 @@ impl Nav {
     /// Colors the screens' backgrounds for the appearance, when it changed
     /// since they were colored.
     fn follow_appearance(&mut self, surface: &Surface) {
-        let dark = dark(surface);
+        let dark = crate::system::dark(surface);
         if self.dark.replace(dark).is_none_or(|d| d == dark) {
             return;
         }
@@ -1602,15 +1597,17 @@ fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     dispatch2::DispatchQueue::main().exec_async(move || {
         if let Some(surface) = Surface::with_key(key)
+            && let Some(root) = crate::window::root_view(&surface, window)
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            crate::surface::quiet(|| nav.default_back(&surface, &surface.root));
+            crate::surface::quiet(|| nav.default_back(&surface, &root));
         }
     });
 }

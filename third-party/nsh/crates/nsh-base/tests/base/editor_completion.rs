@@ -13,10 +13,10 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorCompletionAcceptEvent, EditorCompletionItem,
-    EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorDecoration,
-    EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange, EditorSelection,
-    EditorToken, editor,
+    Editor, EditorApi, EditorChange, EditorCommand, EditorCompletionAcceptEvent,
+    EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger,
+    EditorDecoration, EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange,
+    EditorSelection, EditorToken, editor,
 };
 use nsh_core::{
     PayloadValue, Size,
@@ -185,7 +185,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(move || inline_delay.get())
         .read_only(move || read_only.get())
-        .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
         .on_selection_change(move |all: &Vec<EditorSelection>| selected.set(selections_text(all)))
         .on_completion_request(move |e: &EditorCompletionRequest| {
             requests.update(|n| *n += 1);

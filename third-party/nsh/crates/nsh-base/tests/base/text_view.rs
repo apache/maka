@@ -3094,7 +3094,7 @@ fn MarkedPassages() -> impl IntoElement {
         },
         TextViewMark {
             id: "s2".into(),
-            quotes: vec!["not in prose".into()],
+            quotes: vec!["not in document".into()],
             title: None,
             active: Some(false),
         },
@@ -3137,6 +3137,65 @@ fn passage_marks_report_matches_and_fire_mark_press_without_disturbing_links() {
     app.press_key("tab").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("Pressed link:https://example.test").unwrap();
+}
+
+#[component]
+fn MarkedLinksDoc() -> impl IntoElement {
+    let matched = signal(String::new());
+    let pressed = signal(String::new());
+    let marks = vec![
+        TextViewMark {
+            id: "cross".into(),
+            quotes: vec!["See docs for details".into()],
+            title: Some("Cross link?".into()),
+            active: Some(false),
+        },
+        TextViewMark {
+            id: "link_only".into(),
+            quotes: vec!["API reference".into()],
+            title: Some("Why API?".into()),
+            active: Some(true),
+        },
+    ];
+    view()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown(
+                    "See [docs](https://example.test/docs) for details. Read [API reference](https://example.test/api).",
+                )
+                .marks(marks)
+                .on_marks_match(move |e: &TextViewMarksMatchEvent| {
+                    matched.set(e.ids.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","));
+                })
+                .on_mark_press(move |e: &TextViewMarkPressEvent| {
+                    pressed.set(format!("mark:{}", e.id));
+                })
+                .on_link_press(move |e: &TextViewLinkPressEvent| {
+                    pressed.set(format!("link:{}", e.url));
+                }),
+        )
+        .child(text(move || format!("Matched {}", matched.get())))
+        .child(text(move || format!("Pressed {}", pressed.get())))
+}
+
+#[test]
+fn marked_links_preserve_link_press_and_exclude_link_only_from_prose_matches() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<MarkedLinksDoc>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Matched cross").unwrap();
+    // Cross-link mark: prose opens the mark, link still opens the URL.
+    app.press("for details").unwrap();
+    app.wait_for("Pressed mark:cross").unwrap();
+    app.press("docs").unwrap();
+    app.wait_for("Pressed link:https://example.test/docs")
+        .unwrap();
+    // Link-only mark stays highlighted without claiming a prose match, keeping link press intact.
+    app.press("API reference").unwrap();
+    app.wait_for("Pressed link:https://example.test/api")
+        .unwrap();
 }
 
 #[component]
@@ -5813,5 +5872,879 @@ fn styled_math_part_boxes_do_not_stretch_or_distort_formulas() {
         (col_left - (80.0 - base_size.width.0) * 0.5).abs() <= 1.0,
         "flex-col w-20 canvas not centered horizontally: {col_left} vs {}",
         (80.0 - base_size.width.0) * 0.5
+    );
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn typeset_formula_blocks_copy_as_tex_and_match_markdown_and_html() {
+    use nsh_base::{
+        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewSelectionEvent,
+    };
+
+    #[component]
+    fn FormulaCopy() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let out = signal(String::new());
+        let md = concat!(
+            "# Intro\n\n",
+            "Given $a^2 + b^2 = c^2$, we have:\n\n",
+            "$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\n",
+            "Hence the Gaussian integral converges.\n\n",
+            "$$\n\\unknowncmd\n$$"
+        );
+        view()
+            .w(px(600.0))
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown(md)
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (plain, markdown, html) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|api| {
+                                (
+                                    api.selected_text(None),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Markdown,
+                                    ))),
+                                    api.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Html,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        out.set(format!(
+                            "SEL:{}\nEVENT:{}\nMD:{}\nHTML:{}",
+                            plain, e.text, markdown, html
+                        ));
+                    }),
+            )
+            .child(text(move || out.get()))
+    }
+
+    let read = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("SEL:"))
+            .expect("selection output")
+            .to_owned()
+    };
+    let field = |blob: &str, name: &str| {
+        let marker = format!("{name}:");
+        let start = blob.find(&marker).unwrap() + marker.len();
+        let next = ["\nEVENT:", "\nMD:", "\nHTML:"]
+            .into_iter()
+            .filter_map(|m| blob[start..].find(m).map(|i| start + i))
+            .min()
+            .unwrap_or(blob.len());
+        blob[start..next].to_owned()
+    };
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<FormulaCopy>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let block_tex = "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}";
+    let block_sel = format!("label:{block_tex}");
+    app.wait_for(&block_sel).unwrap();
+
+    // 1. Selecting the typeset display formula block alone: `app.drag`
+    // starts at the block's center (offset 1 in `ApproxTextEngine`), so
+    // drag left past its start to select offset `0..1`.
+    let block_bounds = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.id == app.screen().id(&block_sel).unwrap())
+        .unwrap()
+        .bounds;
+    app.drag(
+        &block_sel,
+        point(px(-block_bounds.size.width.0 - 40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let alone = read(&app);
+    assert_eq!(field(&alone, "EVENT"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "SEL"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(field(&alone, "MD"), format!("$$\n{block_tex}\n$$"));
+    assert_eq!(
+        field(&alone, "HTML"),
+        format!("<div class=\"math\">$${block_tex}$$</div>")
+    );
+
+    // 2. Selecting across inline formula, typeset formula block, and prose.
+    let para_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.contains("converges."))
+        })
+        .unwrap()
+        .bounds;
+    let intro_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == "Intro"))
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(para_box.size.width.0),
+            px(para_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let mixed = read(&app);
+    let expected_suffix = format!(
+        "Given $a^2 + b^2 = c^2$, we have:\n\n$$\n{block_tex}\n$$\n\nHence the Gaussian integral converges."
+    );
+    assert!(
+        field(&mixed, "EVENT").ends_with(&expected_suffix),
+        "unexpected EVENT: {mixed}"
+    );
+    assert_eq!(field(&mixed, "SEL"), field(&mixed, "EVENT"));
+    assert!(
+        field(&mixed, "MD").ends_with(&expected_suffix),
+        "unexpected MD: {mixed}"
+    );
+    assert!(
+        field(&mixed, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>")
+            && field(&mixed, "HTML")
+                .contains(&format!("<div class=\"math\">$${block_tex}$$</div>")),
+        "unexpected html: {mixed}"
+    );
+
+    // 3. Including the un-typesettable display formula block (`\unknowncmd`).
+    let bad_box = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text == "\\unknowncmd")
+        })
+        .unwrap()
+        .bounds;
+    app.drag(
+        "text:Intro",
+        point(
+            px(bad_box.size.width.0 + 40.0),
+            px(bad_box.origin.y.0 - intro_box.origin.y.0),
+        ),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let with_bad = read(&app);
+    assert!(
+        field(&with_bad, "EVENT").ends_with("converges.\n\n\\unknowncmd"),
+        "un-typesettable formula should copy without $$: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "MD").contains("$$\n\\unknowncmd\n$$")
+            && field(&with_bad, "MD").contains(&format!("$$\n{block_tex}\n$$"))
+            && field(&with_bad, "MD").contains("$a^2 + b^2 = c^2$"),
+        "unexpected markdown with un-typesettable formula: {with_bad}"
+    );
+    assert!(
+        field(&with_bad, "HTML").contains("<div class=\"math\">$$\\unknowncmd$$</div>")
+            && field(&with_bad, "HTML").contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>"),
+        "unexpected html with un-typesettable formula: {with_bad}"
+    );
+}
+
+#[component]
+fn AlignedTable() -> impl IntoElement {
+    text_view().markdown(
+        "| Wide Left Heading | Wide Center Heading | Wide Right Heading |\n|:---|:---:|---:|\n| L | C | R |",
+    )
+}
+
+#[test]
+fn aligned_table_cell_text_uses_auto_margins_instead_of_stretching() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedTable>(),
+    ))
+    .unwrap();
+    app.wait_for("text:R").unwrap();
+    let bounds = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .bounds
+    };
+    let hdr_c = bounds("text:Wide Center Heading");
+    let cell_c = bounds("text:C");
+    assert!(
+        cell_c.size.width < hdr_c.size.width,
+        "center-aligned cell text should stay at its own width ({:?}) rather than stretch ({:?})",
+        cell_c.size.width,
+        hdr_c.size.width,
+    );
+    assert!(cell_c.origin.x > hdr_c.origin.x);
+    let hdr_r = bounds("text:Wide Right Heading");
+    let cell_r = bounds("text:R");
+    assert!(
+        cell_r.size.width < hdr_r.size.width,
+        "right-aligned cell text should stay at its own width ({:?}) rather than stretch ({:?})",
+        cell_r.size.width,
+        hdr_r.size.width,
+    );
+    assert!(cell_r.origin.x > hdr_r.origin.x);
+}
+
+const ALIGNED_SELECTION_TABLE: &str = "| Name (left) | Centered heading | Right amount |
+|:---|:---:|---:|
+| a | C | 1 |
+| long wrap | This centered cell holds a long sentence that has to wrap onto several lines when the window is narrow | This right cell holds a long sentence that also wraps onto several lines, ending 42 |
+| [link](https://nsh.dev) | [centered link](https://nsh.dev) | [right link](https://nsh.dev) |";
+
+static ALIGNED_PROBE_TARGET: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+
+#[component]
+fn AlignedSelectableTable() -> impl IntoElement {
+    let selected = signal(String::new());
+    let probe = signal((0.0_f32, 0.0_f32));
+    view()
+        .flex_col()
+        .w(px(960.0))
+        .child(
+            view()
+                .w(px(960.0))
+                .selectable(true)
+                .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                    selected.set(e.text.to_string());
+                })
+                .child(
+                    text_view()
+                        .markdown(ALIGNED_SELECTION_TABLE)
+                        .selectable(true),
+                )
+                .child(
+                    view()
+                        .test_id("aligned-probe")
+                        .absolute()
+                        .left(move || px(probe.get().0))
+                        .top(move || px(probe.get().1))
+                        .size(px(1.0)),
+                ),
+        )
+        .child(
+            view()
+                .test_id("place-probe")
+                .size(px(20.0))
+                .on_press(move || {
+                    let pos = *ALIGNED_PROBE_TARGET.lock().unwrap();
+                    probe.set(pos);
+                }),
+        )
+        .child(text(move || format!("Selected: {}", selected.get())))
+}
+
+#[test]
+fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AlignedSelectableTable>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport = Size::new(px(960.0), px(640.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("right link").unwrap();
+
+    let bounds_of = |app: &Headless, label: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| {
+                n.kind == nsh_core::ViewKind::Text
+                    && n.text.as_ref().is_some_and(|t| t.text.text == label)
+            })
+            .unwrap_or_else(|| panic!("missing text node {label:?}"))
+            .bounds
+    };
+    let selected_text = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Selected: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let place_probe = |app: &mut Headless, x: f32, y: f32| {
+        *ALIGNED_PROBE_TARGET.lock().unwrap() = (x, y);
+        app.press("place-probe").unwrap();
+    };
+
+    let wrapped_center = bounds_of(
+        &app,
+        "This centered cell holds a long sentence that has to wrap onto several lines when the window is narrow",
+    );
+    let wrapped_right = bounds_of(
+        &app,
+        "This right cell holds a long sentence that also wraps onto several lines, ending 42",
+    );
+    let link = bounds_of(&app, "link");
+    let centered_link = bounds_of(&app, "centered link");
+    let right_link = bounds_of(&app, "right link");
+
+    // Confirm the aligned texts stay narrower than their columns (auto-margin layout).
+    let empty_center_x = wrapped_center.origin.x.0 + 12.0;
+    let empty_right_x = wrapped_right.origin.x.0 + 12.0;
+    assert!(
+        empty_center_x + 20.0 < centered_link.origin.x.0,
+        "expected empty auto-margin space left of centered link ({empty_center_x} vs {})",
+        centered_link.origin.x.0,
+    );
+    assert!(
+        empty_right_x + 20.0 < right_link.origin.x.0,
+        "expected empty auto-margin space left of right link ({empty_right_x} vs {})",
+        right_link.origin.x.0,
+    );
+
+    // 1. Drag from the empty left part of the centered cell across "centered link".
+    let row_y = centered_link.center().y.0;
+    place_probe(&mut app, empty_center_x, row_y);
+    app.drag(
+        "aligned-probe",
+        point(px(centered_link.right().0 + 10.0 - empty_center_x), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selected_text(&app), "centered link");
+
+    // 2. Drag from inside "link" into the empty left part of the centered cell.
+    place_probe(&mut app, link.origin.x.0 + 8.0, link.center().y.0);
+    app.drag(
+        "aligned-probe",
+        point(px(empty_center_x - (link.origin.x.0 + 8.0)), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let cross = selected_text(&app);
+    assert!(
+        !cross.is_empty() && "link".ends_with(&cross),
+        "dragging from link into the centered cell's empty left space must not pick up other cells: {cross:?}",
+    );
+
+    // 3. Drag from the empty left part of the right-aligned cell across "right link".
+    place_probe(&mut app, empty_right_x, right_link.center().y.0);
+    app.drag(
+        "aligned-probe",
+        point(px(right_link.right().0 + 10.0 - empty_right_x), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selected_text(&app), "right link");
+}
+
+#[component]
+fn ShrinkToFitMarkdownBubbles() -> impl IntoElement {
+    let bubble = |id: &'static str, md: &'static str, with_wrap: bool| {
+        let actions = if with_wrap {
+            vec![
+                nsh_base::TextViewCodeAction::new("wrap"),
+                nsh_base::TextViewCodeAction::new("copy"),
+            ]
+        } else {
+            vec![nsh_base::TextViewCodeAction::new("copy")]
+        };
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .code_block_actions(actions)
+                    .markdown(md),
+            )
+    };
+    let bubble_custom_image =
+        |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+            view()
+                .test_id(id)
+                .self_end()
+                .max_w(relative(0.78))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(
+                    text_view()
+                        .source_id(id)
+                        .virtualized(false)
+                        .content_style(nsh_core::ListContentStyle {
+                            row_gap: px(16.0),
+                            ..Default::default()
+                        })
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                view()
+                                    .test_id(img_id)
+                                    .w(px(img_w))
+                                    .max_w(relative(1.0))
+                                    .h(px(120.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(md),
+                )
+        };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble("b-inline", "**hello**", false))
+        .child(bubble("b-heading", "# Hi", false))
+        .child(bubble("b-multiline", "line 1\n\nline 2", false))
+        .child(bubble(
+            "b-long",
+            "This is a **very long markdown paragraph** with enough words that it must definitely wrap cleanly inside the seventy eight percent maximum width of an eight hundred point conversation column without overflowing.",
+            false,
+        ))
+        .child(bubble("b-list", "- one\n- two", false))
+        .child(bubble("b-quote", "> short quote", false))
+        .child(bubble("b-code-nowrap", "```js\nconst x = 1;\n```", false))
+        .child(bubble("b-code-wrap", "```js\nconst x = 1;\n```", true))
+        .child(bubble(
+            "b-code-long-nowrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            false,
+        ))
+        .child(bubble(
+            "b-code-long-wrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            true,
+        ))
+        .child(bubble("b-table-small", "| a | b |\n|---|---|\n| 1 | 2 |", false))
+        .child(bubble(
+            "b-table-wide",
+            "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n|---|---|---|---|---|---|\n| alpha beta | gamma delta | epsilon zeta | eta theta | iota kappa | lambda mu |",
+            false,
+        ))
+        .child(bubble("b-rule", "above\n\n---\n\nbelow", false))
+        .child(bubble_custom_image("b-image-only", "img:b-image-only", 240.0, "![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-text", "img:b-image-text", 240.0, "hi\n\n![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-wide", "img:b-image-wide", 900.0, "![Wide](https://example.com/w.png)"))
+}
+
+#[test]
+fn non_virtualized_text_view_sizes_to_content_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(2400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ShrinkToFitMarkdownBubbles>())
+    })
+    .unwrap();
+    app.wait_for("text:hello").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    // Two paragraphs with content_style row_gap(16) stay taller than one paragraph by at least one line + gap.
+    assert!(
+        bounds_of(&app, "b-multiline").size.height
+            >= bounds_of(&app, "b-inline").size.height + px(32.0),
+        "expected content_style row_gap on non-virtualized TextView"
+    );
+    for short_id in [
+        "b-inline",
+        "b-heading",
+        "b-multiline",
+        "b-list",
+        "b-quote",
+        "b-code-nowrap",
+        "b-code-wrap",
+        "b-table-small",
+        "b-rule",
+    ] {
+        let b = bounds_of(&app, short_id);
+        assert!(
+            b.size.width > px(40.0) && b.size.width < px(240.0),
+            "{short_id}: expected compact intrinsic width, got {b:?}"
+        );
+        assert!(
+            (b.origin.x + b.size.width - px(800.0)).abs() <= px(1.0),
+            "{short_id}: expected right-aligned bubble, got {b:?}"
+        );
+    }
+    for wide_id in [
+        "b-long",
+        "b-code-long-nowrap",
+        "b-code-long-wrap",
+        "b-table-wide",
+        "b-image-wide",
+    ] {
+        let b = bounds_of(&app, wide_id);
+        assert!(
+            b.size.width <= max_bubble + px(1.0) && b.size.width > px(500.0),
+            "{wide_id}: expected capped width near {max_bubble:?}, got {b:?}"
+        );
+    }
+    assert_eq!(bounds_of(&app, "img:b-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "img:b-image-text").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "b-image-only").size.width, px(272.0));
+    assert_eq!(bounds_of(&app, "b-image-text").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:b-image-wide").size.width <= max_bubble - px(31.0),
+        "wide image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:b-image-wide")
+    );
+}
+
+#[component]
+fn NonVirtualizedTerminalImageBubbles() -> impl IntoElement {
+    let bubble_image = |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .render_image(
+                        move |InContext(img, _ctx): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            view()
+                                .test_id(img_id)
+                                .w(px(img_w))
+                                .max_w(relative(1.0))
+                                .h(px(120.0))
+                                .label(img.alt.clone())
+                        },
+                    )
+                    .markdown(md),
+            )
+    };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble_image(
+            "t-image-only",
+            "img:t-image-only",
+            240.0,
+            "![Photo](https://example.com/a.png)",
+        ))
+        .child(bubble_image(
+            "t-image-wide",
+            "img:t-image-wide",
+            900.0,
+            "![Wide](https://example.com/w.png)",
+        ))
+}
+
+#[test]
+fn non_virtualized_terminal_block_images_do_not_collapse_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(800.0)),
+        environment: nsh_engine::Environment {
+            idiom: Idiom::Terminal,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<
+            NonVirtualizedTerminalImageBubbles,
+        >())
+    })
+    .unwrap();
+    app.wait_for("id:img:t-image-only").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    assert_eq!(bounds_of(&app, "img:t-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "t-image-only").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:t-image-wide").size.width <= max_bubble - px(31.0),
+        "wide terminal image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:t-image-wide")
+    );
+    let wide = bounds_of(&app, "t-image-wide");
+    assert!(
+        wide.size.width <= max_bubble + px(1.0) && wide.size.width > px(500.0),
+        "wide terminal bubble should cap near {max_bubble:?}, got {wide:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedBlockImageAnchor() -> impl IntoElement {
+    let list_ref = element_ref();
+    let spacer = signal(px(200.0));
+    let scrolled = signal(0.0f32);
+    view()
+        .flex_col()
+        .size_full()
+        .child(
+            view()
+                .flex_row()
+                .h(px(20.0))
+                .child(
+                    view()
+                        .test_id("jump")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            list_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(220.0)), false)
+                        })
+                        .child(text("Jump")),
+                )
+                .child(
+                    view()
+                        .test_id("grow")
+                        .w(px(60.0))
+                        .h(px(20.0))
+                        .on_press(move || spacer.set(px(260.0)))
+                        .child(text("Grow")),
+                )
+                .child(text(move || format!("scrolled {:.1}", scrolled.get()))),
+        )
+        .child(
+            list(
+                move || 3usize,
+                move |row| {
+                    let row = row.index();
+                    match row {
+                        0 => view().w_full().h(move || spacer.get()).into_element(),
+                        1 => view()
+                            .w_full()
+                            .child(
+                                text_view()
+                                    .source_id("img-anchor")
+                                    .virtualized(false)
+                                    .render_image(
+                                        |InContext(img, _ctx): &InContext<
+                                            nsh_base::text_view::Image,
+                                            nsh_base::TextViewImageContext,
+                                        >| {
+                                            view()
+                                                .test_id("anchored-img")
+                                                .w(px(240.0))
+                                                .max_w(relative(1.0))
+                                                .h(px(400.0))
+                                                .label(img.alt.clone())
+                                        },
+                                    )
+                                    .markdown("![Anchored](https://example.com/a.png)"),
+                            )
+                            .into_element(),
+                        _ => view().w_full().h(px(400.0)).into_element(),
+                    }
+                },
+            )
+            .element_ref(&list_ref)
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .w_full()
+            .on_scroll(move |e: &nsh_core::element::ScrollEvent| scrolled.set(e.offset.y.0)),
+        )
+}
+
+#[test]
+fn non_virtualized_block_image_retains_reading_source_anchor() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedBlockImageAnchor>())
+    })
+    .unwrap();
+    app.wait_for("id:anchored-img").unwrap();
+    let scrolled = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("scrolled ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    app.press("id:jump").unwrap();
+    app.wait_until(
+        "scroll offset reaches 220",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 220.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_before = bounds_of(&app, "anchored-img").origin.y;
+    app.press("id:grow").unwrap();
+    app.wait_until(
+        "reading anchor shifts scroll by +60pt when header grows",
+        std::time::Duration::from_secs(5),
+        |screen| scrolled(screen).is_some_and(|y| (y - 280.0).abs() <= 1.0),
+    )
+    .unwrap();
+    let img_y_after = bounds_of(&app, "anchored-img").origin.y;
+    assert!(
+        (img_y_after - img_y_before).abs() <= px(1.0),
+        "block image should stay anchored at {img_y_before:?}, moved to {img_y_after:?}"
+    );
+}
+
+#[component]
+fn NonVirtualizedContentStyleUpdate() -> impl IntoElement {
+    let mounts =
+        (*engine_context::<Arc<std::sync::atomic::AtomicUsize>>().expect("mount counter")).clone();
+    let style = signal(Some(nsh_core::ListContentStyle {
+        row_gap: px(8.0),
+        padding: nsh_core::Edges::all(px(0.0)),
+        ..Default::default()
+    }));
+    let height = signal(0.0f32);
+    view()
+        .flex_col()
+        .w(px(500.0))
+        .child(
+            view()
+                .test_id("update-style")
+                .h(px(20.0))
+                .on_press(move || {
+                    style.set(Some(nsh_core::ListContentStyle {
+                        row_gap: px(24.0),
+                        padding: nsh_core::Edges::all(px(12.0)),
+                        ..Default::default()
+                    }));
+                }),
+        )
+        .child(text(move || format!("doc-height {:.1}", height.get())))
+        .child(
+            view()
+                .test_id("doc-box")
+                .on_layout(move |frame: &Bounds<Points>| height.set(frame.size.height.0))
+                .child(
+                    text_view()
+                        .source_id("style-update")
+                        .virtualized(false)
+                        .content_style(move || style.get())
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                mounts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                view()
+                                    .test_id("counted-img")
+                                    .w(px(120.0))
+                                    .max_w(relative(1.0))
+                                    .h(px(40.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(
+                            "first
+
+![Photo](https://example.com/a.png)
+
+last",
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn updating_non_virtualized_content_style_does_not_remount_blocks() {
+    let mounts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(500.0), px(600.0)),
+        context: nsh_engine::EngineContext::default().with(mounts.clone()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonVirtualizedContentStyleUpdate>())
+    })
+    .unwrap();
+    app.wait_for("id:counted-img").unwrap();
+    assert_eq!(mounts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let height_of = |screen: &nsh_testing::Screen| {
+        screen.texts().into_iter().find_map(|text| {
+            text.strip_prefix("doc-height ")
+                .and_then(|value| value.parse::<f32>().ok())
+        })
+    };
+    let height_before = height_of(app.screen()).expect("initial doc-height");
+    app.press("id:update-style").unwrap();
+    app.wait_until(
+        "content_style update increases doc-box height",
+        std::time::Duration::from_secs(5),
+        |screen| height_of(screen).is_some_and(|h| h >= height_before + 40.0),
+    )
+    .unwrap();
+    assert_eq!(
+        mounts.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "updating content_style must not tear down and remount TextView blocks"
+    );
+}
+
+#[test]
+fn heading_after_rule_part_applies_only_to_headings_following_a_rule() {
+    const DOC: &str = "Intro paragraph.\n\n## After Paragraph\n\n---\n\n## After Rule";
+
+    #[component]
+    fn HeadingAfterRuleBaseline() -> impl IntoElement {
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(TextViewStyles::default()).markdown(DOC))
+    }
+
+    #[component]
+    fn HeadingAfterRuleStyled() -> impl IntoElement {
+        let styles = TextViewStyles {
+            heading_after_rule: Some(
+                Style::default()
+                    .with(
+                        StyleKey::MarginTop,
+                        StyleKey::MarginTop.number_value(0.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        view()
+            .w(px(400.0))
+            .child(text_view().styles(styles).markdown(DOC))
+    }
+
+    let top_of =
+        |app: &mut Headless, text: &str| app.screen().layout(text).unwrap().unwrap().bounds.top().0;
+
+    let mut baseline = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleBaseline>())
+    })
+    .unwrap();
+    baseline.wait_for("After Rule").unwrap();
+    let baseline_after_para = top_of(&mut baseline, "After Paragraph");
+    let baseline_after_rule = top_of(&mut baseline, "After Rule");
+
+    let mut styled = Headless::start(EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<HeadingAfterRuleStyled>())
+    })
+    .unwrap();
+    styled.wait_for("After Rule").unwrap();
+    let styled_after_para = top_of(&mut styled, "After Paragraph");
+    let styled_after_rule = top_of(&mut styled, "After Rule");
+
+    assert!(
+        (styled_after_para - baseline_after_para).abs() < 0.01,
+        "Part::HeadingAfterRule must not affect headings following a paragraph (baseline={baseline_after_para}, styled={styled_after_para})",
+    );
+    assert!(
+        baseline_after_rule - styled_after_rule > 0.5,
+        "Part::HeadingAfterRule (marginTop: 0) must tighten the heading following a rule (baseline={baseline_after_rule}, styled={styled_after_rule})",
     );
 }

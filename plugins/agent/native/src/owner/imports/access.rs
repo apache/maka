@@ -97,6 +97,9 @@ impl SourceRead {
             ImportLocation::Antigravity { .. } => Location::Antigravity {
                 root: source.path.clone(),
             },
+            ImportLocation::DeepseekHarness { .. } => Location::DeepseekHarness {
+                root: source.path.clone(),
+            },
         };
         Ok(Self {
             adapter: maka_session_import::source::Source {

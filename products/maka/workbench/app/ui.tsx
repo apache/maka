@@ -65,6 +65,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  sideMarkPalette,
   presetLooks,
   shapeValue,
   type Look,
@@ -323,6 +324,8 @@ export const fontSizes = {
   /** A third-level heading in a reply: between reading text and a title. */
   subtitle: 15,
   title: 16,
+  /** A second-level section heading in desktop chat replies. */
+  section: 18,
   heading: 20,
   display: 24,
 } as const;
@@ -681,14 +684,76 @@ export const bodyTextStyle = {
   lineHeight: platform.idiom === 'terminal' ? 16 : 24,
 };
 export const chatBodyTextStyle = () =>
-  platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
-    ? { ...bodyTextStyle, lineHeight: 22 }
-    : bodyTextStyle;
+  platform.idiom === 'terminal'
+    ? bodyTextStyle
+    : {
+        ...bodyTextStyle,
+        fontWeight: fontWeights.regular,
+        lineHeight: appearance.chatLineSpacing() === 'compact' ? 20 : 22.4,
+      };
 /** A conversation's text: the body style with the look's letter spacing. */
 export const readingTextStyle = () => {
   const spacing = letterSpacing();
   const body = chatBodyTextStyle();
   return spacing ? { ...body, letterSpacing: spacing } : body;
+};
+type SideMarkPartStyles = {
+  mark: {
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'dashed';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+  activeMark: {
+    color: string;
+    backgroundColor?: string;
+    borderRadius?: number;
+    textDecorationStyle?: 'solid';
+    textDecorationColor: string;
+    textDecorationThickness?: number;
+  };
+};
+let sideMarkStylesCache: { key: string; value: SideMarkPartStyles } | null = null;
+/** Shared TextView part styles for side-question and draft-quote inline passage marks. */
+export const sideMarkStyles = (): SideMarkPartStyles => {
+  const background = C.background;
+  const foreground = C.text;
+  const primary = C.accent;
+  const look = appearance.look();
+  const high = highContrast();
+  const markRadius = radius(3);
+  const key = [platform.idiom, background, foreground, primary, high ? 1 : 0, markRadius].join('|');
+  if (sideMarkStylesCache?.key === key) return sideMarkStylesCache.value;
+  const palette = sideMarkPalette({ background, foreground, primary }, look);
+  const value: SideMarkPartStyles =
+    platform.idiom === 'terminal'
+      ? {
+          mark: { textDecorationColor: palette.activeUnderline },
+          activeMark: {
+            color: palette.activeUnderline,
+            textDecorationColor: palette.activeUnderline,
+          },
+        }
+      : {
+          mark: {
+            backgroundColor: palette.tint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'dashed' as const,
+            textDecorationColor: palette.underline,
+            textDecorationThickness: 1.5,
+          },
+          activeMark: {
+            color: foreground,
+            backgroundColor: palette.activeTint,
+            borderRadius: markRadius,
+            textDecorationStyle: 'solid' as const,
+            textDecorationColor: palette.activeUnderline,
+            textDecorationThickness: 2,
+          },
+        };
+  sideMarkStylesCache = { key, value };
+  return value;
 };
 export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,
@@ -984,7 +1049,7 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           boxShadow: `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.06 : 0.055)}`,
         };
       }
-      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.08)}`;
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.05)}`;
       const own = controlShadow();
       const boxShadow =
         'boxShadow' in own
@@ -992,7 +1057,9 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
           : lit()
             ? darkInk()
               ? `inset 0 1px 0 ${colors.highlight}, ${ring}`
-              : `${ring}, 0 1px 2px ${inked(0.06)}`
+              : high
+                ? `${ring}, 0 1px 2px ${inked(0.06)}`
+                : ring
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },
@@ -1028,6 +1095,18 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   ...(lifted ? sheetElevation() : {}),
 });
 export { controlWellRadius, PILL };
+export const COMPOSER_CORNER = 18;
+export const composerColumnStyle = {
+  width: '100%',
+  maxWidth: 800,
+  alignSelf: 'center',
+  paddingHorizontal: 16,
+} as const;
+export const roomComposerColumnStyle = {
+  ...composerColumnStyle,
+  maxWidth: 960,
+  paddingHorizontal: 24,
+} as const;
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
@@ -2252,9 +2331,8 @@ export function Header(props: {
                   height: 24,
                   paddingHorizontal: 7,
                   borderRadius: radius(8),
-                  backgroundColor: C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
+                  backgroundColor: 'transparent',
+                  borderWidth: 0,
                 }
               : {}),
             flexDirection: 'row',
@@ -2266,10 +2344,10 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={
-            desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
+            desktop ? { backgroundColor: stateLayer('hover') } : { backgroundColor: C.surface }
           }
-          activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
-          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
+          activeStyle={desktop ? { backgroundColor: stateLayer('press') } : quietActiveStyle()}
+          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text

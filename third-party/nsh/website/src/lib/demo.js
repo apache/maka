@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHighlighter } from 'shiki';
 import { themes } from './markdown.js';
 
@@ -29,6 +29,9 @@ export const LAYOUTS = {
 export function demoFile(name) {
   return join(DEMOS, `${name}.tsx`);
 }
+
+/** The catalog of the Effects pages (`effects.ts`): `EFFECTS_DIR`, or `nsh-effects` next to this repository. */
+export const effectsRoot = () => resolve(process.env.EFFECTS_DIR ?? resolve(ROOT, '../../nsh-effects'));
 
 export function demoSource(name) {
   try {
@@ -61,10 +64,15 @@ export function demoState() {
 }
 
 let highlighter;
+const shiki = () => (highlighter ??= createHighlighter({ themes: [themes.light, themes.dark], langs: ['tsx', 'sh'] }));
+
+/** The lines of `code`, each a list of tokens with the light theme's color. */
+export async function highlightTokens(code, lang = 'tsx') {
+  return (await shiki()).codeToTokensBase(code, { lang, theme: themes.light.name });
+}
 
 export async function highlight(code, lang = 'tsx') {
-  highlighter ??= createHighlighter({ themes: [themes.light, themes.dark], langs: ['tsx', 'sh'] });
-  const html = (await highlighter).codeToHtml(code, {
+  const html = (await shiki()).codeToHtml(code, {
     lang,
     themes: { light: themes.light.name, dark: themes.dark.name },
     defaultColor: 'light',

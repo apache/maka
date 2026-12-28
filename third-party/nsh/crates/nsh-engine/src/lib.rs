@@ -1057,7 +1057,18 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     runs_on(&package, host).map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
+}
+
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
 }
 
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
@@ -1071,30 +1082,43 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
 /// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
@@ -5073,7 +5097,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -5084,6 +5113,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy

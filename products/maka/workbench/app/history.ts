@@ -189,25 +189,64 @@ export function stableRowId(
   throw new Error('Transcript row has neither a source address nor a live message identity.');
 }
 
-export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
-  return origin?.kind === 'automation' || senderSession(origin) !== null;
+function roomOrigin(origin: MessageOrigin | null | undefined): boolean {
+  return origin?.kind === 'room' || origin?.kind === 'room_space';
 }
 
-/** Turns initiated solely by Room traffic stay in the Room and Trajectory, not direct Chat. */
-export function roomOnlyTurns(
-  rows: Iterable<Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position'>>,
-): Set<string> {
-  const room = new Set<string>();
-  const nonRoom = new Set<string>();
+export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
+  return (
+    roomOrigin(origin) ||
+    origin?.kind === 'automation' ||
+    origin?.kind === 'discovery' ||
+    senderSession(origin) !== null
+  );
+}
+
+type ChatRow = Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position' | 'work'>;
+
+function chatInput(row: ChatRow) {
+  if ((row.role !== 'user' || row.field !== 'body') && !(row.work && row.origin)) return;
+  if (!roomOrigin(row.origin)) return 'visible';
+  return row.work && row.position?.kind === 'live' ? 'folded' : 'room';
+}
+
+export function roomTurnNeedsBackfill(rows: readonly ChatRow[] | undefined) {
+  if (!rows) return false;
+  let room = false;
   for (const row of rows) {
-    if (row.role !== 'user' || row.field !== 'body') continue;
+    const input = chatInput(row);
+    if (input === 'visible') return false;
+    if (input) room = true;
+  }
+  return room;
+}
+
+export function roomOnlyTurns(rows: Iterable<ChatRow>): Set<string> {
+  const room = new Set<string>();
+  const visible = new Set<string>();
+  for (const row of rows) {
+    const input = chatInput(row);
+    if (!input) continue;
     const key = historyTurnKey(row);
     if (key === undefined) continue;
-    if (row.origin?.kind === 'room') room.add(key);
-    else nonRoom.add(key);
+    if (input === 'room') room.add(key);
+    else visible.add(key);
   }
-  for (const key of nonRoom) room.delete(key);
+  for (const key of visible) room.delete(key);
   return room;
+}
+
+export function chatTurnVisibility(rows: readonly ChatRow[] | undefined) {
+  if (!rows) return 'unknown';
+  let room = false;
+  let content = false;
+  for (const row of rows) {
+    const input = chatInput(row);
+    if (input === 'visible' || input === 'folded') return 'visible';
+    if (input === 'room') room = true;
+    if (row.role !== 'compaction') content = true;
+  }
+  return room ? 'room' : content ? 'visible' : 'unknown';
 }
 
 /** Expanded rows can come from a newer read than the surrounding window. */
@@ -221,7 +260,7 @@ export function historyRowThrough(
 export function historyFollowTail(
   rows: readonly Row[],
   view: 'chat' | 'conversation' = 'chat',
-  botChat = false,
+  bakaChat = false,
 ): Row | undefined {
   if (view === 'conversation') return rows.at(-1);
   return rows.findLast(
@@ -233,14 +272,14 @@ export function historyFollowTail(
         (row.role === 'assistant' ||
           row.role === 'failure' ||
           row.role === 'compaction' ||
-          (row.role === 'user' && (botChat || !activityMessage(row.origin))))),
+          (row.role === 'user' && (bakaChat || !activityMessage(row.origin))))),
   );
 }
 
 export function senderSession(origin: MessageOrigin | null | undefined): string | null {
   if (origin?.kind === 'session') return origin.execution.sessionId;
   if (origin?.kind === 'room') return origin.sessionId;
-  return origin?.kind === 'bot_worker' ||
+  return origin?.kind === 'baka_worker' ||
     origin?.kind === 'discovery_report' ||
     origin?.kind === 'session_completion'
     ? origin.sessionId
@@ -301,7 +340,7 @@ export function openingUserMessage(
 
 /** Whether the user wrote this message, rather than the Host generating it (a scheduled execution). */
 export function userAuthored(row: Row): boolean {
-  return row.origin === undefined;
+  return !row.work && row.origin === undefined;
 }
 
 /** Whether replaying the displayed text retains all material in the original user input. */
@@ -691,6 +730,7 @@ export class HistoryRows {
       if (
         row.role === 'user' &&
         row.field === 'body' &&
+        !row.work &&
         row.position &&
         row.fragments?.[0]?.offset === 0
       )

@@ -43,6 +43,7 @@ test('nightly-manifest generates SHA256SUMS, signed latest.json, and release not
   await writeFile(join(dir, 'Maka-nightly-windows-x64-setup.exe'), 'fake-setup');
   await writeFile(join(dir, 'Maka-nightly-windows-x64.zip'), 'fake-win-zip');
   await writeFile(join(dir, 'Maka-nightly-ios-arm64.ipa'), 'fake-ipa');
+  await writeFile(join(dir, 'Maka-nightly-android-arm64-unsigned.apk'), 'fake-apk');
   await writeFile(join(dir, 'install.sh'), '#!/bin/sh\n');
 
   const keys = generateKeypair();
@@ -146,12 +147,18 @@ test('nightly-manifest generates SHA256SUMS, signed latest.json, and release not
   }
   assert.match(checksums, /Maka-nightly-ios-arm64\.ipa/);
   assert.ok(result.assets.includes('Maka-nightly-ios-arm64.ipa'));
+  assert.match(checksums, /Maka-nightly-android-arm64-unsigned\.apk/);
+  assert.ok(result.assets.includes('Maka-nightly-android-arm64-unsigned.apk'));
 
   const notes = await readFile(join(dir, 'RELEASE_NOTES.md'), 'utf8');
   assert.match(notes, /NOT AN APACHE SOFTWARE FOUNDATION RELEASE/);
   assert.doesNotMatch(notes, /\p{Script=Han}/u);
   assert.match(notes, /## Previous Nightly/);
   assert.match(notes, /releases\/download\/nightly\/Maka-nightly-ios-arm64\.ipa/);
+  assert.match(
+    notes,
+    /releases\/download\/nightly\/Maka-nightly-android-arm64-unsigned\.apk\) \| Unsigned ARM64 Android APK \(API 26\+, 16 KB page aligned; self-sign before installing\)/,
+  );
   assert.match(notes, /nightly-previous\/Maka-nightly-macos-arm64\.dmg/);
   assert.match(notes, /nightly-previous\/Maka-nightly-ios-arm64\.ipa/);
   assert.match(notes, /@maka-agent\/cli@0\.2\.0-nightly\.20261121\.42/);
@@ -168,6 +175,7 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
   await writeFile(join(dir, 'Maka-0.3.0-linux-arm64.tar.gz'), 'fake-linux-arm64');
   await writeFile(join(dir, 'Maka-0.3.0-windows-x64-setup.exe'), 'fake-setup');
   await writeFile(join(dir, 'Maka-0.3.0-windows-x64.zip'), 'fake-win-zip');
+  await writeFile(join(dir, 'Maka-0.3.0-android-arm64.apk'), 'fake-android-apk');
 
   const keys = generateKeypair();
   await assert.rejects(
@@ -230,6 +238,22 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
   const notes = await readFile(join(dir, 'RELEASE_NOTES.md'), 'utf8');
   assert.doesNotMatch(notes, /UNOFFICIAL DEVELOPER NIGHTLY BUILD/);
   assert.match(notes, /releases\/download\/v0\.3\.0-incubating\/Maka-0\.3\.0-macos-arm64\.dmg/);
+  assert.match(
+    notes,
+    /releases\/download\/v0\.3\.0-incubating\/Maka-0\.3\.0-android-arm64\.apk\) \| ARM64 Android APK \(API 26\+, 16 KB page aligned\)/,
+  );
+
+  // Release unsigned APK fallback renders self-signing note when signed APK is absent.
+  await rm(join(dir, 'Maka-0.3.0-android-arm64.apk'));
+  await writeFile(join(dir, 'Maka-0.3.0-android-arm64-unsigned.apk'), 'fake-unsigned-apk');
+  await generateNightlyMetadata(options);
+  const unsignedReleaseNotes = await readFile(join(dir, 'RELEASE_NOTES.md'), 'utf8');
+  assert.match(
+    unsignedReleaseNotes,
+    /releases\/download\/v0\.3\.0-incubating\/Maka-0\.3\.0-android-arm64-unsigned\.apk\) \| Unsigned ARM64 Android APK \(API 26\+, 16 KB page aligned; self-sign before installing\)/,
+  );
+  await rm(join(dir, 'Maka-0.3.0-android-arm64-unsigned.apk'));
+  await writeFile(join(dir, 'Maka-0.3.0-android-arm64.apk'), 'fake-android-apk');
   assert.match(notes, /Update Channel\*\*: `release`/);
   assert.match(notes, /@maka-agent\/cli@0\.3\.0/);
 

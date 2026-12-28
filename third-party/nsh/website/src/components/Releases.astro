@@ -56,9 +56,10 @@ const t = upgrade
       };
 ---
 
-<div class="releases-page">
+{/* Of the two pages, the docs' search takes the guide: the notes hold every change. */}
+<div class="releases-page" data-pagefind-body={upgrade ? '' : undefined}>
   <div class="releases-hero page-head">
-    <h1>{t.title}</h1>
+    <h1 data-pagefind-meta="title">{t.title}</h1>
     <p>{t.lead}</p>
     <p class="releases-links"><a href={otherPage}>{t.other}</a><a href={releasesUrl} target="_blank" rel="noopener noreferrer">{t.all}</a></p>
     {releases.length === 0 && <p>{t.empty}</p>}

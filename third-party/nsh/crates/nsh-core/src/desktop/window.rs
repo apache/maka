@@ -1093,8 +1093,10 @@ pub enum WindowRequest {
     /// keeps its value).
     SetBounds(super::WindowFrame),
     /// Sizes its content area (what its root view fills) to these, a side
-    /// left out keeping its size; its top left corner stays. What the core
-    /// sends for `sizeToContent`, having measured the content.
+    /// left out keeping its size; its top left corner stays unless a height
+    /// increase would push a window that was inside its display area past
+    /// the bottom edge, in which case it shifts up to keep the bottom in.
+    /// What the core sends for `sizeToContent`, having measured the content.
     SetContentSize {
         /// The content's width.
         width: Option<Points>,

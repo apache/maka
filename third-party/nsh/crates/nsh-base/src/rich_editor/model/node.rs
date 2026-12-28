@@ -703,6 +703,10 @@ pub(crate) fn replace(
     if slice.open_end > to.depth || from.depth - slice.open_start != to.depth - slice.open_end {
         return Err(ReplaceError("Inconsistent open depths".into()));
     }
+    // The walks below go down the slice as deep as it says it is open.
+    if slice.content.size() > 0 && !slice.opens_its_content() {
+        return Err(ReplaceError("Inconsistent open depths".into()));
+    }
     replace_outer(from, to, slice, 0)
 }
 

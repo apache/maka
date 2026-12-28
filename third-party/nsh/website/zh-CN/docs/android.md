@@ -218,7 +218,8 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | 方法 | 说明 |
 |---|---|
 | `NshView(Context context)`、`NshView(Context context, boolean trace)` | 创建一个空视图。`trace` 会记录每次提交的耗时。 |
-| `setErrorListener(ErrorListener listener)` | 在 UI 线程上接收应用的致命错误（加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志。 |
+| `setErrorListener(ErrorListener listener)` | 在 UI 线程上以文本接收应用的错误（加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志。 |
+| `setAppErrorListener(AppErrorListener listener)` | 以 `NshAppError` 接收同样的错误，各部分分开给出：`kind`（`LOAD`、`UNCAUGHT`、`STOPPED`、`HOT_UPDATE`、`ASSET`）、`message`、`stack`（没有调用栈时为 `null`）和 `isFatal()`；应用没有启动或已被停止时 `isFatal()` 为 true。抛出未捕获异常的应用会继续运行。可以在监听器里加载另一个构建：`nsh.setAppErrorListener(error -> { if (error.isFatal()) showFallback(); })`。同时设置了 `setErrorListener` 时，两个都会被调用。 |
 | `setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes)` | 接下来加载的应用的 VM 限制；传 0 表示使用默认值。 |
 | `setGrantedCapabilities(String json)` | 接下来加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`null` 表示授予每个应用所声明的能力。授权无效时返回 `false`（并被忽略）。 |
 | `setLocale(Locale locale)` | 代替用户设置的语言和地区：`Intl`、`locale()` 和组件立即跟随，此后加载的应用也从它开始。`null` 跟随系统。 |
@@ -557,16 +558,20 @@ adb reverse tcp:8790 tcp:8790
   `adjustResize`；若使用 `adjustPan`，系统会改为平移整个窗口。
 - **安全区域。** 视图只把与它重叠的系统栏和键盘部分作为 insets 上报，所以位于工具栏下方的 `NshView` 不会有顶部
   inset。如需全面屏（edge-to-edge）内容，请在系统栏后方绘制，并让应用使用 `env(safe-area-inset-*)` 内边距 / `safeAreaInsets()`（Rust 中是 `safe_area()`）。
+- **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
+  [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
 - **配置变更。** 旋转屏幕或切换主题时，Activity 被重建会销毁该视图，应用随之从头启动。若要让它保持运行，请声明由
   Activity 自行处理的配置变更；打包出的 NSH 应用使用的是：
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、显示密度和布局方向，应用状态保持不变。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
+  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、粗体文字设置、显示密度和布局方向，应用状态保持不变。`fontWeightAdjustment`（粗体文字设置）需要 `compileSdk` 31 或更高，低于 31 时请去掉它。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
+- **截屏。** 视图所在的窗口设了 `FLAG_SECURE` 时，应用在它上面打开的弹窗和提示框也不会出现在截屏、录屏和最近任务里。
+  它们在打开时读取这个标志，请在此之前设置。
 - **生命周期。** 宿主 Activity 或 Fragment 销毁时调用 `destroy()`。
 
 ## 另请参阅

@@ -1627,8 +1627,12 @@ pub(crate) fn clear_sibling_cache() {
 }
 
 /// A drawn alert dialog or action sheet opened over `surface`: updates UIA
-/// structure and moves focus to its default button (or dialog).
-pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Option<usize>) {
+/// structure and moves focus to its input field or default button (or dialog).
+pub(crate) fn system_dialog_shown(
+    surface: &Rc<Surface>,
+    serial: u64,
+    focus: Option<crate::system::DialogFocus>,
+) {
     uia::clear_sibling_cache();
     if !clients_listening() {
         return;
@@ -1641,10 +1645,30 @@ pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Opt
 pub(crate) fn system_dialog_focus_changed(
     surface: &Rc<Surface>,
     serial: u64,
-    focus: Option<usize>,
+    focus: Option<crate::system::DialogFocus>,
 ) {
     if clients_listening() {
         uia::system_dialog_focus_changed(surface, serial, focus);
+    }
+}
+
+/// The text, selection, or required-button enabled state of an active drawn
+/// dialog's input changed.
+pub(crate) fn system_dialog_input_changed(
+    surface: &Rc<Surface>,
+    serial: u64,
+    value: Option<&str>,
+    selection_changed: bool,
+    enabled_changes: &[(usize, bool)],
+) {
+    if clients_listening() {
+        uia::system_dialog_input_changed(
+            surface,
+            serial,
+            value,
+            selection_changed,
+            enabled_changes,
+        );
     }
 }
 

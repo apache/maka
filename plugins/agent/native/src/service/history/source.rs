@@ -79,7 +79,7 @@ pub(super) struct Cache {
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
-    pub bot_history: bool,
+    pub baka_history: bool,
     pub include_thinking: bool,
     pub transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     #[cfg(test)]
@@ -88,13 +88,13 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) fn new(
         chat: bool,
-        bot_history: bool,
+        baka_history: bool,
         include_thinking: bool,
         transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     ) -> Self {
         Self {
             chat,
-            bot_history,
+            baka_history,
             include_thinking,
             transcript_filter,
             ..Self::default()
@@ -353,7 +353,7 @@ async fn completed_work(
                     .completed_work(
                         run,
                         &original.spec.turn_id,
-                        cache.bot_history,
+                        cache.baka_history,
                         cache.include_thinking,
                     )
                     .await
@@ -499,6 +499,7 @@ async fn project_item(
             row.chunk.timing = cache.timing.clone();
             if let Some(work) = completed
                 && work.group.is_none()
+                && row.chunk.role != wire::Role::Compaction
             {
                 let run = item.recorded.run;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -1296,7 +1297,7 @@ pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     text.truncate(text.trim_end().len());
     (!text.is_empty()).then_some(text)
 }
-fn summarize(members: Vec<Selected>) -> Option<Selected> {
+fn summarize(mut members: Vec<Selected>) -> Option<Selected> {
     enum Seat {
         Tool(usize),
         Thought,
@@ -1458,8 +1459,9 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     let mut reported_worker: Option<String> = None;
     let mut reported_attachments: Vec<wire::ReportedAttachment> = Vec::new();
     let mut seen_attachments = std::collections::BTreeSet::<(String, String)>::new();
-    for member in &members {
-        use maka_agent_facts::message::MessageOrigin;
+    use maka_agent_facts::message::MessageOrigin;
+    let mut non_room_input = None;
+    for (index, member) in members.iter().enumerate() {
         let chunk = &member.row.chunk;
         if chunk.role != wire::Role::User || chunk.field != wire::HistoryField::Body {
             continue;
@@ -1467,8 +1469,14 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         let Some(origin) = chunk.origin.as_ref() else {
             continue;
         };
+        if !matches!(
+            origin,
+            MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }
+        ) {
+            non_room_input.get_or_insert(index);
+        }
         let sender = match origin {
-            MessageOrigin::BotWorker { session_id, .. }
+            MessageOrigin::BakaWorker { session_id, .. }
             | MessageOrigin::DiscoveryReport { session_id }
             | MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
@@ -1533,6 +1541,16 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         reported_worker,
         reported_attachments,
     };
+    let anchor = &members[first].row.chunk;
+    if let Some(input) = non_room_input
+        && matches!(anchor.position, wire::HistoryRowAddress::Snapshot { .. })
+        && matches!(
+            anchor.origin,
+            None | Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
+        )
+    {
+        members[first].row.chunk.origin = members[input].row.chunk.origin.take();
+    }
     let first = members.into_iter().nth(first)?;
     let mut chunk = first.row.chunk;
     chunk.text.clear();
@@ -2122,6 +2140,41 @@ async fn resolve_tool_use_source(
     Err("agent_history_source_missing".into())
 }
 
+async fn source_row(
+    tree: &SourceTree,
+    address: &wire::HistoryRowAddress,
+    field: SourceField,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Selected, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    let (item, order) = tree
+        .item_with_order(address)
+        .await
+        .map_err(|e| e.to_string())?;
+    if field == SourceField::Body
+        && let SourceItem::Canonical(fact) = &item
+    {
+        let data = tree
+            .source_for_path(address.path(), snapshot_id(address))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(mut row) = projection::message_row(&data, fact, address, stop).await? {
+            row.chunk.order = order;
+            return Ok(Selected {
+                data,
+                item,
+                row,
+                tool_collision: false,
+                tool_superseded: false,
+            });
+        }
+    }
+    project_item(tree, address, order, item, cache, true, stop).await
+}
+
 pub(crate) async fn source(
     owner: &Owner,
     scope: &Scope,
@@ -2135,7 +2188,14 @@ pub(crate) async fn source(
     let mut cache = Cache::default();
     let mut selected = match input.source {
         ui::HistorySourceReference::Row { position } => {
-            unpaired(&tree, &position, None, &mut cache, &scope.cancellation).await?
+            source_row(
+                &tree,
+                &position,
+                input.field,
+                &mut cache,
+                &scope.cancellation,
+            )
+            .await?
         }
         ui::HistorySourceReference::ToolUse { tool_use_id } => {
             resolve_tool_use_source(
@@ -2186,7 +2246,9 @@ pub(crate) async fn snapshot_source(
     let tree = SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
+    let mut cache = Cache::default();
+    let mut selected = source_row(&tree, &address, field, &mut cache, stop).await?;
+    pair(&tree, &mut selected, &mut cache, stop).await?;
     source_value(&selected, field, path, position, stop).await
 }
 fn canonical_position(address: &wire::HistoryRowAddress) -> Option<(u64, FactId)> {
@@ -2395,8 +2457,18 @@ pub(super) fn excerpt_ref(
         ValueRef::Text(body) => {
             let total = body.len_bytes() as u64;
             let (start, end) = resolve_range(position, total, limit)?;
-            let mut window = Window::new(start, end);
-            for chunk in body.chunks() {
+            let (base, slice) = (start.saturating_sub(3)..=start)
+                .rev()
+                .find_map(|base| {
+                    body.slice(base as usize..body.len_bytes())
+                        .map(|slice| (base, slice))
+                })
+                .ok_or("agent_cursor_invalid")?;
+            let mut window = Window::new(start - base, end - base);
+            for chunk in slice.chunks() {
+                if window.total >= window.end {
+                    break;
+                }
                 window
                     .write_all(chunk.as_bytes())
                     .map_err(|error| error.to_string())?;
@@ -2668,6 +2740,31 @@ impl Write for TailWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_and_contiguous_text_agree_on_utf8_page_boundaries() {
+        let text = "a\u{00e9}你🌱".repeat(200);
+        let rope = Field::Text(text.as_str().into());
+        let flat = Field::Json(Value::String(text));
+        let read = |field: &Field, position, limit| {
+            excerpt_ref(field, None, position, limit)
+                .map(|part| (part.offset, part.total, part.text))
+        };
+        for offset in (993..1008).chain(1996..=2001) {
+            for limit in [1, 2, 3, 4, 17, 1024] {
+                for position in [
+                    SourcePosition::After { offset },
+                    SourcePosition::Before { offset },
+                ] {
+                    assert_eq!(
+                        read(&rope, position, limit),
+                        read(&flat, position, limit),
+                        "{position:?}, {limit} bytes"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn excerpt_ref_json_single_pass_matches_all_positions_and_errors() {

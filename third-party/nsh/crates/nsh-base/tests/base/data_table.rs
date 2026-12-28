@@ -135,6 +135,128 @@ fn header_and_body_rows_carry_the_row_role() {
     );
 }
 
+/// VoiceOver passes over what is in a view without an area, and a view it
+/// stops at hides what it holds: on iOS the rows and titles lie in views
+/// with one, and neither the rows nor the hit layer are elements. The
+/// other platforms read rows by their role.
+#[test]
+fn voiceover_reaches_the_cells_and_titles() {
+    #[derive(Default)]
+    struct Seen {
+        parents: HashMap<NodeId, NodeId>,
+        areas: HashMap<NodeId, bool>,
+        roles: HashMap<NodeId, AccessibilityRole>,
+        no_elements: HashMap<NodeId, bool>,
+    }
+    for os in [Os::Ios, Os::MacOs] {
+        let viewport = Size::new(px(600.0), px(300.0));
+        let mut app = Headless::start(EngineConfig {
+            viewport,
+            environment: Environment {
+                window: viewport,
+                os,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(nsh_testing::windowed_root::<Quotes>())
+        })
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let into = seen.clone();
+        app.observe(move |_, batch| {
+            let mut seen = into.lock().unwrap();
+            for item in &batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        seen.parents.insert(*child, *parent);
+                    }
+                    MountItem::Frame { id, frame, .. } => {
+                        let area = frame.size.width.0 > 0.0 && frame.size.height.0 > 0.0;
+                        seen.areas.insert(*id, area);
+                    }
+                    MountItem::ViewProps { id, props } => {
+                        seen.roles.insert(*id, props.accessibility.role);
+                        let no_element = props.accessibility.accessible == Some(false);
+                        seen.no_elements.insert(*id, no_element);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("AAPL").unwrap();
+        let seen = seen.lock().unwrap();
+        let ios = os == Os::Ios;
+        let rows: Vec<_> = seen
+            .roles
+            .iter()
+            .filter(|(_, role)| **role == AccessibilityRole::Row)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(rows.len(), 3, "{os:?}: the titles' row and two body rows");
+        if ios {
+            for row in &rows {
+                let mut view = *row;
+                while let Some(&parent) = seen.parents.get(&view) {
+                    assert_ne!(seen.areas.get(&parent), Some(&false), "above row {row}");
+                    view = parent;
+                }
+            }
+        }
+        let no_elements = seen.no_elements.values().filter(|no| **no).count();
+        let expected = if ios { 3 } else { 0 };
+        assert_eq!(
+            no_elements, expected,
+            "{os:?}: two body rows, the hit layer"
+        );
+    }
+}
+
+/// Android's host reads a row group that takes no pointer in the scroll
+/// view over it (`Box.rowsLayer`), so a screen reader reads the rows in view
+/// before it scrolls on; the box over them is then no element. Elsewhere
+/// the layers have no accessibility of their own.
+#[test]
+fn android_reads_the_rows_in_the_scroll_view_over_them() {
+    for os in [Os::Android, Os::MacOs] {
+        let viewport = Size::new(px(600.0), px(300.0));
+        let mut app = Headless::start(EngineConfig {
+            viewport,
+            environment: Environment {
+                window: viewport,
+                os,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(nsh_testing::windowed_root::<Quotes>())
+        })
+        .unwrap();
+        let (groups, no_elements) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let (into_groups, into_no_elements) = (groups.clone(), no_elements.clone());
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                let MountItem::ViewProps { props, .. } = item else {
+                    continue;
+                };
+                if props.accessibility.role == AccessibilityRole::RowGroup {
+                    assert_eq!(props.pointer_events, PointerEvents::None);
+                    *into_groups.lock().unwrap() += 1;
+                }
+                if props.accessibility.accessible == Some(false) {
+                    *into_no_elements.lock().unwrap() += 1;
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("AAPL").unwrap();
+        let expected = usize::from(os == Os::Android);
+        assert_eq!(*groups.lock().unwrap(), expected, "{os:?}: the rows' layer");
+        assert_eq!(
+            *no_elements.lock().unwrap(),
+            expected,
+            "{os:?}: the hit layer"
+        );
+    }
+}
+
 #[test]
 fn a_hidden_column_shows_no_title_or_cells() {
     let mut app = start::<HiddenQuote>();
@@ -2453,6 +2575,126 @@ fn a_diagonal_wheel_moves_both_data_table_axes() {
     app.wait_for("First visible 8:1").unwrap();
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct WideInPageProps {
+    rows: u32,
+    loading: bool,
+}
+
+/// A table of wide columns in a page that scrolls, below a first line. The
+/// text over the page says how far the page is, and the table's first row
+/// and column in view.
+#[component]
+fn WideInPage(props: WideInPageProps) -> impl IntoElement {
+    let (row, col, page) = (signal(0), signal(0), signal(0.0));
+    let named = props.rows.min(80);
+    let names = (0..named).map(|row| row.to_string());
+    let table = wide(props.rows)
+        .data(DataTableRows::new(named as usize).texts("a", names))
+        .empty(text("No rows"))
+        .loading(props.loading)
+        .loading_view(view().h(px(100.0)).child(text("Loading")))
+        .on_visible_rows_change(move |range: &nsh_base::DataTableRange| row.set(range.start))
+        .on_visible_columns_change(move |range: &nsh_base::DataTableRange| col.set(range.start));
+    view()
+        .h(px(300.0))
+        .child(text(move || {
+            format!("Page {} at {}:{}", page.get(), row.get(), col.get())
+        }))
+        .child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |e: &ScrollEvent| page.set(e.offset.y.0))
+                .child(view().test_id("table").child(table))
+                .child(view().test_id("below").h(px(900.0))),
+        )
+}
+
+fn start_in_page(rows: u32, loading: bool, os: Os) -> Headless {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<WideInPage>(move || {
+            WideInPageProps { rows, loading }
+        }))
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("Page 0 at 0:0").unwrap();
+    app
+}
+
+/// Where the table cannot move, a wheel over it scrolls the page around it.
+#[test]
+fn a_wheel_the_table_cannot_take_scrolls_the_page() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        // Two rows in a table with room for more, the empty state of one
+        // without any, and the loading view of one still empty.
+        for (rows, loading, over) in [
+            (2, false, "id:table"),
+            (0, false, "text:No rows"),
+            (0, true, "text:Loading"),
+        ] {
+            let mut app = start_in_page(rows, loading, os);
+            // Along the columns, which scroll, the table moves.
+            app.wheel(over, point(px(400.0), px(0.0))).unwrap();
+            app.wait_for("Page 0 at 0:1")
+                .unwrap_or_else(|e| panic!("{over} on {os:?}: {e}"));
+            app.wheel(over, point(px(0.0), px(40.0))).unwrap();
+            app.wait_for("Page 40 at 0:1")
+                .unwrap_or_else(|e| panic!("{over} on {os:?}: {e}"));
+        }
+        // At its last row (80 of 30 points, 170 in view), then back.
+        let mut app = start_in_page(80, false, os);
+        app.wheel("id:table", point(px(0.0), px(2400.0))).unwrap();
+        app.wait_for("Page 0 at 74:0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(40.0))).unwrap();
+        app.wait_for("Page 40 at 74:0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(-60.0))).unwrap();
+        app.wait_for("Page 40 at 72:0").unwrap();
+    }
+}
+
+/// A diagonal scroll moves the rows and the columns; at the last row, the
+/// page and the columns. One that only drifts sideways leaves the columns.
+#[test]
+fn a_diagonal_wheel_is_shared_by_the_table_and_the_page() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let mut app = start_in_page(80, false, os);
+        app.wheel("id:table", point(px(100.0), px(300.0))).unwrap();
+        app.wait_for("Page 0 at 10:0").unwrap();
+        app.wheel("id:table", point(px(320.0), px(300.0))).unwrap();
+        app.wait_for("Page 0 at 20:1").unwrap();
+        app.wheel("id:table", point(px(0.0), px(2400.0))).unwrap();
+        app.wait_for("Page 0 at 74:1").unwrap();
+        app.wheel("id:table", point(px(-320.0), px(-0.0))).unwrap();
+        app.wait_for("Page 0 at 74:0").unwrap();
+        app.wheel("id:table", point(px(320.0), px(40.0))).unwrap();
+        app.wait_for("Page 0 at 74:1").unwrap();
+        app.wheel("id:table", point(px(30.0), px(40.0))).unwrap();
+        app.wait_for("Page 40 at 74:1").unwrap();
+    }
+}
+
+/// A huge table's rows move as far as the wheel, not by the share of its
+/// scaled extent.
+#[test]
+fn a_huge_tables_rows_move_as_far_as_the_wheel() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let mut app = start_in_page(2_000_000, false, os);
+        for row in [3, 6, 9] {
+            app.wheel("id:table", point(px(0.0), px(90.0))).unwrap();
+            app.wait_for(&format!("Page 0 at {row}:0")).unwrap();
+        }
+    }
+}
+
 /// Wide columns between one fixed at each side.
 #[component]
 fn WideFixed() -> impl IntoElement {
@@ -3569,4 +3811,85 @@ fn a_selection_the_app_clears_is_cleared_and_can_be_made_again() {
     app.press("text:MSFT").unwrap();
     app.press("text:Ask").unwrap();
     app.wait_for("Table Some(1) reports 2").unwrap();
+}
+
+/// A table that loads 20 rows more the first time it asks: `loads:` counts
+/// the asks. "Filter" gives it 20 other rows.
+#[component]
+fn LoadsMore() -> impl IntoElement {
+    let rows = signal(20usize);
+    let loads = signal(0);
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("loads:{} rows:{}", loads.get(), rows.get())
+        }))
+        .child(view().on_press(move || rows.set(20)).child(text("Filter")))
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("n")])
+                .data(move || {
+                    DataTableRows::new(rows.get()).numbers("n", (0..rows.get()).map(|n| n as f64))
+                })
+                .has_more(true)
+                .load_more_threshold(18u32)
+                .on_load_more(move || {
+                    loads.update(|n| *n += 1);
+                    if loads.get_untracked() == 1 {
+                        rows.set(40);
+                    }
+                }),
+        )
+}
+
+#[test]
+fn other_rows_as_many_as_it_loaded_at_load_more_again() {
+    let mut app = start::<LoadsMore>();
+    app.wait_for("text:loads:1 rows:40").unwrap();
+    app.press("text:Filter").unwrap();
+    app.wait_for("text:loads:2 rows:20").unwrap();
+}
+
+/// A table whose `hasMore` is off during a load, which "Fail" ends with no
+/// new rows.
+#[component]
+fn LoadFails() -> impl IntoElement {
+    let loading = signal(false);
+    let loads = signal(0);
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("loads:{} loading:{}", loads.get(), loading.get())
+        }))
+        .child(
+            view()
+                .on_press(move || loading.set(false))
+                .child(text("Fail")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("n")])
+                .data(DataTableRows::new(20).numbers("n", (0..20).map(f64::from)))
+                .has_more(move || !loading.get())
+                .on_load_more(move || {
+                    loads.update(|n| *n += 1);
+                    loading.set(true);
+                }),
+        )
+}
+
+#[test]
+fn a_load_that_fails_is_not_repeated() {
+    let mut app = start::<LoadFails>();
+    app.wait_for("text:loads:1 loading:true").unwrap();
+    app.press("text:Fail").unwrap();
+    app.wait_for("text:loads:1 loading:false").unwrap();
+    app.settle();
+    assert!(
+        app.screen().texts().contains(&"loads:1 loading:false"),
+        "{:?}",
+        app.screen().texts()
+    );
 }

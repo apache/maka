@@ -24,6 +24,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `line_numbers.rs` | The gutter's line numbers: `EditorLineNumbers` (`true`, `false` or a function), the texts a function gave for the lines made, the width that holds them |
 | `touch.rs` | Touch selection: taps, double taps and long presses, the range a touch made, its handles and their drags, the edit menu's `onContextMenu` (`EditorRect`) |
 | `buffer.rs` | The text: a `ropey::Rope`, edits as change lists, undo / redo with grouping, UTF-16 positions, the lines each change touched (`LineSpan`) |
+| `edit_log.rs` | `onChange`'s `edits`: the change lists since the last report as separate ranges of the text before them |
 | `types.rs` | `Point`, `Selection`, `Selections` (the primary one, the newest, kept apart), the trait `RowLayout` the moves use |
 | `movement.rs` | Graphemes, words and their parts (camelCase, snake_case), paragraphs, smart Home / End, vertical moves keeping their x, matching and enclosing brackets |
 | `commands.rs` | `Command`, `Editing`: every editing command at every selection, typing (auto-close, step-over, outdent), paste, copy, cut; `commands/selecting.rs` (the previous occurrence, splitting into lines) and `commands/transforms.rs` (sorting lines, case, trailing whitespace, block comments) |
@@ -402,6 +403,9 @@ TextMate scopes onto the kinds. A registered highlighter for a built-in language
 
 `onChange` carries the text as a `SharedString`, built once per version of the buffer: the same text is not built
 again for the echo of a controlled `value`. Building it is the one cost of an edit that grows with the text.
+
+Its `edits` come from `edit_log.rs`: the `Change`s since the last report, merged into ranges of the text the app knew
+then, whose rope is kept (shared) for their lines and columns. A `value` the app sets starts the log again.
 
 ### Search
 

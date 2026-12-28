@@ -26,7 +26,7 @@
 //! runs/modes, child/worker sessions, non-local or non-interactive triggers,
 //! unattended non-human wakeups, and IM channel turns without interactive
 //! desktop confirmation), then follow the human approval model aligned with
-//! `mcp/tools.rs`. MakaBot mutations and mixed-provenance turns always require
+//! `mcp/tools.rs`. MakaBaka mutations and mixed-provenance turns always require
 //! explicit confirmation even under `DangerFullAccess`.
 
 use crate::owner::{Owner, access::RunAccess};
@@ -255,10 +255,10 @@ const CHANNEL_DENIED_REASON: &str = "Application settings cannot be modified fro
 
 fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
     match origin {
-        MessageOrigin::DiscoveryReport { .. } => {
+        MessageOrigin::Discovery { .. } | MessageOrigin::DiscoveryReport { .. } => {
             "Application settings cannot be modified during discovery patrols or reports."
         }
-        MessageOrigin::BotWorker { .. } => {
+        MessageOrigin::BakaWorker { .. } => {
             "Application settings cannot be modified from worker wakeups."
         }
         MessageOrigin::Automation { .. } => {
@@ -285,7 +285,7 @@ fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
 fn evaluate_workspace_policy(
     spec_sandbox: &maka_sandbox::Sandbox,
     access: WorkspaceAccess,
-    is_bot: bool,
+    is_baka: bool,
 ) -> SettingsMutationPolicy {
     if !crate::mcp::floor_allows_mcp(spec_sandbox) {
         SettingsMutationPolicy::Denied(
@@ -295,8 +295,8 @@ fn evaluate_workspace_policy(
         SettingsMutationPolicy::Denied(
             "Application settings cannot be modified in read-only mode.".into(),
         )
-    } else if is_bot {
-        // Security invariant: MakaBot must never silently mutate Host settings,
+    } else if is_baka {
+        // Security invariant: MakaBaka must never silently mutate Host settings,
         // even when operating under DangerFullAccess.
         SettingsMutationPolicy::RequireApproval
     } else if matches!(spec_sandbox, maka_sandbox::Sandbox::Disabled)
@@ -373,7 +373,7 @@ fn classify_turn_messages(
 
 async fn workspace_mutation_policy(
     access: &RunAccess,
-    is_bot: bool,
+    is_baka: bool,
 ) -> Result<SettingsMutationPolicy, String> {
     let live = access
         .live_configuration()
@@ -382,7 +382,7 @@ async fn workspace_mutation_policy(
     Ok(evaluate_workspace_policy(
         &access.spec().permission_ceiling.sandbox,
         live.permissions.access,
-        is_bot,
+        is_baka,
     ))
 }
 
@@ -533,11 +533,11 @@ async fn prepare_mutation_policy(
         .await
         .map_err(|error| error.to_string())?;
     let spec = access.spec();
-    let is_bot = owner.is_bot_session(&spec.session_id).await?;
+    let is_baka = owner.is_baka_session(&spec.session_id).await?;
     let policy = evaluate_workspace_policy(
         &spec.permission_ceiling.sandbox,
         live.permissions.access,
-        is_bot,
+        is_baka,
     );
     if matches!(policy, SettingsMutationPolicy::Denied(_)) {
         return Ok(policy);
@@ -622,11 +622,11 @@ async fn verify_execution_policy(
     if approved {
         access.require_execution().await?;
     }
-    let is_bot = owner
-        .is_bot_session(&access.spec().session_id)
+    let is_baka = owner
+        .is_baka_session(&access.spec().session_id)
         .await
         .map_err(ToolError::Failed)?;
-    match workspace_mutation_policy(access, is_bot)
+    match workspace_mutation_policy(access, is_baka)
         .await
         .map_err(ToolError::Failed)?
     {
@@ -1085,7 +1085,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_turn_messages(
-                &[TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                &[TurnMessageProvenance::NonHuman(MessageOrigin::BakaWorker {
                     session_id: "worker-1".into(),
                     run_id: None,
                 })],
@@ -1093,17 +1093,26 @@ mod tests {
             ),
             SettingsMutationPolicy::Denied(reason) if reason.contains("worker")
         ));
-        assert!(matches!(
-            classify_turn_messages(
-                &[TurnMessageProvenance::NonHuman(
-                    MessageOrigin::DiscoveryReport {
-                        session_id: "disc-1".into(),
-                    }
-                )],
-                SettingsMutationPolicy::RequireApproval
-            ),
-            SettingsMutationPolicy::Denied(reason) if reason.contains("discovery")
-        ));
+        for origin in [
+            MessageOrigin::Discovery {
+                task_id: "task-1".into(),
+                title: "Check releases".into(),
+            },
+            MessageOrigin::DiscoveryReport {
+                session_id: "disc-1".into(),
+            },
+        ] {
+            let messages = [TurnMessageProvenance::NonHuman(origin)];
+            for base in [
+                SettingsMutationPolicy::AllowDirect,
+                SettingsMutationPolicy::RequireApproval,
+            ] {
+                assert!(matches!(
+                    classify_turn_messages(&messages, base),
+                    SettingsMutationPolicy::Denied(reason) if reason.contains("discovery")
+                ));
+            }
+        }
         assert!(matches!(
             classify_turn_messages(
                 &[TurnMessageProvenance::Channel],
@@ -1114,7 +1123,7 @@ mod tests {
         assert!(matches!(
             classify_turn_messages(
                 &[
-                    TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                    TurnMessageProvenance::NonHuman(MessageOrigin::BakaWorker {
                         session_id: "worker-1".into(),
                         run_id: None,
                     }),
@@ -1127,7 +1136,7 @@ mod tests {
         assert_eq!(
             classify_turn_messages(
                 &[
-                    TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
+                    TurnMessageProvenance::NonHuman(MessageOrigin::BakaWorker {
                         session_id: "worker-1".into(),
                         run_id: None,
                     }),
@@ -1283,7 +1292,7 @@ mod tests {
                 UPDATE,
                 json!({
                     "expectedRevision": 2,
-                    "memory": { "agentReadEnabled": true },
+                    "memory": { "agentReadEnabled": false },
                     "compactionPrompt": "   "
                 }),
             )
@@ -1457,7 +1466,7 @@ mod tests {
             fx.wait_done(&session_full, &direct).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 3);
-            assert!(policy.policy.memory.agent_read_enabled);
+            assert!(!policy.policy.memory.agent_read_enabled);
             assert_eq!(policy.policy.compaction_prompt, None);
 
             let spawn = fx.send(&session_full, json!("spawn-child")).await;
@@ -1496,12 +1505,12 @@ mod tests {
         .expect("settings tools boundary test timed out");
     }
 
-    async fn bot_plan(
+    async fn baka_plan(
         script: Arc<Script>,
         request: NormalizedRequest,
         n: usize,
     ) -> Option<TurnPlan> {
-        use crate::owner::bot::{SEND_USER, SLEEP};
+        use crate::owner::baka::{SEND_USER, SLEEP};
         let user = last_user(&request);
         if !request.tools.iter().any(|tool| tool.name == SEND_USER) {
             return reply(if user.contains("unattended-worker-job") {
@@ -1532,7 +1541,7 @@ mod tests {
             )
         };
 
-        if user.contains("bot-steer-change-to-fr") {
+        if user.contains("baka-steer-change-to-fr") {
             return match tools_after_last_user(&request) {
                 0 => tool_call(format!("call-steer-get-{n}"), GET, json!({})),
                 1 => update("fr"),
@@ -1543,7 +1552,7 @@ mod tests {
             if let Ok(value) = serde_json::from_str::<Value>(output)
                 && let Some(worker) = value["session"]["id"].as_str()
             {
-                let job = if user.contains("bot-spawn-unattended-worker") {
+                let job = if user.contains("baka-spawn-unattended-worker") {
                     "unattended-worker-job"
                 } else {
                     "steered-worker-job"
@@ -1566,33 +1575,33 @@ mod tests {
             }
             return update("es");
         }
-        if user.contains("bot-approve-full-access") {
+        if user.contains("baka-approve-full-access") {
             tool_call(
-                format!("call-bot-upd-allow-{n}"),
+                format!("call-baka-upd-allow-{n}"),
                 UPDATE,
                 json!({ "language": "zh-CN", "shell": { "titles": false } }),
             )
-        } else if user.contains("bot-deny-full-access") {
+        } else if user.contains("baka-deny-full-access") {
             tool_call(
-                format!("call-bot-upd-deny-{n}"),
+                format!("call-baka-upd-deny-{n}"),
                 UPDATE,
                 json!({ "personalization": { "displayName": "Blocked" } }),
             )
-        } else if user.contains("bot-spawn-unattended-worker") {
+        } else if user.contains("baka-spawn-unattended-worker") {
             tool_call(
-                format!("call-bot-create-w1-{n}"),
+                format!("call-baka-create-w1-{n}"),
                 "SessionCreate",
                 json!({ "title": "Worker 1: unattended" }),
             )
-        } else if user.contains("bot-spawn-steered-worker") {
+        } else if user.contains("baka-spawn-steered-worker") {
             tool_call(
-                format!("call-bot-create-w2-{n}"),
+                format!("call-baka-create-w2-{n}"),
                 "SessionCreate",
                 json!({ "title": "Worker 2: steered" }),
             )
         } else if user.contains("UNATTENDED_WORKER_DONE") {
             update("de")
-        } else if user.contains("STEERED_WORKER_DONE") && !any_user("bot-steer-change-to-fr") {
+        } else if user.contains("STEERED_WORKER_DONE") && !any_user("baka-steer-change-to-fr") {
             script.pause().await;
             send_user("Worker 2 finished.")
         } else if any_user("channel-change-settings") {
@@ -1607,12 +1616,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bot_settings_update_requires_confirmation_even_in_full_access_and_guards_unattended_turns()
+    async fn baka_settings_update_requires_confirmation_even_in_full_access_and_guards_unattended_turns()
      {
         tokio::time::timeout(Duration::from_secs(45), async {
             const PROVIDER: &str = "community.channel.settings_boundary";
             let (script, worker_woke, release_worker) = Script::new();
-            let fx = Boundary::open(mock_ai(script.clone(), bot_plan).await, true).await;
+            let fx = Boundary::open(mock_ai(script.clone(), baka_plan).await, true).await;
             assert!(matches!(
                 fx.config
                     .set_chat_defaults(
@@ -1627,22 +1636,22 @@ mod tests {
             ));
             let opened = fx
                 .mutate(
-                    "openBot",
+                    "openBaka",
                     json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
                 )
                 .await;
             assert_eq!(opened["kind"], "opened", "{opened}");
-            let bot = opened["sessionId"]
+            let baka = opened["sessionId"]
                 .as_str()
-                .expect("bot session id")
+                .expect("baka session id")
                 .to_owned();
 
             fx.send(
-                &bot,
-                json!({ "message": "bot-approve-full-access", "backend": fx.backend() }),
+                &baka,
+                json!({ "message": "baka-approve-full-access", "backend": fx.backend() }),
             )
             .await;
-            let (request_id, method) = fx.approval(&bot).await;
+            let (request_id, method) = fx.approval(&baka).await;
             assert!(
                 method.contains(r#"language: "auto" -> "zh-CN""#)
                     && method.contains("shell.titles: true -> false"),
@@ -1652,8 +1661,8 @@ mod tests {
             assert_eq!(policy.revision, 1);
             assert_eq!(policy.policy.language, None);
             assert!(policy.policy.shell.titles);
-            fx.respond(&bot, &request_id, "allow").await;
-            fx.wait_idle(&bot).await;
+            fx.respond(&baka, &request_id, "allow").await;
+            fx.wait_idle(&baka).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 2);
             assert_eq!(
@@ -1662,16 +1671,16 @@ mod tests {
             );
             assert!(!policy.policy.shell.titles);
 
-            fx.send(&bot, json!("bot-deny-full-access")).await;
-            fx.decide(&bot, "deny").await;
-            fx.wait_idle(&bot).await;
+            fx.send(&baka, json!("baka-deny-full-access")).await;
+            fx.decide(&baka, "deny").await;
+            fx.wait_idle(&baka).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 2);
             assert_eq!(policy.policy.personalization.display_name, "");
 
-            fx.send(&bot, json!("bot-spawn-unattended-worker")).await;
+            fx.send(&baka, json!("baka-spawn-unattended-worker")).await;
             script.wait_for("session completion notifications").await;
-            fx.wait_idle(&bot).await;
+            fx.wait_idle(&baka).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 2);
             assert_eq!(
@@ -1679,17 +1688,17 @@ mod tests {
                 Some(LanguagePreference::from_locale("zh-CN"))
             );
 
-            fx.send(&bot, json!("bot-spawn-steered-worker")).await;
+            fx.send(&baka, json!("baka-spawn-steered-worker")).await;
             worker_woke.await.expect("worker wakeup started");
             fx.send(
-                &bot,
-                json!({ "message": "bot-steer-change-to-fr", "delivery": "steer" }),
+                &baka,
+                json!({ "message": "baka-steer-change-to-fr", "delivery": "steer" }),
             )
             .await;
             let _ = release_worker.send(());
-            let method = fx.decide(&bot, "allow").await;
+            let method = fx.decide(&baka, "allow").await;
             assert!(method.contains(r#"language: "zh-CN" -> "fr""#), "{method}");
-            fx.wait_idle(&bot).await;
+            fx.wait_idle(&baka).await;
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 3);
             assert_eq!(
@@ -1798,7 +1807,7 @@ mod tests {
             assert!(script.count("messaging channels").await >= 1);
             assert_eq!(fx.policy().await.revision, 3);
 
-            fx.wait_idle(&bot).await;
+            fx.wait_idle(&baka).await;
             assert!(matches!(
                 fx.config
                     .remove_channel(
@@ -1812,19 +1821,19 @@ mod tests {
                     .expect("remove channel"),
                 Updated::Applied { .. }
             ));
-            let observed = fx.query("observe", json!({ "sessionId": bot })).await;
+            let observed = fx.query("observe", json!({ "sessionId": baka })).await;
             let source_run = observed["latestRunId"].as_str().expect("latestRunId");
             let execution = fx
                 .query(
                     "execution",
-                    json!({ "sessionId": bot, "runId": source_run }),
+                    json!({ "sessionId": baka, "runId": source_run }),
                 )
                 .await;
             let continued = fx
                 .mutate(
                     "continueRun",
                     json!({
-                        "sessionId": bot,
+                        "sessionId": baka,
                         "sourceRunId": source_run,
                         "sourceHighWater": execution["execution"]["highWater"],
                         "model": {
@@ -1837,7 +1846,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(continued["kind"], "started", "{continued}");
-            fx.wait_idle(&bot).await;
+            fx.wait_idle(&baka).await;
             assert!(script.count("messaging channels").await >= 2);
             let policy = fx.policy().await;
             assert_eq!(policy.revision, 3);
@@ -1847,6 +1856,6 @@ mod tests {
             );
         })
         .await
-        .expect("bot settings boundary test timed out");
+        .expect("baka settings boundary test timed out");
     }
 }

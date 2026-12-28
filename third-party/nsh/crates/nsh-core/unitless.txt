@@ -123,7 +123,7 @@ ops::CoalescedSample.tilt_x                                      # a pen tilt in
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.timestamp                                   # time
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
-core::viewport::Core::scroll_listener ->                         # time and a zoom scale factor (the sizes it gives are typed)
+core::viewport::ScrollListenerSnapshot                           # time and a zoom scale factor (the sizes it gives are typed)
 core::config::Core::set_font_scale(scale)                        # a font scale factor
 core::viewport::Core::set_zoom(scale)                            # a zoom scale factor
 core::ui_scale::Core::set_ui_scale(scale)                        # a UI scale factor
@@ -316,8 +316,13 @@ scroll::wheel_end(vx)                                            # a velocity, p
 scroll::wheel_end(vy)                                            # a velocity, points per second
 scroll::wheel_glide::Glide::end ->                               # time
 scroll::wheel_glide::Glide::new(now)                             # time
+scroll::wheel_glide::Glide::notch(now)                           # time
 scroll::wheel_glide::Glide::retargeted(now)                      # time
 scroll::wheel_glide::Glide::value(now)                           # time
+scroll::wheel_glide::Notches.count                               # a number of notches
+scroll::wheel_glide::Notches.time                                # time (milliseconds)
+scroll::wheel_glide::Notches::new(count)                         # a number of notches
+scroll::wheel_glide::Notches::new(time)                          # time (milliseconds)
 selection::ListedText.zoom                                       # a zoom scale factor
 selection::TextTree::content_offset ->                           # a zoom scale factor (the offset it gives is typed)
 shader::UniformValue::Number.0                                  # a uniform's value, whatever the app's program makes of it

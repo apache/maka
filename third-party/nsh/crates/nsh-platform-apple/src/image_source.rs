@@ -100,6 +100,12 @@ pub fn image_size(source: &CGImageSource, index: usize) -> (u32, u32) {
     Properties::of(source, index).size()
 }
 
+/// Whether image `index` of `source` displays as it is stored: no EXIF
+/// orientation turns or mirrors it.
+pub fn is_upright(source: &CGImageSource, index: usize) -> bool {
+    Properties::of(source, index).orientation <= 1
+}
+
 /// What choosing and sizing an image reads of its properties, read at once.
 #[derive(Default)]
 struct Properties {

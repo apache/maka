@@ -796,6 +796,144 @@ mount(() => Greeting({ name: "Ada" }, { hello: "Hello" }));
     assert_eq!(screen.texts(), ["Hello Ada"]);
 }
 
+/// Top-level capitalized functions returning components (factories and
+/// higher-order components) return the component itself rather than a hot
+/// memo accessor, and edits to the factory rerun its callers in place.
+#[test]
+fn component_factories_render_and_hot_update() {
+    let speaker = r#"
+import { Text } from "nsh";
+export function Speaker(name: string) {
+  return (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+}
+export const Whisper = (name: string) => (props: { line: string }) =>
+  <Text>{`whisper ${name}: ${props.line}`}</Text>;
+"#;
+    let app = r#"
+import { mount, signal, Text, View } from "nsh";
+import { Speaker, Whisper } from "./Speaker";
+
+function Note(tag: string) {
+  return (props: { line: string }) => <Text>{`note ${tag}: ${props.line}`}</Text>;
+}
+
+const Mio = Speaker("Mio");
+const Rin = Whisper("Rin");
+const Dawn = Note("dawn");
+const taps = signal(0);
+
+mount(() => (
+  <View>
+    <Mio line="hello" />
+    <Dawn line="quiet" />
+    <Text onPress={() => taps.set(taps() + 1)}>taps {taps()}</Text>
+    <Rin line="psst" />
+  </View>
+));
+"#;
+    let dir = std::env::temp_dir().join(format!("nsh-hot-factory-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Speaker.tsx"), speaker).unwrap();
+    std::fs::write(dir.join("App.tsx"), app).unwrap();
+
+    let mut bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ))
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
+    let control = engine.control();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio: hello",
+            "note dawn: quiet",
+            "taps 0",
+            "whisper Rin: psst",
+        ]
+    );
+
+    control.dispatch_event(
+        screen.find("taps").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio: hello",
+            "note dawn: quiet",
+            "taps 1",
+            "whisper Rin: psst",
+        ]
+    );
+
+    // Editing the exported factory module reruns its importer in place so
+    // `Mio` and `Rin` are recreated with the updated implementations while
+    // kept state (`taps`) stays.
+    std::fs::write(
+        dir.join("Speaker.tsx"),
+        speaker
+            .replace("whisper ${name}:", "whisper ${name} -")
+            .replace("${name}: ${props.line}", "${name} says ${props.line}"),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio says hello",
+            "note dawn: quiet",
+            "taps 1",
+            "whisper Rin - psst",
+        ]
+    );
+
+    // Editing a factory in the entry module updates the component it makes too.
+    std::fs::write(
+        dir.join("App.tsx"),
+        app.replace("note ${tag}:", "note ${tag}!"),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(
+        screen.texts(),
+        [
+            "Mio says hello",
+            "note dawn! quiet",
+            "taps 1",
+            "whisper Rin - psst",
+        ]
+    );
+    assert!(failed.try_recv().is_err(), "no update needed a reload");
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An import that fails after its `await` fails the cycle's run: the
 /// failure is reported, and nothing waits for it forever.
 #[test]

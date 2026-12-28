@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use nsh_core::{
     Bounds, EventKind, NodeId, Point, Points,
-    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
+    selection::{
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame, marker_of,
+    },
 };
 use ratatui_core::{
     buffer::Buffer,
@@ -157,6 +159,16 @@ impl SelectionTexts for Texts<'_> {
     }
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.geometry[i].text_frame.expect("text geometry")
+    }
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        let frame = self.frame(i);
+        let margins = self
+            .tree
+            .get(self.geometry[i].id)
+            .map_or((Points::ZERO, Points::ZERO), |view| {
+                view.props.selection_margins
+            });
+        expand_hit_frame(frame, margins)
     }
     fn marker(&self, i: usize) -> Option<&str> {
         self.markers[i].as_deref()

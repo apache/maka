@@ -115,7 +115,7 @@ test('a press passed on to a covered input places its caret', { skip: !chromium 
     const output = execFileSync(chromium, [
       '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
       '--virtual-time-budget=10000', '--dump-dom', pathToFileURL(join(dir, 'index.html')).href,
-    ], { encoding: 'utf8', timeout: 60000 });
+    ], { encoding: 'utf8', timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     assert.match(output, /data-result="pass"/, output.match(/data-error="([^"]*)"/)?.[1] ?? output.slice(0, 500));
   } finally {
     await rm(dir, { recursive: true, force: true });

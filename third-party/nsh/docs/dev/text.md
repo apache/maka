@@ -126,6 +126,14 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
+  on macOS and iOS then moves all its lines together to the device pixel a browser has them on
+  (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
+  above them down to one, the font's line gap left out, which CoreText adds below the line), so 12/16 text of the system
+  font stands at 12.5 on a 2x screen, not at 13. The lines' boxes stay, and with them the carets and selections. An
+  attachment that would stick out of its line, or that grows it, keeps the whole text where CoreText placed it. The
+  engine reads the screen's scale from the `DeviceScale` it shares with its surface, which sets it before it tells the
+  core of a new pixel ratio; the core then prepares every text again (`Core::pixel_ratio_changed`).
 - A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
   AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
   out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
@@ -293,7 +301,8 @@
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
   text is mounted with the layout, so a word fading in, or shown after waiting hidden, costs one draw, not a new layout
   of its paragraph. macOS draws again only the lines of the characters drawn otherwise
-  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again.
+  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again; the terminal
+  keeps its measurements then, as a span cut there never changes a width (`TextEngine::shapes_across_paint_spans`).
 - **Span states**: a nested `<Text>` has no view to report its interaction states, so the core takes them from the
   events of its link. A span whose classes or state styles read `hover:` is a link hearing `MouseEnter` /
   `MouseLeave` (as a hinted one: no press, no stop of Tab, none inside a span taking presses), and a link reading

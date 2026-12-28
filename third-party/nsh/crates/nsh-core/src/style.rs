@@ -61,7 +61,8 @@ impl Color {
     }
 
     /// Parses a CSS color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
-    /// `oklch()`, `oklab()` or a CSS named color.
+    /// `oklch()`, `oklab()`, a CSS named color or a `color-mix()` of any of
+    /// them (color functions nested at most 64 deep).
     pub fn parse(s: &str) -> Option<Color> {
         crate::css::color(s)
     }

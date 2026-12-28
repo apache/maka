@@ -595,15 +595,28 @@ fn set(element: &mut Element, key: &str, value: String) {
     }
 }
 
+/// Sets whether the `<uses-feature>` `element` is required, which is what
+/// leaving the attribute out says.
+fn require(element: &mut Element, required: bool) {
+    let key = "android:required";
+    element.attributes.retain(|(k, _)| k != key);
+    if !required {
+        element
+            .attributes
+            .push((key.to_owned(), "false".to_owned()));
+    }
+}
+
 /// What [`super::manifest_xml`] adds to the manifest, as text.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Additions {
     /// After NSH's and the app's explicit permissions: merged crate and
     /// library permissions and features.
     pub(super) top: String,
-    /// Whether crate-owned permissions from `apk.permissions` were merged
-    /// into `top` alongside AAR libraries (so `manifest_xml` emits only NSH
-    /// built-ins and explicit app permissions before `top`).
+    /// Whether crate-owned permissions from `apk.permissions` and all of
+    /// `apk.features` were merged into `top` alongside AAR libraries (so
+    /// `manifest_xml` emits only NSH built-ins and explicit app permissions
+    /// before `top`).
     pub(super) merged_crate_permissions: bool,
     /// In `<queries>`, after NSH's text actions.
     pub(super) queries: String,
@@ -685,6 +698,19 @@ pub(super) fn additions(
         let from = format!("{owner} (`[package.metadata.nsh]` `android.permissions`)");
         add(&mut top, element, &from)?;
     }
+    for feature in apk.features {
+        let mut element = Element {
+            name: "uses-feature".to_owned(),
+            attributes: vec![("android:name".to_owned(), feature.name.clone())],
+            children: Vec::new(),
+        };
+        require(&mut element, feature.required);
+        let from = match &feature.owner {
+            Some(owner) => format!("{owner} (`[package.metadata.nsh]` `android.features`)"),
+            None => "nsh.json `android.features`".to_owned(),
+        };
+        add(&mut top, element, &from)?;
+    }
     for element in crates(apk.queries)? {
         add(&mut queries, element, CRATES)?;
     }
@@ -709,6 +735,18 @@ pub(super) fn additions(
         }
         for element in parts.application {
             add(&mut application, element, &from)?;
+        }
+    }
+    // Merged as any other, for what else a library says of the feature (its
+    // version); whether the app requires it is the app's to say.
+    for feature in apk.features.iter().filter(|f| f.owner.is_none()) {
+        for merging in &mut top {
+            let element = &mut merging.element;
+            if element.name == "uses-feature"
+                && element.attribute("android:name") == Some(feature.name.as_str())
+            {
+                require(element, feature.required);
+            }
         }
     }
     let mut additions = Additions {
@@ -1314,6 +1352,7 @@ mod tests {
             manifest_placeholders: None,
             permissions: &[],
             permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
@@ -1355,6 +1394,64 @@ mod tests {
         let added = additions(&apk, &placeholders, vec![(parts, FROM.into())]).unwrap();
         assert!(!added.top.contains("BLUETOOTH_SCAN"), "{}", added.top);
         assert!(added.top.contains("BLUETOOTH_CONNECT"), "{}", added.top);
+    }
+
+    #[test]
+    fn features_join_the_libraries_and_the_app_says_which_are_required() {
+        let feature = |name: &str, required, owner: Option<&str>| crate::package::AndroidFeature {
+            name: name.into(),
+            required,
+            owner: owner.map(str::to_owned),
+        };
+        let features = [
+            feature("android.hardware.camera", false, None),
+            feature("android.hardware.nfc", true, None),
+            feature("android.hardware.location", false, Some("maps")),
+            feature("android.hardware.microphone", false, Some("maps")),
+        ];
+        let mut apk = test_apk();
+        apk.features = &features;
+        let placeholders = Placeholders::new(apk.package, None);
+        let written = |libraries| {
+            let added = additions(&apk, &placeholders, libraries).unwrap();
+            super::super::manifest_xml(&apk, &added, false)
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("<uses-feature"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            written(Vec::new()),
+            [
+                r#"<uses-feature android:name="android.hardware.camera" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.nfc" />"#,
+                r#"<uses-feature android:name="android.hardware.location" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.microphone" android:required="false" />"#,
+            ]
+        );
+
+        // The library requires three of them: the app's word on the camera
+        // stands, the crate's on the location does not.
+        let mut parts = Parts::default();
+        for xml in [
+            r#"<uses-feature android:name="android.hardware.camera" android:version="2" />"#,
+            r#"<uses-feature android:name="android.hardware.nfc" android:required="false" />"#,
+            r#"<uses-feature android:name="android.hardware.location" />"#,
+            r#"<uses-feature android:glEsVersion="0x00030000" android:required="true" />"#,
+        ] {
+            parts.top.push(element(xml));
+        }
+        assert_eq!(
+            written(vec![(parts, FROM.into())]),
+            [
+                r#"<uses-feature android:name="android.hardware.camera" android:version="2" android:required="false" />"#,
+                r#"<uses-feature android:name="android.hardware.nfc" />"#,
+                r#"<uses-feature android:name="android.hardware.location" />"#,
+                r#"<uses-feature android:name="android.hardware.microphone" android:required="false" />"#,
+                r#"<uses-feature android:glEsVersion="0x00030000" android:required="true" />"#,
+            ]
+        );
     }
 
     #[test]

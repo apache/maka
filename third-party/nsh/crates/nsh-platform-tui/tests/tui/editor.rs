@@ -190,7 +190,7 @@ fn Typed() -> impl IntoElement {
             editor()
                 .default_value(SharedString::from(TEXT))
                 .on_focus(move |_: &()| focused.set("yes"))
-                .on_change(move |next: &SharedString| value.set(next.clone()))
+                .on_change(move |e: &nsh_base::EditorChange| value.set(e.value.clone()))
                 .flex_1(),
         )
 }

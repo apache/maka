@@ -2650,6 +2650,44 @@ fn a_dialog_passes_over_a_disabled_auto_focus_field() {
     }
 }
 
+/// The app's `focus()` of a disabled field goes nowhere, so the dialog's
+/// first control takes the focus as if it had not asked.
+#[test]
+fn a_dialog_passes_over_a_disabled_field_the_app_focuses() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_viewport(size(px(800.0), px(600.0)));
+    // A dialog (2) with a disabled field (3) before another (4).
+    for (id, parent, tag) in [
+        (2, ROOT_ID, Tag::Modal),
+        (3, 2, Tag::Input),
+        (4, 2, Tag::Input),
+    ] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.apply(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.apply(Op::SetProp {
+        id: 3,
+        prop: crate::ops::Prop::Native(crate::NativeProp::Disabled(true)),
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 3,
+        command: Command::Focus,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(focus_commands(&batch), [4]);
+}
+
 #[test]
 fn a_dialog_passes_over_an_unfocusable_auto_focus_field() {
     let batch = dialog_focus_batch(&Root::of::<UnfocusableAutoFocusDialog>());

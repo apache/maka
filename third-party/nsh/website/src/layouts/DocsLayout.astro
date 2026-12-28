@@ -66,7 +66,8 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
           {ui(locale, page.translated ? 'notice' : 'fallback')} <a href={english?.href} hreflang="en">{ui(locale, 'original')}</a>
         </p>
       )}
-      <article class="doc-content" data-pagefind-body>
+      {/* A page not translated yet holds the English text: indexed, a search found it once per language. */}
+      <article class="doc-content" data-pagefind-body={page.translated ? '' : undefined}>
         <header class="doc-header">
           {kicker && <p class="doc-header__kicker" data-pagefind-ignore>{kicker}</p>}
           <h1 data-pagefind-meta="title">{page.title}</h1>
@@ -106,43 +107,11 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
 </BaseLayout>
 
 <script>
+  import { addCopyButton } from '../lib/code-copy';
   import { initDemos } from '../lib/demo-client';
   import { initCodeTabs } from '../lib/code-tabs-client';
-  import { playSound } from '../lib/sound';
 
-  const copyIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
-  const checkIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
-  const isZh = document.documentElement.lang === 'zh-CN';
-  const copyLabel = isZh ? '复制代码' : 'Copy code';
-  const copiedLabel = isZh ? '已复制' : 'Copied';
-
-  for (const pre of document.querySelectorAll<HTMLPreElement>('.doc-content pre')) {
-    const code = pre.querySelector('code');
-    if (!code) continue;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'doc-code-copy';
-    button.setAttribute('aria-label', copyLabel);
-    button.innerHTML = copyIcon;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    button.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(code.textContent ?? '');
-        playSound('success', 0.3);
-        button.dataset.copied = '';
-        button.setAttribute('aria-label', copiedLabel);
-        button.innerHTML = checkIcon;
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          delete button.dataset.copied;
-          button.setAttribute('aria-label', copyLabel);
-          button.innerHTML = copyIcon;
-        }, 1600);
-      } catch {}
-    });
-    // A demo's code fades at its edges, and that mask would hide a button in the bar above it.
-    (pre.closest('.demo--source-only') ?? pre).append(button);
-  }
+  for (const pre of document.querySelectorAll<HTMLPreElement>('.doc-content pre')) addCopyButton(pre);
 
   initCodeTabs();
   initDemos();

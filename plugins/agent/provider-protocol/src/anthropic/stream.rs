@@ -344,20 +344,12 @@ impl Stream {
             Chunk::MessageStop => {
                 self.lifecycle = Lifecycle::Idle;
                 if self.end.stop_reason.as_deref() == Some("model_context_window_exceeded") {
-                    // Input and output filled the context window: an overflow, not an output limit.
                     events.push(Event::ProviderError {
                         // Invalid aggregate counters do not change the overflow error.
                         usage: response::finish::normalized_usage(&self.usage)
                             .ok()
                             .map(Box::new),
-                        error: output::ProviderError {
-                            message: Some("The response filled the model context window.".into()),
-                            kind: Some("model_context_window_exceeded".into()),
-                            code: None,
-                            status: None,
-                            retryable: None,
-                            data: Value::Null,
-                        },
+                        error: output::ProviderError::context_window_filled(),
                     });
                 } else {
                     let finish = response::finish::from_usage(

@@ -258,7 +258,7 @@ impl Decor {
                 .map(|t| NSNumber::new_f64(*t))
                 .collect();
             let animation = CAKeyframeAnimation::animationWithKeyPath(Some(ns_string!("contents")));
-            // SAFETY: an array of CGImages, valid `contents` values.
+            // SAFETY: an array of IOSurfaces or CGImages, valid `contents` values.
             unsafe { animation.setValues(Some(&NSArray::from_retained_slice(&values))) };
             animation.setKeyTimes(Some(&NSArray::from_retained_slice(&times)));
             // SAFETY: an immutable Core Animation constant.
@@ -271,7 +271,7 @@ impl Decor {
                 // Leave the last frame on the model layer when Core Animation
                 // removes the animation. Tint masks still use the first frame.
                 quiet(|| {
-                    // SAFETY: each value is a CGImage suitable for layer contents.
+                    // SAFETY: each value is an IOSurface or a CGImage, valid layer contents.
                     unsafe { layer.setContents(values.last().map(|frame| &**frame)) };
                 });
             }

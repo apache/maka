@@ -854,6 +854,9 @@ pub(crate) struct Mounter {
     batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// Those of them placed without an animation, where a move the batch
+    /// gives them starts: a shared element at its pair's frame.
+    placed: Vec<NodeId>,
     /// The inputs whose value from JS the current batch dropped as stale:
     /// a selection JS set with it in the batch is stale too (its offsets
     /// are for the text JS had, not for what the user typed since).
@@ -1073,6 +1076,7 @@ impl Mounter {
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
+            placed: Vec::new(),
             stale_values: Vec::new(),
             leaving: Vec::new(),
             leaving_run: 0,
@@ -1187,6 +1191,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.created.clear();
+        self.placed.clear();
         self.stale_values.clear();
         self.finish_navigation();
         self.batch_motion = 0.0;
@@ -2044,13 +2049,16 @@ impl Mounter {
                 // A shared element's move clips its children, and may scale
                 // them, until it ends; any other frame ends that.
                 let update = self.layout_animation.and_then(|a| a.update);
+                if update.is_none() && self.created.contains(&id) {
+                    self.placed.push(id);
+                }
                 let followed = self.follow_content(id, content, update.is_some());
                 if let Some(s) = self.slot(id) {
                     let view = s.native.view();
                     let from = view.bounds().size;
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
-                        Some(t) if !self.created.contains(&id) && from != CGSize::ZERO => {
+                        Some(t) if !self.appears(id) && from != CGSize::ZERO => {
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).
@@ -2197,7 +2205,12 @@ impl Mounter {
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
                 if let Some(root) = self.slot(nsh_core::ROOT_ID) {
-                    crate::system::set_appearance(appearance, root.native.view());
+                    let view = root.native.view();
+                    let apply = || crate::system::set_appearance(appearance, view);
+                    match view.downcast_ref::<crate::surface::RootView>() {
+                        Some(root) => root.with_app_appearance(apply),
+                        None => apply(),
+                    }
                 }
             }
             MountItem::LayoutDirection { rtl } => {
@@ -2898,7 +2911,7 @@ impl Mounter {
                 video.capture_frame(&request, time);
             }
             (Command::Focus | Command::FocusInPlace, Native::Input(input)) => {
-                input.editor_view().becomeFirstResponder();
+                crate::input::take_asked_focus(input.editor_view());
                 crate::keyboard::request_focus(input.editor_view());
             }
             (Command::Blur, Native::Input(input)) => {
@@ -6732,6 +6745,9 @@ impl Mounter {
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
         s.disabled = props.accessibility.state.disabled;
+        if let Native::Input(input) = &s.native {
+            input.set_disabled(props.disabled);
+        }
         s.key_parent = props.key_parent;
         s.long_press_delay = props.long_press_delay;
         s.pan_scroll_handoff = props.pan_scroll_handoff;
@@ -7476,6 +7492,12 @@ impl Mounter {
         }
     }
 
+    /// Whether an animated frame puts view `id` in its place at once: it is
+    /// new in this batch, and the core did not place it where a move starts.
+    fn appears(&self, id: NodeId) -> bool {
+        self.created.contains(&id) && !self.placed.contains(&id)
+    }
+
     /// Fades or grows in the views a layout animation created.
     fn animate_appearing(&mut self, animation: &LayoutAnimation) {
         let Some(t) = animation.create else { return };
@@ -7523,11 +7545,11 @@ impl Mounter {
         content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
         animates: bool,
     ) -> Option<(nsh_core::SharedResize, nsh_core::Size<Points>, u64)> {
-        let created = self.created.contains(&id);
+        let appears = self.appears(id);
         let s = self.views.get_mut(id as usize)?;
         let view = s.native.view();
         // As the frame handler decides that the view moves.
-        let moves = animates && !created && view.bounds().size != CGSize::ZERO;
+        let moves = animates && !appears && view.bounds().size != CGSize::ZERO;
         let followed = content.filter(|_| moves).map(|(_, resize, size)| {
             let run = self.follow_runs.get().wrapping_add(1);
             self.follow_runs.set(run);
@@ -7793,6 +7815,7 @@ impl Mounter {
             zoom.as_deref(),
             s.decor.container(view),
             &pinned,
+            self.mtm,
         );
     }
 
@@ -10212,6 +10235,8 @@ mod tests {
         let at = |x: CGFloat, y: CGFloat| NSValue::new(CGPoint::new(x, y));
         let sized = |w: CGFloat, h: CGFloat| NSValue::new(CGSize::new(w, h));
         let layer = CALayer::new();
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&layer);
         let add = |a: &CASpringAnimation, key: &str| {
             layer.addAnimation_forKey(a, Some(&NSString::from_str(key)));
         };

@@ -6,8 +6,9 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons and the
-  `ios.launchScreen` color and image named in `UILaunchScreen` for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
+  are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
@@ -110,7 +111,7 @@
   compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
-  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
+  `NshTrust`, `NshPackage`, `NshLimits`, `NshError`, `NshAppError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
   `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. An app that fetches packages itself
   reads the host profile its trust store checks them against (`signed-packages.md` "A host's profile"), to tell the
   service it fetches from which builds it runs: Swift `NshTrust.hostProfile` and Java `NshTrust.getHostProfile()`
@@ -610,8 +611,14 @@ NSH draws (`src/layers.rs`).
   mapped to the sources when the bundle has a source map), and the signed `package` it came from (`PackageInfo`: id,
   name, version, build, SHA-256; `Bundle::package`, set by `Bundle::from_package`). `AppView::on_error` is the same
   handler with the error's text. The engine reports them through `MountSink::report`, whose default calls
-  `MountSink::report_error` with the text, so the other platforms' text callbacks (`NshAppView.onError`,
-  `NshView.ErrorListener`) are unchanged.
+  `MountSink::report_error` with the text. The iOS and Android SDKs pass the kind, the message and the stack on:
+  Swift `NshAppView.onAppError` (`NshAppError`, over `nsh_app_set_app_error_handler` and the iOS
+  `AppView::on_app_error`) and Java `NshView.setAppErrorListener` (`NshAppError`). There the text callbacks
+  (`NshAppView.onError`, `AppView::set_error_handler`, `NshView.ErrorListener`) are handlers of their own: with both
+  set, both hear each error, the text one first. What the SDK reports itself (a bundle it cannot read, an engine that
+  could not be made, a package run twice on iOS) is `Load`. On Android an engine that could not be made reaches the
+  typed listener only. The kind crosses as an integer: `app_error_kind` in `embed.rs` with `NSH_APP_ERROR_*` in
+  `nsh.h`, and in `host.rs` with the constants of `NshAppError.java`; a new `AppErrorKind` is added to both.
 
 ## TestFlight uploads
 

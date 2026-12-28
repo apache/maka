@@ -832,6 +832,9 @@ pub(super) struct ListState {
     /// The list's own size changed since [`ListState::anchor_end`] last ran:
     /// its rows reflowed, so the end it moved to is not content growing.
     pub(super) resized: bool,
+    /// The list's viewport grew since [`ListState::anchor_end`] last
+    /// anchored the end: the platform clamps to an end that came nearer.
+    pub(super) grew: bool,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -1025,6 +1028,7 @@ impl ListState {
             end_threshold: END_THRESHOLD,
             revealing: false,
             resized: false,
+            grew: false,
             start_threshold: START_THRESHOLD,
             max_overscan: MAX_OVERSCAN,
             cost_stale: false,
@@ -1665,16 +1669,10 @@ impl ListState {
     /// layout, and step by step while the resize animates). A list that
     /// follows its end is no further than the end it last anchored to:
     /// scrolling on from the offset before the clamp would count it twice.
-    /// Bottom-aligned lists scroll to the nearer end themselves, and a list
-    /// without a height does not anchor its end.
+    /// A list without a height does not anchor its end.
     pub(super) fn clamp_to_anchored_end(&mut self) {
-        if self.follow_end.is_none()
-            || self.parent
-            || self.inverted
-            || self.bottom()
-            || self.viewport <= 0.0
-            || self.user_owns_scroll()
-        {
+        // The lists that follow an end are the ones that watch who scrolls.
+        if !self.watches_scroll_ownership() || self.viewport <= 0.0 || self.user_owns_scroll() {
             return;
         }
         // A splice moved the offset already, not yet the platform.
@@ -3079,11 +3077,16 @@ impl ListState {
     /// ([`ListState::take_animated_end`]), and while that scroll is in flight
     /// its pin follows the end, not this. A step the list's own resize made
     /// (its rows reflowed) is not content growing: it is followed at once.
+    ///
+    /// An end that came nearer as the viewport grew asks for no scroll: the
+    /// platform clamps to it as the frame animates, and a scroll would land
+    /// at once, ahead of that (the rows jump as the keyboard goes away).
     pub(super) fn anchor_end(&mut self, kept: f32) -> f32 {
         self.measured_scroll = 0.0;
         self.animated_end = false;
         let revealing = std::mem::take(&mut self.revealing);
         let resized = std::mem::take(&mut self.resized);
+        let grew = std::mem::take(&mut self.grew);
         if self.viewport <= 0.0 {
             self.ownership = ScrollOwnership::Idle;
             return 0.0;
@@ -3108,6 +3111,7 @@ impl ListState {
                 // One scroll, to where the row really ends: scrolling by
                 // its estimate first would overshoot and be clamped back.
                 self.anchored_end += kept;
+                self.grew = grew;
                 return 0.0;
             }
             let was = std::mem::replace(&mut self.anchored_end, end);
@@ -3139,6 +3143,10 @@ impl ListState {
                 return 0.0;
             }
             let delta = end - self.offset;
+            if grew && !opening && delta <= 0.0 {
+                self.offset = end;
+                return 0.0;
+            }
             if self.follow_end_animated && self.follow_end.is_some() && !opening {
                 if self.animating_to_end() {
                     // The scroll in flight lands at the end: a jump under it
@@ -4633,6 +4641,42 @@ mod tests {
         // the estimate, or the row would never be measured.
         l.splice(l.count, 0, 100);
         assert_eq!(l.anchor_end(0.0), 5000.0);
+    }
+
+    #[test]
+    fn a_growing_viewport_scrolls_a_bottom_aligned_list_only_forward() {
+        let at_end = || {
+            let mut l = list(100, 50.0, 400.0);
+            l.set_alignment(ListAlignment::Bottom);
+            for i in 0..100 {
+                l.measured(i, 50.0);
+            }
+            l.anchor_end(0.0);
+            l.viewport = 700.0;
+            l.grew = true;
+            l
+        };
+        // The platform clamps to the nearer end.
+        let mut l = at_end();
+        assert_eq!((l.anchor_end(0.0), l.offset), (0.0, 4300.0));
+        // As it does once a last row appended meanwhile has its real size.
+        let mut l = at_end();
+        l.splice(100, 0, 1);
+        assert_eq!(l.anchor_end(0.0), 0.0, "waits for the row's real size");
+        l.measured(100, 120.0);
+        assert_eq!((l.anchor_end(0.0), l.offset), (0.0, 4420.0));
+        // Rows above the viewport that shrank by more than it grew leave the
+        // offset short of the end: nothing clamps it there.
+        let mut l = at_end();
+        l.viewport = 410.0;
+        let kept = l.measured(50, 10.0);
+        l.measured(99, 80.0);
+        l.offset += kept;
+        assert_eq!(kept, -40.0);
+        assert_eq!((l.anchor_end(kept), l.offset), (20.0, 4580.0));
+        // Later content that shrinks scrolls as before.
+        l.measured(99, 50.0);
+        assert_eq!(l.anchor_end(0.0), -30.0);
     }
 
     #[test]

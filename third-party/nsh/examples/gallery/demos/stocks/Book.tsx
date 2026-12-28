@@ -1,8 +1,8 @@
 import { Canvas, computed, effect, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
 import { Select } from "nsh/base";
 import { Chevron, colors, finish, focusRing, Legend, listboxProps, OptionRow, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
-import { compact, type Level, LEVELS, type Market, price, type Stock, toneOf } from "./market";
-import { alpha, Block, calm, grid, Head, hatch, SpringBar } from "./parts";
+import { compact, type Level, LEVELS, type Market, price, type Stock } from "./market";
+import { alpha, Block, calm, grid, Head, hatch, scrub, SpringBar } from "./parts";
 
 const ROW = terminal ? TERMINAL_ROW : 26;
 /** The book's columns: the level, its size and the running total (the price takes the rest). */
@@ -26,9 +26,10 @@ function cumulative(levels: Level[]) {
  * Cumulative depth: bids stepping down to the left, asks to the right, the
  * spread hatched and the mid price dashed. It is calm on purpose: it redraws
  * four times a second, the price axis is a fixed span around the mid, and
- * the size axis widens at once but narrows over about a second.
+ * the size axis widens at once but narrows over about a second. While `grow`
+ * holds the chart takes the height left in its column.
  */
-export function Depth(props: { market: Market; stock: Stock }) {
+export function Depth(props: { market: Market; stock: Stock; grow?: boolean }) {
   const frame = signal(0, { equals: false });
   effect(() => {
     if (props.market.ticks() % 5 === 0) frame.set(0);
@@ -43,11 +44,36 @@ export function Depth(props: { market: Market; stock: Stock }) {
     return { bids, asks, imbalance: bids + asks ? (bids - asks) / (bids + asks) : 0 };
   });
   const top = calm(0.25);
+  /** Where the pointer is along the chart (0..1): the price there and what waits up to it. */
+  const over = signal<number | null>(null);
+  let width = 0;
+  const reach = (at: number) => {
+    const b = book();
+    if (!b.bids.length || !b.asks.length) return null;
+    const mid = (b.bids[0].price + b.asks[0].price) / 2;
+    const tick = props.stock.tick;
+    const bid = at <= 0.5;
+    // A whole tick, so the price shown is the one the total reaches.
+    const pointed = Math.round((mid + (at * 2 - 1) * SPAN * tick) / tick) * tick;
+    // Between the two sides, the nearest one's best price.
+    const target = bid ? Math.min(pointed, b.bids[0].price) : Math.max(pointed, b.asks[0].price);
+    const levels = bid ? b.bids : b.asks;
+    let total = 0;
+    for (const l of levels) if (bid ? l.price > target - tick / 2 : l.price < target + tick / 2) total += l.size;
+    return { price: target, total, bid };
+  };
+  const note = () => {
+    const at = over();
+    const r = at === null ? null : reach(at);
+    return r ? `${compact(r.total)} shares ${r.bid ? "down" : "up"} to ${price(r.price, props.stock)}` : `cumulative, ${SPAN} ticks each way`;
+  };
   return (
-    <Block title="Depth" note={`±${SPAN} ticks · cumulative`}>
+    <Block title="Depth" note={note()} grow={props.grow}>
       <If when={!terminal}>
         <Canvas
-          style={{ height: 120 }}
+          style={{ minHeight: 120, flexGrow: 1 }}
+          onLayout={(e) => (width = e.bounds.size.width)}
+          {...scrub((x) => over.set(x === null || !width ? null : Math.max(0, Math.min(1, x / width))))}
           accessibilityLabel="Depth chart"
           draw={(cx, { width, height }) => {
             const b = book();
@@ -71,24 +97,32 @@ export function Depth(props: { market: Market; stock: Stock }) {
             }
             const bx = X(b.bids[0].price), ax = X(b.asks[0].price);
             hatch(cx, bx, pad.top, ax - bx, h, colors.border, 4);
-            // A side: a step line out from the best price, filled below.
+            // A side: a step line out from the best price over its wash.
             const side = (levels: Level[], sums: number[], color: string, dir: number) => {
-              cx.beginPath();
-              cx.moveTo(X(levels[0].price), pad.top + h);
-              let y = Y(sums[0]);
-              cx.lineTo(X(levels[0].price), y);
-              for (let i = 1; i < levels.length; i++) {
-                cx.lineTo(X(levels[i].price), y);
-                y = Y(sums[i]);
-                cx.lineTo(X(levels[i].price), y);
-              }
-              cx.lineTo(dir < 0 ? 0 : width, y);
+              const steps = () => {
+                cx.beginPath();
+                cx.moveTo(X(levels[0].price), pad.top + h);
+                let y = Y(sums[0]);
+                cx.lineTo(X(levels[0].price), y);
+                for (let i = 1; i < levels.length; i++) {
+                  cx.lineTo(X(levels[i].price), y);
+                  y = Y(sums[i]);
+                  cx.lineTo(X(levels[i].price), y);
+                }
+                cx.lineTo(dir < 0 ? 0 : width, y);
+              };
+              const wash = cx.createLinearGradient(0, Y(sums[sums.length - 1]), 0, pad.top + h);
+              wash.addColorStop(0, alpha(color, 0.24));
+              wash.addColorStop(1, alpha(color, 0.05));
+              steps();
               cx.lineTo(dir < 0 ? 0 : width, pad.top + h);
               cx.closePath();
-              cx.fillStyle = alpha(color, 0.16);
+              cx.fillStyle = wash;
               cx.fill();
+              steps();
               cx.strokeStyle = color;
               cx.lineWidth = 1.5;
+              cx.lineJoin = "round";
               cx.stroke();
             };
             side(b.bids, bids, colors.up, -1);
@@ -100,6 +134,26 @@ export function Depth(props: { market: Market; stock: Stock }) {
             cx.lineTo(X(mid), pad.top + h);
             cx.stroke();
             cx.setLineDash([]);
+            // The pointer's price and the total waiting up to it.
+            const at = over();
+            const r = at === null ? null : reach(at);
+            if (r) {
+              const x = X(r.price);
+              cx.strokeStyle = alpha(colors.text, 0.3);
+              cx.beginPath();
+              cx.moveTo(x, pad.top);
+              cx.lineTo(x, pad.top + h);
+              cx.stroke();
+              if (r.total) {
+                cx.fillStyle = r.bid ? colors.up : colors.down;
+                cx.strokeStyle = colors.surface;
+                cx.lineWidth = 2;
+                cx.beginPath();
+                cx.arc(x, Y(r.total), 4.5, 0, Math.PI * 2);
+                cx.fill();
+                cx.stroke();
+              }
+            }
             cx.font = "11px system-ui";
             cx.fillStyle = colors.faint;
             cx.textBaseline = "top";
@@ -109,7 +163,7 @@ export function Depth(props: { market: Market; stock: Stock }) {
             cx.fillText(price(hi, props.stock), width, pad.top + h + 5);
             cx.textAlign = "center";
             cx.fillStyle = colors.text;
-            cx.fillText(`mid ${price(mid, props.stock)}`, width / 2, pad.top + h + 5);
+            cx.fillText(`mid ${mid.toFixed(tick < 0.01 ? 4 : 3)}`, width / 2, pad.top + h + 5);
           }}
         />
       </If>
@@ -130,13 +184,13 @@ function LevelRow(props: { stock: Stock; level: () => Level | undefined; total: 
   return (
     <View style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: COLUMN_GAP }}>
       <If when={!terminal}>
-        <View style={{ position: "absolute", right: 0, top: 1, bottom: 1, width: `${share() * 100}%`, backgroundColor: tint() }} />
+        <View style={{ position: "absolute", right: 0, top: 1, bottom: 1, width: `${share() * 100}%`, borderRadius: 3, backgroundColor: tint() }} />
       </If>
       <Text style={{ width: LEVEL_WIDTH, fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
         {props.side === "bid" ? "B" : "A"}
         {props.n}
       </Text>
-      <Text style={{ flex: 1, fontSize: 14, color: toneOf((props.level()?.price ?? 0) - props.stock.quote().prevClose), fontVariant: ["tabular-nums"] }}>
+      <Text style={{ flex: 1, fontSize: 14, color: props.side === "bid" ? colors.up : colors.down, fontVariant: ["tabular-nums"] }}>
         {props.level() ? price(props.level()!.price, props.stock) : "–"}
       </Text>
       <Text style={{ width: SIZE_WIDTH, textAlign: "right", fontSize: 14, color: colors.text, fontVariant: ["tabular-nums"] }}>
@@ -164,11 +218,14 @@ export function OrderBook(props: { market: Market; stock: Stock; first?: boolean
     const s = sums(), n = depth() - 1;
     return scale.fit(0, Math.max(1, s.bids[n] ?? 0, s.asks[n] ?? 0)).hi;
   });
-  const share = () => {
-    const s = sums(), n = depth() - 1;
+  // Four times a second: a bar sprung on every tick would never arrive.
+  const beat = computed(() => Math.floor(props.market.ticks() / 5));
+  const share = computed(() => {
+    beat();
+    const s = untracked(sums), n = depth() - 1;
     const bids = s.bids[n] ?? 0, asks = s.asks[n] ?? 0;
     return bids + asks ? bids / (bids + asks) : 0.5;
-  };
+  });
   const spread = () => {
     const b = book();
     return b.asks[0] && b.bids[0] ? b.asks[0].price - b.bids[0].price : 0;

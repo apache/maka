@@ -35,6 +35,7 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
+mod cursor;
 mod cxx_guard;
 mod decor;
 #[cfg(feature = "dev")]

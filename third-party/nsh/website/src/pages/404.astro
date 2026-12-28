@@ -34,6 +34,14 @@ import { url } from '../lib/site';
     </main>
     <SiteFooter lang="zh-CN" />
   </template>
+  <!-- The Effects pages change within the document. One that is not there is
+       loaded in its place, and for the browser the page before it is still in
+       this document: Back changes the address alone. -->
+  <script is:inline>
+    (function (path) {
+      addEventListener('popstate', function () { if (location.pathname !== path) location.reload(); });
+    })(location.pathname);
+  </script>
   <script is:inline>
     if (/^\/(?:[^/]+\/)*zh-CN(?:\/|$)/.test(location.pathname)) {
       var zh = document.getElementById('not-found-zh');

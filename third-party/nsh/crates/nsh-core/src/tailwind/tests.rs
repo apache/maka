@@ -1059,7 +1059,7 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn resize_cursors_keep_their_shapes() {
+fn cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
@@ -1078,6 +1078,8 @@ fn resize_cursors_keep_their_shapes() {
         ("s-resize", Cursor::SResize),
         ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
+        ("text", Cursor::Text),
+        ("vertical-text", Cursor::VerticalText),
     ] {
         let mut inline = Style::default();
         inline.set("cursor", StyleValue::Str(name)).unwrap();

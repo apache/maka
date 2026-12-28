@@ -112,7 +112,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   data exactly, each file's hash, the package hash not revoked, and the build not older than the highest accepted for
   that app (`accept` records it; rollback protection). Revocation lists (`nsh revoke`, signed by a root) only replace
   an older list (sequence numbers), so an old list cannot be replayed. The state (newest list, accepted builds)
-  persists in the store's directory (`nsh-trust.json`, written atomically).
+  persists in the store's directory (`nsh-trust.json`, synced to disk, then renamed over the old one) and in a second
+  copy (`nsh-trust.json.bak`), read when the first is damaged or missing. With both damaged the store does not open:
+  starting over would accept what it refused.
 - `nsh_engine::load_package` verifies (the package's requirements against the host profile it is given included),
   extracts the assets once per package to `<root>/<app id>/<sha256>/assets`,
   accepts the build and returns the bundle (with the package's declared capabilities) and the asset directory: it is

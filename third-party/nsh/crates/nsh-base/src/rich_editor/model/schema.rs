@@ -1270,19 +1270,33 @@ impl NodeType {
         content: Fragment,
         marks: Vec<Mark>,
     ) -> Option<Node> {
+        self.create_and_fill_in(attrs, content, marks, &mut Vec::new())
+    }
+
+    /// [`Self::create_and_fill`], as [`ContentMatch::fill_before_in`] needs
+    /// it.
+    pub(crate) fn create_and_fill_in(
+        &self,
+        attrs: Option<Attrs>,
+        content: Fragment,
+        marks: Vec<Mark>,
+        filling: &mut Vec<usize>,
+    ) -> Option<Node> {
         if self.is_text() {
             return None;
         }
         let attrs = self.compute_attrs(attrs.as_ref()).ok()?;
         let mut content = content;
         if content.size() > 0 {
-            let before = self.content_match().fill_before(&content, false, 0)?;
+            let before = self
+                .content_match()
+                .fill_before_in(&content, false, 0, filling)?;
             content = before.append(&content);
         }
         let matched = self
             .content_match()
             .match_fragment(&content, 0, content.child_count())?;
-        let after = matched.fill_before(&Fragment::empty(), true, 0)?;
+        let after = matched.fill_before_in(&Fragment::empty(), true, 0, filling)?;
         Some(Node::new(
             self.clone(),
             attrs,

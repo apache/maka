@@ -422,7 +422,7 @@ impl AppView {
             NSPoint::new(0.0, 0.0),
             NSSize::new(options.size.0 as f64, options.size.1 as f64),
         );
-        let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        let container = Retained::into_super(crate::system::Container::new(&surface, frame));
         container.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,

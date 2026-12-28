@@ -451,7 +451,9 @@ pub struct Environment {
     pub keyboard_height: Points,
     /// Duration of the keyboard's show / hide animation in milliseconds.
     pub keyboard_duration: f32,
-    /// Light or dark appearance.
+    /// Light or dark appearance: the system's (an embedding app's in its
+    /// place), also while the app forces another
+    /// ([`crate::Core::set_appearance`]), which the core resolves over it.
     pub color_scheme: ColorScheme,
     /// The accent color the user chose in the system's settings, in a
     /// shade for each appearance (macOS's accent color, Windows' accent

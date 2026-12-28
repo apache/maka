@@ -7,9 +7,10 @@
 //! calls [`spawn_after_exit`]. The new process starts only once this one has
 //! exited, so the two never run side by side: files the old one writes as
 //! it ends, locks it holds and a Dock or taskbar entry are its own until it
-//! is gone. On macOS and Linux a small shell waits for this process and then
-//! starts the program (inside an `.app` bundle through Launch Services,
-//! `open -n`, so the app comes up as when the user opens it). Windows has
+//! is gone. On macOS and Linux a small shell waits for this process (on
+//! macOS until Launch Services has dropped it too) and then starts the
+//! program (inside an `.app` bundle through Launch Services, `open -n`, so
+//! the app comes up as when the user opens it). Windows has
 //! no shell to wait with: the program starts at once with
 //! [`WAIT_FOR_ENV`] naming this process, and the runner of the new one waits
 //! for it ([`wait_for_pid`]) before it opens its window.
@@ -136,10 +137,10 @@ pub fn spawn_after_exit() -> io::Result<()> {
 #[cfg(unix)]
 fn command(exe: &Path, args: &[OsString], pid: u32) -> Command {
     // `$0` is the process to wait for, `"$@"` the program and its
-    // arguments. `kill -0` fails once it is gone; at most `WAIT_LIMIT`.
+    // arguments. The wait ends after at most `WAIT_LIMIT`.
     let tries = WAIT_LIMIT.as_millis() / 100;
     let script = format!(
-        "i=0; while kill -0 \"$0\" 2>/dev/null && [ $i -lt {tries} ]; do sleep 0.1; i=$((i+1)); done; exec \"$@\""
+        "i=0; while {RUNNING} && [ $i -lt {tries} ]; do sleep 0.1; i=$((i+1)); done; exec \"$@\""
     );
     let mut command = Command::new("/bin/sh");
     command
@@ -149,6 +150,19 @@ fn command(exe: &Path, args: &[OsString], pid: u32) -> Command {
         .args(program(exe, args));
     command
 }
+
+/// The shell condition that holds while process `$0` runs: `kill -0` fails
+/// once it is gone.
+#[cfg(all(unix, not(target_os = "macos")))]
+const RUNNING: &str = r#"kill -0 "$0" 2>/dev/null"#;
+
+/// The shell condition that holds while process `$0` runs or Launch Services
+/// still lists it, which it can for a few hundred milliseconds after the
+/// process is gone. An instance started meanwhile finds the app's Dock icon
+/// taken by the old one and gets a second icon (#7911).
+#[cfg(target_os = "macos")]
+const RUNNING: &str =
+    r#"{ kill -0 "$0" 2>/dev/null || [ -n "$(/usr/bin/lsappinfo find pid="$0" 2>/dev/null)" ]; }"#;
 
 /// The command that starts `exe` with `args` at once, naming process `pid`
 /// for the new process' runner to wait for.
@@ -162,7 +176,9 @@ fn command(exe: &Path, args: &[OsString], pid: u32) -> Command {
 /// The program and arguments that start `exe` with `args`: inside an
 /// `.app` bundle on macOS a new instance of the bundle through Launch
 /// Services (`open -n`), which activates it and gives it its Dock icon as
-/// opening it from the Finder does; elsewhere `exe` itself.
+/// opening it from the Finder does; elsewhere `exe` itself. Without `-n`,
+/// `open` would only bring forward another instance that runs, or the old
+/// process when it hangs as it exits, and start nothing.
 #[cfg(unix)]
 fn program(exe: &Path, args: &[OsString]) -> Vec<OsString> {
     if cfg!(target_os = "macos")
@@ -285,6 +301,39 @@ mod tests {
         old.wait().unwrap();
         assert!(waiter.wait().unwrap().success());
         assert!(marker.exists(), "not started after the old process exited");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Launch Services can list the old process after it is gone; the new one
+    /// then waits for that too. A file stands in for the listing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_program_starts_after_launch_services_drops_the_old_process() {
+        let dir = std::env::temp_dir().join(format!("nsh-restart-ls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (listed, marker) = (dir.join("listed"), dir.join("started"));
+        std::fs::write(&listed, "ASN:0x0-0x1-\"WTT\":").unwrap();
+        // A process that is gone already.
+        let mut old = Command::new("/usr/bin/true").spawn().unwrap();
+        old.wait().unwrap();
+        let restart = command(
+            Path::new("/usr/bin/touch"),
+            &[marker.clone().into()],
+            old.id(),
+        );
+        let lookup = "/usr/bin/lsappinfo find pid=\"$0\"";
+        let mut waiter = Command::new("/bin/sh")
+            .args(restart.get_args().map(|arg| {
+                let arg = arg.to_str().unwrap();
+                arg.replace(lookup, &format!("cat '{}'", listed.display()))
+            }))
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!marker.exists(), "started while Launch Services lists it");
+        std::fs::remove_file(&listed).unwrap();
+        assert!(waiter.wait().unwrap().success());
+        assert!(marker.exists(), "not started after it was dropped");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

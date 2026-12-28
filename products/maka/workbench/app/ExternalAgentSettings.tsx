@@ -19,12 +19,21 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { computed, inputAction, View } from 'nsh';
+import { computed, inputAction, platform, Text, View } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
-import { filterAcpCandidates, type ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import {
+  filterAcpCandidates,
+  formatConnectedAcpSummary,
+  needsAcpExecutionConsent,
+  needsAcpSaveConsent,
+  resolveConfiguredAcpCandidateId,
+} from './externalAgentCore';
+import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineCallout } from './Feedback';
+import { Icon } from './Icon';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
+import { C, captionTextStyle } from './ui';
 import { UsageLimits } from './UsageLimits';
 import {
   SettingsBody,
@@ -244,18 +253,41 @@ export function ExternalAgentSection(props: {
 export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner }) {
   const owner = props.owner;
   const draft = () => owner.editor()!;
-  const needsConsent = () => draft().enabled && !draft().wasEnabled;
   const canSave = () =>
     !owner.writeBlocked() &&
     draft().name.trim().length > 0 &&
     draft().executable.trim().length > 0 &&
-    (!needsConsent() || draft().acknowledged);
+    !needsAcpSaveConsent(draft());
+  const canTestConnection = () =>
+    !owner.writeBlocked() &&
+    owner.connectionTest().kind !== 'testing' &&
+    draft().executable.trim().length > 0 &&
+    !needsAcpExecutionConsent(draft());
   const filteredCandidates = () =>
     filterAcpCandidates(owner.discovery().candidates, owner.discovery().query);
   const showCandidateSearch = () =>
     draft().mode === 'add' &&
     !owner.discovery().loading &&
     (owner.discovery().candidates.length > 5 || owner.discovery().query.trim().length > 0);
+  const connectedMessage = () => {
+    const state = owner.connectionTest();
+    return state.kind === 'connected'
+      ? tr('Connected · {summary}', {
+          summary: formatConnectedAcpSummary(state.protocolVersion, state.agent),
+        })
+      : '';
+  };
+  const failedMessage = () => {
+    const state = owner.connectionTest();
+    if (state.kind !== 'failed') return '';
+    if (state.reason === 'not_found') return tr('Executable not found.');
+    if (state.reason === 'unsupported') return tr('Unsupported ACP executable.');
+    return tr('ACP connection failed.');
+  };
+  const failedDetail = () => {
+    const state = owner.connectionTest();
+    return state.kind === 'failed' ? (state.detail ?? undefined) : undefined;
+  };
   return (
     <SettingsBody
       footerShown
@@ -267,6 +299,49 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           save={inputAction(owner.saveAcp, owner.action())}
           canSave={canSave()}
           busy={owner.writeBlocked()}
+          extra={
+            <View
+              style={{
+                flex: 1,
+                minWidth: 160,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <SettingsButton
+                label={
+                  owner.connectionTest().kind === 'testing' ? tr('Testing…') : tr('Test connection')
+                }
+                disabled={!canTestConnection()}
+                onPress={inputAction(owner.testAcpConnection, owner.action())}
+                style={platform.idiom === 'terminal' ? undefined : { minWidth: 126 }}
+              />
+              <If when={owner.connectionTest().kind === 'connected'}>
+                <View
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <View style={{ flexShrink: 0 }}>
+                    <Icon name="statusSuccess" size={14} color={C.success} />
+                  </View>
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      { numberOfLines: 1, userSelect: 'text' },
+                    ]}
+                  >
+                    {connectedMessage()}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          }
         />
       }
     >
@@ -284,16 +359,35 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
         <SettingsSection
           title={tr('Detected ACP agents')}
           trailing={
-            <SettingsButton
-              label={tr('Refresh')}
-              tone="quiet"
-              disabled={owner.disabled() || owner.discovery().loading}
-              onPress={inputAction(owner.refreshAcpDiscovery, owner.action())}
-            />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <SettingsButton
+                label={tr('Refresh')}
+                tone="quiet"
+                disabled={owner.disabled() || owner.discovery().loading}
+                onPress={inputAction(owner.refreshAcpDiscovery, owner.action())}
+              />
+              <SettingsButton
+                label={tr('Verify ACP support')}
+                tone="quiet"
+                disabled={
+                  owner.disabled() ||
+                  owner.discovery().loading ||
+                  owner.discovery().candidates.length === 0
+                }
+                onPress={inputAction(owner.verifyAcpDiscovery, owner.action())}
+              />
+            </View>
           }
         >
           <If when={owner.discovery().loading}>
-            <SettingsRow label={tr('Checking local ACP agents…')} tone="muted" />
+            <SettingsRow
+              label={
+                owner.discovery().verifying
+                  ? tr('Verifying local ACP agents…')
+                  : tr('Checking local ACP agents…')
+              }
+              tone="muted"
+            />
           </If>
           <If when={!owner.discovery().loading && !!owner.discovery().error}>
             <InlineCallout tone="danger" message={owner.discovery().error!} />
@@ -313,6 +407,20 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           <If
             when={
               !owner.discovery().loading &&
+              !owner.discovery().verified &&
+              owner.discovery().candidates.length > 0
+            }
+          >
+            <SettingsRow
+              label={tr(
+                'Verification starts each detected agent locally to complete the ACP handshake.',
+              )}
+              tone="muted"
+            />
+          </If>
+          <If
+            when={
+              !owner.discovery().loading &&
               !owner.discovery().error &&
               owner.discovery().candidates.length > 0 &&
               filteredCandidates().length === 0
@@ -324,24 +432,42 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
             of={filteredCandidates()}
             key={(candidate) => `${candidate.executable}\0${candidate.args.join('\0')}`}
           >
-            {(candidate) => (
-              <SettingsRow
-                label={candidate().name}
-                description={[candidate().executable, ...candidate().args].join(' ')}
-                trailing={
-                  <SettingsButton
-                    label={tr('Use')}
-                    accessibilityLabel={tr('Use {name}', { name: candidate().name })}
-                    tone="quiet"
-                    disabled={owner.disabled()}
-                    onPress={inputAction(owner.useAcpCandidate, {
-                      ...owner.action(),
-                      candidate: candidate(),
-                    })}
-                  />
-                }
-              />
-            )}
+            {(candidate) => {
+              const configuredId = () =>
+                resolveConfiguredAcpCandidateId(candidate(), owner.runtimes());
+              return (
+                <SettingsRow
+                  label={candidate().name}
+                  description={[candidate().executable, ...candidate().args].join(' ')}
+                  tone={configuredId() ? 'muted' : undefined}
+                  trailing={
+                    configuredId() ? (
+                      <SettingsButton
+                        label={tr('Edit')}
+                        accessibilityLabel={tr('Edit {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.openEditAcp, {
+                          ...owner.action(),
+                          runtime: configuredId()!,
+                        })}
+                      />
+                    ) : (
+                      <SettingsButton
+                        label={tr('Use')}
+                        accessibilityLabel={tr('Use {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.useAcpCandidate, {
+                          ...owner.action(),
+                          candidate: candidate(),
+                        })}
+                      />
+                    )
+                  }
+                />
+              );
+            }}
           </Each>
         </SettingsSection>
       </If>
@@ -386,7 +512,7 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
           change={(envText) => owner.updateEditor({ envText })}
         />
       </SettingsSection>
-      <If when={needsConsent()}>
+      <If when={!draft().wasEnabled}>
         <SettingsSection title={tr('Permissions')}>
           <SettingsRow
             label={tr('Native full-access mode')}
@@ -422,6 +548,9 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
             }
           />
         </SettingsSection>
+      </If>
+      <If when={owner.connectionTest().kind === 'failed'}>
+        <InlineCallout tone="danger" message={failedMessage()} detail={failedDetail()} />
       </If>
     </SettingsBody>
   );

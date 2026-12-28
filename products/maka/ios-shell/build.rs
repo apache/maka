@@ -48,40 +48,7 @@ fn main() {
             .compile("maka_document_scan");
         println!("cargo:rustc-link-lib=framework=VisionKit");
     }
-    let repo = crate_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let compiler = maka_ui_build::compiler_identity().expect("UI build script identity");
-    let entries = [("app/Entry.tsx", "ios-shell")];
-    for (entry, name) in entries {
-        println!("cargo:rerun-if-changed={entry}");
-        let mut ios = nsh_core::element::Registry::ui_set("maka/ios");
-        ios.native_values(&["iosDictation"]);
-        let module = maka_ui_build::compile_cached_with_modules(
-            std::path::Path::new(entry),
-            &output.join(name),
-            Some(repo),
-            &compiler,
-            vec![
-                nsh_system_controls::registry().into(),
-                nsh_extra::registry().into(),
-                ios.into(),
-            ],
-        )
-        .unwrap_or_else(|error| panic!("bundle {entry}: {error}"));
-        for input in &module.inputs {
-            println!("cargo:rerun-if-changed={}", input.display());
-        }
-        maka_ui_build::write_if_changed(
-            &output.join(format!("{name}.js")),
-            &std::fs::read(module.module).expect("read compiled iOS shell UI"),
-        )
-        .expect("write compiled iOS shell UI");
-    }
+    let _ = (output, crate_dir);
 }
 
 fn compile_shortcuts(output: &std::path::Path, source: &std::path::Path) {

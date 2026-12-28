@@ -6,7 +6,8 @@
 //! logger only after the app's UI sets were built ([`crate::ui_sets`]). That
 //! code needs the `Context` of the first `NshView` ([`crate::context`]), so
 //! it cannot run as the library loads. NSH's own errors until then go
-//! straight to Android's log ([`early_error`]).
+//! straight to Android's log ([`early_error`]), and so do panics
+//! ([`log_panics`]).
 
 use std::{
     ffi::{CString, c_char, c_int},
@@ -35,20 +36,24 @@ impl log::Log for Logger {
         if crate::dev::forward(record.level(), record.target(), &message) {
             return;
         }
-        let priority = match record.level() {
-            log::Level::Error => 6,
-            log::Level::Warn => 5,
-            log::Level::Info => 4,
-            log::Level::Debug => 3,
-            log::Level::Trace => 2,
-        };
-        let text = CString::new(format!("{}: {message}", record.target()).replace('\0', " "))
-            .unwrap_or_default();
-        // SAFETY: valid NUL-terminated strings.
-        unsafe { __android_log_write(priority, c"nsh".as_ptr(), text.as_ptr()) };
+        write(record.level(), &format!("{}: {message}", record.target()));
     }
 
     fn flush(&self) {}
+}
+
+/// Writes `text` to Android's log.
+fn write(level: log::Level, text: &str) {
+    let priority = match level {
+        log::Level::Error => 6,
+        log::Level::Warn => 5,
+        log::Level::Info => 4,
+        log::Level::Debug => 3,
+        log::Level::Trace => 2,
+    };
+    let text = CString::new(text.replace('\0', " ")).unwrap_or_default();
+    // SAFETY: valid NUL-terminated strings.
+    unsafe { __android_log_write(priority, c"nsh".as_ptr(), text.as_ptr()) };
 }
 
 static LOGGER: Logger = Logger;
@@ -78,6 +83,20 @@ macro_rules! early_error {
 }
 pub(crate) use early_error;
 
+/// Writes every panic to Android's log, then runs the hook the process had.
+/// Rust prints them to stderr, which an Android app has nowhere: a caught one
+/// (the engine thread's, which leaves the view on screen without its engine)
+/// would leave no trace. Called as the library loads, before any of the
+/// app's code, whose own hook then comes first and runs this one.
+///
+/// Straight to the log, not through the process's logger: the thread may
+/// have panicked while it logs, holding what a logger locks.
+pub(crate) fn log_panics() {
+    let write = |text: &str| write(log::Level::Error, &format!("panic: {text}"));
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(nsh_engine::logging::panic_hook(write, previous));
+}
+
 pub(crate) fn write_error(target: &str, message: std::fmt::Arguments<'_>) {
     if ready() {
         log::error!(target: target, "{message}");
@@ -91,4 +110,46 @@ pub(crate) fn write_error(target: &str, message: std::fmt::Arguments<'_>) {
             .args(message)
             .build(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    /// What a process reads of its own log.
+    fn own_log() -> String {
+        let output = std::process::Command::new("logcat")
+            .args(["-d", "-v", "tag", "-s", "nsh:E", "--pid"])
+            .arg(std::process::id().to_string())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_panic_reaches_androids_log_with_its_thread_and_place() {
+        super::log_panics();
+        let thread = std::thread::Builder::new()
+            .name("nsh-engine".into())
+            .spawn(|| {
+                let count = 3;
+                panic!("lost {count} rows")
+            })
+            .unwrap();
+        assert!(thread.join().is_err());
+        // logd takes the line on its own thread.
+        let mut log = own_log();
+        for _ in 0..50 {
+            if log.contains("lost 3 rows") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            log = own_log();
+        }
+        assert!(log.contains("E/nsh"), "{log}");
+        assert!(
+            log.contains("panic: thread 'nsh-engine' panicked at "),
+            "{log}"
+        );
+        assert!(log.contains("logger.rs:"), "{log}");
+        assert!(log.contains("lost 3 rows"), "{log}");
+    }
 }

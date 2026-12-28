@@ -68,6 +68,7 @@ const FORWARDED: &[&str] = &[
     "bounces",
     "scrollsToTop",
     "smoothWheel",
+    "wheelMomentum",
     "wheelLineHeight",
     "contentInset",
     "scrollbarInset",

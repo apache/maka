@@ -627,6 +627,7 @@ impl<M: TextEngine> Core<M> {
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.grew |= grew;
         list.viewport = main;
         list.border_start = if outer.is_none() { cells_inset.0 } else { 0.0 };
         list.inset = inset;
@@ -649,43 +650,47 @@ impl<M: TextEngine> Core<M> {
             && list.follow_end.is_some()
             && !list.inverted
             && !list.pinned()
-            && (grew || list.content_len() + borders.0 < old_len)
+            && list.content_len() + borders.0 < old_len
             && !list.user_owns_scroll()
         {
             let clamped = list.offset.min(list.end_offset());
             anchor += clamped - list.offset;
             list.offset = clamped;
         }
-        // A row growing under its own layout animation (a reveal) moves
-        // the end while its frames slide: a scroll to the new end would
-        // land at once, ahead of them, so the list keeps its place.
-        let previous_main = |key: Key| {
-            let size = self.nodes[key as usize].frame.size;
-            if horizontal {
-                size.width.0
-            } else {
-                size.height.0
-            }
-        };
-        let revealing = self.scoped_layout.iter().any(|&(id, _, own_frame)| {
-            let Ok(scope) = self.key(id) else {
-                return false;
-            };
-            let Some(CellSlot::Item(slot)) = self.outer_list_slot(key, scope) else {
-                return false;
-            };
-            let Some(Some(row)) = ready.get(slot as usize) else {
-                return false;
-            };
-            if own_frame || main_of(row.size) <= previous_main(row.cell) {
-                return false;
-            }
-            let opens = previous_main(scope) == 0.0
-                && self.nodes[scope as usize]
+        // A row or section growing along the list's axis under its own
+        // layout animation (a reveal) moves the end while its frames slide:
+        // a scroll to the new end would land at once, ahead of them, so the
+        // list keeps its place. A cross-axis or frame-only animation inside
+        // a cell does not push the end along.
+        let revealing = !self.scoped_layout.is_empty() && {
+            let ratio = main_of(self.frame_ratio());
+            // A box's rounded extent can vary by 1 device pixel as content above
+            // shifts its origin; require growth beyond 1 device pixel to count as
+            // a reveal.
+            let one_px = if ratio > 0.0 { 1.01 / ratio } else { 0.0 };
+            let scoped = &self.scoped_layout;
+            scoped.iter().any(|&(scope, _, own_frame)| {
+                if own_frame {
+                    return false;
+                }
+                let Ok(k) = self.key(scope) else {
+                    return false;
+                };
+                if k == key || !self.is_within(k, key) {
+                    return false;
+                }
+                let size = self.nodes[k as usize].frame.size;
+                let prev = if horizontal {
+                    size.width.0
+                } else {
+                    size.height.0
+                };
+                let prev = if prev.is_nan() { 0.0 } else { prev };
+                self.nodes[k as usize]
                     .layout
-                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) > 0.0);
-            scope == row.cell || opens
-        });
+                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) - prev > one_px)
+            })
+        };
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.revealing = revealing;
         // Inverted lists keep their distance from the end instead;

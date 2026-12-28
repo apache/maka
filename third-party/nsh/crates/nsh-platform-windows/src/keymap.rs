@@ -85,25 +85,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // bindings) makes the field's text the newer: the selection around it
     // goes.
     if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
-        let field = crate::text_input::focused_in(surface, window);
         let m = event.modifiers;
         let is_unmatched_shifted_copy =
             found == KeyMatch::None && m.ctrl && m.shift && !m.alt && !m.meta && event.vk == 0x43;
         let focus_binding = found
             .fired()
             .is_some_and(|id| table.bindings().iter().any(|b| b.id == id && b.for_focus));
-        let document_copy = focus_binding
-            && event.vk == 0x43
-            && field.is_some_and(|view| {
-                view.state()
-                    .props
-                    .accessibility
-                    .value
-                    .as_ref()
-                    .and_then(|value| value.text_selection)
-                    .is_some_and(|(start, end)| start != end)
-            });
-        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event) && !document_copy)
+        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event))
             || is_unmatched_shifted_copy
         {
             let done =
@@ -144,12 +132,19 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     found.consumed()
 }
 
+/// Whether keyboard focus in `window` is currently inside an editing or hosted
+/// surface (text input, IME host, focusable hosted view, or focused WebView2).
+pub(crate) fn is_editing(surface: &Surface, window: NodeId) -> bool {
+    crate::text_input::focused_in(surface, window).is_some()
+        || crate::text_input::ime_focused_in(surface, window).is_some()
+        || crate::keyboard::focused_is_hosted(surface, window)
+        || crate::native::web_focused_in(surface, window)
+}
+
 /// Where the keyboard focus is in `window` as a key is matched against
 /// the surface's bindings.
 fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
-    let editing = crate::text_input::focused_in(surface, window).is_some()
-        || crate::text_input::ime_focused_in(surface, window).is_some()
-        || crate::keyboard::focused_is_hosted(surface, window);
+    let editing = is_editing(surface, window);
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
