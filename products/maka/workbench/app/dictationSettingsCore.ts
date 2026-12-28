@@ -917,3 +917,208 @@ export function proprietaryProtocolLabelKey(
       return null;
   }
 }
+
+export type VoiceAssetActionResult = Output<'settings', 'voiceAssetInstall'>;
+
+export type VoiceAssetsHost = {
+  query(
+    endpoint: 'settings',
+    method: 'voiceAssetsStatus',
+    input: { verify: boolean },
+  ): Promise<unknown>;
+  settingsMutation(
+    endpoint: 'settings',
+    method: 'voiceAssetInstall' | 'voiceAssetCancel' | 'voiceAssetRemove',
+    input: { assetId: string },
+  ): Promise<unknown>;
+};
+
+export type VoiceAssetsControllerDeps = {
+  host: VoiceAssetsHost;
+  signal: <T>(initial: T) => DictationSignal<T>;
+  extractMutationValue?: (reply: unknown) => VoiceAssetActionResult | null;
+  onAfterMutation?: () => Promise<void> | void;
+  onDownloadingChange?: (downloading: boolean) => void;
+};
+
+/**
+ * Isolated controller for on-device voice asset status, install, cancel, and remove.
+ *
+ * Guarantees:
+ * - Separate `loadError` vs `mutationError` so a succeeding status refresh never
+ *   swallows an operation error; `mutationError` clears only on a new user action.
+ * - Independent `installingId`, `removingId`, and `cancellingId` states so clicking
+ *   Cancel disables only the Cancel button without prematurely unlocking other actions.
+ * - `verify: true` is requested ONLY when an install actually finishes with
+ *   `status === 'installed'` (skipping redundant 153 MB SHA-256 passes on cancel/error).
+ * - Deduplicates overlapping non-forced `refresh()` calls and guards against stale
+ *   responses overwriting newer snapshots via a monotonic request sequence number.
+ */
+export function createVoiceAssetsController(deps: VoiceAssetsControllerDeps) {
+  const { host, signal, extractMutationValue, onAfterMutation, onDownloadingChange } = deps;
+  const status = signal<VoiceAssetsStatus | null>(null);
+  const loading = signal(false);
+  const loadError = signal('');
+  const mutationError = signal('');
+  const installingId = signal<string | null>(null);
+  const removingId = signal<string | null>(null);
+  const cancellingId = signal<string | null>(null);
+
+  let alive = true;
+  let requestSeq = 0;
+  let inFlightRefresh: Promise<VoiceAssetsStatus | null> | null = null;
+  let inFlightVerify = false;
+
+  const parseActionResult = (raw: unknown): VoiceAssetActionResult | null => {
+    if (extractMutationValue) {
+      const reply =
+        raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
+      return extractMutationValue(reply);
+    }
+    const candidate =
+      raw && typeof raw === 'object' && 'reply' in raw ? (raw as { reply: unknown }).reply : raw;
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      'status' in candidate &&
+      typeof (candidate as { status: unknown }).status === 'string'
+    ) {
+      return candidate as VoiceAssetActionResult;
+    }
+    return null;
+  };
+
+  const refresh = (options?: {
+    verify?: boolean;
+    force?: boolean;
+  }): Promise<VoiceAssetsStatus | null> => {
+    if (!alive) return Promise.resolve(null);
+    const verify = Boolean(options?.verify);
+    const force = Boolean(options?.force);
+    if (inFlightRefresh && !force && (!verify || inFlightVerify)) {
+      return inFlightRefresh;
+    }
+    const seq = ++requestSeq;
+    loading.set(true);
+    inFlightVerify = verify;
+
+    let task: Promise<VoiceAssetsStatus | null> | null = null;
+    task = (async (): Promise<VoiceAssetsStatus | null> => {
+      try {
+        const next = (await host.query('settings', 'voiceAssetsStatus', {
+          verify,
+        })) as VoiceAssetsStatus;
+        if (!alive || seq !== requestSeq) return status();
+        status.set(next);
+        loadError.set('');
+        const hasDownloading =
+          installingId() !== null || next.assets.some((item) => item.state === 'downloading');
+        onDownloadingChange?.(hasDownloading);
+        return next;
+      } catch (reason) {
+        if (alive && seq === requestSeq) {
+          loadError.set(reason instanceof Error ? reason.message : String(reason));
+        }
+        return null;
+      } finally {
+        if (alive && seq === requestSeq) {
+          loading.set(false);
+        }
+        if (inFlightRefresh === task) {
+          inFlightRefresh = null;
+          inFlightVerify = false;
+        }
+      }
+    })();
+
+    inFlightRefresh = task;
+    return task;
+  };
+
+  const install = async (assetId: string): Promise<void> => {
+    if (!alive || installingId() !== null || removingId() !== null) return;
+    mutationError.set('');
+    installingId.set(assetId);
+    onDownloadingChange?.(true);
+    let installedOk = false;
+    try {
+      const reply = await host.settingsMutation('settings', 'voiceAssetInstall', { assetId });
+      const parsed = parseActionResult(reply);
+      installedOk = parsed?.status === 'installed';
+    } catch (reason) {
+      if (alive) {
+        mutationError.set(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      if (alive) {
+        installingId.set(null);
+        await refresh({ verify: installedOk, force: true });
+        await onAfterMutation?.();
+      }
+    }
+  };
+
+  const cancel = async (assetId: string): Promise<void> => {
+    if (!alive || cancellingId() !== null) return;
+    mutationError.set('');
+    cancellingId.set(assetId);
+    try {
+      await host.settingsMutation('settings', 'voiceAssetCancel', { assetId });
+    } catch (reason) {
+      if (alive) {
+        mutationError.set(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      if (alive) {
+        cancellingId.set(null);
+        await refresh({ verify: false, force: true });
+      }
+    }
+  };
+
+  const remove = async (assetId: string): Promise<void> => {
+    if (!alive || installingId() !== null || removingId() !== null) return;
+    mutationError.set('');
+    removingId.set(assetId);
+    try {
+      await host.settingsMutation('settings', 'voiceAssetRemove', { assetId });
+    } catch (reason) {
+      if (alive) {
+        mutationError.set(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      if (alive) {
+        removingId.set(null);
+        await refresh({ verify: false, force: true });
+        await onAfterMutation?.();
+      }
+    }
+  };
+
+  const mutating = () => installingId() !== null || removingId() !== null;
+  const displayError = () => mutationError() || loadError();
+  const clearMutationError = () => mutationError.set('');
+  const dispose = () => {
+    alive = false;
+    inFlightRefresh = null;
+    onDownloadingChange?.(false);
+  };
+
+  return {
+    status,
+    loading,
+    loadError,
+    mutationError,
+    displayError,
+    installingId,
+    removingId,
+    cancellingId,
+    mutating,
+    refresh,
+    install,
+    cancel,
+    remove,
+    clearMutationError,
+    dispose,
+  };
+}

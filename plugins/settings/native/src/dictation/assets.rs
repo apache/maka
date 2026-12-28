@@ -968,6 +968,12 @@ impl AssetSource for LocalFileAssetSource {
     }
 }
 
+pub(crate) type SharedInFlightMap = Arc<Mutex<HashMap<String, Option<String>>>>;
+
+pub(crate) fn new_shared_in_flight() -> SharedInFlightMap {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
 /// Manages installation, SHA-256 verification, status lookup, removal, and disk accounting
 /// of on-demand voice assets under a single root directory.
 #[derive(Clone)]
@@ -977,7 +983,7 @@ pub struct VoiceAssetManager {
     source: Arc<dyn AssetSource>,
     /// Tracks active asset operations and their pre-reserved `.staging/` filenames
     /// so `cleanup_staging()` never deletes an in-progress download.
-    in_flight: Arc<Mutex<HashMap<String, Option<String>>>>,
+    in_flight: SharedInFlightMap,
     #[cfg(test)]
     before_commit_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -992,10 +998,18 @@ impl VoiceAssetManager {
             root_dir: root_dir.into(),
             catalog,
             source,
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: new_shared_in_flight(),
             #[cfg(test)]
             before_commit_publish_hook: None,
         }
+    }
+
+    /// Share an existing in-flight reservation map across manager instances targeting
+    /// the same voice-assets root so `cleanup_staging()` never deletes active downloads
+    /// owned by another manager handle.
+    pub(crate) fn with_shared_in_flight(mut self, in_flight: SharedInFlightMap) -> Self {
+        self.in_flight = in_flight;
+        self
     }
 
     #[cfg(test)]
@@ -1715,12 +1729,15 @@ fn validate_redirect_target(
         return Ok(());
     }
 
-    // Cross-origin redirects require an explicit trusted HTTPS host allowlist.
+    // Cross-origin redirects require an explicit trusted HTTPS host allowlist
+    // and must target the default HTTPS port (443).
+    let is_default_https_port = target.port().is_none() || target.port() == Some(443);
     if target.scheme() == "https"
+        && is_default_https_port
         && !is_non_public_or_loopback_host(target)
         && let Some(host) = target.host_str()
     {
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let normalized = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         if allowed_redirect_hosts.iter().any(|allowed| {
             if let Some(suffix) = allowed.strip_prefix('.') {
                 !suffix.is_empty()
@@ -2858,16 +2875,49 @@ mod tests {
             )
             .is_err()
         );
-        // HTTPS-to-HTTP downgrade on allowed CDN suffix is still denied
+        // Bare dot-prefixed, suffix-prefix spoofing, double trailing dot, non-443 port, and downgrade are denied
+        for denied_url in [
+            "https://.hf.co/blob",
+            "https://hf.co.evil.com/blob",
+            "https://us.aws.cdn.hf.co../blob",
+            "https://us.aws.cdn.hf.co:8443/blob",
+            "http://us.aws.cdn.hf.co/blob",
+            "https://evil.com/blob",
+        ] {
+            if let Ok(parsed) = Url::parse(denied_url) {
+                assert!(
+                    validate_redirect_target(&origin, "https", &parsed, false, &allowed).is_err(),
+                    "redirect target {denied_url} must be denied"
+                );
+            }
+        }
+
+        // Explicit default port 443 and single trailing dot on allowed CDN subdomain pass
         assert!(
             validate_redirect_target(
                 &origin,
-                "http",
-                &Url::parse("http://us.aws.cdn.hf.co/blob").unwrap(),
+                "https",
+                &Url::parse("https://us.aws.cdn.hf.co:443/xet-bridge-us/blob").unwrap(),
                 false,
                 &allowed,
             )
-            .is_err()
+            .is_ok()
         );
+        assert!(
+            validate_redirect_target(
+                &origin,
+                "https",
+                &Url::parse("https://us.aws.cdn.hf.co./xet-bridge-us/blob").unwrap(),
+                false,
+                &allowed,
+            )
+            .is_ok()
+        );
+
+        // Multi-hop redirect chain: huggingface.co -> cdn.hf.co (ok) -> evil.com (denied)
+        let hop1 = Url::parse("https://cdn-lfs-us-1.hf.co/repos/blob").unwrap();
+        assert!(validate_redirect_target(&origin, "https", &hop1, false, &allowed).is_ok());
+        let hop2 = Url::parse("https://evil.com/steal").unwrap();
+        assert!(validate_redirect_target(&origin, "https", &hop2, false, &allowed).is_err());
     }
 }

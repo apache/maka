@@ -39,9 +39,9 @@ use super::silero_vad::{
     OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime, resolve_ort_dylib_path,
 };
 use super::streaming::{
-    AudioChunk, DEFAULT_MAX_SESSION_DURATION_MS, PCM16_BYTES_PER_SAMPLE, TranscriptEvent,
-    VOICE_SAMPLE_RATE_HZ, VoiceBackendTier, VoiceEngine, VoiceEngineCapabilities, VoiceError,
-    VoiceSession, VoiceSessionConfig, VoiceSessionState, VoiceSessionStateMachine,
+    AudioChunk, PCM16_BYTES_PER_SAMPLE, TranscriptEvent, VOICE_SAMPLE_RATE_HZ, VoiceBackendTier,
+    VoiceEngine, VoiceEngineCapabilities, VoiceError, VoiceSession, VoiceSessionConfig,
+    VoiceSessionState, VoiceSessionStateMachine,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -77,6 +77,10 @@ pub const WHISPER_DEFAULT_NO_TIMESTAMPS: i64 = 50_363;
 pub const WHISPER_DEFAULT_MAX_TOKENS_PER_CHUNK: usize = 224;
 /// Maximum audio duration accepted in a single local dictation session (10 minutes @ 16 kHz).
 pub const MAX_LOCAL_ASR_SESSION_SAMPLES: usize = WHISPER_SAMPLE_RATE * 600;
+pub const MAX_LOCAL_ASR_SESSION_DURATION_MS: u64 =
+    ((MAX_LOCAL_ASR_SESSION_SAMPLES as u64) * 1000) / (VOICE_SAMPLE_RATE_HZ as u64);
+/// Hard upper bound on Whisper token table IDs to prevent OOM on malformed tokens.txt files.
+pub const MAX_WHISPER_TOKEN_ID: usize = 250_000;
 const WORKER_QUEUE_CAPACITY: usize = 8;
 const MAX_CONSECUTIVE_TOKEN_REPEATS: usize = 8;
 const MAX_NGRAM_REPEAT_COUNT: usize = 4;
@@ -320,18 +324,27 @@ pub fn decode_wav_to_16khz_mono_pcm16(wav: &[u8]) -> Result<Vec<i16>, VoiceError
     let mut bits_per_sample: Option<u16> = None;
     let mut data_slice: Option<&[u8]> = None;
 
-    while cursor + 8 <= wav.len() {
+    while let Some(header_end) = cursor.checked_add(8)
+        && header_end <= wav.len()
+    {
         let chunk_id = &wav[cursor..cursor + 4];
         let chunk_len = u32::from_le_bytes(
-            wav[cursor + 4..cursor + 8]
+            wav[cursor + 4..header_end]
                 .try_into()
                 .expect("4-byte chunk length"),
         ) as usize;
-        let payload_start = cursor + 8;
-        let payload_end = payload_start.saturating_add(chunk_len).min(wav.len());
+        let payload_start = header_end;
+        let payload_end = payload_start.checked_add(chunk_len).ok_or_else(|| {
+            VoiceError::InvalidAudio("WAV chunk length overflowed buffer bounds".into())
+        })?;
+        if payload_end > wav.len() {
+            return Err(VoiceError::InvalidAudio(
+                "WAV chunk length exceeds recording size".into(),
+            ));
+        }
 
         if chunk_id == b"fmt " {
-            if payload_end - payload_start < 16 {
+            if chunk_len < 16 {
                 return Err(VoiceError::InvalidAudio(
                     "WAV fmt chunk is truncated".into(),
                 ));
@@ -347,8 +360,12 @@ pub fn decode_wav_to_16khz_mono_pcm16(wav: &[u8]) -> Result<Vec<i16>, VoiceError
         }
 
         // RIFF chunks are word-aligned (odd sizes include a single pad byte).
-        let advance = chunk_len.saturating_add(chunk_len & 1);
-        cursor = payload_start.saturating_add(advance);
+        let advance = chunk_len
+            .checked_add(chunk_len & 1)
+            .ok_or_else(|| VoiceError::InvalidAudio("WAV chunk alignment overflow".into()))?;
+        cursor = payload_start
+            .checked_add(advance)
+            .ok_or_else(|| VoiceError::InvalidAudio("WAV chunk offset overflow".into()))?;
     }
 
     let fmt =
@@ -384,6 +401,16 @@ pub fn decode_wav_to_16khz_mono_pcm16(wav: &[u8]) -> Result<Vec<i16>, VoiceError
     let total_frames = data.len() / frame_bytes;
     if total_frames == 0 {
         return Err(VoiceError::EmptyAudio);
+    }
+
+    // Pre-validate duration/sample ceiling BEFORE allocating mono or resampled buffers.
+    let estimated_16k_samples =
+        ((total_frames as u128) * u128::from(VOICE_SAMPLE_RATE_HZ)).div_ceil(u128::from(src_rate));
+    if estimated_16k_samples > MAX_LOCAL_ASR_SESSION_SAMPLES as u128 {
+        return Err(VoiceError::DurationLimitExceeded {
+            limit_ms: MAX_LOCAL_ASR_SESSION_DURATION_MS,
+            attempted_ms: ((total_frames as u64).saturating_mul(1000)) / u64::from(src_rate),
+        });
     }
 
     let mut mono = Vec::with_capacity(total_frames);
@@ -785,6 +812,12 @@ impl WhisperTokenTable {
                     line_no + 1
                 ))
             })?;
+            if id > MAX_WHISPER_TOKEN_ID {
+                return Err(VoiceError::Backend(format!(
+                    "Whisper token ID {id} on line {} exceeds limit ({MAX_WHISPER_TOKEN_ID})",
+                    line_no + 1
+                )));
+            }
             // Line 50256 in sherpa-onnx Whisper tokens.txt uses `=` for the empty EOT sentinel.
             let decoded = if encoded == "=" {
                 Vec::new()
@@ -992,15 +1025,23 @@ pub struct WhisperSelfCache {
 }
 
 impl WhisperSelfCache {
-    pub fn zeros(config: &WhisperModelConfig) -> Self {
-        let len = config.n_text_layer * config.n_text_ctx * config.n_text_state;
-        Self {
+    pub fn zeros(config: &WhisperModelConfig) -> Result<Self, VoiceError> {
+        let len = config
+            .n_text_layer
+            .checked_mul(config.n_text_ctx)
+            .and_then(|v| v.checked_mul(config.n_text_state))
+            .ok_or_else(|| {
+                VoiceError::Backend(
+                    "Whisper self-attention KV cache dimensions overflowed usize".into(),
+                )
+            })?;
+        Ok(Self {
             k: vec![0.0f32; len],
             v: vec![0.0f32; len],
             layers: config.n_text_layer,
             text_ctx: config.n_text_ctx,
             state_dim: config.n_text_state,
-        }
+        })
     }
 }
 
@@ -1075,7 +1116,7 @@ impl OrtWhisperBackend {
 
         let encoder = build_session(&paths.encoder_path, "Whisper encoder")?;
         let decoder = build_session(&paths.decoder_path, "Whisper decoder")?;
-        let config = read_whisper_metadata(&encoder);
+        let config = read_whisper_metadata(&encoder)?;
 
         Ok(Self {
             encoder,
@@ -1085,10 +1126,10 @@ impl OrtWhisperBackend {
     }
 }
 
-fn read_whisper_metadata(encoder: &Session) -> WhisperModelConfig {
+fn read_whisper_metadata(encoder: &Session) -> Result<WhisperModelConfig, VoiceError> {
     let mut cfg = WhisperModelConfig::default();
     let Ok(meta) = encoder.metadata() else {
-        return cfg;
+        return Ok(cfg);
     };
 
     let read_usize = |key: &str| -> Option<usize> {
@@ -1159,7 +1200,14 @@ fn read_whisper_metadata(encoder: &Session) -> WhisperModelConfig {
         }
     }
 
-    cfg
+    if cfg.n_mels != WHISPER_N_MELS {
+        return Err(VoiceError::Backend(format!(
+            "Unsupported Whisper encoder n_mels={} (expected {WHISPER_N_MELS})",
+            cfg.n_mels
+        )));
+    }
+
+    Ok(cfg)
 }
 
 impl WhisperInferenceBackend for OrtWhisperBackend {
@@ -1206,12 +1254,37 @@ impl WhisperInferenceBackend for OrtWhisperBackend {
             )));
         }
 
+        let layers = usize::try_from(k_shape[0]).map_err(|_| {
+            VoiceError::Backend(format!(
+                "Invalid Whisper cross_k layers dim: {}",
+                k_shape[0]
+            ))
+        })?;
+        let audio_ctx = usize::try_from(k_shape[2]).map_err(|_| {
+            VoiceError::Backend(format!(
+                "Invalid Whisper cross_k audio_ctx dim: {}",
+                k_shape[2]
+            ))
+        })?;
+        let state_dim = usize::try_from(k_shape[3]).map_err(|_| {
+            VoiceError::Backend(format!(
+                "Invalid Whisper cross_k state_dim dim: {}",
+                k_shape[3]
+            ))
+        })?;
+        if layers == 0 || audio_ctx == 0 || state_dim == 0 {
+            return Err(VoiceError::Backend(format!(
+                "Whisper cross-attention tensor contains zero dimension: {:?}",
+                k_shape
+            )));
+        }
+
         Ok(WhisperCrossCache {
             k: k_slice.to_vec(),
             v: v_slice.to_vec(),
-            layers: k_shape[0] as usize,
-            audio_ctx: k_shape[2] as usize,
-            state_dim: k_shape[3] as usize,
+            layers,
+            audio_ctx,
+            state_dim,
         })
     }
 
@@ -1426,7 +1499,7 @@ impl<B: WhisperInferenceBackend> WhisperTranscriber<B> {
         let mel = whisper_log_mel_spectrogram(window_samples);
         let config = self.backend.config().clone();
         let cross_cache = self.backend.encode(&mel, config.n_mels, WHISPER_N_FRAMES)?;
-        let mut self_cache = WhisperSelfCache::zeros(&config);
+        let mut self_cache = WhisperSelfCache::zeros(&config)?;
 
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
@@ -1577,15 +1650,16 @@ impl LocalAsrWorker {
         })
     }
 
-    /// Spawn a worker backed by a custom transcriber loader (for deterministic tests).
-    pub fn spawn_with_loader<B, F>(loader: F) -> Self
+    /// Spawn a worker backed by a retryable transcriber loader so transient
+    /// initialization errors (such as missing runtime/assets later configured)
+    /// recover cleanly on subsequent calls.
+    pub fn spawn_with_loader<B, F>(mut loader: F) -> Self
     where
         B: WhisperInferenceBackend + 'static,
-        F: FnOnce() -> Result<WhisperTranscriber<B>, VoiceError> + Send + 'static,
+        F: FnMut() -> Result<WhisperTranscriber<B>, VoiceError> + Send + 'static,
     {
         let (tx, mut rx) = mpsc::channel::<WorkerRequest>(WORKER_QUEUE_CAPACITY);
         tokio::task::spawn_blocking(move || {
-            let mut loader_opt = Some(loader);
             let mut cached: Option<WhisperTranscriber<B>> = None;
 
             while let Some(req) = rx.blocking_recv() {
@@ -1594,14 +1668,7 @@ impl LocalAsrWorker {
                     continue;
                 }
                 if cached.is_none() {
-                    let init_res = if let Some(init_fn) = loader_opt.take() {
-                        init_fn()
-                    } else {
-                        Err(VoiceError::Backend(
-                            "Local ASR engine initialization previously failed".into(),
-                        ))
-                    };
-                    match init_res {
+                    match loader() {
                         Ok(transcriber) => cached = Some(transcriber),
                         Err(err) => {
                             let _ = req.reply.send(Err(err));
@@ -1717,7 +1784,7 @@ impl VoiceEngine for LocalWhisperEngine {
             vocabulary_biasing: false,
             on_demand_runtime: true,
             max_audio_bytes: MAX_LOCAL_ASR_SESSION_SAMPLES * PCM16_BYTES_PER_SAMPLE,
-            max_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
+            max_duration_ms: MAX_LOCAL_ASR_SESSION_DURATION_MS,
         }
     }
 
@@ -2153,17 +2220,145 @@ mod tests {
         assert!(matches!(err, VoiceError::Backend(msg) if msg.contains("SHA-256")));
     }
 
+    #[test]
+    fn wav_decoder_rejects_malformed_chunks_non_pcm_zero_rates_and_overduration_before_alloc() {
+        // 0 channels
+        let zero_ch = make_wav(16_000, 0, &[100, 200]);
+        assert!(matches!(
+            decode_wav_to_16khz_mono_pcm16(&zero_ch),
+            Err(VoiceError::InvalidAudio(msg)) if msg.contains("channel count")
+        ));
+
+        // 0 sample rate
+        let zero_sr = make_wav(0, 1, &[100, 200]);
+        assert!(matches!(
+            decode_wav_to_16khz_mono_pcm16(&zero_sr),
+            Err(VoiceError::InvalidAudio(msg)) if msg.contains("sample rate")
+        ));
+
+        // IEEE float format code (3) rejected
+        let mut float_wav = make_wav(16_000, 1, &[100, 200]);
+        float_wav[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert!(matches!(
+            decode_wav_to_16khz_mono_pcm16(&float_wav),
+            Err(VoiceError::InvalidAudio(msg)) if msg.contains("format code 3")
+        ));
+
+        // Odd-length unknown chunk (JUNK length 3 + 1 pad byte) before data is parsed cleanly
+        let samples = vec![111i16, -222, 333];
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut odd_chunk_wav = Vec::new();
+        odd_chunk_wav.extend_from_slice(b"RIFF");
+        odd_chunk_wav.extend_from_slice(&(4u32 + 24 + 12 + 8 + data_bytes).to_le_bytes());
+        odd_chunk_wav.extend_from_slice(b"WAVE");
+        odd_chunk_wav.extend_from_slice(b"fmt ");
+        odd_chunk_wav.extend_from_slice(&16u32.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&1u16.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&1u16.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&16_000u32.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&32_000u32.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&2u16.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&16u16.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(b"JUNK");
+        odd_chunk_wav.extend_from_slice(&3u32.to_le_bytes());
+        odd_chunk_wav.extend_from_slice(&[1u8, 2, 3, 0]);
+        odd_chunk_wav.extend_from_slice(b"data");
+        odd_chunk_wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in &samples {
+            odd_chunk_wav.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(
+            decode_wav_to_16khz_mono_pcm16(&odd_chunk_wav).unwrap(),
+            samples
+        );
+
+        // Huge / overflowing chunk_len (u32::MAX) rejected without panic
+        let mut overflow_wav = make_wav(16_000, 1, &[100, 200]);
+        overflow_wav[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_wav_to_16khz_mono_pcm16(&overflow_wav),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // Over-duration WAV (8 kHz -> >10 minutes of 16 kHz audio) rejected pre-allocation
+        let over_frames_8k = (MAX_LOCAL_ASR_SESSION_SAMPLES / 2) + 16;
+        let over_wav = make_wav(8_000, 1, &vec![0i16; over_frames_8k]);
+        assert!(matches!(
+            decode_wav_to_16khz_mono_pcm16(&over_wav),
+            Err(VoiceError::DurationLimitExceeded { limit_ms, .. })
+                if limit_ms == MAX_LOCAL_ASR_SESSION_DURATION_MS
+        ));
+    }
+
+    #[test]
+    fn token_table_rejects_oversized_id_and_self_cache_checks_overflow() {
+        let huge = format!("IQ== {}\n", MAX_WHISPER_TOKEN_ID + 1);
+        assert!(matches!(
+            WhisperTokenTable::parse(&huge),
+            Err(VoiceError::Backend(msg)) if msg.contains("exceeds limit")
+        ));
+
+        let bad_cfg = WhisperModelConfig {
+            n_text_layer: usize::MAX,
+            n_text_ctx: 4,
+            ..Default::default()
+        };
+        assert!(matches!(
+            WhisperSelfCache::zeros(&bad_cfg),
+            Err(VoiceError::Backend(msg)) if msg.contains("overflowed")
+        ));
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn local_asr_worker_stays_off_tokio_executor_propagates_panic_and_honors_cancel() {
-        let table = make_test_token_table();
-        let mut slow_backend = MockWhisperBackend::new(vec![10, 11, 12, WHISPER_DEFAULT_EOT]);
-        slow_backend.step_delay = Duration::from_millis(35);
-        let worker = LocalAsrWorker::spawn_with_loader(move || {
-            Ok(WhisperTranscriber::with_backend(slow_backend, table))
+    async fn local_asr_worker_stays_off_tokio_executor_retries_transient_init_propagates_panic_and_honors_cancel()
+     {
+        // Retryable loader: first call fails transiently, second call succeeds cleanly
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let retry_worker = LocalAsrWorker::spawn_with_loader(move || {
+            let n = attempts_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err(VoiceError::Backend("transient ORT init error".into()));
+            }
+            let table = make_test_token_table();
+            let backend = MockWhisperBackend::new(vec![10, 11, 12, WHISPER_DEFAULT_EOT]);
+            Ok(WhisperTranscriber::with_backend(backend, table))
         });
+        let first_err = retry_worker
+            .transcribe_pcm16(
+                vec![500i16; 1600],
+                Some("zh".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(first_err, VoiceError::Backend(msg) if msg.contains("transient")));
+        let recovered = retry_worker
+            .transcribe_pcm16(
+                vec![500i16; 1600],
+                Some("zh".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("worker must recover after transient initialization failure");
+        assert_eq!(recovered, "你好 Rust");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         // Concurrent lightweight task must continue ticking on single-threaded Tokio runtime
         // while the blocking ASR inference runs off-executor.
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let table = make_test_token_table();
+            let mut slow_backend = MockWhisperBackend::new(vec![10, 11, 12, WHISPER_DEFAULT_EOT]);
+            slow_backend.step_delay = Duration::from_millis(35);
+            Ok(WhisperTranscriber::with_backend(slow_backend, table))
+        });
+        let engine_for_caps = LocalWhisperEngine::with_worker(worker.clone());
+        let caps = engine_for_caps.capabilities();
+        assert_eq!(
+            caps.max_audio_bytes,
+            ((caps.max_duration_ms as usize) * WHISPER_SAMPLE_RATE / 1000) * PCM16_BYTES_PER_SAMPLE
+        );
+
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticks_clone = ticks.clone();
         let ticker = tokio::spawn(async move {
@@ -2189,10 +2384,10 @@ mod tests {
         );
 
         // Cancellation returns SessionCancelled promptly without waiting for full decode
-        let table2 = make_test_token_table();
-        let mut slow_backend2 = MockWhisperBackend::new(vec![12; 40]);
-        slow_backend2.step_delay = Duration::from_millis(40);
-        let cancel_worker = LocalAsrWorker::spawn_with_loader(move || {
+        let cancel_worker = LocalAsrWorker::spawn_with_loader(|| {
+            let table2 = make_test_token_table();
+            let mut slow_backend2 = MockWhisperBackend::new(vec![12; 40]);
+            slow_backend2.step_delay = Duration::from_millis(40);
             Ok(WhisperTranscriber::with_backend(slow_backend2, table2))
         });
         let cancel = CancellationToken::new();
@@ -2207,10 +2402,10 @@ mod tests {
         assert!(matches!(cancelled, Err(VoiceError::SessionCancelled)));
 
         // Worker panic propagates explicitly as VoiceError::Backend (never hangs)
-        let table3 = make_test_token_table();
-        let mut panic_backend = MockWhisperBackend::new(vec![12]);
-        panic_backend.panic_on_encode = true;
-        let panic_worker = LocalAsrWorker::spawn_with_loader(move || {
+        let panic_worker = LocalAsrWorker::spawn_with_loader(|| {
+            let table3 = make_test_token_table();
+            let mut panic_backend = MockWhisperBackend::new(vec![12]);
+            panic_backend.panic_on_encode = true;
             Ok(WhisperTranscriber::with_backend(panic_backend, table3))
         });
         let panicked = panic_worker
@@ -2225,9 +2420,9 @@ mod tests {
 
     #[tokio::test]
     async fn local_whisper_engine_wires_cleanly_into_streaming_voice_coordinator() {
-        let table = make_test_token_table();
-        let backend = MockWhisperBackend::new(vec![10, 11, 12, WHISPER_DEFAULT_EOT]);
-        let worker = LocalAsrWorker::spawn_with_loader(move || {
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let table = make_test_token_table();
+            let backend = MockWhisperBackend::new(vec![10, 11, 12, WHISPER_DEFAULT_EOT]);
             Ok(WhisperTranscriber::with_backend(backend, table))
         });
         let engine = LocalWhisperEngine::with_worker(worker);

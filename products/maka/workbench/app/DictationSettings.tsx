@@ -27,6 +27,7 @@ import {
 } from './dictationPreferences';
 import {
   blockedReasonMessageKey,
+  createVoiceAssetsController,
   DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
   defaultModelPlaceholder,
@@ -40,9 +41,10 @@ import {
   resolveExpectedTextRevision,
   savedTextDraft,
   type DictationChoice,
+  type VoiceAssetActionResult,
   type VoiceAssetItemSummary,
-  type VoiceAssetsStatus,
 } from './dictationSettingsCore';
+import { settingsValue } from './settingsOperations';
 import { InlineCallout } from './Feedback';
 import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
@@ -286,11 +288,6 @@ export function DictationSettings(props: {
 }): JSX.Element {
   const draft = props.draft ?? createDictationDraft();
   const advancedOpen = signal(false);
-  const voiceAssets = signal<VoiceAssetsStatus | null>(null);
-  const assetsLoading = signal(false);
-  const activeAssetOp = signal<string | null>(null);
-  const assetsError = signal('');
-  let alive = true;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const stopPolling = () => {
@@ -300,9 +297,31 @@ export function DictationSettings(props: {
     }
   };
 
+  const assetsController = createVoiceAssetsController({
+    host,
+    signal,
+    extractMutationValue: (reply) => settingsValue(reply) as VoiceAssetActionResult,
+    onAfterMutation: () =>
+      dictation.refresh({ force: true }).then(
+        () => undefined,
+        () => undefined,
+      ),
+    onDownloadingChange: (downloading) => {
+      if (downloading) {
+        if (pollTimer === null) {
+          pollTimer = setInterval(() => {
+            void assetsController.refresh({ verify: false });
+          }, 1200);
+        }
+      } else {
+        stopPolling();
+      }
+    },
+  });
+
   cleanup(() => {
-    alive = false;
     stopPolling();
+    assetsController.dispose();
   });
 
   if (!props.managedLifecycle) {
@@ -319,74 +338,15 @@ export function DictationSettings(props: {
   const resolved = () => dictation.resolved();
   const busy = () => dictation.busy();
   const isLocalMode = () => isLocalNativeTarget(policy().target);
-
-  const loadVoiceAssets = async (verify = false) => {
-    if (!alive) return;
-    assetsLoading.set(true);
-    try {
-      const next = (await host.query('settings', 'voiceAssetsStatus', {
-        verify,
-      })) as VoiceAssetsStatus;
-      if (!alive) return;
-      voiceAssets.set(next);
-      assetsError.set('');
-      const hasDownloading = next.assets.some((item) => item.state === 'downloading');
-      if (hasDownloading && pollTimer === null) {
-        pollTimer = setInterval(() => {
-          if (!alive) {
-            stopPolling();
-            return;
-          }
-          void loadVoiceAssets(false);
-        }, 1200);
-      } else if (!hasDownloading) {
-        stopPolling();
-      }
-    } catch (reason) {
-      if (!alive) return;
-      assetsError.set(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      if (alive) assetsLoading.set(false);
-    }
-  };
+  const voiceAssets = assetsController.status;
 
   effect(() => {
     if (dictation.enabled() && isLocalMode()) {
-      void loadVoiceAssets(false);
+      void assetsController.refresh({ verify: false });
     } else {
       stopPolling();
     }
   });
-
-  const runAssetMutation = async (
-    method: 'voiceAssetInstall' | 'voiceAssetCancel' | 'voiceAssetRemove',
-    assetId: string,
-  ) => {
-    assetsError.set('');
-    activeAssetOp.set(assetId);
-    if (method === 'voiceAssetInstall' && pollTimer === null) {
-      pollTimer = setInterval(() => {
-        if (!alive) {
-          stopPolling();
-          return;
-        }
-        void loadVoiceAssets(false);
-      }, 1200);
-    }
-    try {
-      await host.settingsMutation('settings', method, { assetId });
-    } catch (reason) {
-      if (alive) {
-        assetsError.set(reason instanceof Error ? reason.message : String(reason));
-      }
-    } finally {
-      if (alive) {
-        activeAssetOp.set(null);
-        await loadVoiceAssets(method === 'voiceAssetInstall');
-        await dictation.refresh({ force: true }).catch(() => {});
-      }
-    }
-  };
 
   const connectionTarget = () => {
     const target = policy().target;
@@ -747,9 +707,9 @@ export function DictationSettings(props: {
                   'On-device speech models and voice activity detection are downloaded on demand and stored locally.',
                 )}
               >
-                <If when={!!assetsError()}>
+                <If when={!!assetsController.displayError()}>
                   <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
-                    <InlineCallout tone="warning" message={assetsError()} />
+                    <InlineCallout tone="warning" message={assetsController.displayError()} />
                   </View>
                 </If>
 
@@ -762,7 +722,10 @@ export function DictationSettings(props: {
                   }
                   trailing={
                     <If
-                      when={whisperGroup().state === 'downloading'}
+                      when={
+                        whisperGroup().state === 'downloading' ||
+                        assetsController.installingId() === DEFAULT_LOCAL_VOICE_MODEL_ID
+                      }
                       else={
                         <If
                           when={whisperGroup().state === 'installed'}
@@ -774,13 +737,9 @@ export function DictationSettings(props: {
                                   : tr('Install')
                               }
                               tone="primary"
-                              disabled={activeAssetOp() !== null}
-                              loading={activeAssetOp() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                              disabled={assetsController.mutating()}
                               onPress={() =>
-                                void runAssetMutation(
-                                  'voiceAssetInstall',
-                                  DEFAULT_LOCAL_VOICE_MODEL_ID,
-                                )
+                                void assetsController.install(DEFAULT_LOCAL_VOICE_MODEL_ID)
                               }
                             />
                           }
@@ -788,13 +747,10 @@ export function DictationSettings(props: {
                           <SettingsButton
                             label={tr('Remove')}
                             tone="danger"
-                            disabled={activeAssetOp() !== null}
-                            loading={activeAssetOp() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                            disabled={assetsController.mutating()}
+                            loading={assetsController.removingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
                             onPress={() =>
-                              void runAssetMutation(
-                                'voiceAssetRemove',
-                                DEFAULT_LOCAL_VOICE_MODEL_ID,
-                              )
+                              void assetsController.remove(DEFAULT_LOCAL_VOICE_MODEL_ID)
                             }
                           />
                         </If>
@@ -802,9 +758,9 @@ export function DictationSettings(props: {
                     >
                       <SettingsButton
                         label={tr('Cancel')}
-                        onPress={() =>
-                          void runAssetMutation('voiceAssetCancel', DEFAULT_LOCAL_VOICE_MODEL_ID)
-                        }
+                        disabled={assetsController.cancellingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                        loading={assetsController.cancellingId() === DEFAULT_LOCAL_VOICE_MODEL_ID}
+                        onPress={() => void assetsController.cancel(DEFAULT_LOCAL_VOICE_MODEL_ID)}
                       />
                     </If>
                   }
@@ -819,7 +775,10 @@ export function DictationSettings(props: {
                   }
                   trailing={
                     <If
-                      when={sileroGroup().state === 'downloading'}
+                      when={
+                        sileroGroup().state === 'downloading' ||
+                        assetsController.installingId() === SILERO_VAD_ASSET_ID
+                      }
                       else={
                         <If
                           when={sileroGroup().state === 'installed'}
@@ -830,31 +789,26 @@ export function DictationSettings(props: {
                                   ? tr('Reinstall')
                                   : tr('Install')
                               }
-                              disabled={activeAssetOp() !== null}
-                              loading={activeAssetOp() === SILERO_VAD_ASSET_ID}
-                              onPress={() =>
-                                void runAssetMutation('voiceAssetInstall', SILERO_VAD_ASSET_ID)
-                              }
+                              disabled={assetsController.mutating()}
+                              onPress={() => void assetsController.install(SILERO_VAD_ASSET_ID)}
                             />
                           }
                         >
                           <SettingsButton
                             label={tr('Remove')}
                             tone="danger"
-                            disabled={activeAssetOp() !== null}
-                            loading={activeAssetOp() === SILERO_VAD_ASSET_ID}
-                            onPress={() =>
-                              void runAssetMutation('voiceAssetRemove', SILERO_VAD_ASSET_ID)
-                            }
+                            disabled={assetsController.mutating()}
+                            loading={assetsController.removingId() === SILERO_VAD_ASSET_ID}
+                            onPress={() => void assetsController.remove(SILERO_VAD_ASSET_ID)}
                           />
                         </If>
                       }
                     >
                       <SettingsButton
                         label={tr('Cancel')}
-                        onPress={() =>
-                          void runAssetMutation('voiceAssetCancel', SILERO_VAD_ASSET_ID)
-                        }
+                        disabled={assetsController.cancellingId() === SILERO_VAD_ASSET_ID}
+                        loading={assetsController.cancellingId() === SILERO_VAD_ASSET_ID}
+                        onPress={() => void assetsController.cancel(SILERO_VAD_ASSET_ID)}
                       />
                     </If>
                   }
@@ -872,9 +826,12 @@ export function DictationSettings(props: {
                   trailing={
                     <SettingsButton
                       label={tr('Refresh')}
-                      disabled={assetsLoading() || activeAssetOp() !== null}
-                      loading={assetsLoading()}
-                      onPress={() => void loadVoiceAssets(true)}
+                      disabled={assetsController.loading() || assetsController.mutating()}
+                      loading={assetsController.loading()}
+                      onPress={() => {
+                        assetsController.clearMutationError();
+                        void assetsController.refresh({ verify: true, force: true });
+                      }}
                     />
                   }
                 />

@@ -29,6 +29,7 @@ import {
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
   createDictationPreferences,
+  createVoiceAssetsController,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
@@ -1311,4 +1312,166 @@ test('resolveRecordingTarget handles local_native mode fail-closed and never fal
   await prefs.selectConnectionMode();
   assert.equal(committed[1].target.kind, 'connection');
   assert.equal(committed[1].target.connectionId, 'conn-openai');
+});
+
+test('createVoiceAssetsController preserves mutation errors across refresh, isolates cancel state, gates verify=true on installed, and deduplicates/orders polls', async () => {
+  const verifyCalls = [];
+  let pendingInstallResolve = null;
+  let pendingInstallReject = null;
+  let pendingQuery1Resolve = null;
+  let pendingQuery2Resolve = null;
+  let queryCount = 0;
+
+  const makeStatus = (totalDiskBytes, state = 'not_installed') => ({
+    assetsDir: '/tmp/voice',
+    totalDiskBytes,
+    installedBytes: totalDiskBytes,
+    stagingBytes: 0,
+    ortRuntime: { ready: true, source: 'env_override', detail: null },
+    localAsr: {
+      modelId: 'whisper-base-int8',
+      ready: state === 'installed',
+      assetsReady: state === 'installed',
+      ortReady: true,
+      blockedReason: state === 'installed' ? null : 'local_assets_not_installed',
+      detail: null,
+    },
+    assets: [
+      {
+        id: 'silero-vad-v5',
+        kind: 'vad_model',
+        displayName: 'Silero VAD v5',
+        version: '5.1.2',
+        license: 'MIT',
+        expectedBytes: 2327524,
+        installedBytes: state === 'installed' ? 2327524 : 0,
+        downloadedBytes: state === 'installed' ? 2327524 : 0,
+        state,
+        verified: state === 'installed',
+        error: null,
+      },
+    ],
+  });
+
+  // 1. Mutation error is NOT swallowed when post-mutation refresh succeeds, and verify is false on failure
+  const ctrl1 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls.push(input.verify);
+        return makeStatus(0, 'not_installed');
+      },
+      settingsMutation: async () => {
+        throw new Error('checksum mismatch on upstream');
+      },
+    },
+    signal: makeSignal,
+  });
+  await ctrl1.install('whisper-base-int8');
+  assert.equal(ctrl1.mutationError(), 'checksum mismatch on upstream');
+  assert.equal(ctrl1.displayError(), 'checksum mismatch on upstream');
+  assert.equal(ctrl1.loadError(), '');
+  assert.deepEqual(verifyCalls, [false]);
+  // Subsequent successful refresh must STILL preserve mutationError
+  await ctrl1.refresh({ verify: false, force: true });
+  assert.equal(ctrl1.mutationError(), 'checksum mismatch on upstream');
+  ctrl1.clearMutationError();
+  assert.equal(ctrl1.displayError(), '');
+
+  // 2. Cancel isolates cancellingId without clearing installingId prematurely, and cancelled install uses verify: false
+  const verifyCalls2 = [];
+  const ctrl2 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls2.push(input.verify);
+        return makeStatus(0, 'downloading');
+      },
+      settingsMutation: async (_ep, method) => {
+        if (method === 'voiceAssetInstall') {
+          return new Promise((resolve, reject) => {
+            pendingInstallResolve = resolve;
+            pendingInstallReject = reject;
+          });
+        }
+        return {
+          reply: {
+            assetId: 'whisper-base-int8',
+            status: 'cancelling',
+            freedBytes: 0,
+            message: null,
+          },
+        };
+      },
+    },
+    signal: makeSignal,
+  });
+
+  const installPromise = ctrl2.install('whisper-base-int8');
+  assert.equal(ctrl2.installingId(), 'whisper-base-int8');
+  assert.equal(ctrl2.mutating(), true);
+
+  await ctrl2.cancel('whisper-base-int8');
+  assert.equal(ctrl2.cancellingId(), null);
+  // Install is still settling — installingId must STILL be set so other buttons stay locked!
+  assert.equal(ctrl2.installingId(), 'whisper-base-int8');
+  assert.equal(ctrl2.mutating(), true);
+
+  pendingInstallResolve({
+    reply: { assetId: 'whisper-base-int8', status: 'cancelled', freedBytes: 0, message: null },
+  });
+  await installPromise;
+  assert.equal(ctrl2.installingId(), null);
+  assert.equal(ctrl2.mutating(), false);
+  // Neither cancel nor cancelled install should trigger expensive verify: true
+  assert.deepEqual(verifyCalls2, [false, false]);
+  void pendingInstallReject;
+
+  // 3. Successful install (status === 'installed') triggers verify: true
+  const verifyCalls3 = [];
+  const ctrl3 = createVoiceAssetsController({
+    host: {
+      query: async (_ep, _m, input) => {
+        verifyCalls3.push(input.verify);
+        return makeStatus(2327524, 'installed');
+      },
+      settingsMutation: async () => ({
+        reply: { assetId: 'silero-vad-v5', status: 'installed', freedBytes: 0, message: null },
+      }),
+    },
+    signal: makeSignal,
+  });
+  await ctrl3.install('silero-vad-v5');
+  assert.deepEqual(verifyCalls3, [true]);
+
+  // 4. Overlapping poll refresh deduplicates inFlight and newer forced refresh ignores stale earlier response
+  const ctrl4 = createVoiceAssetsController({
+    host: {
+      query: async () => {
+        queryCount += 1;
+        const idx = queryCount;
+        return new Promise((resolve) => {
+          if (idx === 1) pendingQuery1Resolve = resolve;
+          else pendingQuery2Resolve = resolve;
+        });
+      },
+      settingsMutation: async () => ({}),
+    },
+    signal: makeSignal,
+  });
+
+  const p1a = ctrl4.refresh({ verify: false });
+  const p1b = ctrl4.refresh({ verify: false });
+  assert.equal(queryCount, 1, 'overlapping non-forced poll must deduplicate');
+  assert.equal(p1a, p1b);
+
+  // Forced newer refresh starts request #2 and resolves first with newer snapshot (disk=999)
+  const p2 = ctrl4.refresh({ verify: false, force: true });
+  assert.equal(queryCount, 2);
+  pendingQuery2Resolve(makeStatus(999, 'installed'));
+  await p2;
+  assert.equal(ctrl4.status().totalDiskBytes, 999);
+
+  // Stale request #1 finishes later with older snapshot (disk=111) — must NOT overwrite 999!
+  pendingQuery1Resolve(makeStatus(111, 'not_installed'));
+  await p1a;
+  assert.equal(ctrl4.status().totalDiskBytes, 999);
 });

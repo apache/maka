@@ -396,26 +396,17 @@ impl Handler for Settings {
                         _ = cancel.cancelled() => Err("Dictation cancelled".into()),
                     }
                 }
-                "voiceAssetsStatus" => {
-                    super::connections::voice_assets_status(&voice_assets, input).await
-                }
-                "voiceAssetInstall" => {
-                    context.operation().ok_or("settings_mutation_required")?;
-                    super::connections::voice_asset_install(
+                "voiceAssetsStatus" | "voiceAssetInstall" | "voiceAssetCancel"
+                | "voiceAssetRemove" => {
+                    dispatch_voice_asset_rpc(
+                        method.as_str(),
+                        context.operation().is_some(),
                         &store,
                         &voice_assets,
                         input,
                         context.scope().cancellation.clone(),
                     )
                     .await
-                }
-                "voiceAssetCancel" => {
-                    context.operation().ok_or("settings_mutation_required")?;
-                    super::connections::voice_asset_cancel(&voice_assets, input).await
-                }
-                "voiceAssetRemove" => {
-                    context.operation().ok_or("settings_mutation_required")?;
-                    super::connections::voice_asset_remove(&voice_assets, input).await
                 }
                 "connectionUsageLimits" => {
                     let snapshot = public_catalog
@@ -881,6 +872,38 @@ impl Handler for ChannelRuntime {
     }
 }
 
+async fn dispatch_voice_asset_rpc(
+    method: &str,
+    has_operation: bool,
+    store: &maka_config::ConfigurationStore,
+    voice_assets: &super::dictation::voice_assets_service::VoiceAssetsCoordinator,
+    input: Value,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<Value, String> {
+    match method {
+        "voiceAssetsStatus" => super::connections::voice_assets_status(voice_assets, input).await,
+        "voiceAssetInstall" => {
+            if !has_operation {
+                return Err("settings_mutation_required".into());
+            }
+            super::connections::voice_asset_install(store, voice_assets, input, cancellation).await
+        }
+        "voiceAssetCancel" => {
+            if !has_operation {
+                return Err("settings_mutation_required".into());
+            }
+            super::connections::voice_asset_cancel(voice_assets, input).await
+        }
+        "voiceAssetRemove" => {
+            if !has_operation {
+                return Err("settings_mutation_required".into());
+            }
+            super::connections::voice_asset_remove(voice_assets, input).await
+        }
+        _ => Err("settings_method_unknown".into()),
+    }
+}
+
 impl NativeOwner for Settings {
     fn prepare_retirement(
         &self,
@@ -903,5 +926,67 @@ impl NativeOwner for Settings {
                 .map_err(|_| "settings_cleanup_unconfirmed".to_owned());
             cache_closed.and(store_closed)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dictation::assets::{LocalFileAssetSource, VoiceAssetCatalog};
+    use crate::dictation::voice_assets_service::VoiceAssetsCoordinator;
+    use maka_plugin_core::contract::{Interface, MethodMode};
+
+    #[tokio::test]
+    async fn voice_asset_mutations_require_operation_and_declare_mutation_mode() {
+        let contract = crate::contract::contract();
+        let Interface::Service { methods } = contract.interface else {
+            panic!("Settings contract must declare Service interface");
+        };
+        assert_eq!(
+            methods.get("voiceAssetsStatus").unwrap().mode,
+            MethodMode::Query
+        );
+        for name in ["voiceAssetInstall", "voiceAssetCancel", "voiceAssetRemove"] {
+            assert_eq!(
+                methods.get(name).unwrap().mode,
+                MethodMode::Mutation,
+                "{name} must declare MethodMode::Mutation"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let namespaces = maka_event_log::root::RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let owner = Arc::new(
+            maka_event_log::root::RootOwner::create(&dir.path().join("root"), &namespaces).unwrap(),
+        );
+        let store = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let coordinator = VoiceAssetsCoordinator::with_root_and_source(
+            dir.path().join("voice-assets"),
+            VoiceAssetCatalog::builtin(),
+            Arc::new(LocalFileAssetSource::new(mirror.path())),
+        );
+
+        for method in ["voiceAssetInstall", "voiceAssetCancel", "voiceAssetRemove"] {
+            let err = dispatch_voice_asset_rpc(
+                method,
+                false,
+                &store,
+                &coordinator,
+                serde_json::json!({ "assetId": "silero-vad-v5" }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err, "settings_mutation_required",
+                "{method} without operation must fail with settings_mutation_required"
+            );
+        }
     }
 }
