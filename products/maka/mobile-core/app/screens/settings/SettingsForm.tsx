@@ -57,8 +57,10 @@ export function SettingsForm(
     ready: boolean;
     initialList?: boolean;
     reload: () => void;
+    refreshable?: boolean;
     dirty?: boolean;
     save?: () => void;
+    saveDisabled?: boolean;
     children?: JSX.Element;
   },
 ) {
@@ -66,7 +68,11 @@ export function SettingsForm(
   let scroll: ScrollRef | undefined;
   const online = () => isHostConnected(props.rootId);
   const saveDisabled = () =>
-    !online() || !props.ready || props.work.busy() || props.dirty === false;
+    !online() ||
+    !props.ready ||
+    props.work.busy() ||
+    props.dirty === false ||
+    props.saveDisabled === true;
   const displayedError = signal(untracked(() => props.work.error()));
   effect(() => {
     const next = props.work.error();
@@ -116,6 +122,8 @@ export function SettingsForm(
       <Scroll
         ref={(ref) => (scroll = ref)}
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        refreshing={props.refreshable && props.work.busy()}
+        onRefresh={props.refreshable ? props.reload : undefined}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         contentStyle={{
@@ -152,7 +160,7 @@ export function SettingsForm(
               onAction={props.reload}
             />
           </If>
-          <If when={props.work.busy()}>
+          <If when={props.work.busy() && !props.refreshable}>
             <If
               when={props.initialList && !props.ready}
               else={

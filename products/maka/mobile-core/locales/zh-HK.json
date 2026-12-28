@@ -161,5 +161,8 @@
   "Pinned ({count}/{max})": "已置頂（{count}/{max}）",
   "Baka keeps active personal memories at the start of conversations and maintains them directly.": "Baka 會在對話開始時載入有效的個人記憶，並按需要更新。",
   "What should Baka remember?": "希望 Baka 記住甚麼？",
-  "Pin memory": "置頂記憶"
+  "Pin memory": "置頂記憶",
+  "Pin to Baka bar": "固定到 Baka 狀態欄",
+  "/{name} is reserved by a built-in command.": "/{name} 已被內置命令保留。",
+  "Delete /{name}? This cannot be undone.": "確定刪除 /{name}？此操作無法還原。"
 }
