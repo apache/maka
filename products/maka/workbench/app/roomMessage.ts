@@ -865,6 +865,7 @@ export function normalizeRestoredRoomDraft(input: {
       ? candidate
       : null;
   return { extraMentions, replyAutoMention };
+}
 
 export type RoomSearchState<T> =
   | { readonly kind: 'idle' }

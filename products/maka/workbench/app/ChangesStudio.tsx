@@ -568,8 +568,10 @@ export function ChangesStudio(props: {
     });
   });
 
+  const filter = computed(() => studio().filterQuery.trim());
+
   const filteredFileRows = computed(() => {
-    const q = studio().filterQuery.trim().toLowerCase();
+    const q = filter().toLowerCase();
     const rows = allFileRows();
     if (!q) return rows;
     return rows.filter((r) => r.displayPath.toLowerCase().includes(q));
@@ -617,7 +619,7 @@ export function ChangesStudio(props: {
   });
 
   const displayedPatch = computed(() => {
-    const q = studio().filterQuery.trim();
+    const q = filter();
     const single = singleFileMode();
     if (!single && !q) return rawCombinedPatch();
 
@@ -1183,14 +1185,14 @@ export function ChangesStudio(props: {
 
   const toggleAllCollapsed = (collapse: boolean) => {
     if (singleFileMode()) return;
-    const rows = filteredFileRows();
+    const rows = renderedFileRows();
     const next = mergeCollapsedDiffPaths(
       studio().collapsedPaths,
       rows.map((row) => row.diffPath),
       collapse,
     );
     if (!next) return;
-    for (const row of renderedFileRows()) {
+    for (const row of rows) {
       if (collapse) diffRef?.collapseFile(row.diffPath);
       else diffRef?.expandFile(row.diffPath);
     }
@@ -1403,7 +1405,6 @@ export function ChangesStudio(props: {
   );
   const foldedFolders = signal<string[]>([]);
   const foldedMatches = signal<string[]>([]);
-  const filter = computed(() => studio().filterQuery.trim());
   effect(() => {
     void props.sessionId;
     scopeKey();
@@ -1444,7 +1445,7 @@ export function ChangesStudio(props: {
   };
 
   const allCollapsed = () => {
-    const rows = filteredFileRows();
+    const rows = renderedFileRows();
     if (rows.length === 0) return false;
     const map = studio().collapsedPaths;
     return rows.every((r) => map[r.diffPath] === true);
@@ -1995,7 +1996,7 @@ export function ChangesStudio(props: {
             }
           >
             <View style={{ gap: 2 }}>
-              <If when={!singleFileMode() && filteredFileRows().length > 0}>
+              <If when={!singleFileMode() && renderedFileRows().length > 0}>
                 <Button
                   accessibilityLabel={tr('Collapse all files')}
                   onPress={() => {
@@ -2116,7 +2117,7 @@ export function ChangesStudio(props: {
             />
           </Button>
 
-          <If when={!singleFileMode() && filteredFileRows().length > 0}>
+          <If when={!singleFileMode() && renderedFileRows().length > 0}>
             <Button
               accessibilityLabel={
                 allCollapsed() ? tr('Expand all files') : tr('Collapse all files')
@@ -2354,11 +2355,7 @@ export function ChangesStudio(props: {
                           ? tr('No matching changes.')
                           : tr('Diff is too large to display inline.')}
                       </Text>
-                      <If
-                        when={
-                          filteredFileRows().length === 0 && Boolean(studio().filterQuery.trim())
-                        }
-                      >
+                      <If when={filteredFileRows().length === 0 && Boolean(filter())}>
                         <Button
                           accessibilityLabel={tr('Clear filter')}
                           onPress={() => patchStudio({ filterQuery: '', activeFileIndex: 0 })}
