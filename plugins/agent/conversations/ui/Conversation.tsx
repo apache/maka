@@ -346,7 +346,13 @@ import {
   BakaNote,
   BakaReply,
   BakaWorking,
+  createMergedBakaHeaderProps,
+  isBakaReplyMessageVisible,
 } from '../../../../products/maka/workbench/app/BakaReply';
+import {
+  firstVisibleBakaGroupHeader,
+  resolveMergedSummaryHeaders,
+} from '../../../../products/maka/workbench/app/compactTurnHeaderCore';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BakaRestart } from '../../../../products/maka/workbench/app/BakaRestart';
 import { sameValue } from '../../../shared/value';
@@ -2898,6 +2904,36 @@ export function Conversation(props: ConversationProps) {
       );
     return unreadAfter(sections, entryAccess, boundary, historyWindow()?.before == null);
   });
+  const isBakaMessageVisibleInChat = (message: BakaTranscriptMessage) =>
+    isBakaReplyMessageVisible(message, Boolean(sessionId));
+  const mergedSummaryHeaders = computed(() =>
+    resolveMergedSummaryHeaders(display(), {
+      enabled: bakaMainChat(),
+      hasVisibleBakaReply: (turnId) =>
+        firstVisibleBakaGroupHeader(baka.forTurn(turnId), isBakaMessageVisibleInChat) !== null,
+      isSummaryFoldable: (turnKey) => {
+        const turn = projectedTurn(turnKey);
+        return turn !== undefined && workFold(turn) !== 'unavailable';
+      },
+      hasBoundaryBeforeEntry: (entryKey) => dayDividers().has(entryKey) || unreadKey() === entryKey,
+    }),
+  );
+  const mergedBakaHeaderFor = (summaryKey: string) => {
+    const turnId = mergedSummaryHeaders().summaryToBakaTurnId.get(summaryKey);
+    if (!turnId) return undefined;
+    return createMergedBakaHeaderProps({
+      messages: () => baka.forTurn(turnId),
+      hasSessionId: Boolean(sessionId),
+      resolveWorker: canOpenWorker()
+        ? (workerId: string) => ({
+            title: () => senders.session(workerId)?.title ?? '',
+            exists: () => senders.session(workerId) !== null,
+            open: () => openWorker(workerId),
+          })
+        : undefined,
+      paneWidth: () => readingSize().width,
+    });
+  };
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
     if (!timelineMarks) {
@@ -10170,10 +10206,12 @@ export function Conversation(props: ConversationProps) {
               }
               return false;
             });
+            const mergedHeader = computed(() => mergedBakaHeaderFor(initial.key));
             return (
               <QuietRunSummary
                 groupKey={initial.key}
                 joinsNext={joinsNext()}
+                mergedHeader={mergedHeader}
                 turns={groupTurns}
                 groupsForTurn={groupsForTurn}
                 row={currentRow}
@@ -10315,11 +10353,13 @@ export function Conversation(props: ConversationProps) {
                   );
             });
             const isBakaChat = () => reading() === 'chat' && bakaView() !== 'ordinary';
+            const mergedHeader = computed(() => mergedBakaHeaderFor(initial.key));
             return (
               <TurnSummary
                 turn={turn}
                 state={turnState(initial.turnKey)}
                 joinsNext={joinsNext()}
+                mergedHeader={mergedHeader}
                 groups={groups}
                 row={currentRow}
                 expanded={() => turnExpanded(turn())}
@@ -10479,6 +10519,9 @@ export function Conversation(props: ConversationProps) {
             return (
               <BakaReply
                 bakaChat={bakaMainChat}
+                hideFirstGroupHeader={() =>
+                  mergedSummaryHeaders().bakaTurnIdToSummaryKey.has(initial.turnId)
+                }
                 paneWidth={() => readingSize().width}
                 retrySpec={bakaRetrySpec(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}

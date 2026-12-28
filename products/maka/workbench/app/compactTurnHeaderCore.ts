@@ -1,0 +1,191 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { describeBakaReplyMessages, type BakaTranscriptMessage } from './bakaTranscriptCore.ts';
+
+export type CompactHeaderDisplayEntry =
+  | { readonly kind: 'summary'; readonly key: string; readonly turnKey: string }
+  | {
+      readonly kind: 'quietSummary';
+      readonly key: string;
+      readonly turnKeys: readonly string[];
+      readonly followedByBakaTurnId?: string;
+    }
+  | {
+      readonly kind: 'quietTurn';
+      readonly key: string;
+      readonly groupKey: string;
+      readonly turnKey: string;
+    }
+  | {
+      readonly kind: 'process';
+      readonly key: string;
+      readonly group: { readonly turnKey: string };
+      readonly nested?: boolean;
+    }
+  | { readonly kind: 'baka'; readonly key: string; readonly turnId: string }
+  | { readonly kind: string; readonly key: string };
+
+export type MergedSummaryHeaderMap = {
+  readonly summaryToBakaTurnId: ReadonlyMap<string, string>;
+  readonly bakaTurnIdToSummaryKey: ReadonlyMap<string, string>;
+};
+
+export type BakaReplyFirstGroupHeader = {
+  readonly groupIndex: number;
+  readonly workerSessionId: string | undefined;
+  readonly groupHasDiscovery: boolean;
+  readonly firstVisibleAt: number | undefined;
+};
+
+export type InlineSummaryVisibility = 'always' | 'hover-reveal';
+
+const EMPTY_MERGED_HEADERS: MergedSummaryHeaderMap = {
+  summaryToBakaTurnId: new Map(),
+  bakaTurnIdToSummaryKey: new Map(),
+};
+
+export function firstVisibleBakaGroupHeader(
+  messages: readonly BakaTranscriptMessage[],
+  isVisible: (message: BakaTranscriptMessage) => boolean,
+): BakaReplyFirstGroupHeader | null {
+  if (messages.length === 0) return null;
+  const layouts = describeBakaReplyMessages(messages, isVisible);
+  for (const message of messages) {
+    const layout = layouts.get(message.sequence);
+    if (!layout?.isFirstVisibleInGroup) continue;
+    return {
+      groupIndex: layout.groupIndex,
+      workerSessionId: layout.workerSessionId,
+      groupHasDiscovery: layout.groupHasDiscovery,
+      firstVisibleAt: layout.groupFirstVisibleAt,
+    };
+  }
+  return null;
+}
+
+export function resolveMergedSummaryHeaders(
+  entries: readonly CompactHeaderDisplayEntry[],
+  options: {
+    readonly enabled: boolean;
+    readonly hasVisibleBakaReply: (turnId: string) => boolean;
+    readonly isSummaryFoldable: (turnKey: string) => boolean;
+    readonly hasBoundaryBeforeEntry?: (entryKey: string) => boolean;
+  },
+): MergedSummaryHeaderMap {
+  if (!options.enabled || entries.length < 2) return EMPTY_MERGED_HEADERS;
+
+  const summaryToBakaTurnId = new Map<string, string>();
+  const bakaTurnIdToSummaryKey = new Map<string, string>();
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (entry.kind === 'summary' && 'turnKey' in entry) {
+      if (!options.isSummaryFoldable(entry.turnKey)) continue;
+      let cursor = i + 1;
+      while (cursor < entries.length) {
+        const candidate = entries[cursor]!;
+        if (
+          candidate.kind === 'process' &&
+          'group' in candidate &&
+          candidate.group.turnKey === entry.turnKey &&
+          !candidate.nested
+        ) {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+      const next = entries[cursor];
+      if (
+        next &&
+        next.kind === 'baka' &&
+        'turnId' in next &&
+        next.turnId === entry.turnKey &&
+        !bakaTurnIdToSummaryKey.has(next.turnId) &&
+        !options.hasBoundaryBeforeEntry?.(next.key) &&
+        options.hasVisibleBakaReply(next.turnId)
+      ) {
+        summaryToBakaTurnId.set(entry.key, next.turnId);
+        bakaTurnIdToSummaryKey.set(next.turnId, entry.key);
+      }
+      continue;
+    }
+
+    if (entry.kind === 'quietSummary' && 'turnKeys' in entry) {
+      let cursor = i + 1;
+      while (cursor < entries.length) {
+        const candidate = entries[cursor]!;
+        if (
+          candidate.kind === 'quietTurn' &&
+          'groupKey' in candidate &&
+          candidate.groupKey === entry.key
+        ) {
+          cursor += 1;
+          continue;
+        }
+        if (
+          candidate.kind === 'process' &&
+          'group' in candidate &&
+          candidate.nested &&
+          entry.turnKeys.includes(candidate.group.turnKey)
+        ) {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+      const next = entries[cursor];
+      if (
+        next &&
+        next.kind === 'baka' &&
+        'turnId' in next &&
+        (next.turnId === entry.followedByBakaTurnId || entry.turnKeys.includes(next.turnId)) &&
+        !bakaTurnIdToSummaryKey.has(next.turnId) &&
+        !options.hasBoundaryBeforeEntry?.(next.key) &&
+        options.hasVisibleBakaReply(next.turnId)
+      ) {
+        summaryToBakaTurnId.set(entry.key, next.turnId);
+        bakaTurnIdToSummaryKey.set(next.turnId, entry.key);
+      }
+    }
+  }
+
+  return { summaryToBakaTurnId, bakaTurnIdToSummaryKey };
+}
+
+export function resolveInlineSummaryVisibility(input: {
+  readonly expanded: boolean;
+  readonly running: boolean;
+  readonly settling?: boolean;
+  readonly outcome?: string | null;
+  readonly touchOrTerminal?: boolean;
+}): InlineSummaryVisibility {
+  if (
+    input.expanded ||
+    input.running ||
+    input.settling ||
+    input.outcome === 'failed' ||
+    input.outcome === 'aborted' ||
+    input.touchOrTerminal
+  ) {
+    return 'always';
+  }
+  return 'hover-reveal';
+}

@@ -64,10 +64,17 @@ import {
   disclosureContentInset,
   disclosureTitleStyle,
   fontSizes,
+  isTouchIdiom,
   lineWidth,
+  quietFocusStyle,
+  radius,
   sheetStyle,
+  singleLineText,
+  stateLayer,
   textTooltip,
 } from './ui';
+import { BakaReplyHeader, type MergedBakaHeaderProps } from './BakaReply';
+import { resolveInlineSummaryVisibility } from './compactTurnHeaderCore';
 import { Icon } from './Icon';
 import {
   aggregateQuietRunStats,
@@ -284,8 +291,128 @@ const quietRunNestedIndent = () =>
         borderLeftColor: C.lineSoft,
       };
 
+function InlineSummaryTrigger(props: {
+  accessibilityLabel: string;
+  expanded: () => boolean;
+  canFold: () => boolean;
+  running: () => boolean;
+  marked: () => boolean;
+  failed: () => boolean;
+  loaderState: () => AgentLoaderState;
+  onMarkSettled: () => void;
+  displayTitle: () => string;
+  liveMeta: () => string | null;
+  label: () => string;
+  onPress: () => void;
+}) {
+  return (
+    <Button
+      accessibilityLabel={props.accessibilityLabel}
+      disabled={!props.canFold()}
+      selected={props.expanded()}
+      onPress={props.onPress}
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        minHeight: 22,
+        paddingHorizontal: 5,
+        marginHorizontal: -2,
+        borderRadius: radius(6),
+        minWidth: 0,
+        flexShrink: 1,
+        backgroundColor: 'transparent',
+      }}
+      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
+      focusStyle={quietFocusStyle()}
+    >
+      <If
+        when={platform.idiom !== 'terminal' && props.running()}
+        else={
+          <>
+            <If
+              when={props.marked()}
+              else={
+                <If when={props.canFold()}>
+                  <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
+                </If>
+              }
+            >
+              <AgentLoader
+                size={12}
+                nudgeY={0}
+                state={props.loaderState}
+                onSettled={props.onMarkSettled}
+              />
+            </If>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.small,
+                  lineHeight: 18,
+                  color: props.failed() ? C.danger : props.running() ? C.secondary : C.muted,
+                  fontVariant: ['tabular-nums'],
+                  minWidth: 0,
+                  flexShrink: 1,
+                },
+                singleLineText,
+              ]}
+            >
+              {props.label()}
+            </Text>
+          </>
+        }
+      >
+        <View
+          role="status"
+          style={{
+            minWidth: 0,
+            flexShrink: 1,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+        >
+          <If when={props.marked()}>
+            <AgentLoader
+              size={12}
+              nudgeY={0}
+              state={props.loaderState}
+              onSettled={props.onMarkSettled}
+            />
+          </If>
+          <FadingText
+            text={props.displayTitle()}
+            style={{ fontSize: fontSizes.small, lineHeight: 18 }}
+            color={C.secondary}
+            shimmer={props.loaderState() === 'thinking' || props.loaderState() === 'working'}
+          />
+          <If when={Boolean(props.liveMeta())}>
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 18,
+                color: C.muted,
+                flexShrink: 0,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
+              {`· ${props.liveMeta()!}`}
+            </Text>
+          </If>
+          <If when={props.canFold()}>
+            <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
+          </If>
+        </View>
+      </If>
+    </Button>
+  );
+}
+
 export function TurnSummary(props: {
   joinsNext?: boolean;
+  mergedHeader?: () => MergedBakaHeaderProps | undefined;
   turn: () => TurnPresentation;
   state: TurnViewState;
   groups: () => readonly ProcessGroup[];
@@ -460,110 +587,184 @@ export function TurnSummary(props: {
     liveDesktop() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
   );
   const peeked = computed(() => peek() !== null);
+  const hasMergedHeader = () => props.mergedHeader?.() !== undefined;
+  const keepInlineSummaryVisible = () =>
+    resolveInlineSummaryVisibility({
+      expanded: props.expanded(),
+      running: running(),
+      settling: marked(),
+      outcome: turnOutcome(props.turn()),
+      touchOrTerminal: platform.idiom === 'terminal' || isTouchIdiom(),
+    }) === 'always';
+  const showImages = () =>
+    Boolean(props.images && !props.expanded() && props.images.refs().length > 0);
+  const trailingIconOnly = () => showImages() || windowSize().width < 560;
+  const renderTrailingItems = () => (
+    <>
+      <If when={showImages()}>
+        <ToolImageStrip
+          sessionId={props.images!.sessionId}
+          through={props.images!.through}
+          images={props.images!.refs}
+          total={props.images!.total}
+          all={props.images!.all}
+        />
+      </If>
+      <If when={Boolean(props.onOpenTrajectory && props.expanded())}>
+        <TrajectoryLinkButton
+          onPress={() => props.onOpenTrajectory?.()}
+          iconOnly={trailingIconOnly}
+        />
+      </If>
+      {typeof props.toc === 'function' ? props.toc({ iconOnly: trailingIconOnly }) : props.toc}
+    </>
+  );
   return (
     // On the desktop the message above ends in its own action row: that row is the gap.
     // Open, the summary heads its work, as close to it as the work's own rows are.
     <View
       style={{
         marginTop: platform.idiom === 'terminal' ? 8 : 0,
-        marginBottom: platform.idiom === 'terminal' || props.expanded() || props.joinsNext ? 0 : 8,
+        marginBottom: hasMergedHeader()
+          ? props.expanded()
+            ? 4
+            : 6
+          : platform.idiom === 'terminal' || props.expanded() || props.joinsNext
+            ? 0
+            : 8,
       }}
     >
-      <Disclosure
-        label={tr('Turn work details')}
-        open={props.expanded()}
-        foldable={props.canFold()}
-        reserveChevron={platform.idiom !== 'terminal'}
-        mark={marked() ? renderTurnMark : undefined}
-        terminalInset={controlStyle().paddingHorizontal}
-        onPress={inputAction(choose, {
-          turnKey: props.turn().turnKey,
-          open: !props.expanded(),
-        })}
-        trailing={(() => {
-          const showImages = () =>
-            Boolean(props.images && !props.expanded() && props.images.refs().length > 0);
-          const iconOnly = () => showImages() || windowSize().width < 560;
-          return (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                flexShrink: 0,
-                maxWidth: '48%',
-              }}
-            >
-              <If when={showImages()}>
-                <ToolImageStrip
-                  sessionId={props.images!.sessionId}
-                  through={props.images!.through}
-                  images={props.images!.refs}
-                  total={props.images!.total}
-                  all={props.images!.all}
-                />
-              </If>
-              <If when={Boolean(props.onOpenTrajectory && props.expanded())}>
-                <TrajectoryLinkButton
-                  onPress={() => props.onOpenTrajectory?.()}
-                  iconOnly={iconOnly}
-                />
-              </If>
-              {typeof props.toc === 'function' ? props.toc({ iconOnly }) : props.toc}
-            </View>
-          );
-        })()}
-      >
-        <If
-          when={platform.idiom !== 'terminal' && running()}
-          else={
-            <Text
-              style={[
-                {
-                  ...disclosureTitleStyle,
-                  color:
-                    turnOutcome(props.turn()) === 'failed'
-                      ? C.danger
-                      : running()
-                        ? C.secondary
-                        : C.muted,
-                  fontVariant: ['tabular-nums'],
-                },
-                { numberOfLines: 1, textOverflow: 'ellipsis' },
-              ]}
-            >
-              {label()}
-            </Text>
-          }
-        >
-          <View
-            role="status"
-            style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+      <If
+        when={hasMergedHeader()}
+        else={
+          <Disclosure
+            label={tr('Turn work details')}
+            open={props.expanded()}
+            foldable={props.canFold()}
+            reserveChevron={platform.idiom !== 'terminal'}
+            mark={marked() ? renderTurnMark : undefined}
+            terminalInset={controlStyle().paddingHorizontal}
+            onPress={inputAction(choose, {
+              turnKey: props.turn().turnKey,
+              open: !props.expanded(),
+            })}
+            trailing={(() => {
+              const showImages = () =>
+                Boolean(props.images && !props.expanded() && props.images.refs().length > 0);
+              const iconOnly = () => showImages() || windowSize().width < 560;
+              return (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexShrink: 0,
+                    maxWidth: '48%',
+                  }}
+                >
+                  <If when={showImages()}>
+                    <ToolImageStrip
+                      sessionId={props.images!.sessionId}
+                      through={props.images!.through}
+                      images={props.images!.refs}
+                      total={props.images!.total}
+                      all={props.images!.all}
+                    />
+                  </If>
+                  <If when={Boolean(props.onOpenTrajectory && props.expanded())}>
+                    <TrajectoryLinkButton
+                      onPress={() => props.onOpenTrajectory?.()}
+                      iconOnly={iconOnly}
+                    />
+                  </If>
+                  {typeof props.toc === 'function' ? props.toc({ iconOnly }) : props.toc}
+                </View>
+              );
+            })()}
           >
-            <FadingText
-              text={displayTitle()}
-              style={captionTextStyle}
-              color={C.secondary}
-              shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
-            />
-            <If when={elapsedLabel() !== null}>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: C.muted,
-                  flexShrink: 0,
-                  fontVariant: ['tabular-nums'],
-                }}
+            <If
+              when={platform.idiom !== 'terminal' && running()}
+              else={
+                <Text
+                  style={[
+                    {
+                      ...disclosureTitleStyle,
+                      color:
+                        turnOutcome(props.turn()) === 'failed'
+                          ? C.danger
+                          : running()
+                            ? C.secondary
+                            : C.muted,
+                      fontVariant: ['tabular-nums'],
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {label()}
+                </Text>
+              }
+            >
+              <View
+                role="status"
+                style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
               >
-                {`· ${elapsedLabel()!}`}
-              </Text>
+                <FadingText
+                  text={displayTitle()}
+                  style={captionTextStyle}
+                  color={C.secondary}
+                  shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
+                />
+                <If when={elapsedLabel() !== null}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      flexShrink: 0,
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {`· ${elapsedLabel()!}`}
+                  </Text>
+                </If>
+                <If when={props.canFold()}>
+                  <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
+                </If>
+              </View>
             </If>
-            <If when={props.canFold()}>
-              <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
-            </If>
-          </View>
-        </If>
-      </Disclosure>
+          </Disclosure>
+        }
+      >
+        <BakaReplyHeader
+          showRecord={() => props.mergedHeader?.()?.showRecord() ?? false}
+          recordLabel={() => props.mergedHeader?.()?.recordLabel() ?? ''}
+          workerTitle={() => props.mergedHeader?.()?.workerTitle() ?? ''}
+          openWorker={() => props.mergedHeader?.()?.openWorker?.()}
+          timestamp={() => props.mergedHeader?.()?.timestamp() ?? ''}
+          timestampTooltip={() => props.mergedHeader?.()?.timestampTooltip()}
+          paneWidth={() => props.mergedHeader?.()?.paneWidth?.() ?? 0}
+          keepInlineSummaryVisible={keepInlineSummaryVisible}
+          inlineSummary={() => (
+            <InlineSummaryTrigger
+              accessibilityLabel={tr('Turn work details')}
+              expanded={props.expanded}
+              canFold={props.canFold}
+              running={running}
+              marked={marked}
+              failed={() => turnOutcome(props.turn()) === 'failed'}
+              loaderState={loaderState}
+              onMarkSettled={onMarkSettled}
+              displayTitle={displayTitle}
+              liveMeta={elapsedLabel}
+              label={label}
+              onPress={inputAction(choose, {
+                turnKey: props.turn().turnKey,
+                open: !props.expanded(),
+              })}
+            />
+          )}
+          trailing={renderTrailingItems}
+        />
+      </If>
       <If when={peeked()}>
         <ThinkingPeek text={() => peek() ?? ''} />
       </If>
@@ -573,6 +774,7 @@ export function TurnSummary(props: {
 
 export function QuietRunSummary(props: {
   joinsNext?: boolean;
+  mergedHeader?: () => MergedBakaHeaderProps | undefined;
   groupKey: string;
   turns: () => readonly TurnPresentation[];
   groupsForTurn: (turnKey: string) => readonly ProcessGroup[];
@@ -706,86 +908,144 @@ export function QuietRunSummary(props: {
     if (wasLive && !liveDesktop()) animateDisclosure();
     wasLive = liveDesktop();
   });
+  const hasMergedHeader = () => props.mergedHeader?.() !== undefined;
+  const keepInlineSummaryVisible = () =>
+    resolveInlineSummaryVisibility({
+      expanded: props.expanded(),
+      running: running(),
+      settling: marked(),
+      outcome: stats().failed ? 'failed' : stats().aborted ? 'aborted' : null,
+      touchOrTerminal: platform.idiom === 'terminal' || isTouchIdiom(),
+    }) === 'always';
   return (
     <View
       style={{
         marginTop: platform.idiom === 'terminal' ? 8 : 0,
-        marginBottom: platform.idiom === 'terminal' || props.expanded() || props.joinsNext ? 0 : 8,
+        marginBottom: hasMergedHeader()
+          ? props.expanded()
+            ? 4
+            : 6
+          : platform.idiom === 'terminal' || props.expanded() || props.joinsNext
+            ? 0
+            : 8,
       }}
     >
-      <Disclosure
-        label={tr('Background work')}
-        open={props.expanded()}
-        foldable
-        reserveChevron={platform.idiom !== 'terminal'}
-        mark={marked() ? renderMark : undefined}
-        terminalInset={controlStyle().paddingHorizontal}
-        onPress={inputAction(choose, {
-          groupKey: props.groupKey,
-          open: !props.expanded(),
-        })}
-        trailing={
-          <If when={props.expanded()}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                flexShrink: 0,
-                maxWidth: '48%',
-              }}
+      <If
+        when={hasMergedHeader()}
+        else={
+          <Disclosure
+            label={tr('Background work')}
+            open={props.expanded()}
+            foldable
+            reserveChevron={platform.idiom !== 'terminal'}
+            mark={marked() ? renderMark : undefined}
+            terminalInset={controlStyle().paddingHorizontal}
+            onPress={inputAction(choose, {
+              groupKey: props.groupKey,
+              open: !props.expanded(),
+            })}
+            trailing={
+              <If when={props.expanded()}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexShrink: 0,
+                    maxWidth: '48%',
+                  }}
+                >
+                  <TrajectoryLinkButton
+                    onPress={props.onOpenTrajectory}
+                    iconOnly={() => windowSize().width < 560}
+                  />
+                </View>
+              </If>
+            }
+          >
+            <If
+              when={platform.idiom !== 'terminal' && running()}
+              else={
+                <Text
+                  style={[
+                    {
+                      ...disclosureTitleStyle,
+                      color: stats().failed ? C.danger : running() ? C.secondary : C.muted,
+                      fontVariant: ['tabular-nums'],
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {label()}
+                </Text>
+              }
             >
+              <View
+                role="status"
+                style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+              >
+                <FadingText
+                  text={displayTitle()}
+                  style={captionTextStyle}
+                  color={C.secondary}
+                  shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
+                />
+                <If when={Boolean(liveMeta())}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      flexShrink: 0,
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {'· ' + liveMeta()}
+                  </Text>
+                </If>
+                <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
+              </View>
+            </If>
+          </Disclosure>
+        }
+      >
+        <BakaReplyHeader
+          showRecord={() => props.mergedHeader?.()?.showRecord() ?? false}
+          recordLabel={() => props.mergedHeader?.()?.recordLabel() ?? ''}
+          workerTitle={() => props.mergedHeader?.()?.workerTitle() ?? ''}
+          openWorker={() => props.mergedHeader?.()?.openWorker?.()}
+          timestamp={() => props.mergedHeader?.()?.timestamp() ?? ''}
+          timestampTooltip={() => props.mergedHeader?.()?.timestampTooltip()}
+          paneWidth={() => props.mergedHeader?.()?.paneWidth?.() ?? 0}
+          keepInlineSummaryVisible={keepInlineSummaryVisible}
+          inlineSummary={() => (
+            <InlineSummaryTrigger
+              accessibilityLabel={tr('Background work')}
+              expanded={props.expanded}
+              canFold={() => true}
+              running={running}
+              marked={marked}
+              failed={() => stats().failed}
+              loaderState={loaderState}
+              onMarkSettled={onMarkSettled}
+              displayTitle={displayTitle}
+              liveMeta={() => liveMeta() || null}
+              label={label}
+              onPress={inputAction(choose, {
+                groupKey: props.groupKey,
+                open: !props.expanded(),
+              })}
+            />
+          )}
+          trailing={() => (
+            <If when={props.expanded()}>
               <TrajectoryLinkButton
                 onPress={props.onOpenTrajectory}
                 iconOnly={() => windowSize().width < 560}
               />
-            </View>
-          </If>
-        }
-      >
-        <If
-          when={platform.idiom !== 'terminal' && running()}
-          else={
-            <Text
-              style={[
-                {
-                  ...disclosureTitleStyle,
-                  color: stats().failed ? C.danger : running() ? C.secondary : C.muted,
-                  fontVariant: ['tabular-nums'],
-                },
-                { numberOfLines: 1, textOverflow: 'ellipsis' },
-              ]}
-            >
-              {label()}
-            </Text>
-          }
-        >
-          <View
-            role="status"
-            style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
-          >
-            <FadingText
-              text={displayTitle()}
-              style={captionTextStyle}
-              color={C.secondary}
-              shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
-            />
-            <If when={Boolean(liveMeta())}>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: C.muted,
-                  flexShrink: 0,
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {'· ' + liveMeta()}
-              </Text>
             </If>
-            <DisclosureChevron open={props.expanded()} size={12} color={C.muted} />
-          </View>
-        </If>
-      </Disclosure>
+          )}
+        />
+      </If>
     </View>
   );
 }
