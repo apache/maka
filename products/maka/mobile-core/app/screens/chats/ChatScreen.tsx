@@ -1452,7 +1452,7 @@ export function ChatScreen(
     }
   }
   const openRemotePreview: OnAttachmentPreview = {
-    open(info, source, zoomSource) {
+    open(info, source, zoomSource, items) {
       if (
         isPreviewableImage(info.mimeType) &&
         (source.kind === 'history' || source.kind === 'room')
@@ -1460,7 +1460,12 @@ export function ChatScreen(
         const image = conversationImage(source, attachmentRows());
         if (image) openPreview({ ...image, zoomSource });
       } else {
-        openPreview({ info, zoomSource, location: { kind: 'remote', source } });
+        openPreview({
+          info,
+          zoomSource,
+          messageItems: items,
+          location: { kind: 'remote', source },
+        });
       }
     },
     cachedUrl: attachmentPreview.cachedUrl,
