@@ -120,6 +120,45 @@ export function isNotesFolderCollapsed(
   return state.defaultCollapsed ? !state.regular.has(path) : state.regular.has(path);
 }
 
+/**
+ * Expands `path` and its ancestor folders in the folder collapse sets.
+ * When `activeViewOnly` is true while filtering, only the filter-scoped
+ * collapse set is updated so canceled pre-commit actions (such as pressing
+ * Escape on New subfolder) do not mutate the user's regular collapse state.
+ */
+export function revealNotesFolderPath(
+  state: {
+    readonly filtered: boolean;
+    readonly regular: ReadonlySet<string>;
+    readonly filteredCollapsed: ReadonlySet<string>;
+  },
+  path: string,
+  options?: { readonly activeViewOnly?: boolean },
+): {
+  readonly regular: ReadonlySet<string>;
+  readonly filteredCollapsed: ReadonlySet<string>;
+} {
+  const expandAncestors = (current: ReadonlySet<string>): ReadonlySet<string> => {
+    if (!path || current.size === 0) return current;
+    let changed = false;
+    const next = new Set(current);
+    for (let cur = path; cur; cur = cur.includes('/') ? cur.slice(0, cur.lastIndexOf('/')) : '') {
+      if (next.delete(cur)) changed = true;
+    }
+    return changed ? next : current;
+  };
+  if (options?.activeViewOnly && state.filtered) {
+    return {
+      regular: state.regular,
+      filteredCollapsed: expandAncestors(state.filteredCollapsed),
+    };
+  }
+  return {
+    regular: expandAncestors(state.regular),
+    filteredCollapsed: expandAncestors(state.filteredCollapsed),
+  };
+}
+
 export function matchesNoteMetadataFilters(
   note: Pick<FilterableNote, 'status' | 'priority' | 'tags'>,
   state: Pick<NoteFilterState, 'status' | 'priority' | 'tag'>,

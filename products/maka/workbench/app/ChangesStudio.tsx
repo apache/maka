@@ -93,7 +93,7 @@ import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
 import {
-  canShowSingleFilePager,
+  createDiffLayoutSync,
   mergeCollapsedDiffPaths,
   workingFileEntries,
 } from './workingChanges';
@@ -289,11 +289,11 @@ export function ChangesStudio(props: {
   const studioWidth = signal(800);
   const activeDraft = signal<ActiveComposerDraft | null>(null);
 
+  const diffRefSignal = signal<DiffViewRef | undefined>(undefined);
+  const diffLayoutSync = createDiffLayoutSync();
   let diffRef: DiffViewRef | undefined;
   let alive = true;
   let fetchSeq = 0;
-  let restoredForScope = '';
-  let layoutAppliedForPatch = '';
 
   cleanup(() => {
     alive = false;
@@ -598,6 +598,15 @@ export function ChangesStudio(props: {
     return Math.max(0, Math.min(studio().activeFileIndex, rows.length - 1));
   });
 
+  const displayedFileRows = computed(() => {
+    const rows = filteredFileRows();
+    if (singleFileMode()) {
+      const activeRow = rows[clampedFileIndex()];
+      return activeRow ? [activeRow] : [];
+    }
+    return rows;
+  });
+
   const displayedPatch = computed(() => {
     const q = studio().filterQuery.trim();
     const single = singleFileMode();
@@ -605,46 +614,79 @@ export function ChangesStudio(props: {
 
     const secMap = sectionByPath();
     if (single) {
-      const activeRow = filteredFileRows()[clampedFileIndex()];
+      const activeRow = displayedFileRows()[0];
       if (!activeRow) return '';
       return secMap.get(activeRow.diffPath)?.rawPatch ?? '';
     }
-    return filteredFileRows()
+    return displayedFileRows()
       .map((r) => secMap.get(r.diffPath)?.rawPatch ?? '')
       .join('');
   });
 
   const displayedSections = computed(() => parseMultiFilePatch(displayedPatch()));
 
+  const renderedFileRows = computed(() => {
+    const renderedPaths = new Set(displayedSections().map((s) => s.path));
+    return displayedFileRows().filter((r) => renderedPaths.has(r.diffPath));
+  });
+
   const applyCollapseAndScrollState = () => {
     if (!diffRef) return;
-    const patchKey = `${scopeKey()}::${displayedPatch().length}`;
+    const patch = untracked(() => displayedPatch());
+    if (patch.trim().length === 0) return;
     const state = untracked(() => studio());
-    if (layoutAppliedForPatch !== patchKey) {
-      layoutAppliedForPatch = patchKey;
-      for (const row of untracked(() => filteredFileRows())) {
-        const explicit = state.collapsedPaths[row.diffPath];
-        const viewed = props.reviewStore.isViewed(
-          props.sessionId,
-          row.sourceKey,
-          row.pathKey,
-          row.digest,
-        );
-        const shouldCollapse =
+    const single = untracked(() => singleFileMode());
+    const rows = untracked(() => renderedFileRows()).map((row) => {
+      const explicit = state.collapsedPaths[row.diffPath];
+      const viewed = props.reviewStore.isViewed(
+        props.sessionId,
+        row.sourceKey,
+        row.pathKey,
+        row.digest,
+      );
+      return {
+        diffPath: row.diffPath,
+        shouldCollapse:
           explicit !== undefined
-            ? explicit && !singleFileMode()
-            : !singleFileMode() && (viewed || isAutoCollapsedPath(row.diffPath));
-        if (shouldCollapse) diffRef.collapseFile(row.diffPath);
-        else diffRef.expandFile(row.diffPath);
-      }
-    }
-    if (restoredForScope !== patchKey) {
-      restoredForScope = patchKey;
-      if (state.scrollOffset > 0 && !singleFileMode()) {
-        diffRef.setScrollOffset({ x: 0, y: state.scrollOffset });
-      }
-    }
+            ? explicit && !single
+            : !single && (viewed || isAutoCollapsedPath(row.diffPath)),
+      };
+    });
+    diffLayoutSync.apply({
+      scopeKey: untracked(() => scopeKey()),
+      singleFileMode: single,
+      rows,
+      patchLength: patch.length,
+      scrollOffset: state.scrollOffset,
+    });
   };
+
+  effect(() => {
+    const isLoading = loading();
+    const patch = displayedPatch();
+    const scope = scopeKey();
+    const single = singleFileMode();
+    const rows = renderedFileRows();
+    const bound = diffRefSignal();
+    if (isLoading || patch.trim().length === 0) {
+      diffRef = undefined;
+      diffLayoutSync.reset();
+      if (bound !== undefined) diffRefSignal.set(undefined);
+      return;
+    }
+    if (!bound) return;
+    const changed = diffLayoutSync.observe({
+      scopeKey: scope,
+      singleFileMode: single,
+      visiblePaths: rows.map((r) => r.diffPath),
+      patchLength: patch.length,
+    });
+    if (changed) {
+      queueMicrotask(() => {
+        if (alive && diffRef === bound) applyCollapseAndScrollState();
+      });
+    }
+  });
 
   effect(() => {
     const targetPath = props.focusFilePath;
@@ -1110,6 +1152,7 @@ export function ChangesStudio(props: {
   };
 
   const toggleAllCollapsed = (collapse: boolean) => {
+    if (singleFileMode()) return;
     const rows = filteredFileRows();
     const next = mergeCollapsedDiffPaths(
       studio().collapsedPaths,
@@ -1117,7 +1160,7 @@ export function ChangesStudio(props: {
       collapse,
     );
     if (!next) return;
-    for (const row of rows) {
+    for (const row of renderedFileRows()) {
       if (collapse) diffRef?.collapseFile(row.diffPath);
       else diffRef?.expandFile(row.diffPath);
     }
@@ -1922,7 +1965,7 @@ export function ChangesStudio(props: {
             }
           >
             <View style={{ gap: 2 }}>
-              <If when={filteredFileRows().length > 0}>
+              <If when={!singleFileMode() && filteredFileRows().length > 0}>
                 <Button
                   accessibilityLabel={tr('Collapse all files')}
                   onPress={() => {
@@ -2043,7 +2086,7 @@ export function ChangesStudio(props: {
             />
           </Button>
 
-          <If when={filteredFileRows().length > 0}>
+          <If when={!singleFileMode() && filteredFileRows().length > 0}>
             <Button
               accessibilityLabel={
                 allCollapsed() ? tr('Expand all files') : tr('Collapse all files')
@@ -2195,7 +2238,7 @@ export function ChangesStudio(props: {
                   </View>
                 }
               >
-                <If when={canShowSingleFilePager(singleFileMode(), filteredFileRows().length)}>
+                <If when={singleFileMode() && filteredFileRows().length > 0}>
                   <View
                     style={{
                       height: 32,
@@ -2309,7 +2352,12 @@ export function ChangesStudio(props: {
                 >
                   <DiffView
                     ref={(node) => {
-                      diffRef = node ?? undefined;
+                      const next = node ?? undefined;
+                      if (next !== diffRef) {
+                        diffRef = next;
+                        diffLayoutSync.bind(next);
+                        diffRefSignal.set(next);
+                      }
                       if (diffRef) applyCollapseAndScrollState();
                     }}
                     patch={displayedPatch()}
@@ -2331,6 +2379,7 @@ export function ChangesStudio(props: {
                       })
                     }
                     onFileToggle={({ file }) => {
+                      if (singleFileMode()) return;
                       patchStudio({
                         collapsedPaths: {
                           ...studio().collapsedPaths,

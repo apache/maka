@@ -55,13 +55,11 @@ import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
   beginRoomSearch,
-  canJumpRoomSearch,
   formatGuestAgentName,
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
   type RoomSearchState,
-  resolveRoomSearchError,
   resolveRoomSearchSuccess,
   roomDeliveryReasonKey,
   guestMember,
@@ -804,7 +802,7 @@ function RoomSearchPopoverBody(props: {
       .catch((reason) => {
         if (alive && current === gen) {
           const message = (reason instanceof Error ? reason.message : String(reason)).trim();
-          searchState.set(resolveRoomSearchError(q, message || tr('Search failed')));
+          searchState.set({ kind: 'error', query: q, message: message || tr('Search failed') });
         }
       });
   });
@@ -874,7 +872,8 @@ function RoomSearchPopoverBody(props: {
               <Button
                 accessibilityLabel={formatRoomPreviewText(match().snippet)}
                 onPress={() => {
-                  if (canJumpRoomSearch(searchState(), query())) {
+                  const state = searchState();
+                  if (state.kind === 'results' && state.query === query().trim()) {
                     props.onJump(match().message.id);
                   }
                 }}

@@ -192,6 +192,43 @@ export function parseLaunchpadPrNumber(query: string, workspaceAllowed: boolean)
 }
 
 /**
+ * True when the user entered an explicit `#<digits>` PR reference that is not
+ * a valid positive PR number (for example `#0` or an out-of-range integer).
+ */
+export function isInvalidExplicitPrQuery(query: string): boolean {
+  const trimmed = query.trim();
+  if (!/^#\d+$/.test(trimmed)) return false;
+  const num = Number(trimmed.slice(1));
+  return !(Number.isSafeInteger(num) && num > 0);
+}
+
+/**
+ * Filters cached recent pull requests for Launchpad instant search while
+ * preventing invalid explicit PR queries like `#0` (or a bare `#`) from
+ * matching unrelated PR numbers by substring.
+ */
+export function filterLaunchpadPulls<
+  PullItem extends {
+    readonly number: number;
+    readonly title: string;
+    readonly headRef: string;
+  },
+>(pulls: readonly PullItem[], rawQuery: string, limit = 5): PullItem[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q || isInvalidExplicitPrQuery(q)) return [];
+  const parsedPr = parseLaunchpadPrNumber(q, true);
+  const numberQuery = parsedPr !== null ? String(parsedPr) : q.startsWith('#') ? q.slice(1) : q;
+  return pulls
+    .filter(
+      (pr) =>
+        (numberQuery.length > 0 && String(pr.number).includes(numberQuery)) ||
+        pr.title.toLowerCase().includes(q) ||
+        pr.headRef.toLowerCase().includes(q),
+    )
+    .slice(0, limit);
+}
+
+/**
  * Builds the single ordered list of Launchpad instant-search entries used by both
  * visual rendering and Enter submission. Async stage/file batches are included only
  * when their query matches the current trimmed query, preventing stale opens while
@@ -212,6 +249,7 @@ export function buildLaunchpadSearchEntries<
 }): LaunchpadSearchEntry<StageItem, PullItem, WorktreeItem, FileItem>[] {
   const q = input.query.trim();
   if (!q) return [];
+  if (input.workspaceAllowed && isInvalidExplicitPrQuery(q)) return [];
   const entries: LaunchpadSearchEntry<StageItem, PullItem, WorktreeItem, FileItem>[] = [];
 
   if (input.stageResults.query === q) {

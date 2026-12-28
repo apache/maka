@@ -886,11 +886,3 @@ export function resolveRoomSearchSuccess<T>(
   if (items.length === 0) return { kind: 'empty', query };
   return { kind: 'results', query, items };
 }
-
-export function resolveRoomSearchError<T>(query: string, message: string): RoomSearchState<T> {
-  return { kind: 'error', query, message };
-}
-
-export function canJumpRoomSearch<T>(state: RoomSearchState<T>, rawQuery: string): boolean {
-  return state.kind === 'results' && state.query === rawQuery.trim();
-}

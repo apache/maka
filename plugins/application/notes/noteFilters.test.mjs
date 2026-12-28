@@ -45,6 +45,7 @@ import {
   normalizeNotePriority,
   normalizeNoteStatus,
   normalizeNoteTag,
+  revealNotesFolderPath,
   toggleFolderPath,
   prioritySortRank,
   truncateCodePoints,
@@ -849,4 +850,29 @@ test('filtered folder collapse state stays isolated from regular folder state an
     noteFilterSignature({ ...base, query: '  ALPHA  ', tag: 'ui', sortBy: 'title' }),
   );
   assert.notEqual(noteFilterSignature(base), noteFilterSignature({ ...base, query: 'beta' }));
+
+  // Starting New subfolder while filtered expands only the filtered set until committed.
+  const preCommit = revealNotesFolderPath(
+    {
+      filtered: true,
+      regular: new Set(['archive', 'archive/2026']),
+      filteredCollapsed: new Set(['archive', 'archive/2026']),
+    },
+    'archive/2026',
+    { activeViewOnly: true },
+  );
+  assert.deepEqual([...preCommit.regular].sort(), ['archive', 'archive/2026']);
+  assert.deepEqual([...preCommit.filteredCollapsed], []);
+
+  // Committing folder creation/move expands ancestors in both regular and filtered sets.
+  const committed = revealNotesFolderPath(
+    {
+      filtered: true,
+      regular: preCommit.regular,
+      filteredCollapsed: new Set(['archive']),
+    },
+    'archive/2026/sub',
+  );
+  assert.deepEqual([...committed.regular], []);
+  assert.deepEqual([...committed.filteredCollapsed], []);
 });

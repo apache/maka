@@ -49,6 +49,103 @@ export function mergeCollapsedDiffPaths(
   return next;
 }
 
-export function canShowSingleFilePager(singleFileMode: boolean, filteredCount: number): boolean {
-  return singleFileMode && filteredCount > 0;
+export interface DiffViewCollapseHandle {
+  collapseFile(path: string): void;
+  expandFile(path: string): void;
+  setScrollOffset(offset: { x: number; y: number }): void;
+}
+
+export interface DiffCollapseRow {
+  readonly diffPath: string;
+  readonly shouldCollapse: boolean;
+}
+
+export interface DiffLayoutKeyInput {
+  readonly scopeKey: string;
+  readonly singleFileMode: boolean;
+  readonly visiblePaths: readonly string[];
+  readonly patchLength: number;
+}
+
+/**
+ * Coordinates DiffView collapse and scroll restoration across DiffView
+ * mount/unmount cycles (for example, zero-match filter empty states) and
+ * in-place patch updates that drop and restore files from the mounted view.
+ */
+export function createDiffLayoutSync() {
+  let currentRef: DiffViewCollapseHandle | undefined;
+  let instanceId = 0;
+  let appliedLayoutKey = '';
+  let lastObservedKey = '';
+  let restoredScrollKey = '';
+
+  const buildKey = (input: DiffLayoutKeyInput): string =>
+    `${instanceId}::${input.scopeKey}::${input.singleFileMode ? 'single' : 'multi'}::${input.visiblePaths.join('\0')}::${input.patchLength}`;
+
+  return {
+    bind(ref: DiffViewCollapseHandle | undefined): boolean {
+      if (ref === currentRef) return false;
+      currentRef = ref;
+      instanceId += 1;
+      appliedLayoutKey = '';
+      lastObservedKey = '';
+      restoredScrollKey = '';
+      return true;
+    },
+    reset(): void {
+      if (
+        currentRef !== undefined ||
+        appliedLayoutKey !== '' ||
+        lastObservedKey !== '' ||
+        restoredScrollKey !== ''
+      ) {
+        currentRef = undefined;
+        instanceId += 1;
+        appliedLayoutKey = '';
+        lastObservedKey = '';
+        restoredScrollKey = '';
+      }
+    },
+    observe(input: DiffLayoutKeyInput): boolean {
+      if (!currentRef || input.patchLength === 0 || input.visiblePaths.length === 0) return false;
+      const key = buildKey(input);
+      if (key === lastObservedKey && appliedLayoutKey === key) return false;
+      lastObservedKey = key;
+      appliedLayoutKey = '';
+      return true;
+    },
+    apply(input: {
+      readonly scopeKey: string;
+      readonly singleFileMode: boolean;
+      readonly rows: readonly DiffCollapseRow[];
+      readonly patchLength: number;
+      readonly scrollOffset: number;
+    }): boolean {
+      if (!currentRef || input.patchLength === 0 || input.rows.length === 0) return false;
+      const key = buildKey({
+        scopeKey: input.scopeKey,
+        singleFileMode: input.singleFileMode,
+        visiblePaths: input.rows.map((r) => r.diffPath),
+        patchLength: input.patchLength,
+      });
+      let applied = false;
+      if (appliedLayoutKey !== key) {
+        appliedLayoutKey = key;
+        lastObservedKey = key;
+        applied = true;
+        for (const row of input.rows) {
+          if (row.shouldCollapse) currentRef.collapseFile(row.diffPath);
+          else currentRef.expandFile(row.diffPath);
+        }
+      }
+      const scrollKey = `${instanceId}::${input.scopeKey}::${input.singleFileMode ? 'single' : 'multi'}`;
+      if (restoredScrollKey !== scrollKey) {
+        restoredScrollKey = scrollKey;
+        if (input.scrollOffset > 0 && !input.singleFileMode) {
+          currentRef.setScrollOffset({ x: 0, y: input.scrollOffset });
+        }
+      }
+      return applied;
+    },
+  };
 }

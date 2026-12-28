@@ -62,7 +62,9 @@ import {
 } from './ui';
 import {
   buildLaunchpadSearchEntries,
+  filterLaunchpadPulls,
   filterLaunchpadStages,
+  isInvalidExplicitPrQuery,
   isLaunchpadWorkspaceAllowed,
   parseLaunchpadPrNumber,
   WORKSPACE_FILES_PACKAGE_ID,
@@ -177,7 +179,10 @@ export function StageLaunchpad(props: {
     // Immediately invalidate previous async results so Enter or clicks cannot open stale hits.
     fileResults.set({ query: '', items: [] });
     stageResults.set({ query: '', items: [] });
-    if (!q || parseLaunchpadPrNumber(q, allowWorkspace) !== null) {
+    if (
+      !q ||
+      (allowWorkspace && (parseLaunchpadPrNumber(q, true) !== null || isInvalidExplicitPrQuery(q)))
+    ) {
       return;
     }
     const rt = props.runtime;
@@ -228,19 +233,7 @@ export function StageLaunchpad(props: {
     })();
   });
 
-  const matchingPulls = computed(() => {
-    const q = query().trim().toLowerCase();
-    if (!q) return [];
-    const stripped = q.startsWith('#') ? q.slice(1) : q;
-    return pulls()
-      .filter(
-        (pr) =>
-          String(pr.number).includes(stripped) ||
-          pr.title.toLowerCase().includes(q) ||
-          pr.headRef.toLowerCase().includes(q),
-      )
-      .slice(0, 5);
-  });
+  const matchingPulls = computed(() => filterLaunchpadPulls(pulls(), query()));
 
   const matchingWorktrees = computed(() => {
     const q = query().trim().toLowerCase();

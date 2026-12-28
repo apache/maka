@@ -65,6 +65,7 @@ import {
   isNotesFolderCollapsed,
   matchesNoteMetadataFilters,
   noteFilterSignature,
+  revealNotesFolderPath,
   toggleFolderPath,
   normalizeNoteStatus,
   normalizeNoteTag,
@@ -506,14 +507,19 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     }
   };
 
-  const showFolder = (path: string) => {
-    const next = new Set(personalCollapsed());
-    for (let parent = path; parent; parent = folderOf(parent)) next.delete(parent);
-    personalCollapsed.set(next);
-    if (personalFilterCollapsed().size > 0) {
-      const nextFiltered = new Set(personalFilterCollapsed());
-      for (let parent = path; parent; parent = folderOf(parent)) nextFiltered.delete(parent);
-      personalFilterCollapsed.set(nextFiltered);
+  const showFolder = (path: string, options?: { readonly activeViewOnly?: boolean }) => {
+    const next = revealNotesFolderPath(
+      {
+        filtered: anyFilterActive(),
+        regular: personalCollapsed(),
+        filteredCollapsed: personalFilterCollapsed(),
+      },
+      path,
+      options,
+    );
+    if (next.regular !== personalCollapsed()) personalCollapsed.set(next.regular);
+    if (next.filteredCollapsed !== personalFilterCollapsed()) {
+      personalFilterCollapsed.set(next.filteredCollapsed);
     }
   };
 
@@ -522,7 +528,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     props.onCreateNew(folder);
   };
   const createFolder = (parent = '') => {
-    showFolder(parent);
+    showFolder(parent, { activeViewOnly: true });
     edit.set({
       key: 'create:' + parent,
       initial: '',
