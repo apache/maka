@@ -78,6 +78,19 @@ impl CoveredPrefix {
         }
         Ok(covered)
     }
+    /// Coverage of `start` and where its tail begins in `whole`, if `whole` adds messages to it.
+    pub(super) async fn capture_before_tail(
+        start: &maka_agent_engine::prepared_prompt::PreparedPrompt,
+        whole: &maka_agent_engine::prepared_prompt::PreparedPrompt,
+    ) -> Result<Option<(Self, usize)>, RunError> {
+        let (covered, _) = Self::read(start, None).await?;
+        let (all, _) = Self::read(whole, None).await?;
+        if covered.message_count == 0 || covered.message_count == all.message_count {
+            return Ok(None);
+        }
+        let (prefix, end) = Self::read(whole, Some(covered.message_count)).await?;
+        Ok((prefix == covered).then_some((covered, end)))
+    }
     async fn matching_tail_start(
         &self,
         prompt: &maka_agent_engine::prepared_prompt::PreparedPrompt,

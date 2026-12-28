@@ -18,12 +18,53 @@
  */
 
 use super::*;
+use maka_agent_engine::prepared_prompt::PreparedPrompt;
 
 pub(super) enum FrozenSummary {
     Repair(ModelAttemptId),
     Overflow(ModelAttemptId),
 }
+
+/// The part of a rejected request before its new input.
+struct EarlierHistory {
+    covered: CoveredPrefix,
+    end: usize,
+    source: RequestSource,
+}
+
 impl DriverModel {
+    /// `None` if the whole request must be summarized.
+    async fn earlier_history(
+        &self,
+        view: &RunView,
+        model: &maka_agent_engine::PreparedModel,
+        rejected: &PreparedPrompt,
+        rejected_tokens: u64,
+    ) -> Result<Option<EarlierHistory>, RunError> {
+        let input = self.cached_run_input(view).await?;
+        let projected = self
+            .project_step_input(view, &input, model, true, None, false, None)
+            .await?;
+        let source = projected.source_evidence;
+        let prompt = projected.messages.finish().await?;
+        // A second overflow fails the run, so repeat at most half of the rejected request.
+        let covered = if prompt.breakdown().estimated_tokens() >= rejected_tokens / 2 {
+            CoveredPrefix::capture_before_tail(&prompt, rejected).await
+        } else {
+            Ok(None)
+        };
+        match (covered, prompt.close().await) {
+            (Ok(covered), Ok(())) => Ok(covered.map(|(covered, end)| EarlierHistory {
+                covered,
+                end,
+                source,
+            })),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(close)) => Err(self.cleanup.preparation_failed(close)),
+            (Err(error), Err(close)) => Err(preparation::preparation_cleanup_error(error, close)),
+        }
+    }
+
     pub(super) async fn prepare_compaction_fallback(
         &self,
         view: &RunView,
@@ -156,13 +197,20 @@ impl DriverModel {
         } else {
             frozen.operation
         };
+        let mut earlier = None;
         // Coverage names the original Main, not the filtered Summary directory.
         let projected = async {
             if native_compaction && context.and_then(|value| value.codex.as_ref()).is_none() {
                 return Err(unsupported("native-summary-provenance"));
             }
             if !repair {
-                frozen.covered_prefix = Some(CoveredPrefix::capture(&original_prompt).await?);
+                earlier = self
+                    .earlier_history(view, &model, &original_prompt, evidence.breakdown.estimated_tokens())
+                    .await?;
+                frozen.covered_prefix = Some(match &earlier {
+                    Some(earlier) => earlier.covered.clone(),
+                    None => CoveredPrefix::capture(&original_prompt).await?,
+                });
             }
             let settings = PromptSettings {
                 operation,
@@ -180,8 +228,10 @@ impl DriverModel {
                 self.preparation_io()?, self.resources.clone(), &self.cancellation,
             ).await?;
             let built = async {
+                let end = earlier.as_ref().map_or(source.len(), |earlier| earlier.end);
                 let mut cursor = source.open(0);
-                while let Some(recipe) = cursor.next().await? {
+                for _ in 0..end {
+                    let Some(recipe) = cursor.next().await? else { break };
                     if frozen.instructions.is_some() && matches!(recipe,
                         maka_agent_facts::model::prompt_source::source::MessageRecipe::System { .. })
                     {
@@ -331,6 +381,12 @@ impl DriverModel {
                     .ok_or_else(|| unsupported("frozen-summary-provenance"))?;
                 if let Some(model) = &options.resume_model {
                     fields.insert("resumeModel".into(), json!(model));
+                }
+                if let Some(earlier) = earlier {
+                    let capture = ContentBlob::json(&earlier.source)?;
+                    request.source_capture = capture.reference().clone();
+                    request.source_digest = earlier.source.cut.digest;
+                    contents.push(capture);
                 }
                 fields.insert("inputDigest".into(), json!(prepared.input_digest));
                 fields.insert("routeIdentity".into(), json!(prepared.route_identity));

@@ -30,6 +30,8 @@ const LATER_INPUT: &str = "cobalt-later-input";
 const LATER_ANSWER: &str = "Answer produced after the checkpoint's source cut.";
 const SOURCE_IMAGE: &[u8] = include_bytes!("../../../../../assets/logo.png");
 
+mod overflow_recovery;
+
 struct Image;
 impl ReadResource for Image {
     fn resource_type(&self) -> ResourceType {
