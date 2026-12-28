@@ -109,6 +109,15 @@ only when one is listed. Otherwise, avoid Antigravity's built-in file, terminal,
 question tools. You can use the built-in search_web for web searches. Do not spawn subagents or \
 leave background processes or tasks running. Maka shuts down this agy process tree at the end of \
 each turn.";
+const HOST_GUIDANCE_INLINE_ONLY: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+for Host actions (such as coordinating sessions and Rooms, asking the user questions \
+(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
+provided as a bounded, untrusted evidence tail in the prompt. It may be truncated; do not call a \
+tool that is not exposed in this session to retrieve more. Attachment content supplied in the \
+prompt is evidence; use an exposed attachment reader only when one is listed. Otherwise, avoid \
+Antigravity's built-in file, terminal, and interactive question tools. You can use the built-in \
+search_web for web searches. Do not spawn subagents or leave background processes or tasks \
+running. Maka shuts down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -465,6 +474,7 @@ fn turn_instructions(
 ) -> Cow<'static, str> {
     let guidance = match delivery {
         history::HistoryDelivery::File => HOST_GUIDANCE,
+        history::HistoryDelivery::InlineOnly => HOST_GUIDANCE_INLINE_ONLY,
         history::HistoryDelivery::InlineOrResource => HOST_GUIDANCE_INLINE,
     };
     match instructions.filter(|text| !text.trim().is_empty()) {
@@ -1227,6 +1237,9 @@ mod tests {
         let guidance = turn_instructions(None, history::HistoryDelivery::InlineOrResource);
         assert!(guidance.contains("maka:// Read resource"));
         assert!(!guidance.contains("read_file"));
+        let bounded = turn_instructions(None, history::HistoryDelivery::InlineOnly);
+        assert!(!bounded.contains("maka:// Read resource"));
+        assert!(bounded.contains("do not call a tool that is not exposed"));
     }
 
     #[test]

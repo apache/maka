@@ -1363,9 +1363,32 @@ impl Owner {
                     summary.title, summary.workspace_path
                 ));
                 let mut all_entries: Vec<AgentTranscriptEntry> = Vec::new();
-                let mut pos = wire::Position::Tail;
+                let (mut pos, mut effective_through) =
+                    match before {
+                        None => (wire::Position::Tail, Some(pinned_through)),
+                        Some(encoded) => match decode_cursor(encoded)? {
+                            OpaqueSessionCursor::AgentBefore {
+                                through,
+                                cursor,
+                                raw,
+                                include_thinking,
+                            } if !raw && !include_thinking => {
+                                let cursor_through = through.unwrap_or(pinned_through);
+                                if cursor_through != pinned_through {
+                                    return Err(
+                                        "Session resource cursor belongs to another history fence"
+                                            .into(),
+                                    );
+                                }
+                                (wire::Position::Before { cursor }, Some(cursor_through))
+                            }
+                            _ => return Err(
+                                "Session resource before cursor is not an Agent transcript cursor"
+                                    .into(),
+                            ),
+                        },
+                    };
                 let mut older_wire_cursor = None;
-                let mut effective_through = Some(pinned_through);
                 for _ in 0..6 {
                     let page = crate::service::history::read(
                         self,
@@ -1405,24 +1428,31 @@ impl Owner {
                     pos = wire::Position::Before { cursor };
                 }
                 if let Some(cursor) = older_wire_cursor {
-                    if qualify_root.is_some() {
-                        out.push_str(
-                            "> Earlier turns omitted on this remote Conversation (showing the most recent pages).\n\n",
-                        );
-                    } else if let Some(cur) = encode_cursor(&OpaqueSessionCursor::AgentBefore {
+                    let cursor = encode_cursor(&OpaqueSessionCursor::AgentBefore {
                         through: effective_through,
                         cursor,
                         raw: false,
                         include_thinking: false,
-                    }) {
-                        let more_call = serde_json::json!({
-                            "sessionId": session_id,
-                            "cursor": cur,
-                        });
-                        out.push_str(&format!(
-                            "> Earlier turns omitted; call SessionRead({more_call}) for older turns.\n\n"
-                        ));
-                    }
+                    })
+                    .ok_or("Unable to encode Agent transcript continuation cursor")?;
+                    let more_uri = ResourceAddress::Session {
+                        session_id: session_id.to_owned(),
+                        through: Some(pinned_through),
+                        before: Some(cursor),
+                    };
+                    let more_uri = if let Some(root) = qualify_root {
+                        more_uri
+                            .format_qualified(root)
+                            .map_err(|error| error.to_owned())?
+                    } else {
+                        more_uri
+                            .canonical_path()
+                            .map_err(|error| error.to_owned())?
+                    };
+                    let more_call = serde_json::json!({ "path": more_uri });
+                    out.push_str(&format!(
+                        "> Earlier turns omitted; call Read({more_call}) for older turns.\n\n"
+                    ));
                 }
                 if all_entries.is_empty() {
                     out.push_str("(No messages in this Conversation yet.)\n");
@@ -2505,5 +2535,55 @@ pub(super) fn room_transcript(
                 message_id,
             })
         }),
+    }
+}
+
+#[cfg(test)]
+mod session_resource_tests {
+    use super::*;
+
+    #[test]
+    fn agent_before_cursor_round_trips_through_read_session_uri() {
+        let cursor = wire::Cursor {
+            field: wire::HistoryField::Body,
+            position: maka_agent_facts::history::HistoryRowAddress::Live {
+                sequence: 7,
+                fact: maka_agent_facts::durable::FactId::new(),
+                item_index: 0,
+            },
+            offset: 0,
+        };
+        let encoded = encode_cursor(&OpaqueSessionCursor::AgentBefore {
+            through: Some(42),
+            cursor,
+            raw: false,
+            include_thinking: false,
+        })
+        .expect("opaque Agent cursor");
+        let uri = ResourceAddress::Session {
+            session_id: "session-current".into(),
+            through: Some(42),
+            before: Some(encoded.clone()),
+        }
+        .canonical_path()
+        .expect("session Read URI");
+        let parsed = ResourceAddress::parse(&uri)
+            .expect("valid resource URI")
+            .expect("session resource");
+        let ResourceAddress::Session {
+            session_id,
+            through,
+            before,
+        } = parsed
+        else {
+            panic!("expected session resource");
+        };
+        assert_eq!(session_id, "session-current");
+        assert_eq!(through, Some(42));
+        assert_eq!(before.as_deref(), Some(encoded.as_str()));
+        assert!(matches!(
+            decode_cursor(before.as_deref().expect("before cursor")),
+            Ok(OpaqueSessionCursor::AgentBefore { .. })
+        ));
     }
 }

@@ -264,7 +264,7 @@ impl RemoteExternalCall {
             });
             attachment_paths.push(PathBuf::from(&file.path));
         }
-        HistoryDelivery::InlineOrResource
+        HistoryDelivery::for_remote(&tools)
             .apply(
                 self.inputs.as_ref(),
                 self.request.task_id,

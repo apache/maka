@@ -1726,7 +1726,14 @@ impl Call {
             let _ = root_resources
                 .pipes
                 .set(journal.observation().resources.clone());
-            let history_delivery = history::HistoryDelivery::for_tools(&host_tools);
+            let history_delivery = if matches!(
+                &runtime,
+                ExternalRuntime::Native(NativeRuntime::Antigravity)
+            ) {
+                history::HistoryDelivery::for_antigravity(&host_tools)
+            } else {
+                history::HistoryDelivery::for_tools(&host_tools)
+            };
             let deferred_history = if matches!(runtime, ExternalRuntime::Acp(_)) {
                 Some(runtime::DeferredHistory {
                     delivery: history_delivery,

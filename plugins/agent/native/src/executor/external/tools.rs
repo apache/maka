@@ -111,8 +111,14 @@ impl ToolBackend {
             Self::Remote(proxy) => {
                 if proxy.history_file_delivery {
                     history::HistoryDelivery::File
-                } else {
+                } else if proxy
+                    .definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "Read")
+                {
                     history::HistoryDelivery::InlineOrResource
+                } else {
+                    history::HistoryDelivery::InlineOnly
                 }
             }
         }

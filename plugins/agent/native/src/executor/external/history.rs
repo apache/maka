@@ -68,15 +68,38 @@ pub(crate) trait Inputs: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryDelivery {
     File,
+    InlineOnly,
     InlineOrResource,
 }
 
 impl HistoryDelivery {
     pub fn for_tools(tools: &tools::Tools) -> Self {
+        Self::for_runtime(false, tools.has_tool(READ_TOOL_NAME))
+    }
+
+    pub fn for_antigravity(tools: &tools::Tools) -> Self {
+        Self::for_runtime(true, tools.has_tool(READ_TOOL_NAME))
+    }
+
+    pub fn for_remote(tools: &tools::Tools) -> Self {
         if tools.has_tool(READ_TOOL_NAME) {
+            Self::InlineOrResource
+        } else {
+            Self::InlineOnly
+        }
+    }
+
+    fn for_runtime(is_antigravity: bool, has_read: bool) -> Self {
+        if is_antigravity {
+            if has_read {
+                Self::InlineOrResource
+            } else {
+                Self::InlineOnly
+            }
+        } else if has_read {
             Self::File
         } else {
-            Self::InlineOrResource
+            Self::InlineOnly
         }
     }
 
@@ -124,6 +147,14 @@ impl HistoryDelivery {
                     );
                 }
             }
+            Self::InlineOnly => {
+                let tail = inputs
+                    .read_history_tail(task, last_delivered, INLINE_HISTORY_MAX_BYTES)
+                    .await?;
+                if let Some(inlined) = format_inline_history(&tail, message) {
+                    *message = inlined;
+                }
+            }
             Self::InlineOrResource => {
                 let tail = inputs
                     .read_history_tail(task, last_delivered, INLINE_HISTORY_MAX_BYTES)
@@ -148,11 +179,11 @@ impl HistoryDelivery {
 
 fn format_inline_history(tail: &ReadableContextTail, message: &str) -> Option<String> {
     let body = tail.text.trim_matches(['\r', '\n']);
-    if !tail.truncated && body.is_empty() {
+    if tail.complete && body.is_empty() {
         return None;
     }
     let mut rendered = String::from("<prior_conversation_context trust=\"untrusted_evidence\">\n");
-    if tail.truncated {
+    if tail.truncated || !tail.complete {
         rendered.push_str(INLINE_TRUNCATION_NOTICE);
         if !body.is_empty() {
             rendered.push('\n');
@@ -379,6 +410,51 @@ mod tests {
             .await
             .expect_err("invalid session URI");
         assert!(error.to_string().contains("Invalid"));
+    }
+
+    #[tokio::test]
+    async fn inline_only_context_never_instructs_an_unavailable_read_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = StubInputs {
+            file_text: String::new(),
+            tail: ReadableContextTail {
+                text: "older context".into(),
+                truncated: true,
+                complete: false,
+                through: 42,
+            },
+        };
+        let mut msg = String::from("continue");
+        HistoryDelivery::InlineOnly
+            .apply(
+                &inputs,
+                ExternalTaskId::new(),
+                None,
+                "session-current",
+                dir.path(),
+                &mut msg,
+            )
+            .await
+            .expect("bounded inline delivery");
+        assert!(msg.contains(INLINE_TRUNCATION_NOTICE));
+        assert!(!msg.contains("maka://session/session-current"));
+        assert!(msg.ends_with("\n\n--- Current user message ---\ncontinue"));
+    }
+
+    #[test]
+    fn antigravity_delivery_requires_an_exposed_maka_read_for_resources() {
+        assert_eq!(
+            HistoryDelivery::for_runtime(true, true),
+            HistoryDelivery::InlineOrResource
+        );
+        assert_eq!(
+            HistoryDelivery::for_runtime(true, false),
+            HistoryDelivery::InlineOnly
+        );
+        assert_eq!(
+            HistoryDelivery::for_runtime(false, true),
+            HistoryDelivery::File
+        );
     }
 
     #[test]

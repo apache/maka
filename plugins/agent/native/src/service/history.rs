@@ -1915,6 +1915,7 @@ pub(crate) async fn readable_context_tail(
         for selected in source::load_context_page(&tree, batch, &mut cache, stop).await? {
             if !entries.is_empty() && used_bytes >= max_bytes {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let source::Selected {
@@ -1927,6 +1928,7 @@ pub(crate) async fn readable_context_tail(
             let remaining = max_bytes.saturating_sub(used_bytes);
             if !entries.is_empty() && header.len() > remaining {
                 truncated = true;
+                complete = false;
                 break 'pages;
             }
             let mut entry_writer = BoundedEntryWriter::new(remaining.max(header.len()));
@@ -2658,6 +2660,7 @@ mod readable_context_tail_tests {
             .await
             .unwrap();
         assert!(truncated_tail.truncated);
+        assert!(!truncated_tail.complete);
         assert_eq!(truncated_tail.text, forward_after_r1);
         assert!(!truncated_tail.text.contains("first-entry"));
         assert!(truncated_tail.text.starts_with("\n[user]\n"));
