@@ -43974,6 +43974,9 @@ export const contracts: {
                   launcherShortcut: {
                     type: 'string',
                   },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
+                  },
                   commands: {
                     type: 'object',
                     additionalProperties: {
@@ -44139,6 +44142,9 @@ export const contracts: {
                   launcherShortcut: {
                     type: 'string',
                   },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
+                  },
                   commands: {
                     type: 'object',
                     additionalProperties: {
@@ -44289,6 +44295,9 @@ export const contracts: {
                   launcherShortcut: {
                     type: 'string',
                   },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
+                  },
                   commands: {
                     type: 'object',
                     additionalProperties: {
@@ -44418,6 +44427,9 @@ export const contracts: {
                   },
                   launcherShortcut: {
                     type: 'string',
+                  },
+                  defaultInputSource: {
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',

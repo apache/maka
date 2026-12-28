@@ -144,6 +144,7 @@ import {
   type UsageContext,
 } from './quick-results';
 import { errorText, renderText } from './text';
+import { inputSourcePreferences } from './inputSourcePreferences';
 import { shouldSuppressTrayLauncherReopen } from './trayMenuCore';
 import type { TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
@@ -2292,9 +2293,18 @@ export function QuickLauncher(
   let wasVisible = false;
   effect(() => {
     const isVisible = props.opened() && quick.enabled();
-    if (wasVisible && !isVisible) navigation.bump();
+    if (wasVisible && !isVisible) {
+      navigation.bump();
+      inputSourcePreferences.onQuickLauncherClose();
+    }
     wasVisible = isVisible;
     frontmost.sync(props.opened(), quick.enabled());
+  });
+  cleanup(() => {
+    if (wasVisible) {
+      wasVisible = false;
+      inputSourcePreferences.onQuickLauncherClose();
+    }
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
@@ -2433,6 +2443,11 @@ export function QuickLauncher(
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
+          if (focused && untracked(props.opened) && untracked(quick.enabled)) {
+            inputSourcePreferences.onQuickLauncherFocus();
+          } else if (!focused) {
+            inputSourcePreferences.onQuickLauncherBlur();
+          }
           if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
           if (!focused && props.opened() && props.conversing()) {

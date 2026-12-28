@@ -99,6 +99,11 @@ export interface HistoryChange {
   entry?: ClipboardEntry | null;
 }
 
+export interface InputSourceInfo {
+  id: string;
+  name: string;
+}
+
 export interface InstalledApplication {
   path: string;
   localizedName?: string | null;
@@ -492,6 +497,9 @@ export declare class ApplicationHost {
   revealLocalPath(path: string): Promise<void>;
   trashLocalPath(path: string): Promise<void>;
   frontmostApplication(): Promise<string | null>;
+  listInputSources(): Promise<InputSourceInfo[]>;
+  currentInputSource(): Promise<string | null>;
+  selectInputSource(id: string): Promise<boolean>;
   clipboardTextChange(seen?: number | null): Promise<ClipboardChange>;
   clipboardHistoryChange(seen?: number | null): Promise<HistoryChange>;
   restoreClipboardEntry(entry: ClipboardEntry): Promise<void>;

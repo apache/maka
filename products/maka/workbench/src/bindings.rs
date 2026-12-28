@@ -26,6 +26,7 @@ mod diagrams;
 mod dictation;
 mod file_search;
 mod files;
+mod input_source;
 mod links;
 mod media_viewer;
 mod message_export;
@@ -1646,6 +1647,21 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, quick_tools::frontmost_application()).await
+    }
+
+    pub async fn list_input_sources(this: Instance<Self>) -> Vec<input_source::InputSourceInfo> {
+        drop(this);
+        input_source::list_input_sources().await
+    }
+
+    pub async fn current_input_source(this: Instance<Self>) -> Option<String> {
+        drop(this);
+        input_source::current_input_source().await
+    }
+
+    pub async fn select_input_source(this: Instance<Self>, id: String) -> bool {
+        drop(this);
+        input_source::select_input_source(id).await
     }
 
     pub async fn clipboard_text_change(

@@ -33,6 +33,7 @@ pub const MAX_CLIENT_ID_LENGTH: usize = 128;
 pub const MAX_COMMAND_TITLE_LENGTH: usize = 160;
 pub const MAX_COMMAND_KEYWORDS: usize = 32;
 pub const MAX_COMMAND_KEYWORD_LENGTH: usize = 64;
+pub const MAX_INPUT_SOURCE_ID_LENGTH: usize = 256;
 
 const RESERVED_APPLE: &[&str] = &["cmd+q", "cmd+h", "cmd+alt+h", "cmd+m", "cmd+ctrl+f"];
 const RESERVED_OTHER: &[&str] = &["ctrl+q", "alt+f4", "f11"];
@@ -179,6 +180,8 @@ pub struct QuickToolCommandInfo {
 pub struct QuickToolsPreferences {
     pub tools_enabled: bool,
     pub launcher_shortcut: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_input_source: Option<String>,
     #[serde(default)]
     pub commands: BTreeMap<String, QuickCommandChoice>,
     pub clipboard_history_limit: ClipboardHistoryLimit,
@@ -191,6 +194,7 @@ impl Default for QuickToolsPreferences {
         Self {
             tools_enabled: false,
             launcher_shortcut: DEFAULT_LAUNCHER_SHORTCUT.into(),
+            default_input_source: None,
             commands: BTreeMap::new(),
             clipboard_history_limit: ClipboardHistoryLimit::default(),
             quick_qa_sync_questions: false,
@@ -266,6 +270,9 @@ pub struct QuickToolsPreferencesPatch {
     )]
     #[schemars(with = "Option<String>")]
     pub launcher_shortcut: Option<String>,
+    /// Default macOS input source ID when opening the quick launcher (e.g. "com.apple.keylayout.ABC"); pass null to keep current.
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub default_input_source: Patch<String>,
     /// Partial per-command patch keyed by command entryKey; unmentioned commands are kept untouched.
     #[serde(
         default,
@@ -494,6 +501,22 @@ pub fn normalize_alias(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(lowered))
 }
 
+pub fn normalize_input_source_id(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("defaultInputSource cannot contain control characters".into());
+    }
+    if trimmed.chars().count() > MAX_INPUT_SOURCE_ID_LENGTH {
+        return Err(format!(
+            "defaultInputSource exceeds maximum length of {MAX_INPUT_SOURCE_ID_LENGTH} characters"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl QuickToolsPreferences {
     pub fn validate(&self, platform: QuickToolsPlatform) -> Result<(), String> {
         let apple = platform.is_apple();
@@ -503,6 +526,16 @@ impl QuickToolsPreferences {
                 self.launcher_shortcut,
                 if apple { "macOS" } else { "this platform" }
             ));
+        }
+        if let Some(source_id) = &self.default_input_source {
+            if !apple {
+                return Err("defaultInputSource is only supported on macOS".into());
+            }
+            let normalized = normalize_input_source_id(source_id)?
+                .ok_or_else(|| "defaultInputSource cannot be empty".to_string())?;
+            if &normalized != source_id {
+                return Err("defaultInputSource cannot have leading or trailing whitespace".into());
+            }
         }
         if self.commands.len() > MAX_COMMANDS {
             return Err(format!(
@@ -585,6 +618,33 @@ impl QuickToolsPreferencesPatch {
                     after: json!(shortcut),
                 });
                 next.launcher_shortcut = shortcut.clone();
+            }
+        }
+
+        match &self.default_input_source {
+            Patch::Keep => {}
+            Patch::Clear => {
+                if let Some(previous) = next.default_input_source.take() {
+                    changes.push(QuickToolsPreferenceChange {
+                        field: "defaultInputSource".into(),
+                        before: json!(previous),
+                        after: Value::Null,
+                    });
+                }
+            }
+            Patch::Set(raw) => {
+                let normalized = normalize_input_source_id(raw)?;
+                if normalized.is_some() && !apple {
+                    return Err("defaultInputSource is only supported on macOS".into());
+                }
+                if next.default_input_source != normalized {
+                    changes.push(QuickToolsPreferenceChange {
+                        field: "defaultInputSource".into(),
+                        before: json!(next.default_input_source),
+                        after: json!(normalized),
+                    });
+                    next.default_input_source = normalized;
+                }
             }
         }
 
@@ -1049,6 +1109,62 @@ mod tests {
             oversized
                 .validate_for_platform(QuickToolsPlatform::Macos)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn default_input_source_deserializes_backward_compatibly_and_validates_platform() {
+        let legacy: QuickToolsPreferences = serde_json::from_value(json!({
+            "toolsEnabled": true,
+            "launcherShortcut": "alt+space",
+            "commands": {},
+            "clipboardHistoryLimit": 50,
+            "quickQaSyncQuestions": false,
+            "screenshot": { "color": "#FF3B30", "size": "medium", "pictureBoxes": true }
+        }))
+        .expect("legacy payload without defaultInputSource should deserialize");
+        assert_eq!(legacy.default_input_source, None);
+
+        let patch: QuickToolsPreferencesPatch =
+            serde_json::from_value(json!({ "defaultInputSource": "com.apple.keylayout.ABC" }))
+                .expect("valid input source ID patch");
+        let (next, changes) = patch
+            .apply(&legacy, QuickToolsPlatform::Macos, &[])
+            .expect("macOS accepts input source ID");
+        assert_eq!(
+            next.default_input_source.as_deref(),
+            Some("com.apple.keylayout.ABC")
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, "defaultInputSource");
+        assert_eq!(changes[0].before, Value::Null);
+        assert_eq!(changes[0].after, json!("com.apple.keylayout.ABC"));
+
+        let clear_patch: QuickToolsPreferencesPatch =
+            serde_json::from_value(json!({ "defaultInputSource": null }))
+                .expect("null clears defaultInputSource");
+        let (cleared, clear_changes) = clear_patch
+            .apply(&next, QuickToolsPlatform::Macos, &[])
+            .expect("clearing defaultInputSource succeeds");
+        assert_eq!(cleared.default_input_source, None);
+        assert_eq!(clear_changes.len(), 1);
+        assert_eq!(clear_changes[0].before, json!("com.apple.keylayout.ABC"));
+        assert_eq!(clear_changes[0].after, Value::Null);
+
+        assert!(
+            patch
+                .apply(&legacy, QuickToolsPlatform::Windows, &[])
+                .is_err(),
+            "non-macOS rejects non-null defaultInputSource"
+        );
+        let control_patch: QuickToolsPreferencesPatch =
+            serde_json::from_value(json!({ "defaultInputSource": "com.apple\n.ABC" }))
+                .expect("deserializes before validation");
+        assert!(
+            control_patch
+                .apply(&legacy, QuickToolsPlatform::Macos, &[])
+                .is_err(),
+            "control characters in defaultInputSource are rejected"
         );
     }
 }
