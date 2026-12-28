@@ -37,7 +37,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
-  botText?: string;
+  bakaText?: string;
   goalObjective?: string;
 }
 
@@ -144,7 +144,7 @@ export function groupHistoryTurns(
         role: 'assistant',
         key,
         first: row.first,
-        botText: text,
+        bakaText: text,
         activityKey: key,
         activity: [],
         groups: [],
@@ -183,4 +183,20 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const cache = timing?.promptCache;
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
   return { timestamp: last.timestamp, name, elapsed, usage, rate };
+}
+
+const attachmentUri = /(?:maka:\/\/(?:session\/[\w-]+|runtime)\/attachments\/|attachment:)[\w-]+/g;
+const attachmentLink = new RegExp(String.raw`!?\[([^\[\]\n]*)\]\(${attachmentUri.source}\)`, 'g');
+
+// Only Host-attributed completions use the worker envelope. The body is editable text.
+export function workerReceipt(row: HistoryRow) {
+  const origin = row.first.origin;
+  if (origin?.kind !== 'session_completion') return;
+  const result = /<worker_result>\n([\s\S]*?)\n<\/worker_result>/.exec(row.text)?.[1];
+  const failure = /<failure_reason>\n([\s\S]*?)\n<\/failure_reason>/.exec(row.text)?.[1];
+  const excerpt = (failure ?? result)
+    ?.replace(attachmentLink, '$1')
+    .replace(attachmentUri, '')
+    .trim();
+  return { sessionId: origin.sessionId, excerpt: excerpt || undefined };
 }

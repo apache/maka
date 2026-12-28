@@ -23,7 +23,7 @@ mod resource;
 mod shell;
 mod source;
 mod tool_result;
-pub use page::{PageBudget, ReadPage, TextPageScan};
+pub use page::{PageBudget, ReadPage, TextPageScan, json_char_utf16_len};
 pub use resource::{
     QualifiedResourceAddress, ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
     parse_imported_tool_result_path,

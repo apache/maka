@@ -54,8 +54,8 @@ pub(crate) use sql::{
     RUNS_REPLAY_COVERED_REV_SQL,
 };
 pub(crate) use sql::{
-    HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
-    read_prefix_digest,
+    HistoryBatchCursor, chain as chain_prefix_digest, encode_prefix_digest, index_new_fact,
+    index_queue, index_retained_known, read_prefix_digest, seed as seed_prefix_digest,
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
@@ -69,6 +69,31 @@ pub use metrics::{
 };
 
 pub const CONTENT_READ_BATCH_SIZE: usize = 64;
+
+fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>, StoreError> {
+    let Fact::ModelClosed {
+        attempt: actual,
+        outcome,
+        protocol,
+        ..
+    } = fact
+    else {
+        return Err(crate::store::invalid(
+            "Model closure index names another fact",
+        ));
+    };
+    if actual != attempt {
+        return Err(crate::store::invalid(
+            "Model closure index names another attempt",
+        ));
+    }
+    if outcome != maka_agent_facts::accounting::Outcome::Success {
+        return Ok(None);
+    }
+    let protocol: maka_agent_facts::context::ModelClosureProtocol =
+        serde::Deserialize::deserialize(&protocol)?;
+    Ok(protocol.model)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

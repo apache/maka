@@ -17,18 +17,19 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
+import { platform, cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
+  directoryStatus,
   hostPath,
   hostStatusKind,
   hostStatusText,
+  joinedServer,
   openAddComputerFlow,
   savedHosts,
-  isHostConnected,
 } from '../../state/hostPool';
 import {
   appearancePreference,
@@ -73,8 +74,8 @@ function appearanceLabel(pref: AppearancePreference): string {
 }
 
 const DOMAIN_ORDER = [
-  { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
+  { domain: 'general', badgeToken: 'offline' },
   { domain: 'roles', badgeToken: 'indigo' },
   { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
@@ -90,8 +91,6 @@ export function SettingsRootScreen(props: {
   onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
-  onOpenDevice: (rootId: string) => void;
-  onOpenHostSetting: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
@@ -105,12 +104,12 @@ export function SettingsRootScreen(props: {
   effect(() => {
     props.modelSettingsRevision;
     const targets = JSON.parse(connectionKey()) as Array<[string, number]>;
+    defaultModels.set({});
     if (savedHosts().length < 2) return;
     let alive = true;
     cleanup(() => {
       alive = false;
     });
-    defaultModels.set({});
     for (const [rootId] of targets) {
       const rpc = settingsRpc(rootId);
       void connectionCatalog(rpc)
@@ -152,7 +151,7 @@ export function SettingsRootScreen(props: {
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={tr('Settings')}
+      title={platform.os === 'ios' ? tr('Me') : tr('Settings')}
       headerLargeTitle
       headerTransparent
       headerBackgroundOnScroll
@@ -171,11 +170,7 @@ export function SettingsRootScreen(props: {
             <BannerNotice tone="destructive" title={languagePreferenceError()!} />
           </If>
 
-          {/* Section 1: Paired Computers */}
-          <InsetGroup>
-            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
-          </InsetGroup>
-          <InsetGroup header={savedHosts().length > 1 ? tr('Paired Computers') : undefined}>
+          <InsetGroup header={tr('Paired Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
@@ -193,31 +188,34 @@ export function SettingsRootScreen(props: {
                     .join(' · ')}
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
-                  divider={savedHosts().length > 1}
+                  divider
                   accessibilityLabel={tr('Computer: {name}', { name: host().hostName })}
-                  onPress={() =>
-                    savedHosts().length === 1
-                      ? props.onOpenDevice(host().rootId)
-                      : props.onOpenComputer(host().rootId)
-                  }
+                  onPress={() => props.onOpenComputer(host().rootId)}
                 />
               )}
             </Each>
-            <If when={savedHosts().length > 1}>
-              <GroupRow
-                leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
-                title={tr('Add Computer…')}
-                tone="primary"
-                onPress={openAddComputerFlow}
-              />
+            <If when={joinedServer()}>
+              {(server) => (
+                <GroupRow
+                  leading={
+                    <IconBadge name="globe" background={token('indigo')} size={28} iconSize={16} />
+                  }
+                  title={tr('Maka Server')}
+                  subtitle={directoryStatus() ?? server().origin}
+                  chevron
+                  divider
+                  onPress={props.onOpenServer}
+                />
+              )}
             </If>
+            <GroupRow
+              leading={<Icon name="plus" color={token('primary')} size={18} strokeWidth={2.2} />}
+              title={tr('Add Computer…')}
+              tone="primary"
+              onPress={openAddComputerFlow}
+            />
           </InsetGroup>
 
-          <If when={savedHosts().length === 1}>
-            <HostSettingsRows rootId={savedHosts()[0].rootId} onOpen={props.onOpenHostSetting} />
-          </If>
-
-          {/* Section 2: This iPhone (Local Preferences) */}
           <InsetGroup header={tr('This iPhone')}>
             <MenuButton
               accessibilityLabel={tr('Language')}
@@ -298,37 +296,40 @@ export function HostSettingsRows(props: {
   rootId: string;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
+  const available = computed(() => {
+    const endpoints = activeHostInfo(props.rootId)?.endpoints;
+    return DOMAIN_ORDER.filter(({ domain }) => {
+      if (!endpoints?.includes(HOST_SETTING_DOMAINS[domain].endpoint)) return false;
+      if (domain === 'general') return endpoints.includes('agent');
+      if (domain === 'channels') return endpoints.includes('management');
+      return true;
+    });
+  });
   return (
-    <InsetGroup
-      header={tr('Computer Settings')}
-      footer={
-        !isHostConnected(props.rootId)
-          ? tr('Reconnect this computer to read and edit its settings.')
-          : undefined
-      }
-    >
-      <Each of={DOMAIN_ORDER} key={(entry) => entry.domain}>
-        {(entry, index) => {
-          const meta = () => HOST_SETTING_DOMAINS[entry().domain];
-          return (
-            <GroupRow
-              leading={
-                <IconBadge
-                  name={meta().icon}
-                  background={token(entry().badgeToken)}
-                  size={28}
-                  iconSize={15}
-                />
-              }
-              title={meta().title()}
-              chevron
-              disabled={!isHostConnected(props.rootId)}
-              divider={index() < DOMAIN_ORDER.length - 1}
-              onPress={() => props.onOpen(entry().domain, props.rootId)}
-            />
-          );
-        }}
-      </Each>
-    </InsetGroup>
+    <If when={available().length}>
+      <InsetGroup header={tr('Computer Settings')}>
+        <Each of={available()} key={(entry) => entry.domain}>
+          {(entry, index) => {
+            const meta = () => HOST_SETTING_DOMAINS[entry().domain];
+            return (
+              <GroupRow
+                leading={
+                  <IconBadge
+                    name={meta().icon}
+                    background={token(entry().badgeToken)}
+                    size={28}
+                    iconSize={15}
+                  />
+                }
+                title={meta().title()}
+                chevron
+                divider={index() < available().length - 1}
+                onPress={() => props.onOpen(entry().domain, props.rootId)}
+              />
+            );
+          }}
+        </Each>
+      </InsetGroup>
+    </If>
   );
 }

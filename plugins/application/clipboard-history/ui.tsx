@@ -34,8 +34,8 @@ import {
   subscribeQuickToolsExternalApply,
 } from '../../../products/maka/workbench/app/quickToolsSettingsBus';
 import {
-  botPayloadForEntry,
-  canSendEntryToBot,
+  bakaPayloadForEntry,
+  canSendEntryToBaka,
   DEFAULT_LIMIT,
   isPinned,
   makeEntryId,
@@ -156,7 +156,7 @@ function ClipboardHistory(props: {
 }) {
   const { input, history } = props;
   let alive = true;
-  let sendingToBot = false;
+  let sendingToBaka = false;
   cleanup(() => {
     alive = false;
   });
@@ -166,17 +166,17 @@ function ClipboardHistory(props: {
     if (history.failure() !== null) input.report(history.failure());
   });
 
-  const sendToBot = async (entry: HistoryEntry) => {
-    if (!alive || sendingToBot || !input.stageBotDraft) return;
-    const payload = botPayloadForEntry(entry);
+  const sendToBaka = async (entry: HistoryEntry) => {
+    if (!alive || sendingToBaka || !input.stageBakaDraft) return;
+    const payload = bakaPayloadForEntry(entry);
     if (!payload) return;
-    sendingToBot = true;
+    sendingToBaka = true;
     try {
-      await input.stageBotDraft(payload);
+      await input.stageBakaDraft(payload);
     } catch (reason) {
       if (alive) input.report(reason);
     } finally {
-      sendingToBot = false;
+      sendingToBaka = false;
     }
   };
 
@@ -199,13 +199,13 @@ function ClipboardHistory(props: {
           shortcut: 'mod+shift+p',
           run: () => history.togglePin(entry.id, input.report),
         },
-        ...(input.stageBotDraft && canSendEntryToBot(entry)
+        ...(input.stageBakaDraft && canSendEntryToBaka(entry)
           ? [
               {
                 icon: 'baka' as const,
                 title: tr('Send to Baka'),
                 shortcut: 'mod+shift+enter',
-                run: () => void sendToBot(entry),
+                run: () => void sendToBaka(entry),
               },
             ]
           : []),

@@ -1215,6 +1215,8 @@ async fn prepare_local_for_remote(
         public_model,
         model_override,
         route_fingerprint,
+        ephemeral_effort: prepared.ephemeral_effort,
+        thinking_levels: prepared.thinking_levels,
     })
 }
 

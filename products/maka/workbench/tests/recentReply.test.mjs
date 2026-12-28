@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recentBotReply } from '../app/messageExportSelectionCore.ts';
+import { recentBakaReply } from '../app/messageExportSelectionCore.ts';
 import { recentReplyTarget } from '../app/history.ts';
 
 test('recent reply ordinals count distinct copyable bodies across reverse pages', () => {
@@ -60,7 +60,7 @@ test('recent reply ordinals count distinct copyable bodies across reverse pages'
   }
 });
 
-test('Bot reply ordinals count visible text and choice prompts across outbox pages', () => {
+test('Baka reply ordinals count visible text and choice prompts across outbox pages', () => {
   const first = { text: 'first' };
   const prompt = { text: '', choices: { options: [{ label: 'Run' }] } };
   const last = { text: 'last' };
@@ -72,7 +72,7 @@ test('Bot reply ordinals count visible text and choice prompts across outbox pag
       [3, first],
       [4, null],
     ]) {
-      const select = recentBotReply(ordinal);
+      const select = recentBakaReply(ordinal);
       assert.equal(select(messages.slice(cut)) ?? select(messages.slice(0, cut)), expected);
     }
   }

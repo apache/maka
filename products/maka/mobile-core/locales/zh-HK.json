@@ -1,4 +1,8 @@
 {
+  "Enter fullscreen": "全熒幕",
+  "Exit fullscreen": "退出全熒幕",
+  "What should the agent accomplish?": "希望 Agent 完成甚麼？",
+  "Add a project on this computer to get started.": "這部電腦沒有可用的工作區，請先在電腦上新增專案。",
   "User messages": "用戶訊息",
   "Select files": "選擇檔案",
   "Show details for this message": "顯示此訊息的詳情",
@@ -66,7 +70,6 @@
   "No turn is running. This message remains queued.": "目前沒有正在執行的輪次，訊息仍在隊列中。",
   "Optional token": "選填令牌",
   "Paired Computers": "已配對電腦",
-  "Paste pairing link or connect manually": "貼上配對連結或手動連接",
   "Paste relay token": "貼上中繼令牌",
   "Plugins": "插件",
   "Projects are unavailable.": "項目無法使用。",
@@ -152,5 +155,7 @@
   "Add to room": "加入到房間",
   "Connection to room space closed.": "與房間空間的連線已斷開。",
   "Room space is disconnected.": "房間空間已斷開連線。",
-  "Awaiting form": "等待填寫表格"
+  "Awaiting form": "等待填寫表格",
+  "What can I help you with?": "想我幫你做甚麼？",
+  "Send a message to the user": "傳送訊息給用戶"
 }

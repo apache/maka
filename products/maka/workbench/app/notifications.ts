@@ -29,26 +29,26 @@ import { sessionStatusCaption } from './sessionStatus';
 import {
   collectUnread as collectUnreadCore,
   filterNotificationSessions,
-  isBotFamilySession,
+  isBakaFamilySession,
   runWithConcurrency,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
-export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
+export { filterNotificationSessions, isBakaFamilySession, runWithConcurrency };
 
-export type BotHead = Pick<
-  Output<'agent', 'watchBotOutbox'>,
+export type BakaHead = Pick<
+  Output<'agent', 'watchBakaOutbox'>,
   | 'sessionId'
   | 'activeSessionId'
   | 'through'
   | 'readThrough'
   | 'preview'
   | 'enabled'
-  | 'isBot'
+  | 'isBaka'
   | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;
-export type SessionDetail = Output<'agent', 'sessionRead'>;
+export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: unknown }>;
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
@@ -181,7 +181,7 @@ export function watchNotificationPress(open: (rootId: string, sessionId: string)
 
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
-  bot(): BotHead | null;
+  baka(): BakaHead | null;
   viewing(sessionId: string): boolean;
   rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
@@ -189,7 +189,7 @@ export function watchNotifications(props: {
   if (!ownTitleBar) return;
   let seen: Map<string, BrowserSession> | null = null;
   let connected = false;
-  let lastBot: BotHead | null = null;
+  let lastBaka: BakaHead | null = null;
   let pending = new Map<string, Notice>();
   const inFlight = new Map<string, { kind: 'idle' | 'waiting'; cancel(): void }>();
   let badge: number | undefined;
@@ -266,7 +266,7 @@ export function watchNotifications(props: {
   }
 
   effect(() => {
-    const head = props.bot();
+    const head = props.baka();
     if (!head) {
       pending.clear();
       cancelInFlight();
@@ -345,12 +345,12 @@ export function watchNotifications(props: {
       }
     }
 
-    const prior = lastBot && lastBot.sessionId === head.sessionId ? lastBot : null;
+    const prior = lastBaka && lastBaka.sessionId === head.sessionId ? lastBaka : null;
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
-    const botState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(rawSessions, botState);
-    if (head.isBot && head.sessionId && through > readThrough) {
+    const bakaState = { ...head, through, readThrough };
+    const { count: unread } = collectUnread(rawSessions, bakaState);
+    if (head.isBaka && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
@@ -364,7 +364,7 @@ export function watchNotifications(props: {
       }
     }
     connected = true;
-    lastBot = botState;
+    lastBaka = bakaState;
     if (sessions && badge !== unread) {
       badge = unread;
       void Notifications.setBadge(unread).catch((reason) =>
