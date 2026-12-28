@@ -1,0 +1,77 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { ScrollEvent, Size } from 'nsh';
+
+export const historyEndTolerance = 1;
+export const historyFollowThreshold = 24;
+
+export function createHistoryEnd({
+  signal,
+  untracked,
+}: Pick<typeof import('nsh'), 'signal' | 'untracked'>) {
+  const readingSize = signal({ width: 640, height: 192 });
+  const readingSizeMeasured = signal(false);
+  const historyBelow = signal(false);
+  const historyAwayFromEnd = signal(false);
+  let historyContentHeight: number | null = null;
+
+  const measureEnd = (contentHeight: number, viewportHeight: number) => {
+    historyEnd.maxOffset = Math.max(0, contentHeight - viewportHeight);
+    return historyEnd.maxOffset - historyEnd.offset;
+  };
+
+  // Layout can reach the end without a scroll. Streaming growth arrives before
+  // the native follow scroll, so only a scroll may show the indicators.
+  const settleHistoryEnd = () => {
+    if (!untracked(readingSizeMeasured) || historyContentHeight === null) return;
+    const distance = measureEnd(historyContentHeight, untracked(readingSize).height);
+    if (distance <= historyEndTolerance) historyBelow.set(false);
+    if (distance <= historyFollowThreshold) historyAwayFromEnd.set(false);
+  };
+
+  const historyEnd = {
+    readingSize,
+    readingSizeMeasured,
+    historyBelow,
+    historyAwayFromEnd,
+    offset: 0,
+    maxOffset: 0,
+    onLayout(size: Size) {
+      if (untracked(readingSizeMeasured) && untracked(readingSize).width !== size.width)
+        historyContentHeight = null;
+      readingSize.set(size);
+      readingSizeMeasured.set(true);
+      settleHistoryEnd();
+    },
+    onContentSizeChange(height: number) {
+      historyContentHeight = height;
+      settleHistoryEnd();
+    },
+    onScroll(event: ScrollEvent) {
+      historyEnd.offset = event.offset.y;
+      historyContentHeight = event.contentSize.height;
+      const distance = measureEnd(historyContentHeight, event.size.height);
+      historyBelow.set(distance > historyEndTolerance);
+      historyAwayFromEnd.set(distance > historyFollowThreshold);
+      return distance;
+    },
+  };
+  return historyEnd;
+}
