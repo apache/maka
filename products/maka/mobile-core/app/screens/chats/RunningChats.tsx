@@ -82,6 +82,7 @@ export function RunningChatsAccessory(props: {
   const inline = () => props.placement === 'inline';
   const first = () => runningChats()[0];
   const multiple = () => runningChats().length > 1;
+  const compact = () => inline() || fontScale() > 1.2;
   const openFirst = () => {
     const item = first();
     if (item) props.onOpen(item);
@@ -103,9 +104,12 @@ export function RunningChatsAccessory(props: {
       <Button
         accessibilityLabel={
           multiple()
-            ? [tr('Running'), formatCount(runningChats().length), first()?.session.title].join(
-                ' · ',
-              )
+            ? [
+                tr('Running'),
+                formatCount(runningChats().length),
+                first()?.session.title,
+                first()?.hostName,
+              ].join(' · ')
             : [tr('Open Conversation'), first()?.session.title, first()?.hostName].join(' · ')
         }
         expanded={multiple() ? props.expanded : undefined}
@@ -136,9 +140,11 @@ export function RunningChatsAccessory(props: {
               textOverflow: 'ellipsis',
             }}
           >
-            {first()?.session.title}
+            {compact()
+              ? [first()?.hostName, first()?.session.title].filter(Boolean).join(' · ')
+              : first()?.session.title}
           </Text>
-          <If when={!inline() && fontScale() <= 1.2}>
+          <If when={!compact()}>
             <Text
               maxFontSizeMultiplier={1.2}
               style={{
@@ -148,33 +154,21 @@ export function RunningChatsAccessory(props: {
                 textOverflow: 'ellipsis',
               }}
             >
-              {multiple()
-                ? tr('Running') + ' · ' + formatCount(runningChats().length)
-                : first()?.hostName}
+              {first()?.hostName}
             </Text>
           </If>
         </View>
-        <If when={multiple() && (inline() || fontScale() > 1.2)}>
+        <If when={multiple()}>
           <RunningCount />
         </If>
+        <If when={!inline()}>
+          <Icon
+            name={multiple() ? 'chevronDown' : 'chevronRight'}
+            size={16}
+            color={token('glass-muted')}
+          />
+        </If>
       </Button>
-      <If when={multiple() && !inline()}>
-        <Button
-          testID="running-chat-open"
-          accessibilityLabel={[tr('Open Conversation'), first()?.session.title].join(' · ')}
-          onPress={openFirst}
-          activeStyle={glassContentPressStyle()}
-          style={{
-            width: spacing.rowMinHeight,
-            height: spacing.rowMinHeight,
-            borderRadius: spacing.pillRadius,
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Icon name="chevronRight" size={22} color={token('glass-accent')} />
-        </Button>
-      </If>
     </View>
   );
 }
@@ -201,7 +195,7 @@ export function RunningChatsSheet(props: {
       presentation="pageSheet"
       detents={[{ height: compactHeight() }, 'large']}
       grabber
-      ios={{ zoomTransition: 'running-chats-pill' }}
+      ios={reduceMotion() ? undefined : { zoomTransition: 'running-chats-pill' }}
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Running')}
       onOpenChange={({ open }) => {
@@ -284,13 +278,17 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
 
 function RunningChatRow(props: { item: ScopedSession; choose: (item: ScopedSession) => void }) {
   const session = () => props.item.session;
+  const source = () =>
+    [props.item.hostName, session().workspace?.path?.split(/[\\/]/).filter(Boolean).pop()]
+      .filter(Boolean)
+      .join(' · ');
   const time = () => formatRelativeTime(session().updatedAt);
   const subagents = () => session().activity === 'idle' && session().hasActiveChildren;
   return (
     <Button
       accessibilityLabel={[
         session().title,
-        props.item.hostName,
+        source(),
         subagents() ? tr('Subagents') : undefined,
         time(),
       ]
@@ -343,7 +341,7 @@ function RunningChatRow(props: { item: ScopedSession; choose: (item: ScopedSessi
               textOverflow: 'ellipsis',
             }}
           >
-            {props.item.hostName}
+            {source()}
           </Text>
           <If when={subagents()}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Subagents')}</Text>
