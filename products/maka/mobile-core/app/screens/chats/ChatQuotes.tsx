@@ -451,6 +451,7 @@ export function ReplyActions(props: {
   sender: string;
   enabled: boolean;
   menuEnabled?: boolean;
+  senderInset?: number;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -515,6 +516,7 @@ export function ReplyActions(props: {
           <View
             style={{
               minHeight: spacing.rowMinHeight,
+              paddingLeft: props.senderInset,
               justifyContent: 'center',
             }}
           >

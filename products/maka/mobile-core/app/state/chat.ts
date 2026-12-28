@@ -83,7 +83,13 @@ import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
 import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
-import { dismissInboxRequest, refreshHostInbox } from './inbox';
+import {
+  dismissInboxRequest,
+  inboxRequestKey,
+  isInboxItemBusy,
+  refreshHostInbox,
+  withInboxResponse,
+} from './inbox';
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   isHostBakaSession,
@@ -1064,7 +1070,12 @@ export function createConversationController(
   });
   const pendingInteractions = computed(() => interactions().rows);
   const models = signal<ModelChoice[]>([]);
-  const responding = () => interactions().responding;
+  const responding = () =>
+    interactions().responding ??
+    interactions().rows.find((record) =>
+      isInboxItemBusy(inboxRequestKey(rootId, sessionId, record.requestId)),
+    ) ??
+    null;
   const interactionSync = () => interactions().sync;
   const interactionError = () => {
     const state = interactionSync();
@@ -2736,9 +2747,15 @@ export function createConversationController(
     answer: Record<string, unknown>,
   ) => {
     const generation = activeGeneration;
-    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+    if (
+      !active() ||
+      !isCurrent(generation) ||
+      responding() ||
+      !canSubmitInteraction(interactions(), record)
+    )
       return null;
     const { requestId } = record;
+    const key = inboxRequestKey(rootId, sessionId, requestId);
     interactions.update((queue) => ({ ...queue, responding: record }));
     const remove = () => {
       interactions.update((queue) => ({
@@ -2748,41 +2765,46 @@ export function createConversationController(
       dismissInboxRequest(rootId, sessionId, requestId);
     };
     try {
-      const result = await hostMutate<AgentInteractionResult>(
-        'agent',
-        'respond',
-        { sessionId, requestId, answer },
-        { rootId, generation },
-      );
-      if (!isCurrent(generation)) return null;
-      if (result.kind === 'rejected') {
-        if (result.reason === 'closed') remove();
-        throw approvalRejectionError(result.reason);
-      }
-      const outcome = matchingOutcome(record, result.record);
-      if (!outcome) throw new Error(tr('Request is unavailable'));
-      remove();
-      refreshHostInbox(rootId);
-      void loadInteractions();
-      void loadObserve();
-      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
-      if (!active()) return null;
-      const accepted = approvalOutcome(outcome);
+      const receipt = await withInboxResponse(key, async () => {
+        try {
+          const result = await hostMutate<AgentInteractionResult>(
+            'agent',
+            'respond',
+            { sessionId, requestId, answer },
+            { rootId, generation },
+          );
+          if (!isCurrent(generation)) return null;
+          if (result.kind === 'rejected') {
+            if (result.reason === 'closed') remove();
+            throw approvalRejectionError(result.reason);
+          }
+          const outcome = matchingOutcome(record, result.record);
+          if (!outcome) throw new Error(tr('Request is unavailable'));
+          remove();
+          refreshHostInbox(rootId);
+          void loadInteractions();
+          void loadObserve();
+          void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+          return result.record;
+        } catch (cause) {
+          if (isCurrent(generation)) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+            if (active()) {
+              hapticNotification('error');
+              showToast(message);
+            }
+            void loadInteractions();
+          }
+          return null;
+        }
+      });
+      if (!receipt || !active()) return null;
+      const accepted = approvalOutcome(receipt.outcome);
       hapticNotification(accepted === false ? 'warning' : 'success');
       return accepted;
-    } catch (cause) {
-      if (isCurrent(generation)) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
-        if (active()) {
-          hapticNotification('error');
-          showToast(message);
-        }
-        void loadInteractions();
-      }
-      return null;
     } finally {
-      if (!disposed && responding() === record)
+      if (!disposed && interactions().responding === record)
         interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
