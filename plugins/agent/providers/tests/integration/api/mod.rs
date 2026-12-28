@@ -655,11 +655,7 @@ async fn account_metadata_and_reply_capacity_survive_plugin_policy_resolution() 
         serde_json::to_value(anthropic.prepare(input).await.unwrap_err()).unwrap(),
         json!({"kind":"insufficient_output_budget"})
     );
-    let mut unknown = request(
-        &anthropic,
-        "claude-future-unlisted",
-        ModelOverride::default(),
-    );
+    let mut unknown = request(&anthropic, "claude-4.5-sonnet", ModelOverride::default());
     unknown.model.capabilities = Some(maka_agent_facts::configuration::ModelCapabilities {
         reasoning: Some(true),
         ..Default::default()

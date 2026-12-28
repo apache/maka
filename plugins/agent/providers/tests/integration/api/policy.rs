@@ -38,8 +38,8 @@ async fn anthropic_alias_override_and_alternate_use_the_selected_protocol_policy
             "claude-opus-4-6",
             None,
             High,
-            json!({"anthropic":{"cacheControl":{"type":"ephemeral"},"thinking":{"type":"enabled","budgetTokens":1024},"effort":"high"}}),
-            2976,
+            json!({"anthropic":{"cacheControl":{"type":"ephemeral"},"thinking":{"type":"adaptive","display":"summarized"},"effort":"high"}}),
+            4000,
         ),
         (
             "zenmux",
@@ -119,6 +119,68 @@ async fn anthropic_alias_override_and_alternate_use_the_selected_protocol_policy
         json!({"anthropic":{"cacheControl":{"type":"ephemeral"},"thinking":{"type":"enabled","budgetTokens":1024}}})
     );
     assert_eq!(model.main_output_limit, Some(2976));
+}
+
+#[tokio::test]
+async fn claude_requests_carry_a_thinking_mode_the_model_accepts() {
+    use maka_agent_facts::configuration::ModelCapabilities;
+    use maka_provider_protocol::anthropic::request::{
+        Request, Sampling, options::ProviderOptions, prepare,
+    };
+
+    let adaptive = json!({"type":"adaptive","display":"summarized"});
+    let budget = json!({"type":"enabled","budget_tokens":1024});
+    for (provider, id, thinking) in [
+        ("anthropic", "claude-opus-5-6", &adaptive),
+        ("anthropic", "claude-sonnet-5-6", &adaptive),
+        ("anthropic", "claude-fable-5-2", &adaptive),
+        ("anthropic", "claude-haiku-5-5", &adaptive),
+        ("anthropic", "claude-haiku-6", &adaptive),
+        ("anthropic", "claude-opus-latest", &adaptive),
+        ("anthropic", "claude-opus-4-8", &adaptive),
+        ("anthropic", "claude-haiku-4-5", &budget),
+        ("opencode", "claude-opus-5", &adaptive),
+        ("opencode", "claude-sonnet-4", &budget),
+        ("zenmux", "anthropic/claude-opus-4.8", &adaptive),
+        ("zenmux", "anthropic/claude-sonnet-4.5", &budget),
+        ("anthropic-compatible", "claude-opus-4-7", &adaptive),
+        (
+            "anthropic-compatible",
+            "anthropic/claude-opus-5.5",
+            &adaptive,
+        ),
+        ("anthropic-compatible", "claude-opus-4", &budget),
+        ("anthropic-compatible", "claude-4.5-sonnet", &budget),
+    ] {
+        let binding = binding(provider);
+        let mut input = request(&binding, id, ModelOverride::default());
+        input.model.capabilities = Some(ModelCapabilities {
+            reasoning: Some(true),
+            ..Default::default()
+        });
+        let model = binding.prepare(input).await.unwrap();
+        let options =
+            ProviderOptions::parse(model.provider_options.get("anthropic"), None).unwrap();
+        let prepared = prepare(
+            Request {
+                model: model.info.id,
+                messages: &[],
+                tools: vec![],
+                choice: None,
+                sampling: Sampling::default(),
+                reasoning: Default::default(),
+                format: Default::default(),
+                options,
+                custom_namespace_used: false,
+                streaming: true,
+                header_betas: vec![],
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        let body = serde_json::to_value(prepared.body).unwrap();
+        assert_eq!(&body["thinking"], thinking, "{provider}/{id}");
+    }
 }
 
 #[tokio::test]
