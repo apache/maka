@@ -20,7 +20,6 @@
 import type {
   AgentQuickToolsApplyResultInput_ClipboardHistoryLimit as ClipboardHistoryLimit,
   AgentQuickToolsApplyResultInput_QuickCommandChoice as QuickCommandChoice,
-  AgentQuickToolsApplyResultInput_QuickToolsInputSourceMode as QuickToolsInputSourceMode,
   AgentQuickToolsApplyResultInput_QuickToolsPreferenceChange as QuickToolsPreferenceChange,
   AgentQuickToolsApplyResultInput_QuickToolsPreferences as QuickToolsPreferences,
   AgentQuickToolsApplyResultInput_QuickToolsScreenshotPreferences as QuickToolsScreenshotPreferences,
@@ -36,7 +35,6 @@ export type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
   QuickToolCommandInfo,
-  QuickToolsInputSourceMode,
   QuickToolsPlatform,
   QuickToolsPreferenceChange,
   QuickToolsPreferences,
@@ -69,7 +67,10 @@ export interface QuickToolsAgentBridge {
 }
 
 type LocalChangeListener = (field: QuickToolsLocalField) => void;
-type ExternalApplyListener = (settings: QuickToolsPreferences) => void;
+type ExternalApplyListener = (
+  settings: QuickToolsPreferences,
+  changedFields?: ReadonlySet<string>,
+) => void;
 type AgentBridgeListener = (bridge: QuickToolsAgentBridge | null) => void;
 
 interface QuickToolsBusState {
@@ -130,14 +131,17 @@ export function subscribeQuickToolsLocalChange(listener: LocalChangeListener): (
   };
 }
 
-export function publishQuickToolsExternalApply(settings: QuickToolsPreferences): void {
+export function publishQuickToolsExternalApply(
+  settings: QuickToolsPreferences,
+  changedFields?: ReadonlySet<string>,
+): void {
   const bus = state();
   // Guard against echoing agent-applied writes back as local user edits.
   bus.applyingExternal += 1;
   try {
     for (const listener of [...bus.externalApplyListeners]) {
       try {
-        listener(settings);
+        listener(settings, changedFields);
       } catch {
         // Isolate individual listener failures from apply settlement.
       }

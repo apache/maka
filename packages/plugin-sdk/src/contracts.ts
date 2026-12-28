@@ -43975,8 +43975,7 @@ export const contracts: {
                     type: 'string',
                   },
                   defaultInputSource: {
-                    $ref: '#/$defs/QuickToolsInputSourceMode',
-                    default: 'keep',
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -44003,10 +44002,6 @@ export const contracts: {
                   'quickQaSyncQuestions',
                   'screenshot',
                 ],
-              },
-              QuickToolsInputSourceMode: {
-                type: 'string',
-                enum: ['keep', 'english', 'chinese'],
               },
               QuickCommandChoice: {
                 type: 'object',
@@ -44148,8 +44143,7 @@ export const contracts: {
                     type: 'string',
                   },
                   defaultInputSource: {
-                    $ref: '#/$defs/QuickToolsInputSourceMode',
-                    default: 'keep',
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -44176,10 +44170,6 @@ export const contracts: {
                   'quickQaSyncQuestions',
                   'screenshot',
                 ],
-              },
-              QuickToolsInputSourceMode: {
-                type: 'string',
-                enum: ['keep', 'english', 'chinese'],
               },
               QuickCommandChoice: {
                 type: 'object',
@@ -44306,8 +44296,7 @@ export const contracts: {
                     type: 'string',
                   },
                   defaultInputSource: {
-                    $ref: '#/$defs/QuickToolsInputSourceMode',
-                    default: 'keep',
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -44334,10 +44323,6 @@ export const contracts: {
                   'quickQaSyncQuestions',
                   'screenshot',
                 ],
-              },
-              QuickToolsInputSourceMode: {
-                type: 'string',
-                enum: ['keep', 'english', 'chinese'],
               },
               QuickCommandChoice: {
                 type: 'object',
@@ -44444,8 +44429,7 @@ export const contracts: {
                     type: 'string',
                   },
                   defaultInputSource: {
-                    $ref: '#/$defs/QuickToolsInputSourceMode',
-                    default: 'keep',
+                    type: ['string', 'null'],
                   },
                   commands: {
                     type: 'object',
@@ -44472,10 +44456,6 @@ export const contracts: {
                   'quickQaSyncQuestions',
                   'screenshot',
                 ],
-              },
-              QuickToolsInputSourceMode: {
-                type: 'string',
-                enum: ['keep', 'english', 'chinese'],
               },
               QuickCommandChoice: {
                 type: 'object',

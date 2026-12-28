@@ -63,11 +63,7 @@ import {
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
-import {
-  inputSourceChoices,
-  inputSourcePreferences,
-  type InputSourceMode,
-} from './inputSourcePreferences';
+import { inputSourceChoices, inputSourcePreferences } from './inputSourcePreferences';
 import { trayMenuPreferences } from './trayMenuPreferences';
 import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
@@ -243,10 +239,13 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
               <SettingsSelect
                 label={tr('Default input method')}
                 description={tr('Switch input method automatically when Maka gains focus.')}
-                value={inputSourcePreferences.mainWindow()}
-                choices={inputSourceChoices()}
+                value={inputSourcePreferences.mainWindow() ?? ''}
+                choices={inputSourceChoices(inputSourcePreferences.mainWindow())}
+                onOpen={() => {
+                  void inputSourcePreferences.refreshSources();
+                }}
                 change={(value) => {
-                  void inputSourcePreferences.setMainWindow(value as InputSourceMode);
+                  void inputSourcePreferences.setMainWindow(value || null);
                 }}
               />
             </SettingsAnchor>

@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { host as nativeHost } from 'maka/host';
+import { host as nativeHost, type InputSourceInfo } from 'maka/host';
 import { platform, signal, Storage } from 'nsh';
 import { isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
+  buildInputSourceChoices,
   createInputSourceStore,
+  resolveInputSourceLabel,
   supportsInputSourceSwitching,
-  type InputSourceMode,
+  type InputSourceChoice,
   type InputSourceStateCell,
 } from './inputSourceCore';
 import { tr } from './locale';
@@ -32,7 +34,7 @@ import {
   subscribeQuickToolsExternalApply,
 } from './quickToolsSettingsBus';
 
-export type { InputSourceMode };
+export type { InputSourceChoice, InputSourceInfo };
 
 function nshSignalCell<T>(initial: T): InputSourceStateCell<T> {
   const cell = signal<T>(initial);
@@ -54,34 +56,46 @@ const shared = globalThis as {
   [EXTERNAL_SUB_KEY]?: boolean;
 };
 
+type NativeInputSourceHost = {
+  listInputSources?: () => Promise<InputSourceInfo[]>;
+  currentInputSource?: () => Promise<string | null>;
+  selectInputSource?: (id: string) => Promise<boolean>;
+  frontmostApplication?: () => Promise<string | null>;
+};
+
+const hostTarget = nativeHost as NativeInputSourceHost;
+
 export const inputSourcePreferences = (shared[STORE_KEY] ??= createInputSourceStore({
   storage: Storage,
   supported,
   createCell: nshSignalCell,
-  dispatchEvent: (event) => {
-    const target = nativeHost as {
-      applyInputSourceEvent?: (input: {
-        kind: string;
-        mode?: string | null;
-        mainWindowMode?: string | null;
-      }) => Promise<void>;
-    };
-    return target.applyInputSourceEvent?.(event);
+  host: {
+    listInputSources: () => hostTarget.listInputSources?.() ?? Promise.resolve([]),
+    currentInputSource: () => hostTarget.currentInputSource?.() ?? Promise.resolve(null),
+    selectInputSource: (id) => hostTarget.selectInputSource?.(id) ?? Promise.resolve(false),
+    isApplicationActive: async () => {
+      if (!hostTarget.frontmostApplication) return false;
+      return (await hostTarget.frontmostApplication()) === null;
+    },
   },
   onQuickLauncherLocalChange: () => notifyQuickToolsLocalChange('defaultInputSource'),
 }));
 
 if (!shared[EXTERNAL_SUB_KEY]) {
   shared[EXTERNAL_SUB_KEY] = true;
-  subscribeQuickToolsExternalApply((settings) => {
-    inputSourcePreferences.syncQuickLauncherFromExternal(settings.defaultInputSource);
+  subscribeQuickToolsExternalApply((settings, changedFields) => {
+    if (changedFields && !changedFields.has('defaultInputSource')) return;
+    inputSourcePreferences.syncQuickLauncherFromExternal(settings.defaultInputSource ?? null);
   });
 }
 
 export const initializeInputSourcePreferences = () => inputSourcePreferences.initialize();
 
-export const inputSourceChoices = (): { value: InputSourceMode; title: string }[] => [
-  { value: 'keep', title: tr('Keep current') },
-  { value: 'english', title: tr('English (ASCII)') },
-  { value: 'chinese', title: tr('Chinese') },
-];
+export const inputSourceChoices = (selectedId: string | null): InputSourceChoice[] =>
+  buildInputSourceChoices(inputSourcePreferences.sources(), selectedId, {
+    keep: tr('Keep current'),
+    unavailable: tr('Unavailable'),
+  });
+
+export const formatInputSourceLabel = (value: unknown): string =>
+  resolveInputSourceLabel(value, inputSourcePreferences.sources(), tr('Keep current'));

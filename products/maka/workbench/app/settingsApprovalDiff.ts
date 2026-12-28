@@ -41,6 +41,7 @@ export interface FormattedQuickToolsChange {
 export interface QuickToolsDiffFormatters {
   readonly translate: (key: string, values?: Record<string, string>) => string;
   readonly formatShortcut?: (shortcut: string) => string;
+  readonly formatInputSource?: (id: string) => string;
   readonly resolveCommandTitle?: (entryKey: string) => string | undefined;
 }
 
@@ -204,7 +205,14 @@ function formatQuickToolsValue(
   value: unknown,
   formatters: QuickToolsDiffFormatters,
 ): { text: string; swatch?: string } {
-  const { translate, formatShortcut } = formatters;
+  const { translate, formatShortcut, formatInputSource } = formatters;
+  if (field === 'defaultInputSource') {
+    if (value === null || value === undefined || value === '' || value === 'keep') {
+      return { text: translate('Keep current') };
+    }
+    const raw = String(value);
+    return { text: formatInputSource ? formatInputSource(raw) : raw };
+  }
   if (value === null || value === undefined || value === '') {
     return { text: translate('None') };
   }
@@ -218,12 +226,6 @@ function formatQuickToolsValue(
   if (field === 'launcherShortcut' || field.endsWith('.shortcut')) {
     const raw = String(value);
     return { text: formatShortcut ? formatShortcut(raw) : raw };
-  }
-  if (field === 'defaultInputSource') {
-    if (value === 'keep') return { text: translate('Keep current') };
-    if (value === 'english') return { text: translate('English (ASCII)') };
-    if (value === 'chinese') return { text: translate('Chinese') };
-    return { text: String(value) };
   }
   if (field === 'screenshot.color') {
     const hex = String(value);

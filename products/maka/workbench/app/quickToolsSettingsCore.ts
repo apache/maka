@@ -18,15 +18,14 @@
  */
 
 import {
-  DEFAULT_INPUT_SOURCE_MODE,
   INPUT_SOURCE_STORAGE_KEYS,
-  parseInputSourceMode,
+  KEEP_INPUT_SOURCE_VALUE,
+  normalizeInputSourceId,
 } from './inputSourceCore.ts';
 import type {
   ClipboardHistoryLimit,
   QuickCommandChoice,
   QuickToolCommandInfo,
-  QuickToolsInputSourceMode,
   QuickToolsPlatform,
   QuickToolsPreferenceChange,
   QuickToolsPreferences,
@@ -84,7 +83,7 @@ export const DEFAULT_SCREENSHOT_PREFERENCES: QuickToolsScreenshotPreferences = {
 export const DEFAULT_QUICK_TOOLS_PREFERENCES: QuickToolsPreferences = {
   toolsEnabled: false,
   launcherShortcut: DEFAULT_LAUNCHER_SHORTCUT,
-  defaultInputSource: DEFAULT_INPUT_SOURCE_MODE,
+  defaultInputSource: null,
   commands: {},
   clipboardHistoryLimit: DEFAULT_CLIPBOARD_LIMIT,
   quickQaSyncQuestions: false,
@@ -286,14 +285,12 @@ export async function readQuickToolsPreferences(
   const quickQaSyncQuestions = rawSync === 'true';
   const screenshot = parseScreenshotPreferences(rawScreenshot);
 
-  const defaultInputSource: QuickToolsInputSourceMode = apple
-    ? parseInputSourceMode(rawInputSource)
-    : DEFAULT_INPUT_SOURCE_MODE;
+  const defaultInputSource = apple ? normalizeInputSourceId(rawInputSource) : null;
 
   return {
     toolsEnabled,
     launcherShortcut,
-    defaultInputSource,
+    ...(defaultInputSource ? { defaultInputSource } : {}),
     commands: parsedCommands,
     clipboardHistoryLimit,
     quickQaSyncQuestions,
@@ -317,7 +314,7 @@ export async function writeQuickToolsPreferences(
     writes.push(
       storage.setItem(
         QUICK_TOOLS_STORAGE_KEYS.defaultInputSource,
-        parseInputSourceMode(next.defaultInputSource),
+        normalizeInputSourceId(next.defaultInputSource) ?? KEEP_INPUT_SOURCE_VALUE,
       ),
     );
   }
@@ -360,7 +357,7 @@ function valueAtField(settings: QuickToolsPreferences, field: string): unknown {
   if (field === 'toolsEnabled') return settings.toolsEnabled;
   if (field === 'launcherShortcut') return settings.launcherShortcut;
   if (field === 'defaultInputSource') {
-    return parseInputSourceMode(settings.defaultInputSource);
+    return normalizeInputSourceId(settings.defaultInputSource);
   }
   if (field === 'clipboardHistoryLimit') return settings.clipboardHistoryLimit;
   if (field === 'quickQaSyncQuestions') return settings.quickQaSyncQuestions;
@@ -389,10 +386,11 @@ export function applyChangesToPreferences(
   for (const [key, choice] of Object.entries(current.commands ?? {})) {
     nextCommands[key] = { ...choice };
   }
+  const initialInputSource = normalizeInputSourceId(current.defaultInputSource);
   const next: QuickToolsPreferences = {
     toolsEnabled: current.toolsEnabled,
     launcherShortcut: current.launcherShortcut,
-    defaultInputSource: parseInputSourceMode(current.defaultInputSource),
+    ...(initialInputSource ? { defaultInputSource: initialInputSource } : {}),
     commands: nextCommands,
     clipboardHistoryLimit: current.clipboardHistoryLimit,
     quickQaSyncQuestions: current.quickQaSyncQuestions,
@@ -405,7 +403,12 @@ export function applyChangesToPreferences(
     } else if (change.field === 'launcherShortcut') {
       next.launcherShortcut = String(change.after);
     } else if (change.field === 'defaultInputSource') {
-      next.defaultInputSource = parseInputSourceMode(String(change.after));
+      const updatedSource = normalizeInputSourceId(change.after);
+      if (updatedSource) {
+        next.defaultInputSource = updatedSource;
+      } else {
+        delete next.defaultInputSource;
+      }
     } else if (change.field === 'clipboardHistoryLimit') {
       next.clipboardHistoryLimit = change.after as ClipboardHistoryLimit;
     } else if (change.field === 'quickQaSyncQuestions') {
@@ -648,7 +651,11 @@ export interface LocalQuickToolsApplyParams {
   readonly expectedBefore: QuickToolsPreferences;
   readonly changes: readonly QuickToolsPreferenceChange[];
   readonly reconcileShortcuts?: QuickToolsShortcutReconciler;
-  readonly onApplied?: (next: QuickToolsPreferences, revision: number) => void | Promise<void>;
+  readonly onApplied?: (
+    next: QuickToolsPreferences,
+    revision: number,
+    changedFields: ReadonlySet<string>,
+  ) => void | Promise<void>;
   readonly onConflict?: (current: QuickToolsPreferences, revision: number) => void | Promise<void>;
 }
 
@@ -707,7 +714,7 @@ export async function applyQuickToolsSettingsLocally(
   }
 
   const nextRevision = params.advanceRevision();
-  await params.onApplied?.(next, nextRevision);
+  await params.onApplied?.(next, nextRevision, changedFields);
   return {
     status: 'applied',
     revision: nextRevision,
@@ -905,8 +912,8 @@ export function startQuickToolsSyncEngine(params: QuickToolsSyncEngineParams): (
         expectedBefore,
         changes,
         reconcileShortcuts: getQuickToolsShortcutReconciler() ?? undefined,
-        onApplied: async (next, nextRevision) => {
-          publishQuickToolsExternalApply(next);
+        onApplied: async (next, nextRevision, changedFields) => {
+          publishQuickToolsExternalApply(next, changedFields);
           await pushSnapshot(next, nextRevision);
         },
         onConflict: async (current, currentRevision) => {

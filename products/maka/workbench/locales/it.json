@@ -5204,8 +5204,6 @@
   "Clear search to clear finished automations": "Cancella la ricerca per rimuovere le automazioni completate",
   "Could not copy to the clipboard. Select the link manually.": "Impossibile copiare negli appunti. Seleziona il link manualmente.",
   "Default input method": "Metodo di input predefinito",
-  "English (ASCII)": "Inglese (ASCII)",
-  "Chinese": "Cinese",
   "Switch input method automatically when Maka gains focus.": "Cambia automaticamente il metodo di input quando Maka ottiene il focus.",
   "Switch input method when opening the quick launcher, and restore the previous one on close.": "Cambia il metodo di input all'apertura del lanciatore rapido e ripristina quello precedente alla chiusura.",
   "Single-file mode": "Modalità file singolo"

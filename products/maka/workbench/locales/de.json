@@ -5204,8 +5204,6 @@
   "Clear search to clear finished automations": "Suche leeren, um abgeschlossene Automatisierungen zu löschen",
   "Could not copy to the clipboard. Select the link manually.": "Konnte nicht in die Zwischenablage kopiert werden. Wählen Sie den Link manuell aus.",
   "Default input method": "Standard-Eingabemethode",
-  "English (ASCII)": "Englisch (ASCII)",
-  "Chinese": "Chinesisch",
   "Switch input method automatically when Maka gains focus.": "Eingabemethode automatisch wechseln, wenn Maka den Fokus erhält.",
   "Switch input method when opening the quick launcher, and restore the previous one on close.": "Eingabemethode beim Öffnen des Schnellstarters wechseln und beim Schließen wiederherstellen.",
   "Single-file mode": "Einzeldateimodus"

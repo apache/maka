@@ -5204,8 +5204,6 @@
   "Clear search to clear finished automations": "清除搜索后再清除已完成自动化",
   "Could not copy to the clipboard. Select the link manually.": "未能复制到剪贴板，请手动选择链接。",
   "Default input method": "默认输入法",
-  "English (ASCII)": "英文（ASCII）",
-  "Chinese": "中文",
   "Switch input method automatically when Maka gains focus.": "当 Maka 主窗口获得焦点时自动切换输入法。",
   "Switch input method when opening the quick launcher, and restore the previous one on close.": "打开快捷面板时自动切换输入法，关闭后自动恢复原输入法。",
   "Single-file mode": "单文件模式"

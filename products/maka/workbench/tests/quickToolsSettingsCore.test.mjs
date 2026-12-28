@@ -171,7 +171,7 @@ test('read/write preserves unknown screenshot fields, folder, and unmentioned co
     expectedRevision: 2,
     expectedBefore: before,
     changes: [
-      { field: 'defaultInputSource', before: 'keep', after: 'english' },
+      { field: 'defaultInputSource', before: null, after: 'com.apple.keylayout.ABC' },
       { field: 'clipboardHistoryLimit', before: 50, after: 100 },
       { field: 'quickQaSyncQuestions', before: false, after: true },
       { field: 'screenshot.color', before: '#FF3B30', after: '#2A8FFF' },
@@ -183,8 +183,11 @@ test('read/write preserves unknown screenshot fields, folder, and unmentioned co
 
   assert.equal(result.status, 'applied');
   assert.equal(result.revision, 3);
-  assert.equal(result.settings.defaultInputSource, 'english');
-  assert.equal(storage.map.get(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource), 'english');
+  assert.equal(result.settings.defaultInputSource, 'com.apple.keylayout.ABC');
+  assert.equal(
+    storage.map.get(QUICK_TOOLS_STORAGE_KEYS.defaultInputSource),
+    'com.apple.keylayout.ABC',
+  );
   assert.equal(result.settings.clipboardHistoryLimit, 100);
   assert.equal(result.settings.quickQaSyncQuestions, true);
   assert.deepEqual(result.settings.screenshot, {
@@ -755,4 +758,67 @@ test('agent bridge subscription reacts to register, update, and cleanup', () => 
     stopSub();
   }
   assert.deepEqual(states, ['desktop-macos-1:false', 'desktop-macos-1:true', null]);
+});
+
+test('external apply forwards changedFields so unrelated updates do not overwrite local defaultInputSource', async () => {
+  const storage = memoryStorage({
+    [QUICK_TOOLS_STORAGE_KEYS.clipboardHistoryLimit]: '50',
+  });
+  const before = await readQuickToolsPreferences(storage, 'macos');
+  let localQuickInputSource = 'com.apple.keylayout.ABC';
+  let observedFields = null;
+
+  const stopExternal = subscribeQuickToolsExternalApply((settings, changedFields) => {
+    observedFields = changedFields ? [...changedFields] : null;
+    if (changedFields && !changedFields.has('defaultInputSource')) return;
+    localQuickInputSource = settings.defaultInputSource ?? null;
+  });
+
+  try {
+    let revision = 1;
+    const res = await applyQuickToolsSettingsLocally({
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 1,
+      expectedBefore: before,
+      changes: [{ field: 'clipboardHistoryLimit', before: 50, after: 100 }],
+      onApplied: (next, _rev, changedFields) => {
+        publishQuickToolsExternalApply(next, changedFields);
+      },
+    });
+    assert.equal(res.status, 'applied');
+    assert.deepEqual(observedFields, ['clipboardHistoryLimit']);
+    assert.equal(
+      localQuickInputSource,
+      'com.apple.keylayout.ABC',
+      'unrelated external apply must not overwrite local defaultInputSource',
+    );
+
+    const afterFirst = await readQuickToolsPreferences(storage, 'macos');
+    const res2 = await applyQuickToolsSettingsLocally({
+      storage,
+      platform: 'macos',
+      getRevision: () => revision,
+      advanceRevision: () => ++revision,
+      expectedRevision: 2,
+      expectedBefore: afterFirst,
+      changes: [
+        {
+          field: 'defaultInputSource',
+          before: null,
+          after: 'com.tencent.inputmethod.wetype.pinyin',
+        },
+      ],
+      onApplied: (next, _rev, changedFields) => {
+        publishQuickToolsExternalApply(next, changedFields);
+      },
+    });
+    assert.equal(res2.status, 'applied');
+    assert.deepEqual(observedFields, ['defaultInputSource']);
+    assert.equal(localQuickInputSource, 'com.tencent.inputmethod.wetype.pinyin');
+  } finally {
+    stopExternal();
+  }
 });

@@ -19,24 +19,18 @@
 
 use nsh_core::prelude::*;
 
-#[derive(Clone, JsObject)]
-pub struct InputSourceEventInput {
-    pub kind: String,
-    pub mode: Option<String>,
-    pub main_window_mode: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+pub struct InputSourceInfo {
+    pub id: String,
+    pub name: String,
 }
-
-#[cfg(any(target_os = "macos", test))]
-mod controller;
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::controller::{
-        InputSourceBackend, InputSourceController, InputSourceDescriptor, InputSourceEvent,
-    };
+    use super::InputSourceInfo;
     use objc2::MainThreadMarker;
     use std::{
-        cell::RefCell,
+        collections::HashSet,
         ffi::{c_char, c_void},
         ptr::{self, NonNull},
     };
@@ -80,7 +74,6 @@ mod macos {
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn TISCopyCurrentKeyboardInputSource() -> TISInputSourceRef;
-        fn TISCopyCurrentASCIICapableKeyboardInputSource() -> TISInputSourceRef;
         fn TISCreateInputSourceList(
             properties: CFDictionaryRef,
             include_all_installed: u8,
@@ -92,15 +85,11 @@ mod macos {
         fn TISSelectInputSource(input_source: TISInputSourceRef) -> OSStatus;
 
         static kTISPropertyInputSourceID: CFStringRef;
+        static kTISPropertyLocalizedName: CFStringRef;
         static kTISPropertyInputSourceCategory: CFStringRef;
         static kTISCategoryKeyboardInputSource: CFStringRef;
-        static kTISPropertyInputSourceType: CFStringRef;
-        static kTISTypeKeyboardLayout: CFStringRef;
-        static kTISTypeKeyboardInputMode: CFStringRef;
         static kTISPropertyInputSourceIsSelectCapable: CFStringRef;
         static kTISPropertyInputSourceIsEnabled: CFStringRef;
-        static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
-        static kTISPropertyInputSourceLanguages: CFStringRef;
     }
 
     struct CfOwned(NonNull<c_void>);
@@ -121,221 +110,251 @@ mod macos {
 
     impl Drop for CfOwned {
         fn drop(&mut self) {
-            // SAFETY: every CfOwned instance wraps a CoreFoundation/TIS Create/Copy-rule object.
+            // SAFETY: CfOwned only wraps CoreFoundation/TIS Create/Copy-rule objects.
             unsafe { CFRelease(self.0.as_ptr()) };
         }
     }
 
-    fn cf_string_to_rust(ptr: CFTypeRef) -> Option<String> {
+    pub(super) fn cf_string_to_rust(ptr: CFTypeRef) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: CFGetTypeID is valid on any non-null CFTypeRef; we verify CFString before reading.
-        unsafe {
-            if CFGetTypeID(ptr) != CFStringGetTypeID() {
-                return None;
-            }
-            let len = CFStringGetLength(ptr);
-            if len <= 0 {
-                return Some(String::new());
-            }
-            let max_size =
-                CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8).checked_add(1)?;
-            if max_size <= 0 {
-                return None;
-            }
-            let mut buf = vec![0u8; max_size as usize];
-            if CFStringGetCString(
+        // SAFETY: CFGetTypeID is valid on any non-null CFTypeRef.
+        if unsafe { CFGetTypeID(ptr) != CFStringGetTypeID() } {
+            return None;
+        }
+        // SAFETY: ptr is a verified CFStringRef.
+        let len = unsafe { CFStringGetLength(ptr) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: ptr is a verified CFStringRef.
+        let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+        if max_size <= 0 {
+            return Some(String::new());
+        }
+        let buf_len = usize::try_from(max_size.checked_add(1)?).ok()?;
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: buf has capacity buf_len matching buffer_size passed to CFStringGetCString.
+        let ok = unsafe {
+            CFStringGetCString(
                 ptr,
                 buf.as_mut_ptr().cast::<c_char>(),
-                max_size,
+                CFIndex::try_from(buf_len).ok()?,
                 K_CF_STRING_ENCODING_UTF8,
-            ) == 0
-            {
-                return None;
-            }
-            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            buf.truncate(nul);
-            String::from_utf8(buf).ok()
+            )
+        };
+        if ok == 0 {
+            return None;
         }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..nul].to_vec()).ok()
     }
 
-    fn cf_bool(ptr: CFTypeRef) -> bool {
+    pub(super) fn cf_bool(ptr: CFTypeRef) -> bool {
         if ptr.is_null() {
             return false;
         }
-        // SAFETY: verify CFBoolean type ID before calling CFBooleanGetValue.
-        unsafe { CFGetTypeID(ptr) == CFBooleanGetTypeID() && CFBooleanGetValue(ptr) != 0 }
+        // SAFETY: CFGetTypeID is valid on any non-null CFTypeRef.
+        if unsafe { CFGetTypeID(ptr) != CFBooleanGetTypeID() } {
+            return false;
+        }
+        // SAFETY: ptr is a verified CFBooleanRef.
+        unsafe { CFBooleanGetValue(ptr) != 0 }
     }
 
-    fn cf_string_equals(ptr: CFTypeRef, expected: CFStringRef) -> bool {
+    pub(super) fn cf_string_equals(ptr: CFTypeRef, expected: CFStringRef) -> bool {
         if ptr.is_null() || expected.is_null() {
             return false;
         }
-        // SAFETY: both pointers are non-null CoreFoundation objects.
-        unsafe { CFGetTypeID(ptr) == CFStringGetTypeID() && CFEqual(ptr, expected) != 0 }
+        // SAFETY: CFGetTypeID is valid on any non-null CFTypeRef.
+        if unsafe { CFGetTypeID(ptr) != CFStringGetTypeID() } {
+            return false;
+        }
+        // SAFETY: both pointers are non-null CFStringRef instances.
+        unsafe { CFEqual(ptr, expected) != 0 }
     }
 
-    fn cf_string_array(ptr: CFTypeRef) -> Vec<String> {
-        if ptr.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: verify CFArray type ID before indexing elements.
-        unsafe {
-            if CFGetTypeID(ptr) != CFArrayGetTypeID() {
-                return Vec::new();
-            }
-            let count = CFArrayGetCount(ptr);
-            if count <= 0 {
-                return Vec::new();
-            }
-            let mut out = Vec::with_capacity(count as usize);
-            for idx in 0..count {
-                let item = CFArrayGetValueAtIndex(ptr, idx);
-                if let Some(text) = cf_string_to_rust(item)
-                    && !text.is_empty()
-                {
-                    out.push(text);
-                }
-            }
-            out
-        }
+    /// SAFETY: `source` must be a valid non-null TISInputSourceRef called on the main thread.
+    unsafe fn source_id(source: TISInputSourceRef) -> Option<String> {
+        let id = unsafe {
+            cf_string_to_rust(TISGetInputSourceProperty(source, kTISPropertyInputSourceID))
+        }?;
+        (!id.is_empty()).then_some(id)
     }
 
-    fn describe_source(source: TISInputSourceRef) -> Option<InputSourceDescriptor> {
-        if source.is_null() {
-            return None;
-        }
-        // SAFETY: source is a live TISInputSourceRef on the main thread; returned property
-        // pointers follow CoreFoundation's Get rule and must not be released.
-        unsafe {
-            let id =
-                cf_string_to_rust(TISGetInputSourceProperty(source, kTISPropertyInputSourceID))?;
-            if id.is_empty() {
-                return None;
-            }
-            let category = TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory);
-            let kind = TISGetInputSourceProperty(source, kTISPropertyInputSourceType);
-            let is_select_capable = cf_bool(TISGetInputSourceProperty(
+    /// SAFETY: `source` must be a valid non-null TISInputSourceRef called on the main thread.
+    unsafe fn is_selectable_keyboard(source: TISInputSourceRef) -> bool {
+        let category =
+            unsafe { TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory) };
+        let is_keyboard = unsafe { cf_string_equals(category, kTISCategoryKeyboardInputSource) };
+        let is_selectable = unsafe {
+            cf_bool(TISGetInputSourceProperty(
                 source,
                 kTISPropertyInputSourceIsSelectCapable,
-            ));
-            let is_enabled = cf_bool(TISGetInputSourceProperty(
+            ))
+        };
+        let is_enabled = unsafe {
+            cf_bool(TISGetInputSourceProperty(
                 source,
                 kTISPropertyInputSourceIsEnabled,
-            ));
-            let is_ascii_capable = cf_bool(TISGetInputSourceProperty(
-                source,
-                kTISPropertyInputSourceIsASCIICapable,
-            ));
-            let languages = cf_string_array(TISGetInputSourceProperty(
-                source,
-                kTISPropertyInputSourceLanguages,
-            ));
-
-            Some(InputSourceDescriptor {
-                id,
-                is_keyboard_category: cf_string_equals(category, kTISCategoryKeyboardInputSource),
-                is_select_capable,
-                is_enabled,
-                is_ascii_capable,
-                is_keyboard_layout: cf_string_equals(kind, kTISTypeKeyboardLayout),
-                is_input_mode: cf_string_equals(kind, kTISTypeKeyboardInputMode),
-                languages,
-            })
-        }
+            ))
+        };
+        is_keyboard && is_selectable && is_enabled
     }
 
-    /// Carbon TIS APIs require execution on the macOS main thread.
-    struct MacosTisBackend<'a>(&'a MainThreadMarker);
+    /// Carbon TIS requires main-thread execution; `_mtm` enforces that at the type level.
+    pub(super) fn current_input_source(_mtm: MainThreadMarker) -> Option<String> {
+        // SAFETY: TISCopyCurrentKeyboardInputSource is called on the main thread and owned via CfOwned.
+        let owned = CfOwned::new(unsafe { TISCopyCurrentKeyboardInputSource() })?;
+        // SAFETY: owned wraps a valid TISInputSourceRef on the main thread.
+        unsafe { source_id(owned.as_mut_ptr()) }
+    }
 
-    impl InputSourceBackend for MacosTisBackend<'_> {
-        fn current_source(&self) -> Option<InputSourceDescriptor> {
-            let _ = self.0;
-            // SAFETY: called on the main thread; result is owned and released via CfOwned.
-            let owned = CfOwned::new(unsafe { TISCopyCurrentKeyboardInputSource() })?;
-            describe_source(owned.as_mut_ptr())
+    pub(super) fn list_input_sources(_mtm: MainThreadMarker) -> Vec<InputSourceInfo> {
+        // SAFETY: NULL properties queries enabled input sources on the main thread.
+        let Some(list) = CfOwned::new(unsafe { TISCreateInputSourceList(ptr::null(), 0) }) else {
+            return Vec::new();
+        };
+        // SAFETY: list is a valid CFTypeRef.
+        if unsafe { CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() } {
+            return Vec::new();
         }
-
-        fn current_ascii_source(&self) -> Option<InputSourceDescriptor> {
-            let _ = self.0;
-            // SAFETY: called on the main thread; result is owned and released via CfOwned.
-            let owned = CfOwned::new(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() })?;
-            describe_source(owned.as_mut_ptr())
+        // SAFETY: list is a verified CFArrayRef.
+        let count = unsafe { CFArrayGetCount(list.as_ptr()) };
+        if count <= 0 {
+            return Vec::new();
         }
-
-        fn enabled_sources(&self) -> Vec<InputSourceDescriptor> {
-            let _ = self.0;
-            // SAFETY: passing NULL properties and include_all_installed = false lists only enabled sources.
-            let Some(list) = CfOwned::new(unsafe { TISCreateInputSourceList(ptr::null(), 0) })
-            else {
-                return Vec::new();
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 0..count {
+            // SAFETY: idx is within 0..count.
+            let raw = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), idx) };
+            if raw.is_null() {
+                continue;
+            }
+            let source = raw as TISInputSourceRef;
+            // SAFETY: source is a borrowed TISInputSourceRef from list on the main thread.
+            if !unsafe { is_selectable_keyboard(source) } {
+                continue;
+            }
+            // SAFETY: source is a borrowed TISInputSourceRef from list on the main thread.
+            let Some(id) = (unsafe { source_id(source) }) else {
+                continue;
             };
-            // SAFETY: list is an owned CFArrayRef returned by TISCreateInputSourceList.
-            unsafe {
-                let count = CFArrayGetCount(list.as_ptr());
-                if count <= 0 {
-                    return Vec::new();
-                }
-                let mut out = Vec::with_capacity(count as usize);
-                for idx in 0..count {
-                    let source = CFArrayGetValueAtIndex(list.as_ptr(), idx).cast_mut();
-                    if let Some(desc) = describe_source(source) {
-                        out.push(desc);
-                    }
-                }
-                out
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            // SAFETY: source is a borrowed TISInputSourceRef from list on the main thread.
+            let name = unsafe {
+                cf_string_to_rust(TISGetInputSourceProperty(source, kTISPropertyLocalizedName))
+            }
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+            out.push(InputSourceInfo { id, name });
+        }
+        out
+    }
+
+    pub(super) fn select_input_source(id: &str, mtm: MainThreadMarker) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        if current_input_source(mtm).as_deref() == Some(id) {
+            return true;
+        }
+        // SAFETY: NULL properties queries enabled input sources on the main thread.
+        let Some(list) = CfOwned::new(unsafe { TISCreateInputSourceList(ptr::null(), 0) }) else {
+            return false;
+        };
+        // SAFETY: list is a valid CFTypeRef.
+        if unsafe { CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() } {
+            return false;
+        }
+        // SAFETY: list is a verified CFArrayRef.
+        let count = unsafe { CFArrayGetCount(list.as_ptr()) };
+        if count <= 0 {
+            return false;
+        }
+        for idx in 0..count {
+            // SAFETY: idx is within 0..count.
+            let raw = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), idx) };
+            if raw.is_null() {
+                continue;
+            }
+            let source = raw as TISInputSourceRef;
+            // SAFETY: source is a borrowed TISInputSourceRef from list on the main thread.
+            if !unsafe { is_selectable_keyboard(source) } {
+                continue;
+            }
+            // SAFETY: source is a borrowed TISInputSourceRef from list on the main thread.
+            if unsafe { source_id(source) }.as_deref() == Some(id) {
+                // SAFETY: source is a valid borrowed TISInputSourceRef on the main thread.
+                return unsafe { TISSelectInputSource(source) == 0 };
             }
         }
-
-        fn select_source(&self, target_id: &str) -> bool {
-            let _ = self.0;
-            // SAFETY: re-querying enabled sources avoids retaining stale TISInputSourceRef handles.
-            let Some(list) = CfOwned::new(unsafe { TISCreateInputSourceList(ptr::null(), 0) })
-            else {
-                return false;
-            };
-            // SAFETY: list is an owned CFArrayRef of live TISInputSourceRef elements on the main thread.
-            unsafe {
-                let count = CFArrayGetCount(list.as_ptr());
-                for idx in 0..count {
-                    let source = CFArrayGetValueAtIndex(list.as_ptr(), idx).cast_mut();
-                    let Some(desc) = describe_source(source) else {
-                        continue;
-                    };
-                    if desc.id == target_id && desc.is_select_capable && desc.is_enabled {
-                        return TISSelectInputSource(source) == 0;
-                    }
-                }
-            }
-            false
-        }
-    }
-
-    thread_local! {
-        static CONTROLLER: RefCell<InputSourceController> = RefCell::new(InputSourceController::default());
-    }
-
-    pub(super) async fn dispatch(event: InputSourceEvent) {
-        let _ = nsh_core::prelude::run_on_main_thread(move || {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let backend = MacosTisBackend(&mtm);
-            CONTROLLER.with(|slot| {
-                let _ = slot.borrow_mut().handle(event, &backend);
-            });
-        })
-        .await;
+        false
     }
 }
 
-pub async fn apply_event(input: InputSourceEventInput) {
+pub async fn list_input_sources() -> Vec<InputSourceInfo> {
     #[cfg(target_os = "macos")]
-    if let Some(event) = controller::InputSourceEvent::from_input(input) {
-        macos::dispatch(event).await;
+    {
+        nsh_core::prelude::run_on_main_thread(|| {
+            objc2::MainThreadMarker::new()
+                .map(macos::list_input_sources)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
-
     #[cfg(not(target_os = "macos"))]
-    let _ = input;
+    {
+        Vec::new()
+    }
+}
+
+pub async fn current_input_source() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        nsh_core::prelude::run_on_main_thread(|| {
+            objc2::MainThreadMarker::new().and_then(macos::current_input_source)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub async fn select_input_source(id: String) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        nsh_core::prelude::run_on_main_thread(move || {
+            objc2::MainThreadMarker::new().is_some_and(|mtm| macos::select_input_source(&id, mtm))
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos;
+    use std::ptr;
+
+    #[test]
+    fn cf_null_pointer_guards_fail_closed() {
+        assert_eq!(macos::cf_string_to_rust(ptr::null()), None);
+        assert!(!macos::cf_bool(ptr::null()));
+        assert!(!macos::cf_string_equals(ptr::null(), ptr::null()));
+    }
 }

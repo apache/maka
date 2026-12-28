@@ -118,11 +118,7 @@ import {
   settingsInset,
 } from './SettingsPage';
 import { ActionPending, errorText, renderText, UiError } from './text';
-import {
-  inputSourceChoices,
-  inputSourcePreferences,
-  type InputSourceMode,
-} from './inputSourcePreferences';
+import { inputSourceChoices, inputSourcePreferences } from './inputSourcePreferences';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
@@ -859,12 +855,7 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
               'input method',
               'ime',
               'keyboard',
-              'english',
-              'chinese',
               '输入法',
-              '中英文',
-              '英文',
-              '中文',
               '默认输入法',
             ],
           },
@@ -1443,10 +1434,13 @@ export function QuickToolsSettings(props: {
                   description={tr(
                     'Switch input method when opening the quick launcher, and restore the previous one on close.',
                   )}
-                  value={inputSourcePreferences.quickLauncher()}
-                  choices={inputSourceChoices()}
+                  value={inputSourcePreferences.quickLauncher() ?? ''}
+                  choices={inputSourceChoices(inputSourcePreferences.quickLauncher())}
+                  onOpen={() => {
+                    void inputSourcePreferences.refreshSources();
+                  }}
                   change={(value) => {
-                    void inputSourcePreferences.setQuickLauncher(value as InputSourceMode);
+                    void inputSourcePreferences.setQuickLauncher(value || null);
                   }}
                 />
               </SettingsAnchor>

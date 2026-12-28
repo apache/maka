@@ -17,15 +17,15 @@
  * under the License.
  */
 
-export type InputSourceMode = 'keep' | 'english' | 'chinese';
+export interface InputSourceInfo {
+  readonly id: string;
+  readonly name: string;
+}
 
-export const DEFAULT_INPUT_SOURCE_MODE: InputSourceMode = 'keep';
-export const INPUT_SOURCE_MODES: readonly InputSourceMode[] = ['keep', 'english', 'chinese'];
-
-export const INPUT_SOURCE_STORAGE_KEYS = {
-  mainWindow: 'maka.input-source.main-window',
-  quickLauncher: 'maka.quick-launcher.default-input-source',
-} as const;
+export interface InputSourceChoice {
+  readonly value: string;
+  readonly title: string;
+}
 
 export interface InputSourceStorage {
   getItem(key: string): Promise<string | null>;
@@ -37,177 +37,313 @@ export interface InputSourceStateCell<T> {
   set(next: T): void;
 }
 
-export interface NativeInputSourceEvent {
-  kind:
-    | 'main_window_focused'
-    | 'main_window_blurred'
-    | 'quick_launcher_opened'
-    | 'quick_launcher_focused'
-    | 'quick_launcher_closed';
-  mode?: InputSourceMode | null;
-  mainWindowMode?: InputSourceMode | null;
+export interface InputSourceHost {
+  listInputSources(): Promise<readonly InputSourceInfo[]>;
+  currentInputSource(): Promise<string | null>;
+  selectInputSource(id: string): Promise<boolean>;
+  isApplicationActive?(): Promise<boolean>;
 }
 
-export function parseInputSourceMode(raw: string | null | undefined): InputSourceMode {
-  if (raw === 'english' || raw === 'chinese' || raw === 'keep') {
-    return raw;
-  }
-  return DEFAULT_INPUT_SOURCE_MODE;
+export const INPUT_SOURCE_STORAGE_KEYS = {
+  mainWindow: 'maka.input-source.main-window',
+  quickLauncher: 'maka.input-source.quick-launcher',
+} as const;
+
+export const KEEP_INPUT_SOURCE_VALUE = '';
+export const MAX_INPUT_SOURCE_ID_LENGTH = 256;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export function normalizeInputSourceId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'keep') return null;
+  if (trimmed.length > MAX_INPUT_SOURCE_ID_LENGTH || CONTROL_CHAR_RE.test(trimmed)) return null;
+  return trimmed;
 }
 
 export function supportsInputSourceSwitching(os: string, desktop: boolean, idiom: string): boolean {
   return os === 'macos' && desktop && idiom !== 'terminal';
 }
 
-export function createInputSourceStore(options: {
-  storage: InputSourceStorage;
-  supported: boolean;
-  createCell: <T>(initial: T) => InputSourceStateCell<T>;
-  dispatchEvent: (event: NativeInputSourceEvent) => Promise<void> | void;
-  onQuickLauncherLocalChange?: () => void;
-}) {
-  const mainWindowCell = options.createCell<InputSourceMode>(DEFAULT_INPUT_SOURCE_MODE);
-  const quickLauncherCell = options.createCell<InputSourceMode>(DEFAULT_INPUT_SOURCE_MODE);
+export function sanitizeInputSources(
+  sources: readonly InputSourceInfo[],
+): readonly InputSourceInfo[] {
+  const seen = new Set<string>();
+  const out: InputSourceInfo[] = [];
+  for (const source of sources) {
+    const id = normalizeInputSourceId(source.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof source.name === 'string' && source.name.trim() ? source.name.trim() : id;
+    out.push({ id, name });
+  }
+  return out;
+}
+
+export function buildInputSourceChoices(
+  sources: readonly InputSourceInfo[],
+  selectedId: string | null,
+  labels: { readonly keep: string; readonly unavailable: string },
+): InputSourceChoice[] {
+  const choices: InputSourceChoice[] = [{ value: KEEP_INPUT_SOURCE_VALUE, title: labels.keep }];
+  const seen = new Set<string>();
+  for (const source of sanitizeInputSources(sources)) {
+    seen.add(source.id);
+    choices.push({ value: source.id, title: source.name });
+  }
+  const current = normalizeInputSourceId(selectedId);
+  if (current && !seen.has(current)) {
+    choices.push({ value: current, title: `${current} (${labels.unavailable})` });
+  }
+  return choices;
+}
+
+export function resolveInputSourceLabel(
+  value: unknown,
+  sources: readonly InputSourceInfo[],
+  keepLabel: string,
+): string {
+  const id = normalizeInputSourceId(value);
+  if (!id) return keepLabel;
+  return sources.find((source) => source.id === id)?.name ?? id;
+}
+
+export interface CreateInputSourceStoreOptions {
+  readonly storage: InputSourceStorage;
+  readonly supported: boolean;
+  readonly createCell: <T>(initial: T) => InputSourceStateCell<T>;
+  readonly host: InputSourceHost;
+  readonly onQuickLauncherLocalChange?: () => void;
+}
+
+interface SavedLauncherSource {
+  readonly previousId: string;
+  readonly appliedId: string;
+}
+
+export function createInputSourceStore(options: CreateInputSourceStoreOptions) {
+  const mainWindowCell = options.createCell<string | null>(null);
+  const quickLauncherCell = options.createCell<string | null>(null);
+  const sourcesCell = options.createCell<readonly InputSourceInfo[]>([]);
+
   let mainWindowDirty = false;
   let quickLauncherDirty = false;
   let initPromise: Promise<void> | null = null;
-  let writeQueue: Promise<void> = Promise.resolve();
-  let launcherSessionActive = false;
-  let mainWindowFocusTracked = false;
-  let pendingClose: ReturnType<typeof setTimeout> | undefined;
 
-  const enqueueWrite = (work: () => Promise<void>): Promise<void> => {
-    const next = writeQueue.then(work, work);
-    writeQueue = next.then(
-      () => {},
-      () => {},
-    );
-    return next;
+  let mainWindowFocused = false;
+  let mainWindowNeedsSwitch = true;
+  let mainWindowGeneration = 0;
+
+  let launcherSessionActive = false;
+  let launcherGeneration = 0;
+  let savedBeforeLauncher: SavedLauncherSource | null = null;
+
+  let queue: Promise<void> = Promise.resolve();
+
+  const enqueue = (task: () => Promise<void>): void => {
+    queue = queue.then(task, task).catch(() => {});
   };
 
-  const send = (event: NativeInputSourceEvent): void => {
-    if (!options.supported) return;
+  const safeCurrentInputSource = async (): Promise<string | null> => {
     try {
-      const result = options.dispatchEvent(event);
-      if (result && typeof (result as Promise<void>).catch === 'function') {
-        void (result as Promise<void>).catch(() => {});
-      }
+      return normalizeInputSourceId(await options.host.currentInputSource());
     } catch {
-      // Input source switching is best-effort and must never break window lifecycle.
+      return null;
+    }
+  };
+
+  const safeSelectInputSource = async (id: string): Promise<boolean> => {
+    try {
+      return Boolean(await options.host.selectInputSource(id));
+    } catch {
+      return false;
+    }
+  };
+
+  const safeIsApplicationActive = async (): Promise<boolean> => {
+    if (!options.host.isApplicationActive) return false;
+    try {
+      return Boolean(await options.host.isApplicationActive());
+    } catch {
+      return false;
+    }
+  };
+
+  const refreshSources = async (): Promise<readonly InputSourceInfo[]> => {
+    if (!options.supported) {
+      sourcesCell.set([]);
+      return [];
+    }
+    try {
+      const list = sanitizeInputSources(await options.host.listInputSources());
+      sourcesCell.set(list);
+      return list;
+    } catch {
+      return sourcesCell.get();
     }
   };
 
   const initialize = (): Promise<void> => {
-    if (!options.supported) return Promise.resolve();
+    if (!options.supported) {
+      mainWindowCell.set(null);
+      quickLauncherCell.set(null);
+      sourcesCell.set([]);
+      return Promise.resolve();
+    }
     if (initPromise) return initPromise;
     initPromise = Promise.all([
-      options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.mainWindow),
-      options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.quickLauncher),
-    ])
-      .then(([rawMain, rawQuick]) => {
-        if (!mainWindowDirty) {
-          mainWindowCell.set(parseInputSourceMode(rawMain));
-        }
-        if (!quickLauncherDirty) {
-          quickLauncherCell.set(parseInputSourceMode(rawQuick));
-        }
-      })
-      .catch(() => {});
+      options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.mainWindow).catch(() => null),
+      options.storage.getItem(INPUT_SOURCE_STORAGE_KEYS.quickLauncher).catch(() => null),
+      refreshSources(),
+    ]).then(([storedMain, storedQuick]) => {
+      if (!mainWindowDirty) {
+        mainWindowCell.set(normalizeInputSourceId(storedMain));
+      }
+      if (!quickLauncherDirty) {
+        quickLauncherCell.set(normalizeInputSourceId(storedQuick));
+      }
+    });
     return initPromise;
   };
 
-  const setMainWindow = (raw: InputSourceMode): Promise<void> => {
-    const mode = parseInputSourceMode(raw);
+  const setMainWindow = async (next: string | null): Promise<void> => {
+    if (!options.supported) return;
+    const normalized = normalizeInputSourceId(next);
     mainWindowDirty = true;
-    if (mainWindowCell.get() === mode) return Promise.resolve();
-    mainWindowCell.set(mode);
-    if (!options.supported) return Promise.resolve();
-    return enqueueWrite(() => options.storage.setItem(INPUT_SOURCE_STORAGE_KEYS.mainWindow, mode));
+    mainWindowCell.set(normalized);
+    await options.storage.setItem(
+      INPUT_SOURCE_STORAGE_KEYS.mainWindow,
+      normalized ?? KEEP_INPUT_SOURCE_VALUE,
+    );
   };
 
-  const setQuickLauncher = (raw: InputSourceMode): Promise<void> => {
-    const mode = parseInputSourceMode(raw);
+  const setQuickLauncher = async (next: string | null): Promise<void> => {
+    if (!options.supported) return;
+    const normalized = normalizeInputSourceId(next);
     quickLauncherDirty = true;
-    if (quickLauncherCell.get() === mode) return Promise.resolve();
-    quickLauncherCell.set(mode);
-    if (!options.supported) return Promise.resolve();
-    return enqueueWrite(async () => {
-      await options.storage.setItem(INPUT_SOURCE_STORAGE_KEYS.quickLauncher, mode);
-      options.onQuickLauncherLocalChange?.();
-    });
+    quickLauncherCell.set(normalized);
+    await options.storage.setItem(
+      INPUT_SOURCE_STORAGE_KEYS.quickLauncher,
+      normalized ?? KEEP_INPUT_SOURCE_VALUE,
+    );
+    options.onQuickLauncherLocalChange?.();
   };
 
-  const syncQuickLauncherFromExternal = (raw: InputSourceMode | null | undefined): void => {
+  const syncQuickLauncherFromExternal = (next: string | null): void => {
     if (!options.supported) return;
     quickLauncherDirty = true;
-    const mode = parseInputSourceMode(raw);
-    if (quickLauncherCell.get() !== mode) {
-      quickLauncherCell.set(mode);
-    }
-  };
-
-  const finishLauncherClose = (): void => {
-    if (pendingClose !== undefined) {
-      clearTimeout(pendingClose);
-      pendingClose = undefined;
-    }
-    send({ kind: 'quick_launcher_closed', mainWindowMode: mainWindowCell.get() });
+    quickLauncherCell.set(normalizeInputSourceId(next));
   };
 
   const onMainWindowFocus = (): void => {
     if (!options.supported) return;
-    const mode = mainWindowCell.get();
-    if (mode === 'keep' && !launcherSessionActive && !mainWindowFocusTracked) return;
-    mainWindowFocusTracked = true;
-    send({ kind: 'main_window_focused', mode });
-    if (pendingClose !== undefined) finishLauncherClose();
+    const gen = ++mainWindowGeneration;
+    mainWindowFocused = true;
+    enqueue(async () => {
+      if (gen !== mainWindowGeneration || !mainWindowFocused) return;
+      if (!mainWindowNeedsSwitch) return;
+      mainWindowNeedsSwitch = false;
+
+      const target = mainWindowCell.get();
+      if (!target) return;
+
+      const current = await safeCurrentInputSource();
+      if (gen !== mainWindowGeneration || !mainWindowFocused) return;
+      if (current === target) {
+        savedBeforeLauncher = null;
+        return;
+      }
+      const ok = await safeSelectInputSource(target);
+      if (ok) {
+        savedBeforeLauncher = null;
+      }
+    });
   };
 
   const onMainWindowBlur = (): void => {
-    if (!options.supported || !mainWindowFocusTracked) return;
-    mainWindowFocusTracked = false;
-    send({ kind: 'main_window_blurred' });
-  };
-
-  const onQuickLauncherOpen = (): void => {
     if (!options.supported) return;
-    if (pendingClose !== undefined) finishLauncherClose();
-    const mode = quickLauncherCell.get();
-    if (mode === 'keep' && !launcherSessionActive) return;
-    launcherSessionActive = true;
-    send({ kind: 'quick_launcher_opened', mode });
+    mainWindowGeneration += 1;
+    mainWindowFocused = false;
+    enqueue(async () => {
+      if (mainWindowFocused) return;
+      const active = await safeIsApplicationActive();
+      if (!active && !mainWindowFocused) {
+        mainWindowNeedsSwitch = true;
+      }
+    });
   };
 
   const onQuickLauncherFocus = (): void => {
-    if (!options.supported || !launcherSessionActive) return;
-    const mode = quickLauncherCell.get();
-    if (mode === 'keep') return;
-    send({ kind: 'quick_launcher_focused', mode });
+    if (!options.supported) return;
+    if (launcherSessionActive) return;
+    launcherSessionActive = true;
+    const gen = ++launcherGeneration;
+    enqueue(async () => {
+      if (gen !== launcherGeneration || !launcherSessionActive) return;
+      const target = quickLauncherCell.get();
+      if (!target) return;
+
+      const current = await safeCurrentInputSource();
+      if (gen !== launcherGeneration || !launcherSessionActive) return;
+      if (!current || current === target) return;
+
+      const ok = await safeSelectInputSource(target);
+      if (ok) {
+        savedBeforeLauncher = { previousId: current, appliedId: target };
+      }
+    });
+  };
+
+  const onQuickLauncherBlur = (): void => {
+    if (!options.supported) return;
+    enqueue(async () => {
+      if (mainWindowFocused) return;
+      const active = await safeIsApplicationActive();
+      if (!active && !mainWindowFocused) {
+        mainWindowNeedsSwitch = true;
+      }
+    });
   };
 
   const onQuickLauncherClose = (): void => {
-    if (!options.supported || !launcherSessionActive) return;
+    if (!options.supported) return;
+    launcherGeneration += 1;
+    const wasActive = launcherSessionActive;
     launcherSessionActive = false;
-    // AppKit can dismiss the panel just before delivering the main window's key event.
-    if (!mainWindowFocusTracked && mainWindowCell.get() !== 'keep') {
-      pendingClose = setTimeout(finishLauncherClose, 16);
-    } else {
-      finishLauncherClose();
-    }
+    enqueue(async () => {
+      const saved = savedBeforeLauncher;
+      savedBeforeLauncher = null;
+      if (saved && wasActive) {
+        const current = await safeCurrentInputSource();
+        if (current === saved.appliedId) {
+          await safeSelectInputSource(saved.previousId);
+        }
+      }
+      if (!mainWindowFocused) {
+        const active = await safeIsApplicationActive();
+        if (!active && !mainWindowFocused) {
+          mainWindowNeedsSwitch = true;
+        }
+      }
+    });
   };
 
   return {
     supported: options.supported,
     mainWindow: () => mainWindowCell.get(),
     quickLauncher: () => quickLauncherCell.get(),
+    sources: () => sourcesCell.get(),
     initialize,
+    refreshSources,
     setMainWindow,
     setQuickLauncher,
     syncQuickLauncherFromExternal,
     onMainWindowFocus,
     onMainWindowBlur,
-    onQuickLauncherOpen,
     onQuickLauncherFocus,
+    onQuickLauncherBlur,
     onQuickLauncherClose,
+    flush: () => queue,
   };
 }

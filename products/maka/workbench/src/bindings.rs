@@ -1649,12 +1649,19 @@ impl ApplicationHost {
         execute(owner, quick_tools::frontmost_application()).await
     }
 
-    pub async fn apply_input_source_event(
-        this: Instance<Self>,
-        event: input_source::InputSourceEventInput,
-    ) {
+    pub async fn list_input_sources(this: Instance<Self>) -> Vec<input_source::InputSourceInfo> {
         drop(this);
-        input_source::apply_event(event).await;
+        input_source::list_input_sources().await
+    }
+
+    pub async fn current_input_source(this: Instance<Self>) -> Option<String> {
+        drop(this);
+        input_source::current_input_source().await
+    }
+
+    pub async fn select_input_source(this: Instance<Self>, id: String) -> bool {
+        drop(this);
+        input_source::select_input_source(id).await
     }
 
     pub async fn clipboard_text_change(

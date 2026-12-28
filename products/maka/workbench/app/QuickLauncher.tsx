@@ -2277,9 +2277,7 @@ export function QuickLauncher(
   let wasVisible = false;
   effect(() => {
     const isVisible = props.opened() && quick.enabled();
-    if (!wasVisible && isVisible) {
-      inputSourcePreferences.onQuickLauncherOpen();
-    } else if (wasVisible && !isVisible) {
+    if (wasVisible && !isVisible) {
       navigation.bump();
       inputSourcePreferences.onQuickLauncherClose();
     }
@@ -2431,6 +2429,8 @@ export function QuickLauncher(
           panelBlurred.set(!focused);
           if (focused && untracked(props.opened) && untracked(quick.enabled)) {
             inputSourcePreferences.onQuickLauncherFocus();
+          } else if (!focused) {
+            inputSourcePreferences.onQuickLauncherBlur();
           }
           if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.

@@ -20,10 +20,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildInputSourceChoices,
   createInputSourceStore,
-  DEFAULT_INPUT_SOURCE_MODE,
   INPUT_SOURCE_STORAGE_KEYS,
-  parseInputSourceMode,
+  normalizeInputSourceId,
+  resolveInputSourceLabel,
   supportsInputSourceSwitching,
 } from '../app/inputSourceCore.ts';
 
@@ -50,134 +51,318 @@ function cell(initial) {
   };
 }
 
-test('parseInputSourceMode falls back to keep for missing or unknown values', () => {
-  assert.equal(parseInputSourceMode(null), DEFAULT_INPUT_SOURCE_MODE);
-  assert.equal(parseInputSourceMode(undefined), 'keep');
-  assert.equal(parseInputSourceMode(''), 'keep');
-  assert.equal(parseInputSourceMode('japanese'), 'keep');
-  assert.equal(parseInputSourceMode('keep'), 'keep');
-  assert.equal(parseInputSourceMode('english'), 'english');
-  assert.equal(parseInputSourceMode('chinese'), 'chinese');
+function fakeHost({
+  sources = [
+    { id: 'com.apple.keylayout.ABC', name: 'ABC' },
+    { id: 'com.apple.inputmethod.SCIM.Shuangpin', name: 'Shuangpin' },
+    { id: 'com.tencent.inputmethod.wetype.pinyin', name: 'WeType' },
+  ],
+  initialCurrent = 'com.tencent.inputmethod.wetype.pinyin',
+  initialAppActive = false,
+} = {}) {
+  let current = initialCurrent;
+  let appActive = initialAppActive;
+  const selectCalls = [];
+  const enabled = new Set(sources.map((s) => s.id));
+  return {
+    sources,
+    selectCalls,
+    get current() {
+      return current;
+    },
+    set current(next) {
+      current = next;
+    },
+    get appActive() {
+      return appActive;
+    },
+    set appActive(next) {
+      appActive = next;
+    },
+    disable(id) {
+      enabled.delete(id);
+    },
+    async listInputSources() {
+      return sources.filter((s) => enabled.has(s.id));
+    },
+    async currentInputSource() {
+      return current;
+    },
+    async selectInputSource(id) {
+      selectCalls.push(id);
+      if (!enabled.has(id)) return false;
+      current = id;
+      return true;
+    },
+    async isApplicationActive() {
+      return appActive;
+    },
+  };
+}
+
+test('normalizeInputSourceId treats keep, empty, control chars, and overlong values as null', () => {
+  assert.equal(normalizeInputSourceId(null), null);
+  assert.equal(normalizeInputSourceId(undefined), null);
+  assert.equal(normalizeInputSourceId(''), null);
+  assert.equal(normalizeInputSourceId('   '), null);
+  assert.equal(normalizeInputSourceId('keep'), null);
+  assert.equal(normalizeInputSourceId('com.apple\n.ABC'), null);
+  assert.equal(normalizeInputSourceId('x'.repeat(257)), null);
+  assert.equal(normalizeInputSourceId('  com.apple.keylayout.ABC  '), 'com.apple.keylayout.ABC');
+  assert.equal(
+    normalizeInputSourceId('com.tencent.inputmethod.wetype.pinyin'),
+    'com.tencent.inputmethod.wetype.pinyin',
+  );
 });
 
-test('supportsInputSourceSwitching enables only macOS desktop GUI', () => {
+test('supportsInputSourceSwitching is macOS desktop only', () => {
   assert.equal(supportsInputSourceSwitching('macos', true, 'desktop'), true);
+  assert.equal(supportsInputSourceSwitching('macos', false, 'desktop'), false);
   assert.equal(supportsInputSourceSwitching('macos', true, 'terminal'), false);
   assert.equal(supportsInputSourceSwitching('windows', true, 'desktop'), false);
   assert.equal(supportsInputSourceSwitching('linux', true, 'desktop'), false);
-  assert.equal(supportsInputSourceSwitching('ios', false, 'phone'), false);
-  assert.equal(supportsInputSourceSwitching('web', false, 'desktop'), false);
 });
 
-test('store defaults to keep with zero native events and persists independent modes', async () => {
-  const storage = memoryStorage();
-  const events = [];
-  let quickLocalChanges = 0;
-  const store = createInputSourceStore({
-    storage,
-    supported: true,
-    createCell: cell,
-    dispatchEvent: (event) => {
-      events.push(event);
+test('buildInputSourceChoices lists Keep current, enabled sources, and unavailable fallback', () => {
+  const sources = [
+    { id: 'com.apple.keylayout.ABC', name: 'ABC' },
+    { id: 'com.tencent.inputmethod.wetype.pinyin', name: 'WeType' },
+  ];
+  const labels = { keep: 'Keep current', unavailable: 'Unavailable' };
+
+  assert.deepEqual(buildInputSourceChoices(sources, null, labels), [
+    { value: '', title: 'Keep current' },
+    { value: 'com.apple.keylayout.ABC', title: 'ABC' },
+    { value: 'com.tencent.inputmethod.wetype.pinyin', title: 'WeType' },
+  ]);
+
+  assert.deepEqual(buildInputSourceChoices(sources, 'im.rime.inputmethod.Squirrel.Hans', labels), [
+    { value: '', title: 'Keep current' },
+    { value: 'com.apple.keylayout.ABC', title: 'ABC' },
+    { value: 'com.tencent.inputmethod.wetype.pinyin', title: 'WeType' },
+    {
+      value: 'im.rime.inputmethod.Squirrel.Hans',
+      title: 'im.rime.inputmethod.Squirrel.Hans (Unavailable)',
     },
-    onQuickLauncherLocalChange: () => {
-      quickLocalChanges += 1;
-    },
+  ]);
+
+  assert.equal(resolveInputSourceLabel(null, sources, 'Keep current'), 'Keep current');
+  assert.equal(
+    resolveInputSourceLabel('com.tencent.inputmethod.wetype.pinyin', sources, 'Keep current'),
+    'WeType',
+  );
+  assert.equal(
+    resolveInputSourceLabel('im.rime.inputmethod.Squirrel.Hans', sources, 'Keep current'),
+    'im.rime.inputmethod.Squirrel.Hans',
+  );
+});
+
+test('main window switches when returning from an external app, but not from sheets/popovers', async () => {
+  const host = fakeHost({
+    initialCurrent: 'com.tencent.inputmethod.wetype.pinyin',
+    initialAppActive: true,
   });
-
-  await store.initialize();
-  assert.equal(store.mainWindow(), 'keep');
-  assert.equal(store.quickLauncher(), 'keep');
-
-  // Default keep modes emit zero native events.
-  store.onMainWindowFocus();
-  store.onMainWindowBlur();
-  store.onQuickLauncherOpen();
-  store.onQuickLauncherFocus();
-  store.onQuickLauncherClose();
-  assert.deepEqual(events, []);
-
-  // Configure Quick Launcher to English while keeping Main Window unchanged.
-  await store.setQuickLauncher('english');
-  assert.equal(store.quickLauncher(), 'english');
-  assert.equal(store.mainWindow(), 'keep');
-  assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS.quickLauncher), 'english');
-  assert.equal(quickLocalChanges, 1);
-
-  store.onQuickLauncherOpen();
-  store.onQuickLauncherFocus();
-  store.onQuickLauncherClose();
-  assert.deepEqual(events, [
-    { kind: 'quick_launcher_opened', mode: 'english' },
-    { kind: 'quick_launcher_focused', mode: 'english' },
-    { kind: 'quick_launcher_closed', mainWindowMode: 'keep' },
-  ]);
-
-  // Configure Main Window to Chinese independently.
-  await store.setMainWindow('chinese');
-  assert.equal(store.mainWindow(), 'chinese');
-  assert.equal(storage.map.get(INPUT_SOURCE_STORAGE_KEYS.mainWindow), 'chinese');
-  assert.equal(quickLocalChanges, 1);
-
-  store.onMainWindowFocus();
-  store.onMainWindowBlur();
-  assert.deepEqual(events.slice(3), [
-    { kind: 'main_window_focused', mode: 'chinese' },
-    { kind: 'main_window_blurred' },
-  ]);
-
-  // External apply updates quickLauncher without triggering a local-change loop.
-  store.syncQuickLauncherFromExternal('keep');
-  assert.equal(store.quickLauncher(), 'keep');
-  assert.equal(quickLocalChanges, 1);
-});
-
-test('a launcher close and main focus in either order hand off before restoring', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const events = [];
   const store = createInputSourceStore({
     storage: memoryStorage(),
     supported: true,
     createCell: cell,
-    dispatchEvent: (event) => events.push(event.kind),
+    host,
   });
-  await store.setMainWindow('english');
-  await store.setQuickLauncher('english');
 
-  for (const sequence of [
-    [store.onQuickLauncherClose, store.onMainWindowFocus],
-    [store.onMainWindowFocus, store.onQuickLauncherClose],
-  ]) {
-    store.onQuickLauncherOpen();
-    for (const action of sequence) action();
-    t.mock.timers.runAll();
-    assert.deepEqual(events, [
-      'quick_launcher_opened',
-      'main_window_focused',
-      'quick_launcher_closed',
-    ]);
-    store.onMainWindowBlur();
-    events.length = 0;
-  }
+  await store.initialize();
+  await store.setMainWindow('com.apple.keylayout.ABC');
 
-  store.onQuickLauncherOpen();
-  store.onQuickLauncherClose();
-  t.mock.timers.runAll();
-  assert.deepEqual(events, ['quick_launcher_opened', 'quick_launcher_closed']);
+  // Initial startup focus switches to ABC.
+  store.onMainWindowFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
 
-  events.length = 0;
-  store.onQuickLauncherOpen();
-  store.onQuickLauncherClose();
-  store.onQuickLauncherOpen();
-  t.mock.timers.runAll();
-  assert.deepEqual(events, [
-    'quick_launcher_opened',
-    'quick_launcher_closed',
-    'quick_launcher_opened',
-  ]);
+  // User manually switches to WeType, opens a file picker/sheet (app stays active), and closes it.
+  host.current = 'com.tencent.inputmethod.wetype.pinyin';
+  host.appActive = true;
+  store.onMainWindowBlur();
+  await store.flush();
+  store.onMainWindowFocus();
+  await store.flush();
+  assert.equal(
+    host.current,
+    'com.tencent.inputmethod.wetype.pinyin',
+    'returning from a sheet/file picker/popover must not override manual switch',
+  );
+
+  // User switches to Safari (app becomes inactive) and returns to Maka.
+  host.appActive = false;
+  store.onMainWindowBlur();
+  await store.flush();
+  host.appActive = true;
+  store.onMainWindowFocus();
+  await store.flush();
+  assert.equal(
+    host.current,
+    'com.apple.keylayout.ABC',
+    'returning from an external app applies configured main window input source',
+  );
 });
 
-test('store does not overwrite user edits made before initialize resolves', async () => {
+test('quick launcher switches once on key focus, ignores refocus, and restores on close unless manually changed', async () => {
+  const host = fakeHost({
+    initialCurrent: 'com.tencent.inputmethod.wetype.pinyin',
+    initialAppActive: false,
+  });
+  const store = createInputSourceStore({
+    storage: memoryStorage(),
+    supported: true,
+    createCell: cell,
+    host,
+  });
+
+  await store.initialize();
+  await store.setQuickLauncher('com.apple.keylayout.ABC');
+
+  // Panel becomes key window -> switches WeType -> ABC.
+  store.onQuickLauncherFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
+
+  // User manually switches inside open launcher, then refocuses panel -> must NOT clobber.
+  host.current = 'com.apple.inputmethod.SCIM.Shuangpin';
+  store.onQuickLauncherBlur();
+  store.onQuickLauncherFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.inputmethod.SCIM.Shuangpin');
+
+  // Closing launcher after a manual switch must NOT restore WeType.
+  store.onQuickLauncherClose();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.inputmethod.SCIM.Shuangpin');
+
+  // Reopening launcher switches Shuangpin -> ABC, and closing without manual change restores Shuangpin.
+  store.onQuickLauncherFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
+
+  store.onQuickLauncherClose();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.inputmethod.SCIM.Shuangpin');
+});
+
+test('Bug 1: delayed launcher close while main window is focused never clobbers manual switch', async () => {
+  for (const mainWindowPref of [
+    'com.apple.keylayout.ABC',
+    'com.apple.inputmethod.SCIM.Shuangpin',
+    null,
+  ]) {
+    const host = fakeHost({
+      initialCurrent: 'com.tencent.inputmethod.wetype.pinyin',
+      initialAppActive: false,
+    });
+    const store = createInputSourceStore({
+      storage: memoryStorage(),
+      supported: true,
+      createCell: cell,
+      host,
+    });
+
+    await store.initialize();
+    await store.setMainWindow(mainWindowPref);
+    await store.setQuickLauncher('com.apple.keylayout.ABC');
+
+    // Quick Launcher opens over Safari and switches WeType -> ABC.
+    store.onQuickLauncherFocus();
+    await store.flush();
+    assert.equal(host.current, 'com.apple.keylayout.ABC');
+
+    // User clicks Maka main window while Quick Launcher stays mounted (e.g. saving draft).
+    host.appActive = true;
+    store.onMainWindowFocus();
+    await store.flush();
+
+    // User manually switches to WeType in the main window.
+    host.current = 'com.tencent.inputmethod.wetype.pinyin';
+
+    // Delayed QuickLauncherClose arrives -> must NOT clobber user's manual WeType!
+    store.onQuickLauncherClose();
+    await store.flush();
+    assert.equal(
+      host.current,
+      'com.tencent.inputmethod.wetype.pinyin',
+      `delayed close clobbered manual switch for mainWindowPref=${String(mainWindowPref)}`,
+    );
+  }
+});
+
+test('Bug 2: unavailable main window target preserves launcher restore target on close', async () => {
+  const host = fakeHost({
+    initialCurrent: 'com.tencent.inputmethod.wetype.pinyin',
+    initialAppActive: false,
+  });
+  const store = createInputSourceStore({
+    storage: memoryStorage(),
+    supported: true,
+    createCell: cell,
+    host,
+  });
+
+  await store.initialize();
+  await store.setMainWindow('com.removed.UnavailableIME');
+  await store.setQuickLauncher('com.apple.keylayout.ABC');
+
+  // Launcher opens over Safari and switches WeType -> ABC.
+  store.onQuickLauncherFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
+
+  // Main window gains focus, tries unavailable IME (fails gracefully), does NOT drop restore state.
+  host.appActive = true;
+  store.onMainWindowFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
+
+  // Launcher closes -> still restores WeType!
+  store.onQuickLauncherClose();
+  await store.flush();
+  assert.equal(host.current, 'com.tencent.inputmethod.wetype.pinyin');
+});
+
+test('Maka -> Quick Launcher -> external app -> Maka re-arms main window switch', async () => {
+  const host = fakeHost({
+    initialCurrent: 'com.apple.keylayout.ABC',
+    initialAppActive: true,
+  });
+  const store = createInputSourceStore({
+    storage: memoryStorage(),
+    supported: true,
+    createCell: cell,
+    host,
+  });
+
+  await store.initialize();
+  await store.setMainWindow('com.apple.keylayout.ABC');
+  await store.setQuickLauncher('com.apple.keylayout.ABC');
+
+  store.onMainWindowFocus();
+  await store.flush();
+
+  // Open launcher over Maka (Maka stays active), then click external app (Maka becomes inactive).
+  host.appActive = true;
+  store.onMainWindowBlur();
+  store.onQuickLauncherFocus();
+  await store.flush();
+
+  host.appActive = false;
+  host.current = 'com.tencent.inputmethod.wetype.pinyin';
+  store.onQuickLauncherBlur();
+  store.onQuickLauncherClose();
+  await store.flush();
+
+  // Return to Maka main window -> must switch back to ABC.
+  host.appActive = true;
+  store.onMainWindowFocus();
+  await store.flush();
+  assert.equal(host.current, 'com.apple.keylayout.ABC');
+});
+
+test('store does not overwrite user edits made before initialize resolves and notifies only local edits', async () => {
   let resolveGet;
   const storage = {
     async getItem(key) {
@@ -186,46 +371,55 @@ test('store does not overwrite user edits made before initialize resolves', asyn
           resolveGet = resolve;
         });
       }
-      return 'chinese';
+      return 'com.apple.inputmethod.SCIM.Shuangpin';
     },
     async setItem() {},
   };
+  let quickLocalChanges = 0;
   const store = createInputSourceStore({
     storage,
     supported: true,
     createCell: cell,
-    dispatchEvent: () => {},
+    host: fakeHost(),
+    onQuickLauncherLocalChange: () => {
+      quickLocalChanges += 1;
+    },
   });
 
   const init = store.initialize();
-  await store.setQuickLauncher('english');
-  resolveGet('chinese');
+  await store.setQuickLauncher('com.apple.keylayout.ABC');
+  resolveGet('com.tencent.inputmethod.wetype.pinyin');
   await init;
 
-  assert.equal(store.mainWindow(), 'chinese');
-  assert.equal(store.quickLauncher(), 'english');
+  assert.equal(store.mainWindow(), 'com.apple.inputmethod.SCIM.Shuangpin');
+  assert.equal(store.quickLauncher(), 'com.apple.keylayout.ABC');
+  assert.equal(quickLocalChanges, 1);
+
+  store.syncQuickLauncherFromExternal(null);
+  assert.equal(store.quickLauncher(), null);
+  assert.equal(quickLocalChanges, 1);
 });
 
 test('non-macOS store is a complete no-op', async () => {
   const storage = memoryStorage({
-    [INPUT_SOURCE_STORAGE_KEYS.mainWindow]: 'chinese',
-    [INPUT_SOURCE_STORAGE_KEYS.quickLauncher]: 'english',
+    [INPUT_SOURCE_STORAGE_KEYS.mainWindow]: 'com.apple.keylayout.ABC',
+    [INPUT_SOURCE_STORAGE_KEYS.quickLauncher]: 'com.apple.keylayout.ABC',
   });
-  const events = [];
+  const host = fakeHost();
   const store = createInputSourceStore({
     storage,
     supported: false,
     createCell: cell,
-    dispatchEvent: (event) => {
-      events.push(event);
-    },
+    host,
   });
 
   await store.initialize();
-  assert.equal(store.mainWindow(), 'keep');
-  assert.equal(store.quickLauncher(), 'keep');
+  assert.equal(store.mainWindow(), null);
+  assert.equal(store.quickLauncher(), null);
+  assert.deepEqual(store.sources(), []);
   store.onMainWindowFocus();
-  store.onQuickLauncherOpen();
+  store.onQuickLauncherFocus();
   store.onQuickLauncherClose();
-  assert.deepEqual(events, []);
+  await store.flush();
+  assert.deepEqual(host.selectCalls, []);
 });

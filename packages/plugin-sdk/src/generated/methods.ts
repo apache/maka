@@ -1618,10 +1618,6 @@ export type AgentQuickToolsApplyResultInput_QuickToolsSettingsAnswer =
       status: 'failed';
       message: string;
     };
-export type AgentQuickToolsApplyResultInput_QuickToolsInputSourceMode =
-  | 'keep'
-  | 'english'
-  | 'chinese';
 export type AgentQuickToolsApplyResultInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsApplyResultInput_ScreenshotInkColor =
   | '#FF3B30'
@@ -1635,7 +1631,6 @@ export type AgentQuickToolsApplyResultInput_QuickToolsShortcutFailureReason =
   | 'taken_by_another_app'
   | 'registration_failed';
 export type AgentQuickToolsConnectInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
-export type AgentQuickToolsConnectInput_QuickToolsInputSourceMode = 'keep' | 'english' | 'chinese';
 export type AgentQuickToolsConnectInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsConnectInput_ScreenshotInkColor =
   | '#FF3B30'
@@ -1645,7 +1640,6 @@ export type AgentQuickToolsConnectInput_ScreenshotInkColor =
   | '#FFFFFF'
   | '#1C1C1E';
 export type AgentQuickToolsConnectInput_ScreenshotInkSize = 'small' | 'medium' | 'large';
-export type AgentQuickToolsConnectOutput_QuickToolsInputSourceMode = 'keep' | 'english' | 'chinese';
 export type AgentQuickToolsConnectOutput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
   | '#FF3B30'
@@ -1656,7 +1650,6 @@ export type AgentQuickToolsConnectOutput_ScreenshotInkColor =
   | '#1C1C1E';
 export type AgentQuickToolsConnectOutput_ScreenshotInkSize = 'small' | 'medium' | 'large';
 export type AgentQuickToolsSyncInput_QuickToolsPlatform = 'macos' | 'windows' | 'linux';
-export type AgentQuickToolsSyncInput_QuickToolsInputSourceMode = 'keep' | 'english' | 'chinese';
 export type AgentQuickToolsSyncInput_ClipboardHistoryLimit = 20 | 50 | 100 | 200;
 export type AgentQuickToolsSyncInput_ScreenshotInkColor =
   | '#FF3B30'
@@ -11419,7 +11412,7 @@ export interface AgentPublishCheckpointOutput_AgentCheckpointWorkspaceNotice {
 export interface AgentQuickToolsApplyResultInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
-  defaultInputSource?: AgentQuickToolsApplyResultInput_QuickToolsInputSourceMode;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsApplyResultInput_QuickCommandChoice | undefined;
   };
@@ -11450,7 +11443,7 @@ export interface AgentQuickToolsApplyResultInput_QuickToolsShortcutFailure {
 export interface AgentQuickToolsConnectInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
-  defaultInputSource?: AgentQuickToolsConnectInput_QuickToolsInputSourceMode;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsConnectInput_QuickCommandChoice | undefined;
   };
@@ -11475,7 +11468,7 @@ export interface AgentQuickToolsConnectInput_QuickToolCommandInfo {
 export interface AgentQuickToolsConnectOutput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
-  defaultInputSource?: AgentQuickToolsConnectOutput_QuickToolsInputSourceMode;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsConnectOutput_QuickCommandChoice | undefined;
   };
@@ -11500,7 +11493,7 @@ export interface AgentQuickToolsConnectOutput_QuickToolsPreferenceChange {
 export interface AgentQuickToolsSyncInput_QuickToolsPreferences {
   toolsEnabled: boolean;
   launcherShortcut: string;
-  defaultInputSource?: AgentQuickToolsSyncInput_QuickToolsInputSourceMode;
+  defaultInputSource?: string | null;
   commands?: {
     [k: string]: AgentQuickToolsSyncInput_QuickCommandChoice | undefined;
   };
