@@ -33,8 +33,23 @@ import {
   savedHosts,
 } from '../../state/hostPool';
 import { openHostBaka, type ScopedSession } from '../../state/sessions';
+import { totalPendingCount } from '../../state/inbox';
 import { type } from '../../theme/tokens';
 import { EmptyState, Icon } from '../../ui';
+
+export function chatsButton(onPress: () => void) {
+  return { key: 'chats', symbol: 'bubble.left.and.bubble.right', label: tr('Chats'), onPress };
+}
+
+export function pendingButton(onPress: () => void) {
+  const count = totalPendingCount();
+  return {
+    key: 'pending',
+    symbol: count ? 'tray.full.fill' : 'tray',
+    label: count ? tr('Pending') + ' (' + count + ')' : tr('Pending'),
+    onPress,
+  };
+}
 
 export function BakaTitle(props: {
   rootId: string;
@@ -63,6 +78,7 @@ export function BakaTitle(props: {
     >
       <View style={{ minHeight: 44, justifyContent: 'center', alignItems: 'center' }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <Icon name="baka" size={21} color={token('glass-foreground')} />
           <Text
             style={{
               ...type.headline,
@@ -92,6 +108,7 @@ export function BakaHome(props: {
   choose: (rootId: string) => void;
   open: (item: ScopedSession) => void;
   pending: () => void;
+  chats: () => void;
 }) {
   const root = computed(() => {
     if (props.rootId && hostById(props.rootId)) return props.rootId;
@@ -140,15 +157,15 @@ export function BakaHome(props: {
   return (
     <NavPage
       title="Baka"
+      animation="none"
       headerTitle={
         savedHosts().length > 1 && root() ? (
           <BakaTitle rootId={root()!} choose={props.choose} />
         ) : undefined
       }
       ios={{
-        headerLeftItems: [
-          { key: 'pending', symbol: 'tray', label: tr('Pending'), onPress: props.pending },
-        ],
+        headerLeftItems: [chatsButton(props.chats)],
+        headerRightItems: [pendingButton(props.pending)],
       }}
       style={{ flex: 1, backgroundColor: token('canvas') }}
     >
