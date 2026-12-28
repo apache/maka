@@ -329,6 +329,7 @@ async fn commit_executor_run_with_task(
         automatic_memory_epoch: None,
         memory_admission: MemoryAdmission::Excluded,
         memory_projection: None,
+        work_facts_delta: None,
         system_prompt: empty.reference().clone(),
         tool_selection: empty.reference().clone(),
         input: input_blob.reference().clone(),

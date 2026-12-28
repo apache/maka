@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod baka_appearance;
+
 use crate::{ConfigError, ConfigurationStore, Result, TransactionMode};
 use maka_agent_facts::configuration::policy::ChatDefaults;
 use maka_agent_facts::configuration::policy::EnabledPolicy;
@@ -393,10 +395,16 @@ impl ConfigurationStore {
         expected_revision: u64,
         change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
+        self.commit_policy(move |connection| update(connection, expected_revision, change))
+            .await
+    }
+
+    async fn commit_policy(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<RuntimePolicyMutationResult> + Send + 'static,
+    ) -> Result<RuntimePolicyMutationResult> {
         let result = self
-            .transaction(TransactionMode::Immediate, move |connection| {
-                update(connection, expected_revision, change)
-            })
+            .transaction(TransactionMode::Immediate, operation)
             .await?;
         if let RuntimePolicyMutationResult::Committed { revision } = result {
             self.notify_runtime_policy_revision(revision);

@@ -18,7 +18,7 @@
  */
 
 use maka_agent_facts::configuration::policy::{
-    EnabledPolicy, NonSensitivePreferences, Personalization, ProfileAvatar,
+    BakaAppearance, EnabledPolicy, NonSensitivePreferences, Personalization, ProfileAvatar,
     RuntimePolicyMutationResult, normalize_optional_string, normalize_optional_text,
 };
 use maka_agent_facts::execution::SandboxMode;
@@ -55,6 +55,7 @@ pub struct Preferences {
     pub revision: u64,
     pub display_name: String,
     pub avatar: Option<ProfileAvatar>,
+    pub baka_appearance: BakaAppearance,
     pub workspace_instructions: bool,
     pub memory: maka_agent_facts::configuration::policy::MemoryPolicy,
     pub default_sandbox_mode: SandboxMode,
@@ -100,6 +101,9 @@ pub enum Mutation {
     Personalization {
         display_name: String,
         avatar: Option<ProfileAvatar>,
+    },
+    BakaAppearance {
+        baka_appearance: BakaAppearance,
     },
     Memory {
         value: maka_agent_facts::configuration::policy::MemoryPolicy,
@@ -160,8 +164,8 @@ async fn read_preferences(
     configured_locale: &LanguagePreference,
     native_language: Language,
 ) -> Result<Preferences, String> {
-    let snapshot = store
-        .runtime_policy()
+    let (snapshot, baka_appearance) = store
+        .assistant_preferences()
         .await
         .map_err(|_| "settings_store_unavailable")?;
     let catalog = store
@@ -208,6 +212,7 @@ async fn read_preferences(
         revision: snapshot.revision,
         display_name: shared.personalization.display_name,
         avatar: shared.personalization.avatar,
+        baka_appearance,
         workspace_instructions: shared.workspace_instructions.enabled,
         memory: shared.memory,
         default_sandbox_mode: snapshot.policy.chat_defaults.sandbox_mode,
@@ -358,6 +363,11 @@ pub(crate) async fn update(
                 )
                 .await
         }
+        Mutation::BakaAppearance { baka_appearance } => {
+            store
+                .set_baka_appearance(input.expected_revision, baka_appearance)
+                .await
+        }
         Mutation::Memory { value } => store.set_memory(input.expected_revision, value).await,
         Mutation::WorkspaceInstructions { enabled } => {
             store
@@ -490,6 +500,10 @@ mod watch_tests {
             .unwrap();
         assert_eq!(first["revision"], 0);
         assert_eq!(first["resolvedLanguage"], "en");
+        assert_eq!(
+            first["bakaAppearance"],
+            serde_json::json!({"avatar":{"kind":"preset","shape":"classic","color":"sky"}})
+        );
 
         let mut next = writer.runtime_policy().await.unwrap().policy;
         next.language = Some(LanguagePreference::from_locale("zh-CN"));
@@ -508,6 +522,41 @@ mod watch_tests {
         assert_eq!(updated["language"], "zh-CN");
         assert_eq!(updated["resolvedLanguage"], "zh-CN");
         assert_eq!(updated["displayName"], "Maka");
+
+        let change = |avatar: Value| {
+            serde_json::json!({
+                "expectedRevision": 1,
+                "mutation": {
+                    "kind": "baka_appearance",
+                    "bakaAppearance": { "displayName": "  Luna  ", "avatar": avatar }
+                }
+            })
+        };
+        for invalid in [
+            serde_json::json!({"kind":"custom","workingAsset":"data:image/png;base64,AA=="}),
+            serde_json::json!({"kind":"preset","shape":"cat","color":"blue"}),
+            serde_json::json!({"kind":"custom","defaultAsset":"https://example.org/avatar.png"}),
+        ] {
+            assert_eq!(
+                update(&writer, change(invalid)).await.unwrap()["kind"],
+                "rejected"
+            );
+        }
+        let avatar = serde_json::json!({"kind":"preset","shape":"cat","color":"mint"});
+        assert_eq!(
+            update(&writer, change(avatar.clone())).await.unwrap(),
+            serde_json::json!({"kind":"committed","revision":2})
+        );
+        let updated = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated["revision"], 2);
+        assert_eq!(updated["displayName"], "Maka");
+        assert_eq!(
+            updated["bakaAppearance"],
+            serde_json::json!({"displayName":"Luna","avatar":avatar})
+        );
 
         cancel.cancel();
         let exit = tokio::time::timeout(Duration::from_secs(2), task)

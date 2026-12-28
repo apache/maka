@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+use super::notifications::{BackgroundGuard, NotificationAdmission};
 use super::*;
 use maka_agent_facts::{
     durable::{FactId, RunId, Terminal, UnixMillis},
@@ -27,6 +28,11 @@ use maka_agent_state::{
 };
 use maka_event_log::root_store::completions::{Completion, RegisterCompletion};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BEFORE_COMPLETION_ENQUEUE: Arc<settings_test_support::Script>;
+}
+
 /// The longest a delegated task waits for its caller to answer a question or approval.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(30 * 60);
 
@@ -37,6 +43,12 @@ pub(super) struct CompletionRequest {
     backend: notifications::NotificationBackend,
     workspace: Workspace,
     binding: maka_sandbox::workspace::BindingStamp,
+    #[serde(
+        default,
+        rename = "managedAtSend",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    managed_at_send: bool,
 }
 pub(super) struct ProducedArtifactSummary {
     pub name: String,
@@ -55,13 +67,18 @@ pub(super) struct RunResult {
     pub failure: Option<String>,
     pub artifacts: Vec<ProducedArtifactSummary>,
 }
+
+fn inline_block(tag: &str, body: Option<&str>) -> String {
+    body.map(|body| format!("\n\n<{tag}>\n{body}\n</{tag}>"))
+        .unwrap_or_default()
+}
+
+pub(super) fn inline_reply(reply: Option<&str>) -> String {
+    inline_block("worker_result", reply)
+}
+
 impl RunResult {
     pub(super) fn inline(&self) -> String {
-        let block = |tag: &str, body: &Option<String>| {
-            body.as_deref()
-                .map(|body| format!("\n\n<{tag}>\n{body}\n</{tag}>"))
-                .unwrap_or_default()
-        };
         let artifacts_body = if self.artifacts.is_empty() {
             None
         } else {
@@ -84,9 +101,9 @@ impl RunResult {
             }
             Some(lines.join("\n"))
         };
-        block("worker_result", &self.reply)
-            + block("worker_artifacts", &artifacts_body).as_str()
-            + block("failure_reason", &self.failure).as_str()
+        inline_reply(self.reply.as_deref())
+            + inline_block("worker_artifacts", artifacts_body.as_deref()).as_str()
+            + inline_block("failure_reason", self.failure.as_deref()).as_str()
     }
 }
 fn excerpt(text: &str) -> Option<String> {
@@ -162,23 +179,35 @@ pub(super) fn interaction_attention_identity(
     hex::encode(Sha256::digest(key.as_bytes()))[..32].to_owned()
 }
 
+fn read_session_instruction(session_id: &str) -> String {
+    let local;
+    let path = if session_id.starts_with("maka://root/") {
+        session_id
+    } else {
+        local = format!("maka://session/{session_id}");
+        &local
+    };
+    format!("Read({})", serde_json::json!({"path": path}))
+}
+
 pub(super) fn interaction_attention_message(
     language: Language,
     session_id: &str,
     request: &str,
     message_id: &str,
 ) -> String {
-    let status_only = format!(
-        "SessionRead({})",
-        serde_json::json!({"sessionId": session_id, "view": "status_only"})
-    );
-    let respond = format!(
-        "SessionRespond({})",
-        serde_json::json!({"sessionId": session_id, "requestId": request})
-    );
+    let instruction = if session_id.starts_with("maka://root/") {
+        format!("{} ({request})", read_session_instruction(session_id))
+    } else {
+        format!(
+            "SessionRead({}) / SessionRespond({})",
+            serde_json::json!({"sessionId": session_id, "view": "status_only"}),
+            serde_json::json!({"sessionId": session_id, "requestId": request})
+        )
+    };
     maka_agent_facts::i18n::driver::delegated_task_needs_attention(
         language,
-        &format!("{status_only} / {respond}"),
+        &instruction,
         message_id,
     )
 }
@@ -219,10 +248,6 @@ impl Notice {
             "SessionRead({})",
             serde_json::json!({"sessionId": session_id})
         );
-        let read_uri = format!(
-            "Read({})",
-            serde_json::json!({"path": format!("maka://session/{session_id}")})
-        );
         let (status, inline_result) = match self {
             Self::Finished { terminal, .. } => (
                 match terminal {
@@ -259,11 +284,16 @@ impl Notice {
             language,
             &inline_result,
             message_id,
-            &read_uri,
+            &read_session_instruction(session_id),
             &session_read,
             status,
         )
     }
+}
+
+struct CompletionPass<'a> {
+    effort: decisions::EffortPass<'a>,
+    delegated_revisions: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -285,16 +315,17 @@ impl Owner {
         session_id: &str,
         run: RunId,
         terminal: &Terminal,
-    ) -> RunResult {
+    ) -> Result<RunResult, String> {
         use maka_agent_facts::{
             context::ModelPurpose,
             durable::{ExternalTaskId, Fact, StepId},
             executor::Output,
             model::{ModelPart, TextKind},
         };
-        let Ok(Some(view)) = self.session_run(session_id, run).await else {
-            return RunResult::default();
-        };
+        let view = self
+            .session_run(session_id, run)
+            .await?
+            .ok_or("agent_run_unavailable")?;
         let collect_failures = *terminal == Terminal::Failed;
         let recovery_diagnostic = if collect_failures {
             view.recovery_failure_diagnostic()
@@ -322,9 +353,11 @@ impl Owner {
         let mut end = view.revision;
         'scan: while end > 0 {
             let start = end.saturating_sub(64);
-            let Ok(page) = self.durable.history(run, start, (end - start) as u32).await else {
-                break;
-            };
+            let page = self
+                .durable
+                .history(run, start, (end - start) as u32)
+                .await
+                .map_err(|e| e.to_string())?;
             for record in page.into_iter().rev() {
                 match record.fact {
                     Fact::ModelObserved {
@@ -348,17 +381,18 @@ impl Owner {
                         }
                         if let Some(step) = view.attempts.get(&attempt).map(|a| a.step) {
                             let purpose = match step_purposes.get(&step).copied() {
-                                Some(purpose) => Some(purpose),
-                                None => match self.durable.request(run, step).await {
-                                    Ok(request) => {
-                                        let p = request.accounting.purpose;
-                                        step_purposes.insert(step, p);
-                                        Some(p)
-                                    }
-                                    Err(_) => None,
-                                },
+                                Some(purpose) => purpose,
+                                None => {
+                                    let request = self
+                                        .durable
+                                        .request(run, step)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    step_purposes.insert(step, request.accounting.purpose);
+                                    request.accounting.purpose
+                                }
                             };
-                            if purpose == Some(ModelPurpose::Summary) {
+                            if purpose == ModelPurpose::Summary {
                                 continue;
                             }
                         }
@@ -450,7 +484,7 @@ impl Owner {
                 run,
             )
             .await
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
             .into_iter()
             .filter_map(|artifact| {
                 let resource_path = maka_agent_facts::read::ResourceAddress::SessionAttachment {
@@ -470,11 +504,11 @@ impl Owner {
             })
             .collect();
 
-        RunResult {
+        Ok(RunResult {
             reply: reply.as_deref().and_then(excerpt),
             failure: excerpt(&deduped.join("\n")),
             artifacts,
-        }
+        })
     }
 
     pub(super) async fn completion_request(
@@ -498,6 +532,12 @@ impl Owner {
         }
         let route = self.return_route(source).await?;
         Ok(Some(CompletionRequest {
+            managed_at_send: self.baka.is(&source.session_id)
+                && self
+                    .baka
+                    .has_watch(target)
+                    .await
+                    .map_err(|e| e.to_string())?,
             source: source.clone(),
             backend: route.backend,
             workspace: route.workspace,
@@ -613,9 +653,14 @@ impl Owner {
                 },
                 None => decisions::EffortPass::None,
             };
+            let mut pass = CompletionPass {
+                effort: collect_pass,
+                delegated_revisions: BTreeMap::new(),
+            };
             let pass1 = self
-                .deliver_completion_batch_inner(batch, clock(), collect_pass)
+                .deliver_completion_batch_inner(batch, clock(), &mut pass)
                 .await;
+            let delegated_revisions = pass.delegated_revisions;
             drop(producer);
             if !effort_requests.is_empty() {
                 let deferred_pairs: BTreeSet<(String, String)> = effort_requests
@@ -644,7 +689,10 @@ impl Owner {
                     self.deliver_completion_batch_inner(
                         deferred_batch,
                         clock(),
-                        decisions::EffortPass::Apply(&efforts),
+                        &mut CompletionPass {
+                            effort: decisions::EffortPass::Apply(&efforts),
+                            delegated_revisions,
+                        },
                     )
                     .await
                 };
@@ -805,8 +853,7 @@ impl Owner {
             let Some(batch) = batch else {
                 return Ok(eof);
             };
-            self.deliver_completion_batch_inner(batch, now, decisions::EffortPass::None)
-                .await?;
+            self.deliver_completion_batch(batch, now).await?;
             if eof {
                 return Ok(true);
             }
@@ -873,15 +920,22 @@ impl Owner {
         entries: Vec<Completion>,
         now: u64,
     ) -> Result<(), String> {
-        self.deliver_completion_batch_inner(entries, now, decisions::EffortPass::None)
-            .await
+        self.deliver_completion_batch_inner(
+            entries,
+            now,
+            &mut CompletionPass {
+                effort: decisions::EffortPass::None,
+                delegated_revisions: BTreeMap::new(),
+            },
+        )
+        .await
     }
 
     async fn deliver_completion_batch_inner(
         self: &Arc<Self>,
         entries: Vec<Completion>,
         now: u64,
-        mut effort_pass: decisions::EffortPass<'_>,
+        pass: &mut CompletionPass<'_>,
     ) -> Result<(), String> {
         type CompletionGroup = Vec<(Completion, CompletionRequest, MessageResolution)>;
         let mut groups: BTreeMap<(String, String), CompletionGroup> = BTreeMap::new();
@@ -941,7 +995,7 @@ impl Owner {
                     &states,
                     &interaction_requests,
                     now,
-                    effort_pass.reborrow(),
+                    pass,
                 )
                 .await
             {
@@ -958,7 +1012,7 @@ impl Owner {
         states: &BTreeMap<RunId, NotificationState>,
         interaction_requests: &BTreeMap<RunId, Vec<String>>,
         now: u64,
-        mut effort_pass: decisions::EffortPass<'_>,
+        pass: &mut CompletionPass<'_>,
     ) -> Result<(), String> {
         let _goal = self.goals.gate.lock().await;
         let parent = match self.session(recipient).await {
@@ -1135,14 +1189,7 @@ impl Owner {
         }
         for (_, (notice, watches)) in buckets {
             if let Err(error) = self
-                .deliver_notice_bucket(
-                    worker_session,
-                    recipient,
-                    &notice,
-                    &watches,
-                    now,
-                    effort_pass.reborrow(),
-                )
+                .deliver_notice_bucket(worker_session, recipient, &notice, &watches, now, pass)
                 .await
             {
                 tracing::warn!(%error, "Session completion delivery deferred");
@@ -1158,7 +1205,7 @@ impl Owner {
         notice: &Notice,
         watches: &[EligibleWatch],
         now: u64,
-        mut effort_pass: decisions::EffortPass<'_>,
+        pass: &mut CompletionPass<'_>,
     ) -> Result<(), String> {
         let display_message_id = watches
             .iter()
@@ -1173,6 +1220,30 @@ impl Owner {
             .message_id
             .clone();
         let identity = notice.identity(worker_session, &display_message_id);
+        let guard = if self.baka.is(recipient) {
+            let watch = match pass.delegated_revisions.get(&identity) {
+                Some(&revision) => Some((revision, WorkMode::Delegated)),
+                None => self.baka.watch_mode(worker_session).await?,
+            };
+            match watch {
+                Some((revision, WorkMode::Delegated)) => BackgroundGuard::Watch {
+                    worker: worker_session,
+                    revision,
+                    mode: WorkMode::Delegated,
+                },
+                None if watches.iter().any(|watch| !watch.request.managed_at_send) => {
+                    BackgroundGuard::Target(None)
+                }
+                Some((_, WorkMode::Direct)) | None => {
+                    for watch in watches {
+                        self.retire_completion(&watch.entry).await?;
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            BackgroundGuard::Target(None)
+        };
         let request_id = maka_agent_state::queue::RequestId(identity.clone());
         let notification = if let Notice::Attention { cause, .. } = notice {
             if let Some(notified_at) = self
@@ -1204,7 +1275,7 @@ impl Owner {
                     Notice::Finished {
                         run: Some(run),
                         terminal,
-                    } => self.run_result(worker_session, *run, terminal).await,
+                    } => self.run_result(worker_session, *run, terminal).await?,
                     _ => RunResult::default(),
                 };
                 let origin = MessageOrigin::SessionCompletion {
@@ -1212,7 +1283,7 @@ impl Owner {
                     message_id: display_message_id.clone(),
                 };
                 if let decisions::EffortPass::Collect { language, requests } =
-                    effort_pass.reborrow()
+                    pass.effort.reborrow()
                 {
                     for idx in Self::ordered_candidate_indices(watches) {
                         let candidate = &watches[idx];
@@ -1233,6 +1304,9 @@ impl Owner {
                             let message: MessageInput = notice
                                 .message(worker_session, &display_message_id, &result, language)
                                 .into();
+                            if let BackgroundGuard::Watch { revision, .. } = guard {
+                                pass.delegated_revisions.insert(identity.clone(), revision);
+                            }
                             requests.push(decisions::NotificationEffortRequest {
                                 recipient: recipient.to_owned(),
                                 identity,
@@ -1245,37 +1319,32 @@ impl Owner {
                         break;
                     }
                 }
-                let effort = effort_pass.applied(recipient, &identity);
-                let recipient_is_baka = self.is_baka_session(recipient).await?;
-                let Some(prepared) = self
+                let effort = pass.effort.applied(recipient, &identity);
+                #[cfg(test)]
+                if let Ok(pause) = BEFORE_COMPLETION_ENQUEUE.try_with(Arc::clone) {
+                    pause.pause().await;
+                }
+                let admission = self
                     .enqueue_candidates(
                         (recipient, &identity),
                         watches,
-                        origin,
+                        (origin, guard),
                         |language| {
-                            let mut text = notice.message(
-                                worker_session,
-                                &display_message_id,
-                                &result,
-                                language,
-                            );
-                            if recipient_is_baka {
-                                text.push('\n');
-                                text.push_str(
-                                    &maka_agent_facts::i18n::baka::worker_attribution_hint(
-                                        language,
-                                        worker_session,
-                                    ),
-                                );
-                            }
-                            text
+                            notice.message(worker_session, &display_message_id, &result, language)
                         },
                         effort,
                         now,
                     )
-                    .await?
-                else {
-                    return Ok(());
+                    .await?;
+                let prepared = match admission {
+                    NotificationAdmission::Queued(request) => *request,
+                    NotificationAdmission::Deferred => return Ok(()),
+                    NotificationAdmission::Superseded => {
+                        for watch in watches {
+                            self.retire_completion(&watch.entry).await?;
+                        }
+                        return Ok(());
+                    }
                 };
                 if matches!(notice, Notice::Attention { .. }) {
                     // Admission identity is the durable deduplication record; keep the completion watches.
@@ -1295,11 +1364,11 @@ impl Owner {
         self: &Arc<Self>,
         (recipient, identity): (&str, &str),
         watches: &[EligibleWatch],
-        origin: MessageOrigin,
+        (origin, guard): (MessageOrigin, BackgroundGuard<'_>),
         render: impl Fn(Language) -> String,
         effort: Option<&decisions::ClassifiedNotificationEffort>,
         now: u64,
-    ) -> Result<Option<maka_agent_state::queue::PreparedRequest>, String> {
+    ) -> Result<NotificationAdmission, String> {
         let mut last_error: Option<String> = None;
         for idx in Self::ordered_candidate_indices(watches) {
             let candidate = &watches[idx];
@@ -1319,7 +1388,7 @@ impl Owner {
                 }
             };
             match self
-                .prepare_notification_checked(
+                .prepare_notification_inner(
                     recipient,
                     Some(candidate.request.source.run_id),
                     &route,
@@ -1327,21 +1396,20 @@ impl Owner {
                     &render,
                     origin.clone(),
                     candidate.placement.clone(),
-                    None,
+                    guard,
                     effort,
                     UnixMillis(now as i64),
                 )
                 .await
                 .map_err(String::from)
             {
-                Ok(Some(notification)) => return Ok(Some(notification)),
-                Ok(None) => return Ok(None),
+                Ok(admission) => return Ok(admission),
                 Err(error) => last_error = Some(error),
             }
         }
         match last_error {
             Some(error) => Err(error),
-            None => Ok(None),
+            None => Ok(NotificationAdmission::Deferred),
         }
     }
 

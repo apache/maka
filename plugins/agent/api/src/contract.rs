@@ -377,6 +377,8 @@ pub struct Create {
     #[serde(default)]
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baka_work_mode: Option<WorkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<maka_room_runtime::RoomLayout>,
     /// Apply a file-driven Agent Role by slug at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2744,6 +2746,18 @@ pub fn contract() -> Contract {
                     method::<BakaChoiceDismiss, BakaChoiceDismissResult>(MethodMode::Mutation),
                 ),
                 (
+                    "bakaWorkItems".into(),
+                    method::<BakaWorkItemsRead, BakaWorkItems>(MethodMode::Query),
+                ),
+                (
+                    "watchBakaWorkItems".into(),
+                    method::<BakaWorkItemsRead, BakaWorkItems>(MethodMode::Subscription),
+                ),
+                (
+                    "changeBakaWorkItem".into(),
+                    method::<BakaWorkChange, BakaWorkChanged>(MethodMode::Mutation),
+                ),
+                (
                     "bakaOutbox".into(),
                     method::<BakaOutboxRead, BakaOutbox>(MethodMode::Query),
                 ),
@@ -3328,6 +3342,14 @@ pub mod cross_root;
 pub mod memory;
 pub use memory::*;
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
+}
+
 #[cfg(test)]
 mod compatibility_tests {
     use super::contract;
@@ -3379,12 +3401,4 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
-}
-
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "AgentRoomReply")]
-pub struct RoomReply {
-    pub session_id: String,
-    pub message_id: String,
 }

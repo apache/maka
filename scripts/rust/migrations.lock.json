@@ -557,6 +557,10 @@
       "plugins/settings/store/migrations/0020_rename_bot_to_baka.sql": {
         "version": 20,
         "sha384": "0dce89406545a21e125396bd80b6b9a9683814be5ef71d7d5e720e45a156b142a899297ad1a93f76d86aea84b106824a"
+      },
+      "plugins/settings/store/migrations/0021_baka_appearance.sql": {
+        "version": 21,
+        "sha384": "64f4ac344f199dffafe6891de04cba85fcbb0a30e09b604dae99e5e5d47746919d4f7adcc59ca955279bf52708039f84"
       }
     },
     "deployment": {

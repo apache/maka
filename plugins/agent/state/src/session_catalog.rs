@@ -519,3 +519,130 @@ impl Statement for Rebuild {
         )
     }
 }
+
+const PROGRESS_SQL: &str = "SELECT max(
+    COALESCE((SELECT sequence FROM agent_catalog_messages WHERE owner=?1 AND session=?2 ORDER BY sequence DESC LIMIT 1),0),
+    COALESCE((SELECT terminal_sequence FROM agent_catalog_sessions WHERE owner=?1 AND session=?2),0)),
+    COALESCE((SELECT revision FROM agent_queue_heads WHERE session=?2),0)";
+
+pub struct SessionProgress {
+    pub record: Record,
+    pub output_sequence: u64,
+    pub queue_revision: u64,
+    pub queued: bool,
+}
+
+struct ReadProgress {
+    catalog: SessionCatalog,
+    sessions: Vec<String>,
+}
+
+impl SessionCatalog {
+    pub async fn progress(
+        &self,
+        sessions: Vec<String>,
+    ) -> Result<Vec<SessionProgress>, StoreError> {
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadProgress {
+                catalog: self.clone(),
+                sessions: sessions.clone(),
+            })
+        })
+        .await
+    }
+}
+
+impl Query for ReadProgress {
+    type Output = crate::session_history::snapshot::IndexedRead<Vec<SessionProgress>>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        use crate::session_history::snapshot::{IndexedRead, IndexedReadError};
+        let records = match query::records_in_snapshot(c, &self.catalog, &self.sessions) {
+            Ok(records) => records,
+            Err(IndexedReadError::NeedsRebuild(stale)) => {
+                return Ok(IndexedRead::NeedsRebuild(stale));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        };
+        let owner = self.catalog.owner_key()?;
+        let mut stmt = c.prepare_cached(
+            &format!("{PROGRESS_SQL}, EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?2 AND state='pending' AND lane<>'held')"),
+        )?;
+        let mut result = Vec::with_capacity(records.len());
+        for record in records {
+            let id = &record.metadata.id;
+            let (output_sequence, queue_revision, queued) = stmt
+                .query_row(params![owner, id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            result.push(SessionProgress {
+                record,
+                output_sequence,
+                queue_revision,
+                queued,
+            });
+        }
+        Ok(IndexedRead::Ready(result))
+    }
+}
+
+pub struct SessionUpdate {
+    pub output_sequence: u64,
+    pub queue_revision: u64,
+    pub finished: Option<(RunId, Terminal)>,
+    pub user_preview: Option<maka_agent_facts::message::WorkUserProgress>,
+}
+
+struct ReadUpdates {
+    owner: String,
+    after: std::collections::BTreeMap<String, u64>,
+}
+
+impl SessionCatalog {
+    pub async fn updates(
+        &self,
+        after: std::collections::BTreeMap<String, u64>,
+    ) -> Result<std::collections::BTreeMap<String, SessionUpdate>, StoreError> {
+        for id in after.keys() {
+            self.check_session(id)?;
+        }
+        self.data
+            .query(ReadUpdates {
+                owner: self.owner_key()?,
+                after,
+            })
+            .await
+    }
+}
+
+impl Query for ReadUpdates {
+    type Output = std::collections::BTreeMap<String, SessionUpdate>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut runs = crate::sql::latest_runs(c, self.after.keys().cloned().collect())?;
+        let mut stmt = c.prepare_cached(PROGRESS_SQL)?;
+        let mut updates = std::collections::BTreeMap::new();
+        for (id, after) in self.after {
+            let (output_sequence, queue_revision) =
+                stmt.query_row(params![self.owner, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let user_preview = if queue_revision > after {
+                crate::queue::delivered_user_preview(c, &id, after)?
+            } else {
+                None
+            };
+            let finished = runs
+                .remove(&id)
+                .and_then(|run| run.terminal.map(|terminal| (run.run, terminal)));
+            updates.insert(
+                id,
+                SessionUpdate {
+                    output_sequence,
+                    queue_revision,
+                    finished,
+                    user_preview,
+                },
+            );
+        }
+        Ok(updates)
+    }
+}

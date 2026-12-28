@@ -3113,6 +3113,25 @@ pub(super) fn run_order_after(
     query_run_order(c, ns_id, after_sequence, false, cut.through_sequence)
 }
 
+pub(super) fn latest_compaction_id(
+    c: &Connection,
+    history: &HistoryNamespace,
+) -> Result<Option<FactId>, StoreError> {
+    let Some(ns) = crate::namespace::find_id(c, &scope_key(history)?, &history.session)? else {
+        return Ok(None);
+    };
+    c.prepare_cached(
+        "SELECT fact_id FROM agent_session_history INDEXED BY agent_session_history_kind
+         WHERE namespace_id=? AND kind='context_compacted'
+         AND kind NOT IN ('cell','external_task_observed','external_effect')
+         ORDER BY sequence DESC LIMIT 1",
+    )?
+    .query_row([ns], |r| r.get::<_, String>(0))
+    .optional()?
+    .map(identity)
+    .transpose()
+}
+
 pub(super) fn project_base_plan(
     c: &Connection,
     history: &HistoryNamespace,

@@ -409,3 +409,224 @@ impl super::driver::NativeDriver {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn pre_turn_checkpoint_replays_open_choices_once() {
+    use super::{
+        baka::{DISMISS_CHOICE, SLEEP, format_open_choices},
+        settings_test_support::{Boundary, Script, mock_ai, reply, tool_call},
+    };
+    use maka_agent_facts::{
+        context::{CheckpointMode, CompactedContext},
+        message::MessageOrigin,
+    };
+    use maka_mock_ai::{FinishReason, NormalizedRole, TurnPlan, Usage};
+    use serde_json::json;
+
+    const SUMMARY: &str = "Release discussion summarized.";
+    const DISMISS: &str = "Dismiss the card";
+    for already_projected in [true, false] {
+        let (record, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mock = mock_ai(Arc::new(Script::default()), move |_, request, n| {
+            let users: Vec<_> = request
+                .messages
+                .into_iter()
+                .filter(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text)
+                .collect();
+            if n > 0 {
+                record.send(users).unwrap();
+            }
+            async move {
+                let sleep = |args, tokens| {
+                    Some(
+                        TurnPlan::new()
+                            .push_tool_call(format!("sleep{n}"), SLEEP, args)
+                            .with_usage(Usage::new(tokens, 8))
+                            .finish(FinishReason::ToolCalls),
+                    )
+                };
+                match n {
+                    0 => sleep(
+                        json!({"reply": {
+                            "messageId": "release",
+                            "messages": [{"choices": {
+                                "id": "publish", "prompt": "Ready?",
+                                "options": [{"id": "yes", "label": "Yes"}]
+                            }}]
+                        }}),
+                        if already_projected { 25 } else { 120_000 },
+                    ),
+                    1 if already_projected => sleep(json!({}), 120_000),
+                    _ if request.tools.is_empty() => reply(SUMMARY),
+                    _ if n == 2 + usize::from(already_projected) => {
+                        tool_call("dismiss".into(), DISMISS_CHOICE, json!({"id":"publish"}))
+                    }
+                    _ => sleep(json!({}), 25),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let opened = fx.mutate("openBaka", json!({})).await;
+        let session = opened["sessionId"].as_str().unwrap();
+        let send = async |message: &str| {
+            let sent = fx
+                .send(session, json!({"message":message, "backend":fx.backend()}))
+                .await;
+            fx.wait_done(session, &sent).await;
+        };
+        send("Prepare release").await;
+        let cards = fx.owner.baka.open_choices(session).await.unwrap();
+        assert_eq!(cards.len(), 1);
+        let body = format_open_choices(&cards);
+        if already_projected {
+            send("Keep it open").await;
+            let previous = requests.try_recv().unwrap();
+            assert!(previous.iter().any(|s| s.ends_with(&body)));
+        }
+        send(DISMISS).await;
+        assert!(
+            fx.owner
+                .baka
+                .open_choices(session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let run = fx.owner.latest_session_run(session).await.unwrap().unwrap();
+        let checkpoint: CompactedContext = fx
+            .owner
+            .run_content(run.run, run.baseline.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.checkpoint.mode, CheckpointMode::PreTurn);
+        assert_eq!(run.spec.work_facts_delta.is_none(), already_projected);
+        assert_eq!(
+            checkpoint.work_facts_delta.as_deref(),
+            already_projected.then_some(body.as_str())
+        );
+        let expected = MessageOrigin::WorkFactsDelta {}.prompt_header(run.spec.language) + &body;
+        let summary = requests.try_recv().unwrap();
+        assert!(summary.iter().all(|s| !s.contains(DISMISS)));
+        for _ in 0..2 {
+            let users = requests.try_recv().unwrap();
+            let summary = users.iter().position(|s| s.contains(SUMMARY)).unwrap();
+            let mut cards = users.iter().filter(|s| s.contains("<open_choices>"));
+            assert_eq!(cards.next(), Some(&expected));
+            assert_eq!(cards.next(), None);
+            assert!(users[summary + 1 + usize::from(already_projected)].contains(DISMISS));
+        }
+        fx.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mid_turn_checkpoint_preserves_open_choices_after_dismissal() {
+    use super::{
+        baka::{DISMISS_CHOICE, SEND_USER, SLEEP},
+        settings_test_support::{Boundary, Script, mock_ai, reply, tool_call},
+    };
+    use maka_agent_api::contract::BakaOpenChoice;
+    use maka_agent_facts::{context::CompactedContext, message::MessageOrigin};
+    use maka_mock_ai::{NormalizedRole, TurnPlan, context_overflow_error};
+    use serde_json::json;
+
+    let (record, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let mock = mock_ai(Arc::new(Script::default()), move |_, request, n| {
+        let users: Vec<_> = request
+            .messages
+            .into_iter()
+            .filter(|m| m.role == NormalizedRole::User)
+            .map(|m| m.text)
+            .collect();
+        record.send(users).unwrap();
+        async move {
+            match n {
+                0 => tool_call(
+                    "send".into(),
+                    SEND_USER,
+                    json!({
+                        "messageId": "release",
+                        "messages": [{"choices": {
+                            "id": "publish", "prompt": "Ready?",
+                            "options": [{"id": "yes", "label": "Yes"}]
+                        }}]
+                    }),
+                ),
+                1 => Some(TurnPlan::http_error(context_overflow_error(
+                    request.protocol,
+                    600_000,
+                    512_000,
+                ))),
+                2 => reply("Release discussion summarized."),
+                3 => tool_call("dismiss".into(), DISMISS_CHOICE, json!({"id":"publish"})),
+                _ => tool_call(format!("sleep{n}"), SLEEP, json!({})),
+            }
+        }
+    })
+    .await;
+    let fx = Boundary::open(mock, true).await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let session = opened["sessionId"].as_str().unwrap();
+    let sent = fx
+        .send(
+            session,
+            json!({"message":"Prepare release", "backend":fx.backend()}),
+        )
+        .await;
+    fx.wait_done(session, &sent).await;
+
+    assert!(
+        fx.owner
+            .baka
+            .open_choices(session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let run = fx.owner.latest_session_run(session).await.unwrap().unwrap();
+    let checkpoint: CompactedContext = fx
+        .owner
+        .run_content(run.run, run.baseline.as_ref().unwrap())
+        .await
+        .unwrap();
+    let body = checkpoint.work_facts_delta.unwrap();
+    let cards: Vec<BakaOpenChoice> = serde_json::from_str(
+        body.strip_prefix("<open_choices>\n")
+            .unwrap()
+            .strip_suffix("\n</open_choices>")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].sequence, 1);
+    assert_eq!(cards[0].choices.id, "publish");
+    assert_eq!(cards[0].choices.prompt, "Ready?");
+    let expected = MessageOrigin::WorkFactsDelta {}.prompt_header(run.spec.language) + &body;
+    for _ in 0..3 {
+        let users = requests.try_recv().unwrap();
+        assert!(
+            users.iter().all(|s| !s.contains("<open_choices>")),
+            "{users:?}"
+        );
+    }
+    for _ in 0..2 {
+        let users = requests.try_recv().unwrap();
+        let summary = users
+            .iter()
+            .position(|s| s.contains("Release discussion summarized."))
+            .unwrap();
+        assert_eq!(users[summary + 1], expected);
+        assert_eq!(
+            users
+                .iter()
+                .filter(|s| s.contains("<open_choices>"))
+                .count(),
+            1
+        );
+    }
+    fx.shutdown().await;
+}

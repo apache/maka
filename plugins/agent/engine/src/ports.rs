@@ -157,6 +157,13 @@ pub trait DriverPorts: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<maka_agent_facts::memory::MemoryProjection>, RunError>> {
         Box::pin(async { Ok(None) })
     }
+    fn work_facts_for_compaction<'a>(
+        &'a self,
+        _view: &'a RunView,
+        _replays_input: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, RunError>> {
+        Box::pin(async { Ok(None) })
+    }
     fn external_activation(&self) -> Option<&str> {
         None
     }

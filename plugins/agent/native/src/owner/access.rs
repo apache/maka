@@ -697,6 +697,7 @@ impl RunAccess {
             tools.extend([
                 baka::SEND_USER.to_owned(),
                 baka::DISMISS_CHOICE.to_owned(),
+                baka::GROUP_WORK.to_owned(),
                 baka::SLEEP.to_owned(),
             ]);
         }

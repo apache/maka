@@ -216,6 +216,22 @@ export type AgentBakaOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
+export type AgentBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
+export type AgentBakaWorkItemsOutput_AgentWorkBucket =
+  | 'needs_you'
+  | 'in_progress'
+  | 'to_review'
+  | 'accepted';
+export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked' | 'accepted';
+/**
+ * Selection cardinality for an inline Baka decision prompt.
+ */
+export type AgentBakaWorkItemsOutput_AgentBakaChoiceMode = 'single' | 'multi';
+/**
+ * Who dismissed an open Baka choice card without submitting a choice.
+ */
+export type AgentBakaWorkItemsOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
+export type AgentChangeBakaWorkItemInput_AgentWorkMode = Runtime.AgentWorkMode;
 export type AgentChangeMemoryOutput_MemorySource = 'user' | 'baka';
 /**
  * Hierarchical, stable source keys. Display aliases never become data identities.
@@ -514,6 +530,7 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'backend_unavailable'
   | 'workspace_changed';
 export type AgentCreateInput_AgentSessionKind = 'agent' | 'room';
+export type AgentCreateInput_AgentWorkMode = 'delegated' | 'direct';
 export type AgentCreateInput_SpaceId = string;
 export type AgentCreateInput_PackageRef = string;
 export type AgentCreateInput_AuthorityPlacement =
@@ -682,6 +699,17 @@ export type AgentDeliverRootOperationInput_Action =
   | {
       kind: 'create';
       input: AgentDeliverRootOperationInput_AgentSessionCreateInput;
+      managerSessionId?: string | null;
+    }
+  | {
+      kind: 'work_binding';
+      managerSessionId: string;
+      workerSessionId: string;
+      binding: AgentDeliverRootOperationInput_WorkBinding;
+    }
+  | {
+      kind: 'work_update';
+      update: AgentDeliverRootOperationInput_WorkUpdate;
     }
   | {
       kind: 'send';
@@ -711,6 +739,7 @@ export type AgentDeliverRootOperationInput_Action =
       error?: string | null;
     };
 export type AgentDeliverRootOperationInput_AgentSessionKind = 'agent' | 'room';
+export type AgentDeliverRootOperationInput_AgentWorkMode = 'delegated' | 'direct';
 export type AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget =
   | {
       kind: 'same';
@@ -774,9 +803,22 @@ export type AgentDeliverRootOperationInput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentDeliverRootOperationInput_ExecutorEffort = string;
+export type AgentDeliverRootOperationInput_WorkBinding =
+  | {
+      kind: 'bind';
+    }
+  | {
+      kind: 'unbind';
+      bindingId: string;
+    }
+  | {
+      kind: 'archive';
+      bindingId: string;
+    };
+export type AgentDeliverRootOperationInput_RunId = string;
+export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentDeliverRootOperationInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentDeliverRootOperationInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
-export type AgentDeliverRootOperationInput_RunId = string;
 export type AgentDeliverRootOperationInput_AgentRoomAuthor =
   | {
       kind: 'human';
@@ -2906,6 +2948,7 @@ export type AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorkspaceC
 export type AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
 export type AgentSessionCreateInput_AgentSessionKind = 'agent' | 'room';
+export type AgentSessionCreateInput_AgentWorkMode = 'delegated' | 'direct';
 export type AgentSessionCreateInput_AgentSessionWorkspaceTarget =
   | {
       kind: 'same';
@@ -4170,6 +4213,24 @@ export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkBucket =
+  | 'needs_you'
+  | 'in_progress'
+  | 'to_review'
+  | 'accepted';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride =
+  | 'proposed'
+  | 'blocked'
+  | 'accepted';
+/**
+ * Selection cardinality for an inline Baka decision prompt.
+ */
+export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceMode = 'single' | 'multi';
+/**
+ * Who dismissed an open Baka choice card without submitting a choice.
+ */
+export type AgentWatchBakaWorkItemsOutput_AgentBakaChoiceDismissActor = 'baka' | 'user' | 'system';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -4271,6 +4332,37 @@ export type SettingsAssistantPreferencesOutput_LanguagePreference = string;
  */
 export type SettingsAssistantPreferencesOutput_Language = string;
 export type SettingsAssistantPreferencesOutput_ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
+export type SettingsAssistantPreferencesOutput_BakaAvatar =
+  | {
+      kind: 'preset';
+      shape: SettingsAssistantPreferencesOutput_BakaAvatarShape;
+      color: SettingsAssistantPreferencesOutput_BakaAvatarColor;
+    }
+  | {
+      kind: 'custom';
+      defaultAsset: string;
+      workingAsset?: string | null;
+      waitingAsset?: string | null;
+      errorAsset?: string | null;
+    };
+export type SettingsAssistantPreferencesOutput_BakaAvatarShape =
+  | 'classic'
+  | 'cloud'
+  | 'ghost'
+  | 'cat'
+  | 'sprout'
+  | 'pebble'
+  | 'flower'
+  | 'robot';
+export type SettingsAssistantPreferencesOutput_BakaAvatarColor =
+  | 'sky'
+  | 'coral'
+  | 'mint'
+  | 'amber'
+  | 'grape'
+  | 'teal'
+  | 'berry'
+  | 'slate';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -4874,6 +4966,37 @@ export type SettingsWatchAssistantPreferencesOutput_ProfileAvatar =
   | 'green'
   | 'rose'
   | 'amber';
+export type SettingsWatchAssistantPreferencesOutput_BakaAvatar =
+  | {
+      kind: 'preset';
+      shape: SettingsWatchAssistantPreferencesOutput_BakaAvatarShape;
+      color: SettingsWatchAssistantPreferencesOutput_BakaAvatarColor;
+    }
+  | {
+      kind: 'custom';
+      defaultAsset: string;
+      workingAsset?: string | null;
+      waitingAsset?: string | null;
+      errorAsset?: string | null;
+    };
+export type SettingsWatchAssistantPreferencesOutput_BakaAvatarShape =
+  | 'classic'
+  | 'cloud'
+  | 'ghost'
+  | 'cat'
+  | 'sprout'
+  | 'pebble'
+  | 'flower'
+  | 'robot';
+export type SettingsWatchAssistantPreferencesOutput_BakaAvatarColor =
+  | 'sky'
+  | 'coral'
+  | 'mint'
+  | 'amber'
+  | 'grape'
+  | 'teal'
+  | 'berry'
+  | 'slate';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -5237,10 +5360,50 @@ export interface ServiceMethods {
         nextBefore?: number | null;
       };
     };
+    bakaWorkItems: {
+      mode: 'query';
+      input: {};
+      output: {
+        sessionId?: string | null;
+        items: AgentBakaWorkItemsOutput_AgentWorkItem[];
+      };
+    };
     catalog: {
       mode: 'subscription';
       input: Runtime.AgentList;
       output: Runtime.AgentSessionPage;
+    };
+    changeBakaWorkItem: {
+      mode: 'mutation';
+      input:
+        | {
+            kind: 'adopt';
+            rootId?: string | null;
+            sessionId: string;
+            mode?: AgentChangeBakaWorkItemInput_AgentWorkMode;
+          }
+        | {
+            kind: 'detach';
+            rootId?: string | null;
+            sessionId: string;
+          }
+        | {
+            kind: 'set_mode';
+            id: string;
+            mode: Runtime.AgentWorkMode;
+          }
+        | {
+            kind: 'accept';
+            id: string;
+          }
+        | {
+            kind: 'mute_needs_you';
+            id: string;
+            muted: boolean;
+          };
+      output: {
+        id: string;
+      };
     };
     changeGoal: {
       mode: 'mutation';
@@ -5480,6 +5643,7 @@ export interface ServiceMethods {
          */
         incognito?: boolean;
         kind?: AgentCreateInput_AgentSessionKind;
+        bakaWorkMode?: AgentCreateInput_AgentWorkMode | null;
         layout?: AgentCreateInput_RoomLayout | null;
         /**
          * Apply a file-driven Agent Role by slug at creation.
@@ -7433,6 +7597,10 @@ export interface ServiceMethods {
         patchDigest?: string | null;
         title: string;
         kind?: AgentSessionCreateInput_AgentSessionKind | null;
+        /**
+         * Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.
+         */
+        workMode?: AgentSessionCreateInput_AgentWorkMode | null;
         labels?: string[];
         workspace?: AgentSessionCreateInput_AgentSessionWorkspaceTarget | null;
         role?: AgentSessionCreateInput_RoleSlug | null;
@@ -7930,6 +8098,14 @@ export interface ServiceMethods {
         nextBefore?: number | null;
       };
     };
+    watchBakaWorkItems: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        sessionId?: string | null;
+        items: AgentWatchBakaWorkItemsOutput_AgentWorkItem[];
+      };
+    };
     watchChecklist: {
       mode: 'subscription';
       input: Runtime.AgentChecklistRead;
@@ -8084,6 +8260,7 @@ export interface ServiceMethods {
         revision: number;
         displayName: string;
         avatar: SettingsAssistantPreferencesOutput_ProfileAvatar | null;
+        bakaAppearance: SettingsAssistantPreferencesOutput_BakaAppearance;
         workspaceInstructions: boolean;
         memory: SettingsAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
@@ -8872,6 +9049,7 @@ export interface ServiceMethods {
         revision: number;
         displayName: string;
         avatar: SettingsWatchAssistantPreferencesOutput_ProfileAvatar | null;
+        bakaAppearance: SettingsWatchAssistantPreferencesOutput_BakaAppearance;
         workspaceInstructions: boolean;
         memory: SettingsWatchAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
@@ -10174,6 +10352,79 @@ export interface AgentBakaOutboxOutput_AgentBakaAttachment {
   bytes: number;
   kind: AgentBakaOutboxOutput_AttachmentKind;
 }
+export interface AgentBakaWorkItemsOutput_AgentWorkItem {
+  id: string;
+  title: string;
+  mode: AgentBakaWorkItemsOutput_AgentWorkMode;
+  bucket: AgentBakaWorkItemsOutput_AgentWorkBucket;
+  statusOverride?: AgentBakaWorkItemsOutput_AgentWorkItemOverride | null;
+  members: AgentBakaWorkItemsOutput_AgentWorkMember[];
+  openChoices: AgentBakaWorkItemsOutput_AgentBakaOpenChoice[];
+  mutedNeedsYou: boolean;
+  updatedAt: number;
+}
+export interface AgentBakaWorkItemsOutput_AgentWorkMember {
+  rootId: string;
+  sessionId: string;
+  title: string;
+  adopted: boolean;
+  archived: boolean;
+  working: boolean;
+  waiting: boolean;
+  failed: boolean;
+  preview?: string | null;
+  updatedAt: number;
+}
+/**
+ * Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
+ */
+export interface AgentBakaWorkItemsOutput_AgentBakaOpenChoice {
+  sequence: number;
+  turnId?: string | null;
+  at: number;
+  choices: AgentBakaWorkItemsOutput_AgentBakaChoicePrompt;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Baka outbox message.
+ */
+export interface AgentBakaWorkItemsOutput_AgentBakaChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentBakaWorkItemsOutput_AgentBakaChoiceMode;
+  options: AgentBakaWorkItemsOutput_AgentBakaChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentBakaWorkItemsOutput_AgentBakaChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BakaChoicePrompt`.
+ */
+export interface AgentBakaWorkItemsOutput_AgentBakaChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+/**
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
+ */
+export interface AgentBakaWorkItemsOutput_AgentBakaChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+  /**
+   * Present when this card was closed without a user decision (optional reason stored in `note`).
+   */
+  dismissedBy?: AgentBakaWorkItemsOutput_AgentBakaChoiceDismissActor | null;
+}
 export interface AgentChangeMemoryOutput_MemoryRecord {
   id: string;
   content: string;
@@ -10536,6 +10787,10 @@ export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
   patchDigest?: string | null;
   title: string;
   kind?: AgentDeliverRootOperationInput_AgentSessionKind | null;
+  /**
+   * Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly.
+   */
+  workMode?: AgentDeliverRootOperationInput_AgentWorkMode | null;
   labels?: string[];
   workspace?: AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget | null;
   role?: AgentDeliverRootOperationInput_RoleSlug | null;
@@ -10576,6 +10831,42 @@ export interface AgentDeliverRootOperationInput_AgentSessionForkFrom {
    */
   turnId?: string | null;
   expectedRevision?: number | null;
+}
+export interface AgentDeliverRootOperationInput_WorkUpdate {
+  managerSessionId: string;
+  bindingId: string;
+  version: number;
+  snapshot: AgentDeliverRootOperationInput_WorkSnapshot;
+  userPreview?: AgentDeliverRootOperationInput_WorkUserProgress | null;
+}
+export interface AgentDeliverRootOperationInput_WorkSnapshot {
+  member: AgentDeliverRootOperationInput_AgentWorkMember;
+  outputSequence: number;
+  run?: AgentDeliverRootOperationInput_RunId | null;
+  terminal?: AgentDeliverRootOperationInput_Terminal | null;
+  summary?: string | null;
+  interaction?: string | null;
+}
+export interface AgentDeliverRootOperationInput_AgentWorkMember {
+  rootId: string;
+  sessionId: string;
+  title: string;
+  adopted: boolean;
+  archived: boolean;
+  working: boolean;
+  waiting: boolean;
+  failed: boolean;
+  preview?: string | null;
+  updatedAt: number;
+}
+/**
+ * User turns since the last worker observation. A single publication can
+ * cover several runs, and a run can consume several user messages.
+ */
+export interface AgentDeliverRootOperationInput_WorkUserProgress {
+  turns: number;
+  preview: string;
+  [k: string]: unknown | undefined;
 }
 export interface AgentDeliverRootOperationInput_AgentSessionSendInput {
   /**
@@ -12873,6 +13164,79 @@ export interface AgentWatchBakaOutboxOutput_AgentBakaAttachment {
   bytes: number;
   kind: AgentWatchBakaOutboxOutput_AttachmentKind;
 }
+export interface AgentWatchBakaWorkItemsOutput_AgentWorkItem {
+  id: string;
+  title: string;
+  mode: AgentWatchBakaWorkItemsOutput_AgentWorkMode;
+  bucket: AgentWatchBakaWorkItemsOutput_AgentWorkBucket;
+  statusOverride?: AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride | null;
+  members: AgentWatchBakaWorkItemsOutput_AgentWorkMember[];
+  openChoices: AgentWatchBakaWorkItemsOutput_AgentBakaOpenChoice[];
+  mutedNeedsYou: boolean;
+  updatedAt: number;
+}
+export interface AgentWatchBakaWorkItemsOutput_AgentWorkMember {
+  rootId: string;
+  sessionId: string;
+  title: string;
+  adopted: boolean;
+  archived: boolean;
+  working: boolean;
+  waiting: boolean;
+  failed: boolean;
+  preview?: string | null;
+  updatedAt: number;
+}
+/**
+ * Currently open Baka choice card indexed in sequence order for O(1) action-queue reads.
+ */
+export interface AgentWatchBakaWorkItemsOutput_AgentBakaOpenChoice {
+  sequence: number;
+  turnId?: string | null;
+  at: number;
+  choices: AgentWatchBakaWorkItemsOutput_AgentBakaChoicePrompt;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Baka outbox message.
+ */
+export interface AgentWatchBakaWorkItemsOutput_AgentBakaChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentWatchBakaWorkItemsOutput_AgentBakaChoiceMode;
+  options: AgentWatchBakaWorkItemsOutput_AgentBakaChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentWatchBakaWorkItemsOutput_AgentBakaChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BakaChoicePrompt`.
+ */
+export interface AgentWatchBakaWorkItemsOutput_AgentBakaChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+/**
+ * Durable terminal record on a `BakaChoicePrompt` (user decision or dismissal).
+ */
+export interface AgentWatchBakaWorkItemsOutput_AgentBakaChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+  /**
+   * Present when this card was closed without a user decision (optional reason stored in `note`).
+   */
+  dismissedBy?: AgentWatchBakaWorkItemsOutput_AgentBakaChoiceDismissActor | null;
+}
 export interface AgentWatchRolesOutput_RoleSummary {
   hostCapabilityCeiling?: AgentWatchRolesOutput_HostCapabilities | null;
   slug: AgentWatchRolesOutput_RoleSlug;
@@ -12974,6 +13338,10 @@ export interface SettingsAssistantPreferencesOutput_ModelSelection {
   connectionId: string;
   modelId: string;
   [k: string]: unknown | undefined;
+}
+export interface SettingsAssistantPreferencesOutput_BakaAppearance {
+  displayName?: string | null;
+  avatar: SettingsAssistantPreferencesOutput_BakaAvatar;
 }
 export interface SettingsAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;
@@ -13691,6 +14059,10 @@ export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
   connectionId: string;
   modelId: string;
   [k: string]: unknown | undefined;
+}
+export interface SettingsWatchAssistantPreferencesOutput_BakaAppearance {
+  displayName?: string | null;
+  avatar: SettingsWatchAssistantPreferencesOutput_BakaAvatar;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MemoryPolicy {
   enabled: boolean;

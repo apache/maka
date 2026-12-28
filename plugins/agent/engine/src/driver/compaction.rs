@@ -586,6 +586,7 @@ impl Engine {
                 attempt,
             },
             ports,
+            false,
         )
         .await?
         .as_ref()
@@ -599,6 +600,7 @@ impl Engine {
         view: &RunView,
         origin: SummaryOrigin,
         ports: &dyn crate::ports::DriverPorts,
+        continuing: bool,
     ) -> Result<Option<CompactedContext>, RunError> {
         let original = self.store.model_attempt(origin.run, origin.attempt).await?;
         if let Some(reference) = &view.baseline {
@@ -728,7 +730,15 @@ impl Engine {
                 None => CheckpointMode::PreTurn,
             }
         };
-        let memory_projection = ports.refresh_memory_for_compaction(view).await?;
+        let (memory_projection, work_facts_delta) =
+            tokio::try_join!(ports.refresh_memory_for_compaction(view), async {
+                if !continuing || matches!(mode, CheckpointMode::Standalone) {
+                    return Ok(None);
+                }
+                let replays_input =
+                    matches!(mode, CheckpointMode::PreTurn) || origin.run != view.run;
+                ports.work_facts_for_compaction(view, replays_input).await
+            })?;
         let compacted = CompactedContext {
             summary_origin: (origin.run != view.run).then_some(origin),
             source_capture: request.source_capture,
@@ -742,6 +752,7 @@ impl Engine {
             },
             native,
             memory_projection,
+            work_facts_delta,
         };
         compacted.validate().map_err(unsupported)?;
         Ok(Some(compacted))

@@ -3427,6 +3427,143 @@ async fn launch_baka(rig: &Rig, sdk: &Client, label: &str) -> Result<(String, Va
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_baka_recovers_work_facts_and_only_delivers_changed_choices() {
+    configured_case("antigravity", "Baka work facts", async |rig, anchor, sdk, _| {
+        let (session, seed) = launch_baka(rig, &sdk, "ACP-baka-choice").await?;
+        terminal_state(&sdk, &session, &seed, "completed").await?;
+        let slept = rig.controller.event("ACP-baka-choice", "slept").await?;
+        let (_, receipt) = slept["text"].as_str().and_then(|text| text.split_once("\nchoices="))
+            .ok_or("missing choice receipt")?;
+        let receipt: Value = serde_json::from_str(receipt).map_err(|e| e.to_string())?;
+        assert_eq!(receipt, json!([{"choiceId":"release","sequence":1}]));
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title":"Release review","automaticTitle":false,"labels":[],
+                "workspace":{"kind":"directory","path":rig.sandbox.workspace},
+                "backend":{"kind":"executor","selection":{"executor":"external",
+                    "settings":{"runtime":"antigravity","model":"default"}}}
+            }),
+        )
+        .await?;
+        let worker = created["session"]["id"].as_str().ok_or("missing worker")?;
+        mutate(
+            &sdk,
+            "agent",
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":worker,"mode":"direct"}),
+        )
+        .await?;
+
+        let label = "ACP-baka-work";
+        let run = send_native(&sdk, &session, label, "Review", false).await?;
+        let ready = rig.controller.event(label, "ready").await?;
+        let text = ready["text"].as_str().ok_or("missing ACP prompt")?;
+        let (input, facts) = text.split_once("<work_facts_delta>\n").ok_or("missing work facts")?;
+        assert!(input.contains(label), "{text}");
+        let (work, cards) = facts.split_once("<open_choices>\n").ok_or("missing choices")?;
+        assert!(work.contains(worker) && work.trim_end().ends_with("</work_facts_delta>"), "{text}");
+        let (cards, _) = cards.split_once("\n</open_choices>").ok_or("incomplete choices")?;
+        let cards: Vec<Value> = serde_json::from_str(cards).map_err(|e| e.to_string())?;
+        let [card] = cards.as_slice() else {
+            return Err(format!("expected one open choice in {text}"));
+        };
+        assert_eq!(card["sequence"], 1);
+        assert_eq!(card["choices"]["id"], "release");
+        assert_eq!(card["choices"]["prompt"], "Publish now?");
+        assert_eq!(card["choices"]["allowOther"], false);
+        assert_eq!(card["choices"]["options"][0]["label"], "Publish");
+        let stopped = mutate(
+            &sdk,
+            "agent",
+            "stop",
+            json!({"sessionId":session,"runId":run}),
+        )
+        .await?;
+        assert_eq!(stopped["requested"], true, "{stopped}");
+        terminal_state(&sdk, &session, &run, "cancelled").await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].quit(anchor).await?;
+        let (_reopened, sdk) = rig.start().await?;
+        let followup = "ACP-steer-baka-review";
+        let next = send_native(&sdk, &session, followup, "Review again", false).await?;
+        let resumed = rig.controller.event(followup, "ready").await?;
+        assert_eq!(resumed["thread"], ready["thread"]);
+        let current = resumed["text"]
+            .as_str()
+            .and_then(|text| text.split_once(followup))
+            .ok_or("missing followup prompt")?
+            .1;
+        assert!(!current.contains("<work_facts_delta>"), "{current}");
+        assert!(!current.contains("<open_choices>"), "{current}");
+        assert!(!current.contains("Publish now?"), "{current}");
+        terminal_state(&sdk, &session, &next, "completed").await?;
+
+        let history_tail = || query(
+            &sdk,
+            "agent",
+            "history",
+            json!({"sessionId":session,"position":{"kind":"tail"},"includeThinking":false}),
+        );
+        let history = history_tail().await?;
+        let chunks = history["chunks"].as_array().ok_or("missing history")?;
+        let inputs: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| {
+                chunk["role"] == "user" && (chunk["runId"] == run || chunk["runId"] == next)
+            })
+            .collect();
+        let [user, facts, resumed_user] = inputs.as_slice() else {
+            return Err(format!("unexpected Baka inputs: {history}"));
+        };
+        let id = user["messageId"].as_str().ok_or("missing user id")?;
+        let body = user["text"].as_str().ok_or("missing user text")?;
+        assert!(
+            input.contains(&format!("[userMessageId: {id}]\n{body}")),
+            "{text}"
+        );
+        assert_eq!(facts["origin"]["kind"], "work_facts_delta", "{history}");
+        assert_eq!(facts["runId"], run, "{history}");
+        assert_ne!(facts["messageId"], id, "{history}");
+        let delta = facts["text"].as_str().ok_or("missing work facts")?;
+        assert!(delta.contains(worker) && delta.contains("<open_choices>"), "{history}");
+        assert_eq!(text.matches(delta).count(), 1, "{text}");
+        assert_eq!(resumed_user["runId"], next, "{history}");
+
+        let dismissed = mutate(
+            &sdk, "agent", "dismissBakaChoice",
+            json!({"sessionId":session,"sequence":card["sequence"],"choiceId":card["choices"]["id"]}),
+        ).await?;
+        assert_eq!(dismissed["kind"], "dismissed", "{dismissed}");
+        let observed = query(&sdk, "agent", "observe", json!({"sessionId":session})).await?;
+        assert_eq!(observed["latestRunId"], next, "{observed}");
+
+        let label = "ACP-steer-baka-cleared";
+        let cleared = send_native(&sdk, &session, label, "Check release", false).await?;
+        let prompt = rig.controller.event(label, "ready").await?;
+        let current = prompt["text"].as_str().and_then(|text| text.split_once(label))
+            .ok_or("missing prompt after dismissal")?.1;
+        let empty = "<open_choices>\n[]\n</open_choices>";
+        assert_eq!(current.matches(empty).count(), 1, "{current}");
+        assert!(!current.contains("<work_facts_delta>"), "{current}");
+        terminal_state(&sdk, &session, &cleared, "completed").await?;
+        let history = history_tail().await?;
+        let cleared_facts: Vec<_> = history["chunks"].as_array().ok_or("missing history")?
+            .iter()
+            .filter(|chunk| chunk["runId"] == cleared && chunk["origin"]["kind"] == "work_facts_delta")
+            .map(|chunk| chunk["text"].as_str())
+            .collect();
+        assert_eq!(cleared_facts, [Some(empty)], "{history}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_baka_concurrent_sleep_sends_only_one_reply() {
     configured_case("antigravity", "concurrent sleep", async |rig, _, sdk, _| {
         let (session, run) = launch_baka(rig, &sdk, "ACP-racing-sleep").await?;

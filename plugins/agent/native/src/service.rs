@@ -1125,6 +1125,72 @@ impl Handler for Agent {
                     .complete(&context)
                     .map_err(HandlerError::from)
             }),
+            "bakaWorkItems" => json_rpc(&mut args, |owner, input, _| async move {
+                let _: BakaWorkItemsRead = decode(input)?;
+                encode(owner.baka_work_items().await?)
+            }),
+            "changeBakaWorkItem" => box_rpc(&mut args, |owner, input, context| async move {
+                if context.scope().identity.agent().is_some() {
+                    return Err(HandlerError::from("baka_work_user_action_required"));
+                }
+                let request = context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .change_baka_work_item(
+                        decode(input).map_err(HandlerError::from)?,
+                        request.operation,
+                    )
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
+            "watchBakaWorkItems" => json_rpc(&mut args, |owner, input, context| async move {
+                use futures_util::{StreamExt, stream::FuturesUnordered};
+                use maka_event_log::{CommitTopic, SessionSubscription};
+
+                let _: BakaWorkItemsRead = decode(input)?;
+                let mut baka = owner.baka_changes();
+                let mut watches = owner.store.subscribe_topic(CommitTopic::BakaWatches);
+                let mut previous = None;
+                loop {
+                    watches.borrow_and_update();
+                    let mut sessions = owner
+                        .baka_work_session_ids()
+                        .await?
+                        .into_iter()
+                        .map(|id| owner.store.subscribe_session(&id))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?;
+                    loop {
+                        baka.borrow_and_update();
+                        for session in &mut sessions {
+                            session.borrow_and_update();
+                        }
+                        let snapshot = owner.baka_work_items().await?;
+                        if previous.as_ref() != Some(&snapshot) {
+                            context.emit(encode(&snapshot)?).await?;
+                            previous = Some(snapshot);
+                        }
+                        let mut changes: FuturesUnordered<_> = sessions
+                            .iter_mut()
+                            .map(SessionSubscription::changed)
+                            .collect();
+                        tokio::select! {
+                            biased;
+                            _ = context.scope().cancellation.cancelled() => return Err("baka_observation_cancelled".into()),
+                            result = watches.changed() => {
+                                result.map_err(|error| error.to_string())?;
+                                break;
+                            }
+                            result = baka.changed() => result.map_err(|_| "baka_observation_closed")?,
+                            Some(result) = changes.next() => result.map_err(|error| error.to_string())?,
+                        }
+                    }
+                }
+            }),
             "bakaOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.baka_outbox(&decode(input)?).await?)
             }),

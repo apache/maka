@@ -2738,11 +2738,10 @@ fn commit_changes(
         let compacted_in_run = facts
             .iter()
             .any(|f| matches!(f.fact, Fact::ContextCompacted { .. }));
-        // Only completed ordinary Model runs without memory_projection can reuse the
-        // wire-prefix prediction path; skip retaining requestContents for all other runs.
         let retain_prediction_step = matches!(terminal, Terminal::Completed)
             && matches!(view.spec.backend, BackendSpec::Model { .. })
             && view.spec.memory_projection.is_none()
+            && view.spec.work_facts_delta.is_none()
             && !matches!(
                 view.spec.trigger,
                 Trigger::ContextCompact | Trigger::HistorySource

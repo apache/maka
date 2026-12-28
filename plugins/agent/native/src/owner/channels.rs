@@ -214,8 +214,6 @@ impl SupervisorBackoff {
 #[serde(rename_all = "camelCase")]
 struct ChannelWorkerSessionMeta {
     #[serde(default)]
-    parent_session_id: Option<String>,
-    #[serde(default)]
     title: String,
 }
 
@@ -1841,9 +1839,7 @@ impl Owner {
             }
         }
         let mut worker_titles: HashMap<String, Option<String>> = HashMap::new();
-        if let Some(baka) = &baka_session
-            && !candidate_workers.is_empty()
-        {
+        if !candidate_workers.is_empty() {
             let mut watched_candidates = Vec::new();
             for worker in candidate_workers {
                 if self
@@ -1862,9 +1858,7 @@ impl Owner {
                     .await
                     .map_err(|_| "agent_store_unavailable")?;
                 for (worker, stored) in stored_sessions {
-                    if !stored.archived
-                        && stored.configuration.parent_session_id.as_deref() == Some(baka.as_str())
-                    {
+                    if !stored.archived {
                         let raw_title = stored.configuration.title;
                         let title = (!raw_title.trim().is_empty()).then_some(raw_title);
                         worker_titles.insert(worker, title);
@@ -3155,18 +3149,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(request.tools.iter().map(|t| t.name.clone()).collect());
-        let latest = request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| {
-                message.role == NormalizedRole::User
-                    && !message
-                        .text
-                        .trim_start()
-                        .starts_with(crate::owner::baka::OPEN_CHOICES_TRANSIENT_PREFIX)
-            })
-            .map_or("", |message| message.text.as_str());
+        let latest = crate::owner::settings_test_support::last_baka_user(request);
         let last = request.messages.last();
         if latest.contains(r#""kind":"room_space""#) {
             return TurnPlan::text("Observed").finish(FinishReason::Stop);
@@ -3420,7 +3403,7 @@ mod tests {
                 json!({ "id": "manual_dns", "reason": "Handled automatically" }),
             );
         }
-        if latest.contains("check quiet open tail") {
+        if latest.contains("check choices") {
             return tool_call(format!("sleep-quiet-{n}"), "sleep", json!({}));
         }
         if latest.contains("send inline choice single") {
@@ -8049,6 +8032,7 @@ mod tests {
                     mcp_revision: None,
                     compaction_prompt: None,
                     memory_projection: None,
+                    work_facts_delta: None,
                     memory_admission: Default::default(),
                     automatic_memory_epoch: None,
                     system_prompt: reference.clone(),
@@ -8787,35 +8771,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_owner_baka_action_queue_ephemeral_tail_dismiss_and_continue_run() {
+    async fn real_owner_baka_choice_snapshots_survive_tool_continuation_and_dismissal() {
+        use crate::owner::settings_test_support::assert_choice_receipt;
+
+        fn snapshots(messages: &[(NormalizedRole, String)]) -> Vec<Value> {
+            messages
+                .iter()
+                .filter(|(role, text)| {
+                    *role == NormalizedRole::User && text.contains("<open_choices>")
+                })
+                .map(|(_, text)| {
+                    let (origin, body) = text.split_once('\n').unwrap();
+                    assert!(origin.ends_with(r#"{"kind":"work_facts_delta"}]"#));
+                    let data = body
+                        .strip_prefix("<open_choices>\n")
+                        .unwrap()
+                        .strip_suffix("\n</open_choices>")
+                        .unwrap();
+                    serde_json::from_str(data).unwrap()
+                })
+                .collect()
+        }
+
         let script = Arc::new(Script::default());
         let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services) = h.open_host().await;
         let baka = open_baka(&services).await;
+        let turn = async |message: &str| {
+            let start = script.recorded_requests.lock().unwrap().len();
+            let sent = gateway_mutate(
+                &services,
+                "send",
+                json!({"sessionId": baka, "message": message, "backend": h.backend}),
+            )
+            .await;
+            wait_baka_run_completed(&services, &baka, sent["messageId"].as_str().unwrap()).await;
+            start
+        };
+        let open = async || {
+            gateway_query(
+                &services,
+                "bakaOutbox",
+                json!({"sessionId": baka, "limit": 0}),
+            )
+            .await["openChoices"]
+                .take()
+        };
 
-        // Turn 1: empty openChoices injects 0 tokens; Baka holds DismissChoice and sends 1-option card.
-        let s1 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": baka, "message": "send single action card", "backend": h.backend }),
-        )
-        .await;
+        let first = turn("send single action card").await;
         wait_baka_outbox_past(&services, &baka, 0).await;
-        wait_baka_run_completed(&services, &baka, s1["messageId"].as_str().unwrap()).await;
+        let cards = open().await;
+        assert_eq!(cards[0]["sequence"], 1);
+        assert_eq!(cards[0]["choices"]["id"], "manual_dns");
+        assert_eq!(cards[0]["choices"]["allowOther"], false);
+        assert_eq!(
+            cards[0]["choices"]["options"],
+            json!([{"id":"done","label":"Done"}])
+        );
+        let mut history = vec![cards];
         {
             let reqs = script.recorded_requests.lock().unwrap();
             let tools = script.recorded_tools.lock().unwrap();
-            assert!(tools[0].iter().any(|t| t == "DismissChoice"));
-            assert!(
-                !reqs[0]
-                    .iter()
-                    .any(|(_, t)| t.contains(crate::owner::baka::OPEN_CHOICES_TRANSIENT_PREFIX))
-            );
+            assert!(tools[first].iter().any(|t| t == "DismissChoice"));
+            assert!(snapshots(&reqs[first]).is_empty());
+            let receipt = reqs[first + 1].last().unwrap();
+            assert_eq!(receipt.0, NormalizedRole::Tool);
+            assert_choice_receipt(&receipt.1, "manual_dns", 1);
         }
 
-        // Manual continueRun while an open choice card exists must skip ephemeral tail on the
-        // replay-claim admission step and succeed cleanly.
         let observed = gateway_query(&services, "observe", json!({ "sessionId": baka })).await;
         let source_run = observed["latestRunId"].as_str().expect("latestRunId");
         let execution = gateway_query(
@@ -8858,49 +8882,57 @@ mod tests {
         }
         assert!(cont_done, "continueRun did not complete in time");
 
-        // Turn 2: non-empty openChoices injects ephemeral tail on Initial step, closes via
-        // DismissChoice, and preserves wire_prefix reuse on ToolContinuation.
+        assert!(
+            script.recorded_requests.lock().unwrap()[first..]
+                .iter()
+                .all(|request| snapshots(request).is_empty())
+        );
         let _ = crate::owner::driver_model::take_session_prefix_stats(&baka);
-        let req_before_s2 = script.recorded_requests.lock().unwrap().len();
-        let s2 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": baka, "message": "dismiss dns via tool", "backend": h.backend }),
-        )
-        .await;
-        wait_baka_run_completed(&services, &baka, s2["messageId"].as_str().unwrap()).await;
+        let dismiss = turn("dismiss dns via tool").await;
         {
             let reqs = script.recorded_requests.lock().unwrap();
-            let init_tail = reqs[req_before_s2].last().expect("turn 2 tail");
-            assert_eq!(init_tail.0, NormalizedRole::User);
+            let initial = &reqs[dismiss];
+            let continuation = &reqs[dismiss + 1];
+            let tail = initial.last().unwrap();
+            assert_eq!(tail.0, NormalizedRole::User);
+            assert!(tail.1.ends_with("</open_choices>"));
+            assert_eq!(snapshots(initial), history);
+            assert!(continuation.starts_with(initial));
+            assert_eq!(snapshots(continuation), history);
+            let result = continuation.last().unwrap();
+            assert_eq!(result.0, NormalizedRole::Tool);
             assert!(
-                init_tail
+                result
                     .1
-                    .contains(crate::owner::baka::OPEN_CHOICES_TRANSIENT_PREFIX)
-                    && init_tail.1.contains("id=manual_dns seq=1"),
-                "{init_tail:?}"
-            );
-            assert!(
-                !reqs[req_before_s2 + 1]
-                    .iter()
-                    .any(|(_, t)| t.contains(crate::owner::baka::OPEN_CHOICES_TRANSIENT_PREFIX))
+                    .contains("Dismissed open choice 'manual_dns' (seq 1)")
             );
         }
         let prefix_stats = crate::owner::driver_model::take_session_prefix_stats(&baka);
         assert!(
             prefix_stats.wire_hits >= 1 && prefix_stats.wire_misses == 0,
-            "ephemeral open_choices tail must hit wire_prefix without misses: {prefix_stats:?}"
+            "choice snapshot must hit wire_prefix without misses: {prefix_stats:?}"
         );
 
-        // Turn 3: publish a fresh card with reused id, then dismiss via user RPC without waking Baka.
-        let s3 = gateway_mutate(
-            &services,
-            "send",
-            json!({ "sessionId": baka, "message": "send single action card", "backend": h.backend }),
-        )
-        .await;
+        let reused = turn("send single action card").await;
         wait_baka_outbox_past(&services, &baka, 1).await;
-        wait_baka_run_completed(&services, &baka, s3["messageId"].as_str().unwrap()).await;
+        history.push(json!([]));
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert_eq!(snapshots(&reqs[reused]), history);
+            assert_eq!(snapshots(&reqs[reused + 1]), history);
+            let receipt = reqs[reused + 1].last().unwrap();
+            assert_eq!(receipt.0, NormalizedRole::Tool);
+            assert_choice_receipt(&receipt.1, "manual_dns", 2);
+        }
+        let cards = open().await;
+        assert_eq!(cards[0]["sequence"], 2);
+        assert_eq!(cards[0]["choices"]["id"], "manual_dns");
+        history.push(cards);
+        let shown = turn("check choices").await;
+        assert_eq!(
+            snapshots(&script.recorded_requests.lock().unwrap()[shown]),
+            history
+        );
 
         let calls_before_rpc = script.calls.load(Ordering::SeqCst);
         let dismissed = gateway_mutate(
@@ -8934,13 +8966,22 @@ mod tests {
         assert_eq!(late_resp["resolution"]["dismissedBy"], "user");
         assert_eq!(script.calls.load(Ordering::SeqCst), calls_before_rpc);
 
-        let outbox = gateway_query(
-            &services,
-            "bakaOutbox",
-            json!({ "sessionId": baka, "after": 0, "limit": 0 }),
-        )
-        .await;
-        assert!(outbox["openChoices"].as_array().is_none_or(Vec::is_empty));
+        assert!(open().await.as_array().is_none_or(Vec::is_empty));
+        history.push(json!([]));
+        let closed = turn("check choices after dismissal").await;
+        let unchanged = turn("check choices again").await;
+        {
+            let reqs = script.recorded_requests.lock().unwrap();
+            assert_eq!(snapshots(&reqs[closed]), history);
+            assert_eq!(snapshots(&reqs[unchanged]), history);
+            assert!(
+                reqs[unchanged]
+                    .last()
+                    .unwrap()
+                    .1
+                    .ends_with("check choices again")
+            );
+        }
 
         retire(&host).await;
         h.finish(mock).await;

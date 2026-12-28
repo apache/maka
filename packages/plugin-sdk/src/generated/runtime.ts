@@ -1986,6 +1986,37 @@ export type PricingMutation =
  */
 export type LanguagePreference = string;
 export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
+export type BakaAvatar =
+  | {
+      kind: 'preset';
+      shape: BakaAvatarShape;
+      color: BakaAvatarColor;
+    }
+  | {
+      kind: 'custom';
+      defaultAsset: string;
+      workingAsset?: string | null;
+      waitingAsset?: string | null;
+      errorAsset?: string | null;
+    };
+export type BakaAvatarShape =
+  | 'classic'
+  | 'cloud'
+  | 'ghost'
+  | 'cat'
+  | 'sprout'
+  | 'pebble'
+  | 'flower'
+  | 'robot';
+export type BakaAvatarColor =
+  | 'sky'
+  | 'coral'
+  | 'mint'
+  | 'amber'
+  | 'grape'
+  | 'teal'
+  | 'berry'
+  | 'slate';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -2082,6 +2113,10 @@ export type SettingsPreferencesMutation =
       kind: 'personalization';
       displayName: string;
       avatar?: ProfileAvatar | null;
+    }
+  | {
+      kind: 'baka_appearance';
+      bakaAppearance: BakaAppearance;
     }
   | {
       kind: 'memory';
@@ -2868,6 +2903,7 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type AgentWorkMode = 'delegated' | 'direct';
 export type SpaceId = string;
 export type PackageRef2 = string;
 export type AuthorityPlacement =
@@ -5049,6 +5085,9 @@ export type MessageOrigin =
       kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
+    }
+  | {
+      kind: 'work_facts_delta';
     }
   | {
       kind: 'discovery_report';
@@ -7665,6 +7704,7 @@ export interface SettingsAssistantPreferences {
   revision: number;
   displayName: string;
   avatar?: ProfileAvatar | null;
+  bakaAppearance: BakaAppearance;
   workspaceInstructions: boolean;
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
@@ -7693,6 +7733,10 @@ export interface MessagePredictionSettings {
    * Optional native model used for predictions in external executor sessions.
    */
   fallbackModel?: ModelSelection | null;
+}
+export interface BakaAppearance {
+  displayName?: string | null;
+  avatar: BakaAvatar;
 }
 export interface MemoryPolicy {
   enabled: boolean;
@@ -8426,6 +8470,7 @@ export interface AgentCreate {
    */
   incognito?: boolean;
   kind?: AgentSessionKind;
+  bakaWorkMode?: AgentWorkMode | null;
   layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.

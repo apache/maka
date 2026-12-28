@@ -29,6 +29,29 @@ pub enum WithdrawalResult {
     Cancelled,
 }
 
+/// User turns since the last worker observation. A single publication can
+/// cover several runs, and a run can consume several user messages.
+#[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkUserProgress {
+    pub turns: u64,
+    #[schemars(length(max = 160))]
+    pub preview: String,
+}
+
+impl WorkUserProgress {
+    pub fn append(&mut self, text: &str, turns: u64) {
+        const LIMIT: usize = 160;
+        self.turns = self.turns.saturating_add(turns);
+        if !self.preview.is_empty() {
+            self.preview.push('\n');
+        }
+        self.preview.extend(text.chars().take(LIMIT));
+        if let Some((index, ch)) = self.preview.char_indices().rev().nth(LIMIT) {
+            self.preview.drain(..index + ch.len_utf8());
+        }
+    }
+}
+
 /// Trusted producer attribution, preserved independently of editable content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(
@@ -83,6 +106,7 @@ pub enum MessageOrigin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<crate::durable::RunId>,
     },
+    WorkFactsDelta {},
     /// A scheduled investigation submitted findings for Baka to review.
     DiscoveryReport {
         session_id: String,
@@ -179,6 +203,7 @@ impl MessageOrigin {
             | Self::RoomSpace { .. }
             | Self::CrossRoot { .. }
             | Self::BakaWorker { .. }
+            | Self::WorkFactsDelta {}
             | Self::DiscoveryReport { .. }
             | Self::Discovery { .. } => {}
         }
@@ -293,9 +318,18 @@ impl MessageOrigin {
                 }
                 Ok(())
             }
-            Self::BakaWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
-                crate::interaction::entity_id(session_id)
+            Self::BakaWorker { session_id, .. } => {
+                let Some(path) = session_id.strip_prefix("maka://root/") else {
+                    return crate::interaction::entity_id(session_id);
+                };
+                let (root, worker) = path
+                    .split_once("/session/")
+                    .ok_or("Invalid worker Session URI")?;
+                crate::interaction::entity_id(root)?;
+                crate::interaction::entity_id(worker)
             }
+            Self::DiscoveryReport { session_id } => crate::interaction::entity_id(session_id),
+            Self::WorkFactsDelta {} => Ok(()),
         }
     }
 }
@@ -553,6 +587,31 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
             .get_or_insert_with(Vec::new)
             .extend_from_slice(source);
     }
+}
+
+#[test]
+fn only_baka_worker_accepts_a_qualified_session_identity() {
+    let worker = |id: &str| MessageOrigin::BakaWorker {
+        session_id: id.into(),
+        run_id: None,
+    };
+    let uri = "maka://root/peer_1/session/task-2";
+    assert_eq!(worker("task-2").validate(), Ok(()));
+    assert_eq!(worker(uri).validate(), Ok(()));
+    for invalid in [
+        "maka://session/task-2",
+        "maka://root//session/task-2",
+        "maka://root/peer_1/session/",
+        "maka://root/peer_1/session/task-2/",
+        "maka://root/peer_1/session/task-2?through=3",
+        "maka://root/peer_1/session/task-2/attachments/file",
+    ] {
+        assert!(worker(invalid).validate().is_err(), "{invalid}");
+    }
+    let report = MessageOrigin::DiscoveryReport {
+        session_id: uri.into(),
+    };
+    assert!(report.validate().is_err());
 }
 
 #[cfg(test)]

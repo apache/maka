@@ -376,6 +376,13 @@ async function terminal(status) {
 }
 const sleepUsage = { inputTokens: 1200, outputTokens: 120, thoughtTokens: 70, totalTokens: 1320 };
 
+function submittedJob(text) {
+  const marker = 'MAKA_EXTERNAL_CASE ';
+  const start = text.lastIndexOf(marker + '{"');
+  if (start < 0) throw Error('Missing task in prompt');
+  return JSON.parse(text.slice(start + marker.length).split('\n')[0]);
+}
+
 async function acp(id, method, params) {
   if (method === 'initialize') {
     const systemPromptAppend = !existsSync(
@@ -420,9 +427,7 @@ async function acp(id, method, params) {
       turn = id;
       return record('ready', { thread, promptId: id, text, held: true });
     }
-    const start = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
-    if (start === -1) throw Error('Missing task in ACP prompt');
-    const submitted = JSON.parse(text.slice(start + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
+    const submitted = submittedJob(text);
     if (job) {
       if (job.label !== 'ACP-goal' || submitted.label !== 'ACP-goal-resumed')
         throw Error('Duplicate ACP task prompt');
@@ -460,9 +465,24 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
-    if (['ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(job.label)) {
+    if (
+      ['ACP-baka-choice', 'ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(
+        job.label,
+      )
+    ) {
+      const message =
+        job.label === 'ACP-baka-choice'
+          ? {
+              text: 'Release review',
+              choices: {
+                id: 'release',
+                prompt: 'Publish now?',
+                options: [{ id: 'yes', label: 'Publish' }],
+              },
+            }
+          : { text: 'All done.' };
       const result = await callTool('sleep', {
-        reply: { messageId: job.label, messages: [{ text: 'All done.' }] },
+        reply: { messageId: job.label, messages: [message] },
       });
       await record('slept', { text: result.content[0].text });
       if (job.label === 'ACP-baka-cancel') {
@@ -836,10 +856,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       if (method === 'turn/start') {
         if (turn || params.threadId !== thread) throw Error('Duplicate or wrong turn');
-        const text = params.input.find((part) => part.type === 'text').text,
-          marker = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
-        if (marker < 0) throw Error('Missing closed test input');
-        job = JSON.parse(text.slice(marker + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
+        const text = params.input.find((part) => part.type === 'text').text;
+        job = submittedJob(text);
         if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait'].includes(job.label))
           throw Error('Unknown test scenario');
         turn = randomUUID();

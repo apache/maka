@@ -22,7 +22,7 @@ use maka_agent_facts::{
     artifact::ToolReturn,
     cells::{CellEvent, CellId, CellReturnedResult, StoredCellReturn},
     executor::Output,
-    input::RunInput,
+    input::{DeliveredMessage, RunInput},
     model::{ModelPart, TextKind, ToolInput},
     tool_output::{
         AcceptedToolResult, CellFinalEvidence, DurableToolProjection, OperationProjection,
@@ -2998,6 +2998,7 @@ fn project(
         Rule::Admission => {
             let input: RunInput =
                 serde_json::from_slice(&exact(c, fact.run, &spec.input, layout)?)?;
+            let delta_ordinal = crate::session_history::admission_input_count(&input);
             match input {
                 RunInput::Message {
                     content,
@@ -3079,6 +3080,32 @@ fn project(
                 | RunInput::CheckpointHandoff { .. }
                 | RunInput::ContextCompact { .. }
                 | RunInput::HistorySource { .. } => {}
+            }
+            if let Some(reference) = &spec.work_facts_delta {
+                let delta: DeliveredMessage =
+                    with_owned_bytes(c, fact.run, reference, layout, |bytes| {
+                        Ok(serde_json::from_slice(bytes)?)
+                    })?;
+                delta.validate().map_err(invalid)?;
+                let mut indexed = input_message(
+                    spec,
+                    fact,
+                    sequence,
+                    delta_ordinal,
+                    delta.message_id,
+                    delta.content,
+                    reference.clone(),
+                );
+                indexed.origin = delta.origin;
+                insert(
+                    c,
+                    spec,
+                    fact,
+                    indexed,
+                    layout,
+                    &mut fts,
+                    state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                )?;
             }
             return Ok(());
         }

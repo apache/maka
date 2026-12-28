@@ -18,7 +18,11 @@
  */
 
 use super::*;
-use maka_agent_facts::{input::MessageInput, message::MessageOrigin, model::ToolInput};
+use maka_agent_facts::{
+    input::{DeliveredMessage, MessageInput},
+    message::MessageOrigin,
+    model::ToolInput,
+};
 use wire::{Chunk, HistoryField, Role, SourceField};
 
 mod cells;
@@ -645,12 +649,12 @@ enum HistoryInput {
     Code(String),
 }
 
-impl From<maka_agent_facts::message::RootSourceMessage> for HistoryInput {
-    fn from(source: maka_agent_facts::message::RootSourceMessage) -> Self {
+impl From<DeliveredMessage> for HistoryInput {
+    fn from(message: DeliveredMessage) -> Self {
         Self::Message(Box::new(UserInput {
-            content: source.message.content,
-            id: source.message.message_id,
-            origin: source.message.origin,
+            content: message.content,
+            id: message.message_id,
+            origin: message.origin,
         }))
     }
 }
@@ -684,7 +688,7 @@ async fn read_input(
     cached: Option<&maka_agent_state::session_history::RunSource>,
 ) -> Result<Option<HistoryInput>, String> {
     if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
-        return Ok(Some(message.into()));
+        return Ok(Some(message.message.into()));
     }
     let index = usize::try_from(ordinal).map_err(|_| "agent_history_ordinal_invalid")?;
     match &item.recorded.fact {
@@ -702,6 +706,13 @@ async fn read_input(
             };
             let input: RunInput =
                 data::content(reader, item.recorded.run, &source.spec.input).await?;
+            if let Some(reference) = &source.spec.work_facts_delta
+                && ordinal == maka_agent_state::session_history::admission_input_count(&input)
+            {
+                let delta: DeliveredMessage =
+                    data::content(reader, item.recorded.run, reference).await?;
+                return Ok(Some(delta.into()));
+            }
             Ok(match input {
                 RunInput::Message {
                     content,
@@ -720,7 +731,10 @@ async fn read_input(
                 }
                 RunInput::Message {
                     source_messages, ..
-                } => source_messages.into_iter().nth(index).map(Into::into),
+                } => source_messages
+                    .into_iter()
+                    .nth(index)
+                    .map(|src| src.message.into()),
                 RunInput::Code { source } if index == 0 => Some(HistoryInput::Code(source)),
                 _ => None,
             })
@@ -735,7 +749,7 @@ async fn read_input(
             };
             let source: maka_agent_facts::message::RootSourceMessage =
                 data::content(reader, item.recorded.run, reference).await?;
-            Ok(Some(source.into()))
+            Ok(Some(source.message.into()))
         }
         _ => Ok(None),
     }

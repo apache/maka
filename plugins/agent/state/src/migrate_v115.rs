@@ -3541,6 +3541,7 @@ mod tests {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: dummy_ref.clone(),
@@ -3868,6 +3869,7 @@ mod tests {
             native: None,
             summary_origin: None,
             memory_projection: None,
+            work_facts_delta: None,
         };
         let compacted_blob = ContentBlob::json(&compacted).unwrap();
         let compacted_cid = compacted_blob.store(&db).unwrap();
@@ -4387,6 +4389,7 @@ mod tests {
             mcp_revision: None,
             compaction_prompt: None,
             memory_projection: None,
+            work_facts_delta: None,
             memory_admission: Default::default(),
             automatic_memory_epoch: None,
             system_prompt: dummy.clone(),

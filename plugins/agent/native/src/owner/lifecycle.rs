@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use super::cross_root::workers::WorkArchive;
 use super::scheduler::Retry;
 use super::*;
 use maka_agent_state::{SessionQuiescenceGuard, unarchived_descendants_in_tx};
@@ -242,6 +243,34 @@ impl Owner {
         input: ChangeSession,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<SessionChanged>, String> {
+        self.prepare_session_change(input, Vec::new(), None).await
+    }
+
+    pub(super) async fn prepare_session_change(
+        self: &Arc<Self>,
+        input: ChangeSession,
+        additional: Vec<String>,
+        work: Option<baka::WorkWrite>,
+    ) -> Result<NativeMutation<SessionChanged>, String> {
+        self.prepare_lifecycle(input, additional, work.map(LifecycleWork::Local))
+            .await
+    }
+
+    pub(super) async fn prepare_work_archive(
+        self: &Arc<Self>,
+        input: ChangeSession,
+        archive: WorkArchive,
+    ) -> Result<NativeMutation<SessionChanged>, String> {
+        self.prepare_lifecycle(input, Vec::new(), Some(LifecycleWork::Remote(archive)))
+            .await
+    }
+
+    async fn prepare_lifecycle(
+        self: &Arc<Self>,
+        input: ChangeSession,
+        additional: Vec<String>,
+        work: Option<LifecycleWork>,
+    ) -> Result<NativeMutation<SessionChanged>, String> {
         if !self.owns(&input.session_id) {
             return Ok(session_rejected(Rejection::SessionUnavailable));
         }
@@ -269,7 +298,7 @@ impl Owner {
                     .await
                     .map_err(|error| error.to_string())?
             } else {
-                Vec::new()
+                additional.clone()
             };
             let mut lock_ids = BTreeSet::new();
             lock_ids.insert(input.session_id.clone());
@@ -371,6 +400,7 @@ impl Owner {
         }
         let writer = guard.data_writer().clone();
         let statement = SessionLifecycle {
+            work,
             owner: self.clone(),
             guard,
             additional_guards,
@@ -719,7 +749,13 @@ impl Owner {
         }
     }
 }
+enum LifecycleWork {
+    Local(baka::WorkWrite),
+    Remote(WorkArchive),
+}
+
 struct SessionLifecycle {
+    work: Option<LifecycleWork>,
     guard: SessionQuiescenceGuard,
     additional_guards: Vec<SessionQuiescenceGuard>,
     ordered: Vec<Arc<runs::Ordered>>,
@@ -849,12 +885,27 @@ impl Statement for SessionLifecycle {
             for extra in &self.additional_guards {
                 extra.validate(connection)?;
             }
-            if let Some((prefix, root)) = &self.cascade_root
-                && !unarchived_descendants_in_tx(connection, prefix, root)?.is_empty()
-            {
-                return Err(StoreError::SessionBusy);
+            if let Some((prefix, root)) = &self.cascade_root {
+                if !unarchived_descendants_in_tx(connection, prefix, root)?.is_empty() {
+                    return Err(StoreError::SessionBusy);
+                }
+                let result =
+                    self.owner
+                        .retire_baka_work(connection, root, self.guard.data_writer())?;
+                (result.changed, result.notification, Vec::new())
+            } else {
+                match &self.work {
+                    Some(LifecycleWork::Local(work)) => {
+                        let result = work.execute(connection)?;
+                        (result.changed, result.notification, Vec::new())
+                    }
+                    Some(LifecycleWork::Remote(archive)) => {
+                        archive.record(connection)?;
+                        (true, Notification::NONE, Vec::new())
+                    }
+                    None => (false, Notification::NONE, Vec::new()),
+                }
             }
-            (false, Notification::NONE, Vec::new())
         };
         Ok(Prepared {
             value: (

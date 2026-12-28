@@ -1,0 +1,1344 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+mod remote;
+
+use super::wake::{WATCH_PREFIX, Watch, watch_key};
+use super::*;
+use crate::owner::{cross_root as roots, send::NativeMutation};
+use maka_agent_api::contract::cross_root::{WorkSnapshot, WorkUpdate};
+use maka_agent_facts::durable::{FactId, RunId, Terminal};
+use maka_agent_facts::message::WorkUserProgress;
+use maka_agent_state::cross_root::{Inbox, Outgoing, WorkRoute, WorkTarget};
+use maka_agent_state::session_catalog::SessionProgress;
+use maka_event_log::{
+    CommitTopic, StoreError as RootError,
+    root_store::DataWriter,
+    writeback::{Notification, Prepared, Statement},
+};
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const ITEMS: &str = "work_item/";
+const CURSORS: &str = "cursor/";
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkItemRecord {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    mode: WorkMode,
+    status_override: Option<WorkItemOverride>,
+    accepted_at_seq: Option<u64>,
+    members: BTreeSet<WorkMemberRef>,
+    choice_ids: BTreeMap<String, ChoiceRef>,
+    muted_needs_you: bool,
+    updated_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChoiceRef {
+    source: WorkMemberRef,
+    sequence: u64,
+}
+
+impl WorkItemRecord {
+    fn status(&self, sequence: u64) -> Option<WorkItemOverride> {
+        self.status_override.filter(|status| {
+            *status != WorkItemOverride::Accepted
+                || self.accepted_at_seq.is_some_and(|at| sequence <= at)
+        })
+    }
+
+    fn project(
+        self,
+        members: Vec<WorkMember>,
+        sequence: u64,
+        open_choices: Vec<BakaOpenChoice>,
+    ) -> WorkItem {
+        let status_override = self.status(sequence);
+        let needs_you = members.iter().any(|m| m.waiting || m.failed)
+            || !open_choices.is_empty()
+            || matches!(
+                status_override,
+                Some(WorkItemOverride::Proposed | WorkItemOverride::Blocked)
+            );
+        let bucket = if needs_you && !self.muted_needs_you {
+            WorkBucket::NeedsYou
+        } else if members.iter().any(|m| m.working) {
+            WorkBucket::InProgress
+        } else if status_override == Some(WorkItemOverride::Accepted) {
+            WorkBucket::Accepted
+        } else {
+            WorkBucket::ToReview
+        };
+        let updated_at = members
+            .iter()
+            .map(|m| m.updated_at)
+            .fold(self.updated_at, u64::max);
+        WorkItem {
+            id: self.id,
+            title: self.title.unwrap_or_else(|| members[0].title.clone()),
+            mode: self.mode,
+            bucket,
+            members,
+            status_override,
+            open_choices,
+            muted_needs_you: self.muted_needs_you,
+            updated_at,
+        }
+    }
+}
+
+impl Baka {
+    pub(super) async fn detach_mutations(
+        &self,
+        worker: &str,
+        revision: Option<u64>,
+        item_id: Option<&str>,
+    ) -> Result<Vec<Mutation>, StoreError> {
+        let mut changes = vec![Mutation {
+            key: watch_key(worker),
+            expected_revision: revision,
+            data: Data::Deleted,
+        }];
+        if let Some(id) = item_id {
+            let key = format!("{ITEMS}{id}");
+            let (rev, item) = self.read::<WorkItemRecord>(&key).await?;
+            let Some(mut item) = item else {
+                return Ok(changes);
+            };
+            let owner = self
+                .owner
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or(StoreError::Retired)?;
+            item.members.remove(
+                &owner
+                    .work_member(None, worker)
+                    .map_err(StoreError::Unavailable)?,
+            );
+            item.updated_at = now();
+            changes.push(if item.members.is_empty() {
+                Mutation {
+                    key,
+                    expected_revision: rev,
+                    data: Data::Deleted,
+                }
+            } else {
+                Self::mutation(key, rev, &item)?
+            });
+        }
+        Ok(changes)
+    }
+
+    async fn records<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, (Option<u64>, T)>, String> {
+        self.scan(prefix)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(key, revision, value)| Ok((key, (revision, value.map_err(|e| e.to_string())?))))
+            .collect()
+    }
+}
+
+impl Owner {
+    pub(in crate::owner) fn work_member(
+        &self,
+        root: Option<String>,
+        session: &str,
+    ) -> Result<WorkMemberRef, String> {
+        let (root, session_id) = roots::session_target(root, session)?;
+        roots::validate_id(&session_id)?;
+        Ok(WorkMemberRef {
+            root_id: root.unwrap_or_else(|| self.data_source.state_domain.clone()),
+            session_id,
+        })
+    }
+
+    // Published local watches use watch/<sessionId>.
+    pub(in crate::owner) fn member_key(&self, member: &WorkMemberRef) -> String {
+        if member.root_id == self.data_source.state_domain {
+            member.session_id.clone()
+        } else {
+            member.qualified_id()
+        }
+    }
+
+    fn work_id(&self, id: &str) -> Result<String, String> {
+        if id.starts_with("work_") {
+            Ok(id.into())
+        } else {
+            Ok(self.work_member(None, id)?.qualified_id())
+        }
+    }
+
+    async fn work_watches(&self) -> Result<BTreeMap<WorkMemberRef, (Option<u64>, Watch)>, String> {
+        self.baka
+            .records::<Watch>(WATCH_PREFIX)
+            .await?
+            .into_iter()
+            .map(|(key, entry)| Ok((self.work_member(None, &key)?, entry)))
+            .collect()
+    }
+
+    pub(crate) async fn baka_work_session_ids(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .baka
+            .watches()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(id, ..)| !id.starts_with("maka://root/"))
+            .map(|(id, ..)| id)
+            .collect())
+    }
+
+    pub(super) async fn forget_work(
+        &self,
+        worker: &str,
+        revision: Option<u64>,
+        item_id: Option<&str>,
+    ) -> Result<(), String> {
+        let mut write = self.work_write()?;
+        write.mutations = self
+            .baka
+            .detach_mutations(worker, revision, item_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        write
+            .writer
+            .clone()
+            .write(write)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn baka_work_items(&self) -> Result<BakaWorkItems, String> {
+        self.baka.load().await.map_err(|e| e.to_string())?;
+        let session_id = self
+            .active_baka_session(self.baka.session().as_deref())
+            .await?;
+        let Some(baka) = session_id.as_deref().filter(|_| self.settings.baka) else {
+            return Ok(BakaWorkItems {
+                session_id: None,
+                items: vec![],
+            });
+        };
+        let watches = self.work_watches().await?;
+        let mut records = self.baka.records::<WorkItemRecord>(ITEMS).await?;
+        let local = watches
+            .keys()
+            .filter(|r| r.root_id == self.data_source.state_domain)
+            .map(|r| r.session_id.clone())
+            .collect();
+        let mut sessions: BTreeMap<_, _> = self
+            .canonical_catalog()?
+            .progress(local)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|p| (p.record.metadata.id.clone(), p))
+            .collect();
+        let mut members = BTreeMap::<String, (u64, Vec<WorkMember>)>::new();
+        for (reference, (_, watch)) in &watches {
+            let (sequence, member) = if let Some(remote) = &watch.remote {
+                (
+                    remote.snapshot.output_sequence,
+                    remote.snapshot.member.clone(),
+                )
+            } else {
+                let Some(progress) = sessions.remove(&reference.session_id) else {
+                    continue;
+                };
+                let record = progress.record;
+                let waiting =
+                    record.status.blocked || record.status.pending_interaction_since.is_some();
+                let preview = record.last_message.as_ref().and_then(|m| m.preview.clone());
+                let session = crate::service::summary(self, record)?;
+                (
+                    progress.output_sequence,
+                    WorkMember {
+                        root_id: reference.root_id.clone(),
+                        session_id: session.id,
+                        title: session.title,
+                        adopted: watch.adopted,
+                        archived: session.archived,
+                        working: progress.queued || session.activity == SessionActivity::Working,
+                        waiting,
+                        failed: session.last_run_terminal == Some(Terminal::Failed),
+                        preview,
+                        updated_at: session.updated_at,
+                    },
+                )
+            };
+            let id = watch
+                .work_item_id
+                .clone()
+                .unwrap_or_else(|| reference.qualified_id());
+            if watch.work_item_id.is_none() {
+                records.insert(
+                    id.clone(),
+                    (
+                        None,
+                        WorkItemRecord {
+                            id: id.clone(),
+                            mode: watch.mode,
+                            ..Default::default()
+                        },
+                    ),
+                );
+            }
+            let (seq, group) = members.entry(id).or_default();
+            *seq = seq.saturating_add(sequence);
+            group.push(member);
+        }
+
+        let mut choices = BTreeMap::<String, Vec<BakaOpenChoice>>::new();
+        let mut linked = BTreeMap::<(u64, String), BTreeSet<String>>::new();
+        for (id, (_, item)) in &records {
+            for (choice, link) in &item.choice_ids {
+                if link.source.root_id == self.data_source.state_domain
+                    && link.source.session_id == baka
+                {
+                    linked
+                        .entry((link.sequence, choice.clone()))
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+        }
+        for card in self
+            .baka
+            .read_open_choices(baka)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let mut targets = linked
+                .remove(&(card.sequence, card.choices.id.clone()))
+                .unwrap_or_default();
+            if let Some(worker) = self
+                .baka
+                .outbox_message(baka, card.sequence)
+                .await?
+                .and_then(|m| m.worker_session_id)
+                && let Some((id, (_, watch))) =
+                    watches.get_key_value(&self.work_member(None, &worker)?)
+            {
+                targets.insert(
+                    watch
+                        .work_item_id
+                        .clone()
+                        .unwrap_or_else(|| id.qualified_id()),
+                );
+            }
+            for id in targets {
+                choices.entry(id).or_default().push(card.clone());
+            }
+        }
+        let mut items = Vec::new();
+        for (id, (_, record)) in records {
+            let (seq, group) = members.remove(&id).unwrap_or_default();
+            if group.is_empty() && !record.members.is_empty() {
+                continue;
+            }
+            items.push(record.project(group, seq, choices.remove(&id).unwrap_or_default()));
+        }
+        items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        Ok(BakaWorkItems { session_id, items })
+    }
+}
+
+pub(in crate::owner) struct WorkWrite {
+    baka: Arc<Baka>,
+    writer: DataWriter,
+    mutations: Vec<Mutation>,
+    outgoing: Vec<Outgoing>,
+    inbox: Option<Inbox>,
+    choices_index: Option<(String, u64)>,
+    manager: Option<String>,
+    adopt_local: Option<String>,
+    owner: maka_agent_facts::durable::RunOwner,
+}
+
+impl Statement for WorkWrite {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<()>, RootError> {
+        if let Some(manager) = &self.manager {
+            let current = self
+                .baka
+                .storage
+                .read_in_transaction(db, RECORD_KEY, &self.writer)?
+                .map(Registration::from_record)
+                .transpose()?
+                .and_then(|r| r.session);
+            if current.as_ref() != Some(manager)
+                || maka_event_log::sessions::read_visible_session::<serde::de::IgnoredAny>(
+                    db, manager,
+                )?
+                .is_none_or(|session| session.archived)
+            {
+                return Err(RootError::SessionNotFound);
+            }
+        }
+        if let Some(worker) = &self.adopt_local {
+            WorkRoute::ensure_unbound(db, worker)?;
+        }
+        if let Some((key, expected)) = &self.choices_index {
+            let actual = self
+                .baka
+                .storage
+                .read_in_transaction(db, key, &self.writer)?
+                .map(|entry| entry.revision);
+            if actual != Some(*expected) {
+                return Err(RootError::RevisionConflict {
+                    expected: expected.to_string(),
+                    actual: format!("{actual:?}"),
+                });
+            }
+        }
+        if let Some(inbox) = &self.inbox {
+            if inbox.read(db)?.is_some() {
+                return Ok(Prepared {
+                    value: (),
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            inbox.record(db, &Value::Null, None)?;
+        }
+        if self.mutations.is_empty() {
+            return Ok(Prepared {
+                value: (),
+                changed: self.inbox.is_some(),
+                notification: Notification::NONE,
+            });
+        }
+        for operation in &self.outgoing {
+            operation.insert(db, &self.owner, None)?;
+        }
+        let result = self
+            .baka
+            .storage
+            .prepare_statement(self.mutations.clone(), &self.writer)?
+            .execute(db)?;
+        Ok(Prepared {
+            value: (),
+            changed: result.changed || self.inbox.is_some(),
+            notification: result.notification.with_topic(CommitTopic::BakaWatches),
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(error: &RootError) -> bool {
+        WorkTarget::is_rejection(error) || matches!(error.underlying(), RootError::SessionNotFound)
+    }
+}
+
+impl WorkWrite {
+    fn put(&mut self, key: String, rev: Option<u64>, value: &impl Serialize) -> Result<(), String> {
+        self.mutations
+            .push(Baka::mutation(key, rev, value).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+    fn delete(&mut self, key: String, rev: Option<u64>) {
+        self.mutations.push(Mutation {
+            key,
+            expected_revision: rev,
+            data: Data::Deleted,
+        });
+    }
+}
+
+#[derive(Default)]
+struct WorkSelection {
+    revision: Option<u64>,
+    item: WorkItemRecord,
+    virtual_watch: Option<(Option<u64>, Watch)>,
+}
+
+impl Owner {
+    fn work_write(&self) -> Result<WorkWrite, String> {
+        Ok(self.work_write_for(self.store.data_writer().map_err(|e| e.to_string())?))
+    }
+
+    fn work_write_for(&self, writer: DataWriter) -> WorkWrite {
+        WorkWrite {
+            baka: self.baka.clone(),
+            writer,
+            mutations: vec![],
+            outgoing: vec![],
+            inbox: None,
+            choices_index: None,
+            manager: None,
+            adopt_local: None,
+            owner: self.run_owner(),
+        }
+    }
+
+    pub(in crate::owner) fn retire_baka_work(
+        &self,
+        db: &rusqlite::Connection,
+        manager: &str,
+        writer: &DataWriter,
+    ) -> Result<Prepared<()>, RootError> {
+        let mut write = self.work_write_for(writer.clone());
+        // Enumerate on the archive connection so a concurrently committed watch
+        // cannot escape the reset between a preflight scan and this write.
+        for prefix in [
+            WATCH_PREFIX,
+            ITEMS,
+            CURSORS,
+            remote::CREATIONS,
+            remote::ADOPTIONS,
+        ] {
+            let mut after = None;
+            loop {
+                let page = self.baka.storage.live_scan_in_transaction(
+                    db,
+                    Scan {
+                        prefix: prefix.into(),
+                        after,
+                    },
+                    writer,
+                )?;
+                for entry in page.entries {
+                    if let Data::Present(value) = entry.record.data {
+                        let id = &entry.key[prefix.len()..];
+                        if prefix == WATCH_PREFIX {
+                            let watch = serde_json::from_value::<Watch>(value)?;
+                            if watch.remote.is_some() {
+                                let worker = self
+                                    .work_member(None, id)
+                                    .map_err(RootError::InvalidTransition)?;
+                                self.stage_unbind(&mut write, manager, &worker, &watch)
+                                    .map_err(RootError::InvalidTransition)?;
+                            }
+                        } else if prefix == remote::ADOPTIONS {
+                            let intent = serde_json::from_value::<remote::BindingIntent>(value)?;
+                            let worker = self
+                                .work_member(None, id)
+                                .map_err(RootError::InvalidTransition)?;
+                            self.retire_binding(&mut write, manager, &worker, intent.binding)
+                                .map_err(RootError::InvalidTransition)?;
+                        }
+                    }
+                    write.delete(entry.key, Some(entry.record.revision));
+                }
+                let Some(next) = page.next_after else {
+                    break;
+                };
+                after = Some(next);
+            }
+        }
+        write.execute(db)
+    }
+
+    async fn work_session(&self, id: &str) -> Result<SessionProgress, String> {
+        self.canonical_catalog()?
+            .progress(vec![id.to_owned()])
+            .await
+            .map_err(|e| e.to_string())?
+            .pop()
+            .ok_or_else(|| "agent_session_unavailable".into())
+    }
+
+    async fn work_watch(&self, member: &WorkMemberRef) -> Result<(Option<u64>, Watch), String> {
+        let (rev, watch) = self
+            .baka
+            .read(&watch_key(&self.member_key(member)))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((rev, watch.ok_or("baka_worker_not_managed")?))
+    }
+
+    async fn work_record(&self, id: &str) -> Result<WorkSelection, String> {
+        let (rev, item) = self
+            .baka
+            .read::<WorkItemRecord>(&format!("{ITEMS}{id}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(item) = item {
+            return Ok(WorkSelection {
+                revision: rev,
+                item,
+                virtual_watch: None,
+            });
+        }
+        let member = self.work_member(None, id)?;
+        let (watch_rev, watch) = self.work_watch(&member).await?;
+        if watch.work_item_id.is_some() {
+            return Err("baka_worker_already_grouped".into());
+        }
+        Ok(WorkSelection {
+            revision: rev,
+            item: WorkItemRecord {
+                id: id.into(),
+                mode: watch.mode,
+                members: BTreeSet::from([member]),
+                ..Default::default()
+            },
+            virtual_watch: Some((watch_rev, watch)),
+        })
+    }
+
+    async fn selected_watch(
+        &self,
+        worker: &WorkMemberRef,
+        selection: &mut WorkSelection,
+    ) -> Result<(Option<u64>, Watch), String> {
+        if worker.qualified_id() == selection.item.id
+            && let Some(watch) = selection.virtual_watch.take()
+        {
+            return Ok(watch);
+        }
+        self.work_watch(worker).await
+    }
+
+    pub(super) async fn group_work(
+        &self,
+        group: WorkGroup,
+        baka: &str,
+    ) -> Result<(String, WorkWrite), String> {
+        let mut write = self.work_write()?;
+        let mut selection = match group.id {
+            Some(id) => self.work_record(&self.work_id(&id)?).await?,
+            None => WorkSelection {
+                item: WorkItemRecord {
+                    id: format!("work_{}", Uuid::new_v4().simple()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let members = std::mem::take(&mut selection.item.members);
+        let ids = group
+            .member_session_ids
+            .into_iter()
+            .map(|id| self.work_member(None, &id))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut watches = Vec::new();
+        for worker in members.union(&ids) {
+            let (rev, watch) = self.selected_watch(worker, &mut selection).await?;
+            if let Some(id) = &watch.work_item_id
+                && id != &selection.item.id
+            {
+                if *id != worker.qualified_id() {
+                    return Err(format!(
+                        "worker {} already belongs to another item",
+                        worker.qualified_id()
+                    ));
+                }
+                let (rev, _) = self
+                    .baka
+                    .read::<WorkItemRecord>(&format!("{ITEMS}{id}"))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                write.delete(format!("{ITEMS}{id}"), rev);
+            }
+            if ids.contains(worker) && watch.mode == WorkMode::Direct {
+                selection.item.mode = WorkMode::Direct;
+            }
+            watches.push((worker, rev, watch));
+        }
+        let WorkSelection {
+            mut item,
+            mut revision,
+            ..
+        } = selection;
+        let title = group.title.trim();
+        if title.is_empty() {
+            return Err("baka_work_title_required".into());
+        }
+        item.title = Some(title.to_owned());
+        if !item.id.starts_with("work_") {
+            if revision.is_some() {
+                write.delete(format!("{ITEMS}{}", item.id), revision.take());
+            }
+            item.id = format!("work_{}", Uuid::new_v4().simple());
+        }
+        for (worker, rev, mut watch) in watches {
+            watch.work_item_id = ids.contains(worker).then(|| item.id.clone());
+            if watch.work_item_id.is_some() {
+                watch.mode = item.mode;
+            }
+            write.put(watch_key(&self.member_key(worker)), rev, &watch)?;
+        }
+        item.members = ids;
+        item.choice_ids.clear();
+        if !group.choice_ids.is_empty() {
+            let open = self.open_baka_choices(baka).await?;
+            for id in group.choice_ids {
+                let choice = open
+                    .iter()
+                    .find(|card| card.choices.id == id)
+                    .ok_or("baka_choice_not_open")?;
+                item.choice_ids.insert(
+                    id,
+                    ChoiceRef {
+                        source: self.work_member(None, baka)?,
+                        sequence: choice.sequence,
+                    },
+                );
+            }
+        }
+        item.status_override = if group.blocked {
+            Some(WorkItemOverride::Blocked)
+        } else if item.members.is_empty() {
+            Some(WorkItemOverride::Proposed)
+        } else {
+            None
+        };
+        item.accepted_at_seq = None;
+        item.updated_at = now();
+        write.put(format!("{ITEMS}{}", item.id), revision, &item)?;
+        Ok((item.id, write))
+    }
+
+    pub(super) async fn require_work_baka(&self) -> Result<String, String> {
+        self.baka.load().await.map_err(|e| e.to_string())?;
+        self.active_baka_session(self.baka.session().as_deref())
+            .await?
+            .filter(|_| self.settings.baka)
+            .ok_or_else(|| "baka_session_unavailable".into())
+    }
+
+    pub(crate) async fn change_baka_work_item(
+        self: &Arc<Self>,
+        change: BakaWorkChange,
+        operation: Uuid,
+    ) -> Result<NativeMutation<BakaWorkChanged>, String> {
+        let manager = self.require_work_baka().await?;
+        let mut write = self.work_write()?;
+        let mut archive = Vec::new();
+        let id = match change {
+            BakaWorkChange::Adopt {
+                root_id,
+                session_id,
+                mode,
+            } => {
+                let member = self.work_member(root_id, &session_id)?;
+                let key = watch_key(&self.member_key(&member));
+                let (rev, existing) = self
+                    .baka
+                    .read::<Watch>(&key)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(watch) = existing {
+                    return Ok(NativeMutation::Returned(BakaWorkChanged {
+                        id: watch.work_item_id.unwrap_or_else(|| member.qualified_id()),
+                    }));
+                }
+                if member.root_id == self.data_source.state_domain {
+                    let progress = self.work_session(&member.session_id).await?;
+                    if progress.record.is_room
+                        || progress.record.metadata.archived
+                        || self.baka.is_or_was(&member.session_id).await?
+                    {
+                        return Err("baka_ordinary_session_required".into());
+                    }
+                    let cursor = Cursor::baseline(&progress);
+                    write.manager = Some(manager.clone());
+                    write.adopt_local = Some(member.session_id.clone());
+                    self.stage_watch(
+                        &mut write,
+                        &member,
+                        rev,
+                        Watch::adopted(mode, cursor.finished),
+                        cursor,
+                    )
+                    .await?;
+                } else {
+                    let binding = self
+                        .begin_remote_adoption(&manager, &member, operation, mode)
+                        .await?;
+                    let snapshot = self
+                        .bind_remote_worker(&member, &manager, binding, operation)
+                        .await?;
+                    self.register_remote_creation(&manager, binding, snapshot)
+                        .await?;
+                    return Ok(NativeMutation::Returned(BakaWorkChanged {
+                        id: member.qualified_id(),
+                    }));
+                }
+                member.qualified_id()
+            }
+            BakaWorkChange::Detach {
+                root_id,
+                session_id,
+            } => {
+                let member = self.work_member(root_id, &session_id)?;
+                let (rev, watch) = self.work_watch(&member).await?;
+                self.stage_unbind(&mut write, &manager, &member, &watch)?;
+                write.mutations.extend(
+                    self.baka
+                        .detach_mutations(
+                            &self.member_key(&member),
+                            rev,
+                            watch.work_item_id.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
+                member.qualified_id()
+            }
+            BakaWorkChange::Accept { id } => {
+                let id = self.work_id(&id)?;
+                let mut selection = self.work_record(&id).await?;
+                let members = selection.item.members.clone();
+                let local: Vec<_> = members
+                    .iter()
+                    .filter(|m| m.root_id == self.data_source.state_domain)
+                    .map(|m| m.session_id.clone())
+                    .collect();
+                let count = local.len();
+                let progress = self
+                    .canonical_catalog()?
+                    .progress(local)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if progress.len() != count {
+                    return Err("agent_session_unavailable".into());
+                }
+                let mut through = 0u64;
+                for session in progress {
+                    if session.queued || session.record.status.working {
+                        return Err("baka_work_accept_busy".into());
+                    }
+                    through = through.saturating_add(session.output_sequence);
+                    let meta = session.record.metadata;
+                    let member = self.work_member(None, &meta.id)?;
+                    let (revision, mut watch) =
+                        self.selected_watch(&member, &mut selection).await?;
+                    if !watch.adopted && !meta.archived {
+                        archive.push((meta.id.clone(), meta.revision));
+                    }
+                    watch.work_item_id = Some(id.clone());
+                    watch.notified = session.record.status.latest.map(|r| r.run);
+                    write.put(watch_key(&meta.id), revision, &watch)?;
+                }
+                let mut failed = vec![];
+                for member in members
+                    .iter()
+                    .filter(|m| m.root_id != self.data_source.state_domain)
+                {
+                    let (_, watch) = self.selected_watch(member, &mut selection).await?;
+                    let remote = watch.remote.ok_or("baka_worker_not_managed")?;
+                    if remote.snapshot.member.working {
+                        failed.push(format!("{}: busy", member.qualified_id()));
+                        continue;
+                    }
+                    if !watch.adopted
+                        && !remote.snapshot.member.archived
+                        && let Err(reason) = self
+                            .archive_remote_worker(member, &manager, remote.binding_id)
+                            .await
+                    {
+                        failed.push(format!("{}: {reason}", member.qualified_id()));
+                        continue;
+                    }
+                    let (rev, mut latest) = self.work_watch(member).await?;
+                    let current = latest.remote.as_ref().ok_or("baka_worker_not_managed")?;
+                    if current.binding_id != remote.binding_id
+                        || latest.work_item_id != watch.work_item_id
+                        || current.snapshot.member.working
+                        || current.snapshot.output_sequence != remote.snapshot.output_sequence
+                    {
+                        failed.push(format!(
+                            "{}: changed during acceptance",
+                            member.qualified_id()
+                        ));
+                        continue;
+                    }
+                    through = through.saturating_add(current.snapshot.output_sequence);
+                    latest.notified = current.snapshot.run;
+                    latest.work_item_id = Some(id.clone());
+                    write.put(watch_key(&self.member_key(member)), rev, &latest)?;
+                }
+                if !failed.is_empty() {
+                    return Err(format!(
+                        "Could not complete remote members: {}",
+                        failed.join(", ")
+                    ));
+                }
+                let WorkSelection {
+                    mut item,
+                    revision: rev,
+                    ..
+                } = selection;
+                item.status_override = Some(WorkItemOverride::Accepted);
+                item.accepted_at_seq = Some(through);
+                item.updated_at = now();
+                write.put(format!("{ITEMS}{id}"), rev, &item)?;
+                id
+            }
+            BakaWorkChange::SetMode { id, mode } => {
+                let id = self.work_id(&id)?;
+                let mut selection = self.work_record(&id).await?;
+                let explicit = selection.virtual_watch.is_none();
+                let members = std::mem::take(&mut selection.item.members);
+                for worker in &members {
+                    let (revision, mut watch) = self.selected_watch(worker, &mut selection).await?;
+                    if watch.mode == WorkMode::Direct && mode == WorkMode::Delegated {
+                        if let Some(remote) = &watch.remote {
+                            let snapshot = &remote.snapshot;
+                            watch.notified = snapshot.terminal.as_ref().and(snapshot.run);
+                        } else if let (_, Some(cursor)) = self
+                            .baka
+                            .read::<Cursor>(&format!("{CURSORS}{}", worker.qualified_id()))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            && cursor.mode == Some(WorkMode::Direct)
+                            && cursor.finished.is_some()
+                        {
+                            watch.notified = cursor.finished;
+                        }
+                    }
+                    watch.mode = mode;
+                    write.put(watch_key(&self.member_key(worker)), revision, &watch)?;
+                }
+                if explicit {
+                    let WorkSelection {
+                        mut item,
+                        revision: rev,
+                        ..
+                    } = selection;
+                    item.members = members;
+                    item.mode = mode;
+                    item.updated_at = now();
+                    write.put(format!("{ITEMS}{id}"), rev, &item)?;
+                }
+                id
+            }
+            BakaWorkChange::MuteNeedsYou { id, muted } => {
+                let id = self.work_id(&id)?;
+                let WorkSelection {
+                    mut item,
+                    revision: rev,
+                    virtual_watch,
+                } = self.work_record(&id).await?;
+                item.muted_needs_you = muted;
+                item.updated_at = now();
+                if let Some((revision, mut watch)) = virtual_watch {
+                    watch.work_item_id = Some(id.clone());
+                    write.put(
+                        watch_key(&self.member_key(&self.work_member(None, &id)?)),
+                        revision,
+                        &watch,
+                    )?;
+                }
+                write.put(format!("{ITEMS}{id}"), rev, &item)?;
+                id
+            }
+        };
+        let value = BakaWorkChanged { id };
+        let change = if let Some((session_id, expected_revision)) = archive.pop() {
+            let input = ChangeSession {
+                session_id,
+                expected_revision,
+                action: SessionAction::Archive,
+            };
+            match self
+                .prepare_session_change(
+                    input,
+                    archive.into_iter().map(|(id, _)| id).collect(),
+                    Some(write),
+                )
+                .await?
+            {
+                NativeMutation::Commit { change, .. } => change,
+                NativeMutation::Returned(SessionChanged::Rejected {
+                    reason: Rejection::Busy,
+                }) => return Err("baka_work_accept_busy".into()),
+                NativeMutation::Returned(SessionChanged::RevisionConflict { .. }) => {
+                    return Err("baka_work_conflict".into());
+                }
+                NativeMutation::Returned(_) => return Err("baka_work_accept_unavailable".into()),
+                NativeMutation::Computed { .. } => unreachable!(),
+            }
+        } else {
+            write.writer.clone().prepare(write)
+        };
+        Ok(NativeMutation::Commit { value, change })
+    }
+}
+
+#[tokio::test]
+async fn work_items_follow_session_renames_until_group_work_names_them() {
+    use crate::owner::settings_test_support::{Boundary, Script, mock_ai};
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    let opened = fx.mutate("openBaka", json!({})).await;
+    let baka = opened["sessionId"].as_str().unwrap();
+    let change = "changeBakaWorkItem";
+    let session = fx.create_session_with_tools("draft", &[]).await;
+    fx.mutate(change, json!({"kind":"adopt","sessionId":session}))
+        .await;
+
+    let rename = async |title: &str, expected: &str| {
+        let current = fx.query("observe", json!({"sessionId":session})).await;
+        let result = fx
+            .mutate(
+                "metadata",
+                json!({
+                    "sessionId":session, "expectedRevision":current["session"]["revision"],
+                    "title":title, "labels":[],
+                }),
+            )
+            .await;
+        assert_eq!(result["kind"], "committed", "{result}");
+        let snapshot = fx.query("bakaWorkItems", json!({})).await;
+        let items = snapshot["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{snapshot}");
+        let member = items[0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["sessionId"] == session)
+            .unwrap();
+        assert_eq!(member["title"], title);
+        assert_eq!(items[0]["title"], expected);
+    };
+    fx.mutate(
+        change,
+        json!({"kind":"mute_needs_you","id":session,"muted":true}),
+    )
+    .await;
+    rename("review", "review").await;
+    fx.mutate(change, json!({"kind":"accept","id":session}))
+        .await;
+    rename("reviewed", "reviewed").await;
+
+    let writer = fx.owner.store.data_writer().unwrap();
+    let group = async |id, member_session_ids| {
+        let (id, write) = fx
+            .owner
+            .group_work(
+                WorkGroup {
+                    id,
+                    title: "  Release  ".into(),
+                    member_session_ids,
+                    choice_ids: vec![],
+                    blocked: false,
+                },
+                baka,
+            )
+            .await
+            .unwrap();
+        writer.write(write).await.unwrap();
+        id
+    };
+    let id = group(None, vec![session.clone()]).await;
+    rename("final review", "Release").await;
+    let other = fx.create_session_with_tools("docs", &[]).await;
+    fx.mutate(change, json!({"kind":"adopt","sessionId":other}))
+        .await;
+    group(Some(id), vec![session.clone(), other]).await;
+    rename("approved", "Release").await;
+    fx.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cursor {
+    // Admitted local queue revision or remote binding version.
+    queue_revision: u64,
+    finished: Option<RunId>,
+    mode: Option<WorkMode>,
+    item: Option<(String, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingRemote>,
+}
+
+impl Cursor {
+    fn baseline(progress: &SessionProgress) -> Self {
+        Self {
+            queue_revision: progress.queue_revision,
+            finished: progress
+                .record
+                .status
+                .latest
+                .as_ref()
+                .filter(|r| r.terminal.is_some())
+                .map(|r| r.run),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingRemote {
+    user: WorkUserProgress,
+    finished: Option<(Terminal, Option<String>)>,
+}
+
+impl PendingRemote {
+    fn record(
+        &mut self,
+        user: Option<&WorkUserProgress>,
+        terminal: Option<&Terminal>,
+        summary: Option<&str>,
+    ) {
+        if let Some(user) = user {
+            self.user.append(&user.preview, user.turns);
+        }
+        if let Some(result) = terminal {
+            self.finished = Some((result.clone(), summary.map(preview)));
+        }
+    }
+
+    fn project(self, delta: &mut Value) {
+        if self.user.turns > 0 {
+            delta["turns"] = self.user.turns.into();
+            delta["user"] = self.user.preview.into();
+        }
+        if let Some((result, summary)) = self.finished {
+            delta["result"] = json!(result);
+            if let Some(summary) = summary {
+                delta["summary"] = summary.into();
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemoteWork {
+    pub(super) binding_id: Uuid,
+    pub(super) manager_session_id: String,
+    pub(super) snapshot: WorkSnapshot,
+    version: u64,
+}
+
+impl Watch {
+    pub(super) fn adopted(mode: WorkMode, notified: Option<RunId>) -> Self {
+        Self {
+            mode,
+            adopted: true,
+            notified,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn initial_mutations(
+        self,
+        worker: &str,
+        root: &str,
+    ) -> Result<Vec<Mutation>, StoreError> {
+        let id = WorkMemberRef {
+            root_id: root.into(),
+            session_id: worker.into(),
+        }
+        .qualified_id();
+        let cursor = Cursor {
+            mode: (!self.adopted).then_some(self.mode),
+            ..Default::default()
+        };
+        Ok(vec![
+            Baka::mutation(watch_key(worker), None, &self)?,
+            Baka::mutation(format!("{CURSORS}{id}"), None, &cursor)?,
+        ])
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ChoiceCursor {
+    revision: u64,
+    baseline: Option<FactId>,
+}
+
+impl Owner {
+    async fn choice_delta(
+        &self,
+        session: &str,
+        write: &mut WorkWrite,
+    ) -> Result<Option<String>, String> {
+        let (Some(revision), items) = self
+            .baka
+            .open_choices_index(session)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let key = format!("outbox/{session}/projected_choices");
+        let (rev, previous) = self
+            .baka
+            .read::<ChoiceCursor>(&key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if previous.is_none() && revision == 1 && items.is_empty() {
+            return Ok(None);
+        }
+        let baseline = self
+            .durable
+            .session_history(self.run_owner(), session.into())
+            .latest_compaction_id()
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = ChoiceCursor { revision, baseline };
+        if previous.as_ref() == Some(&current) {
+            return Ok(None);
+        }
+        write.choices_index = Some((open_choices_key(session), revision));
+        write.put(key, rev, &current)?;
+        Ok(Some(format_open_choices(&items)))
+    }
+
+    pub(in crate::owner) async fn work_facts_delta(
+        &self,
+        session: &str,
+    ) -> Result<Option<(String, WorkWrite)>, String> {
+        let mut write = self.work_write()?;
+        let mut text = self.worker_delta(&mut write).await?.unwrap_or_default();
+        if let Some(choices) = self.choice_delta(session, &mut write).await? {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&choices);
+        }
+        Ok((!text.is_empty()).then_some((text, write)))
+    }
+
+    async fn worker_delta(&self, write: &mut WorkWrite) -> Result<Option<String>, String> {
+        let mut cursors = self.baka.records::<Cursor>(CURSORS).await?;
+        let watches = self.work_watches().await?;
+        if watches.is_empty() && cursors.is_empty() {
+            return Ok(None);
+        }
+        let after = watches
+            .keys()
+            .filter(|r| r.root_id == self.data_source.state_domain)
+            .map(|r| {
+                (
+                    r.session_id.clone(),
+                    cursors
+                        .get(&r.qualified_id())
+                        .map_or(0, |(_, c)| c.queue_revision),
+                )
+            })
+            .collect();
+        let mut updates = self
+            .canonical_catalog()?
+            .updates(after)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut latest = BTreeMap::<&str, u64>::new();
+        for (worker, (_, watch)) in &watches {
+            if let Some(id) = watch.work_item_id.as_deref() {
+                let seq = latest.entry(id).or_default();
+                *seq = seq.saturating_add(match &watch.remote {
+                    Some(remote) => remote.snapshot.output_sequence,
+                    None => updates[&worker.session_id].output_sequence,
+                });
+            }
+        }
+        let records = if latest.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.baka.records::<WorkItemRecord>(ITEMS).await?
+        };
+        let mut facts = vec![];
+        for (worker, (_, watch)) in &watches {
+            let id = worker.qualified_id();
+            let (revision, previous) = cursors.remove(&id).unwrap_or_default();
+            let item = watch.work_item_id.as_ref().and_then(|id| records.get(id));
+            let mut current = Cursor {
+                mode: Some(watch.mode),
+                item: item.and_then(|(rev, record)| rev.map(|r| (record.id.clone(), r))),
+                ..Default::default()
+            };
+            let mut delta = serde_json::to_value(worker).map_err(|e| e.to_string())?;
+            delta["mode"] = json!(watch.mode);
+            let mut changed = previous.mode != current.mode || previous.item != current.item;
+            if changed {
+                delta["adopted"] = json!(watch.adopted);
+                if let Some((_, item)) = item {
+                    let title = match (&item.title, &watch.remote) {
+                        (Some(title), _) => title.clone(),
+                        (None, Some(remote)) => remote.snapshot.member.title.clone(),
+                        (None, None) => self.session(&worker.session_id).await?.configuration.title,
+                    };
+                    delta["item"] = json!({"id":item.id,"title":title,"status":item.status(latest[item.id.as_str()])});
+                }
+            }
+            if let Some(remote) = &watch.remote {
+                current.queue_revision = remote.version;
+                current.finished = remote.snapshot.terminal.as_ref().and(remote.snapshot.run);
+                if let Some(pending) = previous.pending {
+                    pending.project(&mut delta);
+                    changed = true;
+                }
+            } else {
+                let update = updates
+                    .remove(&worker.session_id)
+                    .expect("catalog entry for each requested worker");
+                current.queue_revision = update.queue_revision;
+                current.finished = update.finished.as_ref().map(|(run, _)| *run);
+                if let Some(user) = update.user_preview {
+                    delta["user"] = user.preview.into();
+                    changed = true;
+                }
+                if current.finished != previous.finished
+                    && let Some((run, terminal)) = update.finished
+                {
+                    delta["result"] = json!(terminal);
+                    if watch.notified != Some(run) {
+                        let result = self.run_result(&worker.session_id, run, &terminal).await?;
+                        delta["summary"] =
+                            json!(result.reply.or(result.failure).map(|text| preview(&text)));
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                facts.push(delta);
+                write.put(format!("{CURSORS}{id}"), revision, &current)?;
+            }
+        }
+        for (id, (revision, previous)) in cursors {
+            let mut delta =
+                serde_json::to_value(self.work_member(None, &id)?).map_err(|e| e.to_string())?;
+            delta["detached"] = json!(true);
+            if let Some(pending) = previous.pending {
+                pending.project(&mut delta);
+            }
+            facts.push(delta);
+            write.delete(format!("{CURSORS}{id}"), revision);
+        }
+        if facts.is_empty() {
+            return Ok(None);
+        }
+        let data = serde_json::to_string(&facts)
+            .map_err(|e| e.to_string())?
+            .replace('<', "\\u003c");
+        Ok(Some(format!(
+            "<work_facts_delta>\n{data}\n</work_facts_delta>"
+        )))
+    }
+}

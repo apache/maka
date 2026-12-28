@@ -21,7 +21,7 @@
 use super::{
     BackendPreference, ContinuationRejection, Execution, ModelSelection, QueueAction,
     QueueMutationResult, Rejection, RoomManageResult, SendDelivery, Session, SessionActivity,
-    SessionKind, WorkspacePermissions,
+    SessionKind, WorkMode, WorkspacePermissions,
 };
 use maka_agent_facts::{
     attachment::AttachmentKind,
@@ -521,6 +521,11 @@ pub struct SessionCreateInput {
     pub title: String,
     #[serde(default)]
     pub kind: Option<SessionKind>,
+    #[schemars(
+        description = "Baka only, for new Agent conversations. Defaults to delegated. Use direct when the user will work with the Agent directly."
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<WorkMode>,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]

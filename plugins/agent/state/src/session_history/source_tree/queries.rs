@@ -72,7 +72,7 @@ fn room_only_sql(key: &str) -> String {
            EXCEPT
            SELECT {key} FROM agent_recall_messages INDEXED BY agent_recall_user_origin
            WHERE namespace_id=?1 AND role='"user"' AND sequence<=?2
-             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ({rooms}))"#,
+             AND (origin_json IS NULL OR json_extract(origin_json,'$.kind') NOT IN ({rooms},'work_facts_delta'))"#,
         rooms = room_origins_sql!()
     )
 }

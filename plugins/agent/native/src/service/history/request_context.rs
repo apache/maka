@@ -33,6 +33,7 @@ use crate::owner::driver_model::{
             append_step_steering_and_notifications_readonly, replay_run_facts_readonly,
         },
     },
+    work_facts_text,
 };
 use maka_agent_engine::preparation::{
     self, MediaProjection,
@@ -1355,6 +1356,13 @@ fn reconstruct_history_source<'a>(
                         }));
                     }
                 }
+                if let Some(text) = compacted.work_facts_text(language) {
+                    out.push(ReconstructedEntry::Message(ReconstructedMessage {
+                        message: Message::user(text),
+                        replay_origin: None,
+                        is_native_checkpoint: false,
+                    }));
+                }
                 let through = capture.current.through_sequence;
                 covered_through = Some(through);
                 if let Some((history, cut)) = reader.as_live() {
@@ -1468,6 +1476,14 @@ fn reconstruct_history_source<'a>(
                                     is_native_checkpoint: false,
                                 }));
                             }
+                        }
+                        if let Some(reference) = &source.spec.work_facts_delta {
+                            let delta = reader.decode(run, reference).await?;
+                            out.push(ReconstructedEntry::Message(ReconstructedMessage {
+                                message: Message::user(work_facts_text(&source.spec, delta)?),
+                                replay_origin: None,
+                                is_native_checkpoint: false,
+                            }));
                         }
                     }
                     RunInput::Code { .. }

@@ -24,6 +24,8 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zstd.workspace = true
 hex.workspace = true
 maka-plugin-core.workspace = true

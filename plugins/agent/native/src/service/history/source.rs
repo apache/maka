@@ -1208,10 +1208,12 @@ fn step(chunk: &wire::Chunk) -> bool {
     match chunk.role {
         wire::Role::Failure | wire::Role::Compaction => false,
         wire::Role::Assistant => chunk.field == wire::HistoryField::Thinking,
-        wire::Role::User => chunk
-            .origin
-            .as_ref()
-            .is_some_and(|origin| !matches!(origin, MessageOrigin::Goal { .. })),
+        wire::Role::User => chunk.origin.as_ref().is_some_and(|origin| {
+            !matches!(
+                origin,
+                MessageOrigin::Goal { .. } | MessageOrigin::WorkFactsDelta {}
+            )
+        }),
         _ => true,
     }
 }

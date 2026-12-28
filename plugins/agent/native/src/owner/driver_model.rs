@@ -35,7 +35,7 @@ use maka_agent_facts::{
     context::{CompactionOptions, ModelOperation, ModelPurpose},
     durable::*,
     execution::SystemPrompt,
-    input::RunInput,
+    input::{DeliveredMessage, RunInput},
     model::prompt::Message,
 };
 use maka_agent_state::{ContentBlob, Store, fold::RunView, session_history::SessionHistory};
@@ -75,6 +75,16 @@ use materialize::FrozenMaterializer;
 const PROTOCOL: &str = "maka.native-model-input";
 const VERSION: u32 = 2;
 const REPLAY_BATCH_BUDGET: usize = 4 * 1024 * 1024;
+
+pub(crate) fn work_facts_text(spec: &RunSpec, delta: DeliveredMessage) -> Result<String, RunError> {
+    let Some(origin @ maka_agent_facts::message::MessageOrigin::WorkFactsDelta {}) = delta.origin
+    else {
+        return Err(RunError::InvalidInput("Invalid work facts origin".into()));
+    };
+    let mut text = origin.prompt_header(spec.language);
+    text.push_str(&delta.content.text);
+    Ok(text)
+}
 
 #[derive(Debug)]
 enum ProjectScanBase {
@@ -1193,33 +1203,6 @@ impl DriverModel {
         }
         let manual_continuation_admission =
             matches!(input.as_ref(), RunInput::Continuation { .. }) && view.steps.is_empty();
-        let baka_open_choices_digest = if !summary
-            && !matches!(mode, Preparation::ToolContinuation { .. })
-            && !manual_continuation_admission
-            && driver.owner.settings.baka
-            && driver.owner.baka.is(&view.spec.session_id)
-        {
-            box_future(|| async {
-                let open_choices = driver
-                    .owner
-                    .open_baka_choices(&view.spec.session_id)
-                    .await
-                    .map_err(RunError::InvalidInput)?;
-                if open_choices.is_empty() {
-                    Ok::<_, RunError>(None)
-                } else {
-                    let note = super::baka::format_open_choices_transient_note(&open_choices);
-                    let digest = maka_agent_engine::digest(&note)?;
-                    messages
-                        .append(maka_model::prompt::Message::user(note))
-                        .await?;
-                    Ok(Some(digest))
-                }
-            })
-            .await?
-        } else {
-            None
-        };
         let step_effort =
             if !summary && !manual_continuation_admission && source.accepted.ephemeral_effort {
                 let fresh_steering = !steering_refs.is_empty();
@@ -1449,15 +1432,13 @@ impl DriverModel {
                     mode,
                     Preparation::Initial | Preparation::ToolContinuation { .. }
                 ) {
-                    let ephemeral_tail_messages = usize::from(baka_open_choices_digest.is_some())
-                        + usize::from(step_effort.is_some());
                     if let Some(wire) = snapshot
                         .prepare_chat_wire_with_ephemeral_tail(
                             &mut prompt,
                             &settings,
                             &definitions,
                             prior,
-                            ephemeral_tail_messages,
+                            usize::from(step_effort.is_some()),
                             &self.cancellation,
                         )
                         .await?
@@ -1677,8 +1658,8 @@ impl DriverModel {
                 "notificationsDigest": maka_agent_engine::digest(&frozen.notifications)?,
                 "recoveredCellsDigest": maka_agent_engine::digest(&frozen.recovered_cells)?,
             });
-            if let Some(digest) = &baka_open_choices_digest {
-                projection_value["bakaOpenChoicesDigest"] = json!(digest);
+            if let Some(delta) = &view.spec.work_facts_delta {
+                projection_value["workFactsDelta"] = json!(delta);
             }
             if let Some(level) = step_effort {
                 projection_value["stepEffort"] = json!(level);
@@ -3313,6 +3294,12 @@ impl DriverModel {
                             .await?;
                     }
                 }
+                if !steering && let Some(reference) = &view.spec.work_facts_delta {
+                    let delta = reader.decode(view.run, reference).await?;
+                    messages
+                        .append(Message::user(work_facts_text(&view.spec, delta)?))
+                        .await?;
+                }
             }
             Ok(())
         })
@@ -4857,15 +4844,7 @@ impl DriverModel {
                 }
             };
             box_future(|| {
-                self.start_admitted_model(
-                    view,
-                    attempt,
-                    input,
-                    witness,
-                    &driver.access,
-                    &work,
-                    fast_launch,
-                )
+                self.start_admitted_model(view, attempt, input, witness, driver, &work, fast_launch)
             })
             .await
         }
@@ -4909,7 +4888,7 @@ impl DriverModel {
         attempt: ModelAttemptId,
         input: AdmittedModelInput,
         witness: maka_agent_engine::ModelWitness,
-        access: &Arc<super::access::RunAccess>,
+        driver: &super::driver::NativeDriver,
         work: &original::ModelWork,
         fast_launch: Option<(Box<PreparedStepLaunch>, maka_agent_engine::PreparedModel)>,
     ) -> Result<Option<ModelConnection>, RunError> {
@@ -4999,6 +4978,7 @@ impl DriverModel {
             work.cancellation.cancel();
             return Ok(None);
         }
+        let access = &driver.access;
         let progress = access.progress.get().cloned();
         let history = self
             .state

@@ -142,6 +142,11 @@ static MIGRATIONS: &[Migration] = &[
         "rename bot to baka",
         include_str!("../migrations/0020_rename_bot_to_baka.sql"),
     ),
+    Migration::sql(
+        21,
+        "Baka appearance",
+        include_str!("../migrations/0021_baka_appearance.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {
