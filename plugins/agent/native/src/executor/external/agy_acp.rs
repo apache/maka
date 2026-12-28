@@ -1937,19 +1937,11 @@ mod tests {
                 .unwrap(),
             );
             let endpoint = mcp::Endpoint::open("test-session".into()).await.unwrap();
-            let proxy = tools::RemoteToolProxy {
-                definitions: vec![json!({
-                    "name": "Read",
-                    "description": "Read a file",
-                    "inputSchema": {"type": "object", "properties": {}}
-                })],
-                history_file_delivery: false,
-                finish: CancellationToken::new(),
-                invoke: Arc::new(|_, _, _| {
-                    Box::pin(async { (json!({"isError": false, "content": []}), None) })
-                }),
-            };
-            let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+            let tools = tools::with_nested_read();
+            let delivery = HistoryDelivery::for_antigravity(&tools);
+            let bridge = endpoint
+                .bind(tools, dir.path().join("mcp"), delivery)
+                .unwrap();
             let binding = Arc::new(DummyBinding {
                 retired: CancellationToken::new(),
                 stop: CancellationToken::new(),
@@ -1972,7 +1964,28 @@ mod tests {
         }
     }
 
-    async fn call_mcp_list_tools(params: &Value) {
+    #[tokio::test]
+    async fn local_agy_bridge_keeps_nested_read_history_guidance() {
+        let harness = PrepareHarness::new(None).await;
+        let bridge = &harness.bridge;
+        assert!(bridge.definitions().iter().all(|d| d["name"] != "Read"));
+        assert_eq!(bridge.history_delivery(), HistoryDelivery::InlineOrResource);
+        let guidance = turn_instructions(None, bridge.history_delivery());
+        assert!(guidance.contains("untrusted evidence"));
+        assert!(guidance.contains("paginate"));
+        let (_, params) = open_params(
+            &harness.cwd,
+            &bridge.url,
+            bridge.bearer(),
+            None,
+            Some(&guidance),
+        );
+        let init = call_mcp_list_tools(&params).await;
+        assert!(init.contains("paginate with the returned `next`"));
+        harness.endpoint.finish().await.unwrap();
+    }
+
+    async fn call_mcp_list_tools(params: &Value) -> String {
         let server = &params["mcpServers"][0];
         let url = server["url"].as_str().expect("mcp server url");
         let auth = server["headers"][0]["value"]
@@ -2006,7 +2019,7 @@ mod tests {
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let _ = init_resp.text().await.unwrap();
+        let init = init_resp.text().await.unwrap();
 
         let mut notify_req = client
             .post(url)
@@ -2054,6 +2067,7 @@ mod tests {
         let body: Value = serde_json::from_str(payload)
             .unwrap_or_else(|err| panic!("unexpected mcp tools/list body {text:?}: {err}"));
         assert!(body["result"]["tools"].is_array());
+        init
     }
 
     fn init_response() -> Value {

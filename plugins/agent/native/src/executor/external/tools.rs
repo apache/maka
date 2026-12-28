@@ -80,13 +80,12 @@ pub(crate) type RemoteToolInvoker = Arc<
 
 pub(crate) struct RemoteToolProxy {
     pub definitions: Vec<Value>,
-    pub history_file_delivery: bool,
     pub finish: CancellationToken,
     pub invoke: RemoteToolInvoker,
 }
 
 pub(crate) enum ToolBackend {
-    Local(Tools),
+    Local(Box<Tools>),
     Remote(RemoteToolProxy),
 }
 
@@ -102,25 +101,6 @@ impl ToolBackend {
         match self {
             Self::Local(tools) => tools.definitions(),
             Self::Remote(proxy) => proxy.definitions.clone(),
-        }
-    }
-
-    pub fn history_delivery(&self) -> history::HistoryDelivery {
-        match self {
-            Self::Local(tools) => history::HistoryDelivery::for_tools(tools),
-            Self::Remote(proxy) => {
-                if proxy.history_file_delivery {
-                    history::HistoryDelivery::File
-                } else if proxy
-                    .definitions
-                    .iter()
-                    .any(|definition| definition["name"] == "Read")
-                {
-                    history::HistoryDelivery::InlineOrResource
-                } else {
-                    history::HistoryDelivery::InlineOnly
-                }
-            }
         }
     }
 
@@ -494,4 +474,79 @@ fn map_tool_error(operation_id: &str, error: ToolError) -> (Value, Option<Error>
 
 fn mcp_error(value: Value) -> Value {
     mcp(value, true)
+}
+
+#[cfg(test)]
+pub(super) fn with_nested_read() -> Tools {
+    use maka_tools::{
+        ToolHandler, ToolNesting, ToolRegistration, ToolSemantics,
+        availability::{Availability, LoadedTools},
+    };
+
+    struct CatalogOnly;
+    impl WorkCustody for CatalogOnly {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl HostEffects for CatalogOnly {
+        fn finish_signal(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn invoke(
+            &self,
+            _: ToolCatalog,
+            _: ToolCallContext,
+            _: ToolDefinition,
+            _: Value,
+            _: CancellationToken,
+        ) -> BoxFuture<'static, Result<ReturnedToolResult, ToolError>> {
+            unreachable!()
+        }
+        fn content<'a>(
+            &'a self,
+            _: &'a ReturnedToolResult,
+            _: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<Vec<ContentPart>, String>> {
+            unreachable!()
+        }
+    }
+    let catalog = ToolCatalog::new([ToolRegistration {
+        definition: ToolDefinition {
+            name: "Read".into(),
+            description: "Read a resource".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        },
+        nesting: ToolNesting::Nestable,
+        semantics: ToolSemantics::Parallel,
+        handler: ToolHandler::Declaration("Read".into()),
+    }])
+    .unwrap();
+    let bound = Availability::new(catalog, LoadedTools::temporary().unwrap());
+    Tools {
+        tools: Some(BoundTools {
+            catalog: bound.all(),
+            definitions: maka_tools::CodeCells::cell_definitions_for(
+                &bound,
+                CodeLanguage::JavaScript,
+            ),
+            effects: Arc::new(CatalogOnly),
+        }),
+        execution: ExecutionIdentity {
+            session_id: "test-session".into(),
+            turn_id: "test-turn".into(),
+            run_id: maka_agent_facts::durable::RunId::new(),
+        },
+        custody: Arc::new(CatalogOnly),
+        task: ExternalTaskId::new(),
+        source: maka_agent_facts::executor::Binding {
+            executor_id: "external".to_owned().try_into().unwrap(),
+            package_id: "test".into(),
+            entry_id: "external".into(),
+            activation: "1".into(),
+        },
+    }
 }

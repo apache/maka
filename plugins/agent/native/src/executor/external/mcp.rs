@@ -181,22 +181,33 @@ impl Endpoint {
         self: &Arc<Self>,
         tools: tools::Tools,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(tools::ToolBackend::Local(tools), directory)
+        self.bind_backend(
+            tools::ToolBackend::Local(Box::new(tools)),
+            directory,
+            history_delivery,
+        )
     }
 
     pub fn bind_remote(
         self: &Arc<Self>,
         proxy: tools::RemoteToolProxy,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
-        self.bind_backend(tools::ToolBackend::Remote(proxy), directory)
+        self.bind_backend(
+            tools::ToolBackend::Remote(proxy),
+            directory,
+            history_delivery,
+        )
     }
 
     fn bind_backend(
         self: &Arc<Self>,
         tools: tools::ToolBackend,
         directory: PathBuf,
+        history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<Bridge>, Error> {
         let definitions = tools.definitions();
         let mut state = self.state.lock().expect("MCP endpoint lock poisoned");
@@ -218,6 +229,7 @@ impl Endpoint {
         let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
             tools,
+            history_delivery,
             endpoint: Arc::downgrade(self),
             catalog: definitions,
             state: Mutex::new(Admission {
@@ -342,6 +354,7 @@ impl Drop for RequestGuard {
 }
 pub(super) struct Bridge {
     tools: tools::ToolBackend,
+    history_delivery: history::HistoryDelivery,
     endpoint: Weak<Endpoint>,
     catalog: Vec<Value>,
     state: Mutex<Admission>,
@@ -444,7 +457,7 @@ impl Bridge {
         &self.catalog
     }
     pub fn history_delivery(&self) -> history::HistoryDelivery {
-        self.tools.history_delivery()
+        self.history_delivery
     }
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})
@@ -702,22 +715,37 @@ mod tests {
         let endpoint = Endpoint::open("test-mcp-rotation".into()).await.unwrap();
         let proxy = tools::RemoteToolProxy {
             definitions: vec![json!({
-                "name": "Read",
-                "description": "Read a file",
+                "name": "exec",
+                "description": "Code mode with nested tools",
                 "inputSchema": {"type": "object", "properties": {}}
             })],
-            history_file_delivery: false,
             finish: CancellationToken::new(),
             invoke: Arc::new(|_, _, _| {
                 Box::pin(async { (json!({"isError": false, "content": []}), None) })
             }),
         };
-        let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+        let bridge = endpoint
+            .bind_remote(
+                proxy,
+                dir.path().join("mcp"),
+                history::HistoryDelivery::InlineOrResource,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.history_delivery(),
+            history::HistoryDelivery::InlineOrResource
+        );
 
         let attempt_0 = bridge.initial_discovery_attempt();
         // Simulate an attempt-0 handler that already entered Host handling before rotation.
         let in_flight_handler_0 = Handler::new(bridge.clone(), attempt_0.listed.clone());
 
+        let info = in_flight_handler_0.get_info();
+        assert!(
+            info.instructions
+                .unwrap()
+                .contains("paginate with the returned `next`")
+        );
         let attempt_1 = bridge.rotate_discovery_attempt().unwrap();
         assert_ne!(attempt_0.bearer(), attempt_1.bearer());
 

@@ -65,8 +65,10 @@ pub(crate) trait Inputs: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<MessageInput>, Error>>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum HistoryDelivery {
+    #[serde(skip)]
     File,
     InlineOnly,
     InlineOrResource,
