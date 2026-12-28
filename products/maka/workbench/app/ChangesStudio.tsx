@@ -52,7 +52,12 @@ import {
 import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
-import { unquoteGitPath, workspacePatchPath } from './gitPatchPath';
+import {
+  parseGitDiffHeaderPaths,
+  unquoteGitName,
+  unquoteGitPath,
+  workspacePatchPath,
+} from './gitPatchPath';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
@@ -92,11 +97,7 @@ import {
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
-import {
-  createDiffLayoutSync,
-  mergeCollapsedDiffPaths,
-  workingFileEntries,
-} from './workingChanges';
+import { mergeCollapsedDiffPaths, workingFileEntries } from './workingChanges';
 import {
   Button,
   bodyTextStyle,
@@ -147,11 +148,14 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
 
   for (const chunk of chunks) {
     if (!chunk.startsWith('diff --git ')) continue;
-    let oldPath: string | null = null;
-    let newPath: string | null = null;
+    const lines = chunk.split('\n');
+    const headerPaths = parseGitDiffHeaderPaths(lines[0] ?? '');
+    let oldPath: string | null = headerPaths?.oldPath ?? null;
+    let newPath: string | null = headerPaths?.newPath ?? null;
     let inHunk = false;
 
-    for (const line of chunk.split('\n')) {
+    for (const rawLine of lines.slice(1)) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
       if (line.startsWith('@@ ')) {
         inHunk = true;
         continue;
@@ -163,10 +167,12 @@ function parseMultiFilePatch(patch: string): PatchSection[] {
         } else if (line.startsWith('+++ ')) {
           const p = unquoteGitPath(line.slice(4));
           newPath = p || null;
-        } else if (line.startsWith('rename from ')) {
-          oldPath = line.slice('rename from '.length).trim() || oldPath;
-        } else if (line.startsWith('rename to ')) {
-          newPath = line.slice('rename to '.length).trim() || newPath;
+        } else if (line.startsWith('rename from ') || line.startsWith('copy from ')) {
+          const prefix = line.startsWith('rename from ') ? 'rename from ' : 'copy from ';
+          oldPath = unquoteGitName(line.slice(prefix.length)) || oldPath;
+        } else if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
+          const prefix = line.startsWith('rename to ') ? 'rename to ' : 'copy to ';
+          newPath = unquoteGitName(line.slice(prefix.length)) || newPath;
         }
       }
     }
@@ -290,8 +296,11 @@ export function ChangesStudio(props: {
   const activeDraft = signal<ActiveComposerDraft | null>(null);
 
   const diffRefSignal = signal<DiffViewRef | undefined>(undefined);
-  const diffLayoutSync = createDiffLayoutSync();
   let diffRef: DiffViewRef | undefined;
+  let diffInstanceId = 0;
+  let appliedLayoutKey = '';
+  let lastObservedKey = '';
+  let restoredScrollKey = '';
   let alive = true;
   let fetchSeq = 0;
 
@@ -630,35 +639,59 @@ export function ChangesStudio(props: {
     return displayedFileRows().filter((r) => renderedPaths.has(r.diffPath));
   });
 
+  const buildDiffLayoutKey = (
+    scope: string,
+    single: boolean,
+    rows: readonly FileRowItem[],
+    patchLength: number,
+  ) =>
+    `${diffInstanceId}::${scope}::${single ? 'single' : 'multi'}::${rows.map((r) => r.diffPath).join('\0')}::${patchLength}`;
+
+  const resetDiffViewSync = () => {
+    diffRef = undefined;
+    diffInstanceId += 1;
+    appliedLayoutKey = '';
+    lastObservedKey = '';
+    restoredScrollKey = '';
+  };
+
   const applyCollapseAndScrollState = () => {
     if (!diffRef) return;
     const patch = untracked(() => displayedPatch());
     if (patch.trim().length === 0) return;
-    const state = untracked(() => studio());
+    const rows = untracked(() => renderedFileRows());
+    if (rows.length === 0) return;
+    const scope = untracked(() => scopeKey());
     const single = untracked(() => singleFileMode());
-    const rows = untracked(() => renderedFileRows()).map((row) => {
-      const explicit = state.collapsedPaths[row.diffPath];
-      const viewed = props.reviewStore.isViewed(
-        props.sessionId,
-        row.sourceKey,
-        row.pathKey,
-        row.digest,
-      );
-      return {
-        diffPath: row.diffPath,
-        shouldCollapse:
+    const layoutKey = buildDiffLayoutKey(scope, single, rows, patch.length);
+    const scrollKey = `${diffInstanceId}::${scope}::${single ? 'single' : 'multi'}`;
+    if (appliedLayoutKey === layoutKey && restoredScrollKey === scrollKey) return;
+    const state = untracked(() => studio());
+    if (appliedLayoutKey !== layoutKey) {
+      appliedLayoutKey = layoutKey;
+      lastObservedKey = layoutKey;
+      for (const row of rows) {
+        const explicit = state.collapsedPaths[row.diffPath];
+        const viewed = props.reviewStore.isViewed(
+          props.sessionId,
+          row.sourceKey,
+          row.pathKey,
+          row.digest,
+        );
+        const shouldCollapse =
           explicit !== undefined
             ? explicit && !single
-            : !single && (viewed || isAutoCollapsedPath(row.diffPath)),
-      };
-    });
-    diffLayoutSync.apply({
-      scopeKey: untracked(() => scopeKey()),
-      singleFileMode: single,
-      rows,
-      patchLength: patch.length,
-      scrollOffset: state.scrollOffset,
-    });
+            : !single && (viewed || isAutoCollapsedPath(row.diffPath));
+        if (shouldCollapse) diffRef.collapseFile(row.diffPath);
+        else diffRef.expandFile(row.diffPath);
+      }
+    }
+    if (restoredScrollKey !== scrollKey) {
+      restoredScrollKey = scrollKey;
+      if (state.scrollOffset > 0 && !single) {
+        diffRef.setScrollOffset({ x: 0, y: state.scrollOffset });
+      }
+    }
   };
 
   effect(() => {
@@ -669,23 +702,20 @@ export function ChangesStudio(props: {
     const rows = renderedFileRows();
     const bound = diffRefSignal();
     if (isLoading || patch.trim().length === 0) {
-      diffRef = undefined;
-      diffLayoutSync.reset();
+      if (diffRef !== undefined || appliedLayoutKey !== '' || restoredScrollKey !== '') {
+        resetDiffViewSync();
+      }
       if (bound !== undefined) diffRefSignal.set(undefined);
       return;
     }
-    if (!bound) return;
-    const changed = diffLayoutSync.observe({
-      scopeKey: scope,
-      singleFileMode: single,
-      visiblePaths: rows.map((r) => r.diffPath),
-      patchLength: patch.length,
+    if (!bound || rows.length === 0) return;
+    const nextKey = buildDiffLayoutKey(scope, single, rows, patch.length);
+    if (nextKey === lastObservedKey && appliedLayoutKey === nextKey) return;
+    lastObservedKey = nextKey;
+    appliedLayoutKey = '';
+    queueMicrotask(() => {
+      if (alive && diffRef === bound) applyCollapseAndScrollState();
     });
-    if (changed) {
-      queueMicrotask(() => {
-        if (alive && diffRef === bound) applyCollapseAndScrollState();
-      });
-    }
   });
 
   effect(() => {
@@ -2354,8 +2384,8 @@ export function ChangesStudio(props: {
                     ref={(node) => {
                       const next = node ?? undefined;
                       if (next !== diffRef) {
+                        resetDiffViewSync();
                         diffRef = next;
-                        diffLayoutSync.bind(next);
                         diffRefSignal.set(next);
                       }
                       if (diffRef) applyCollapseAndScrollState();
@@ -2388,11 +2418,8 @@ export function ChangesStudio(props: {
                       });
                     }}
                     onScroll={({ offset, contentSize }) => {
-                      if (contentSize.height > 0) {
-                        applyCollapseAndScrollState();
-                        if (!singleFileMode()) {
-                          patchStudio({ scrollOffset: offset.y });
-                        }
+                      if (contentSize.height > 0 && !singleFileMode()) {
+                        patchStudio({ scrollOffset: offset.y });
                       }
                     }}
                     style={{ flex: 1, minHeight: 0 }}
