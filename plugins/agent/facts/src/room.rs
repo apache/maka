@@ -287,6 +287,14 @@ pub enum RoomParticipantActivity {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomSharedRoom")]
+pub struct RoomSharedRoom {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentRoomMember")]
 pub struct RoomMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +309,10 @@ pub struct RoomMember {
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_rooms: Vec<RoomSharedRoom>,
     pub workspace_path: String,
     pub activity: RoomParticipantActivity,
     #[serde(default)]
@@ -326,6 +338,8 @@ impl RoomMember {
             root_name: None,
             role_name: None,
             role_slug: None,
+            backend_label: None,
+            shared_rooms: Vec::new(),
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,

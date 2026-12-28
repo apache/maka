@@ -24,12 +24,13 @@ pub mod projection;
 
 use crate::{artifacts::PreparedUpload, store::invalid};
 use maka_agent_facts::{
-    durable::{RunOwner, Terminal, UnixMillis},
+    durable::{BackendSpec, RunOwner, Terminal, UnixMillis},
+    executor::{BackendPreference, NativeRuntime, Selection},
     input::MessageInput,
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
         RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
-        RoomSearchMatch, RoomState, is_valid_room_avatar_id,
+        RoomSearchMatch, RoomSharedRoom, RoomState, is_valid_room_avatar_id,
     },
 };
 use maka_event_log::{
@@ -312,6 +313,12 @@ impl RoomStore {
             .await
     }
 
+    pub async fn watch_shared_rooms(&self, session: &str) -> Result<Vec<String>, StoreError> {
+        self.data
+            .query(WatchSharedRooms(self.owner.clone(), session.to_owned()))
+            .await
+    }
+
     pub async fn state(&self, session: &str) -> Result<RoomState, StoreError> {
         self.data
             .query(StateQuery {
@@ -553,17 +560,21 @@ impl Statement for PostStatement {
                 auto_members.push(session_id);
             }
         }
+        let mut enrolled_members: Vec<String> = Vec::new();
         for member in auto_members {
             if member == session {
                 continue;
             }
-            c.execute(
+            let inserted = c.execute(
                 "INSERT OR IGNORE INTO agent_room_members(owner,session,member_session,added_at)
                  SELECT ?1,?2,?3,?4
                  WHERE EXISTS(SELECT 1 FROM session_control s WHERE s.id=?3 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))
                    AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=?3)",
                 params![owner, session, member, at.0],
             )?;
+            if inserted > 0 && !enrolled_members.iter().any(|existing| existing == member) {
+                enrolled_members.push(member.to_owned());
+            }
         }
         if let RoomAuthor::GuestAgent { owner_name, .. } = &mut message.author {
             *owner_name = saved_owner_name;
@@ -571,7 +582,9 @@ impl Statement for PostStatement {
         Ok(Prepared {
             value: message,
             changed: true,
-            notification: Notification::METADATA.with_sessions([session]),
+            notification: Notification::METADATA
+                .with_sessions([session])
+                .with_sessions(enrolled_members),
         })
     }
 
@@ -870,14 +883,17 @@ impl Statement for AddMembersStatement {
                 added.push(member.clone());
             }
         }
+        let notification = if changed {
+            Notification::METADATA
+                .with_sessions([self.session.clone()])
+                .with_sessions(added.iter().cloned())
+        } else {
+            Notification::NONE
+        };
         Ok(Prepared {
             value: added,
             changed,
-            notification: if changed {
-                Notification::METADATA.with_sessions([self.session.clone()])
-            } else {
-                Notification::NONE
-            },
+            notification,
         })
     }
 
@@ -929,6 +945,12 @@ impl Statement for RemoveMembersStatement {
                             None => core::local_member_route(&self.session, member),
                         }
                     }))
+                    .with_sessions(
+                        removed
+                            .iter()
+                            .filter(|m| !m.starts_with("guest_human_"))
+                            .cloned(),
+                    )
             } else {
                 Notification::NONE
             },
@@ -1308,6 +1330,63 @@ impl Query for WatchMembers {
     }
 }
 
+/// Shared-room SQL shared by the roster projection, the watcher subscription set, and the
+/// watermark fingerprint so all three agree on which peer rooms a member links.
+pub const LOAD_ROOM_SHARED_ROOMS_SQL: &str = "SELECT m.member_session, r.session, COALESCE(NULLIF(TRIM(json_extract(rs.configuration, '$.title')), ''), r.session)
+     FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (
+         SELECT member_session FROM agent_room_members
+         WHERE owner=?1 AND session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+       )
+       AND m.session<>?2
+       AND COALESCE(rs.archived, 0)=0
+       AND COALESCE(json_extract(rs.configuration, '$.incognito'), 0)=0
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.member_session ASC, rs.created_at ASC, r.session ASC";
+
+pub const WATCH_SHARED_ROOMS_SQL: &str = "SELECT DISTINCT m.session FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (
+         SELECT member_session FROM agent_room_members
+         WHERE owner=?1 AND session=?2
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=member_session AND d.remove_session=1)
+       )
+       AND m.session<>?2
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.session ASC";
+
+pub const WATCH_REVISION_SHARED_ROOMS_SQL: &str = "SELECT m.member_session, r.session, COALESCE(NULLIF(TRIM(json_extract(rs.configuration, '$.title')), ''), r.session)
+     FROM agent_room_members m
+     JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.session
+     JOIN session_control rs ON rs.id=r.session
+     WHERE +m.owner=?1
+       AND m.member_session IN (SELECT member_session FROM agent_room_members WHERE owner=?1 AND session=?2)
+       AND m.session<>?2
+       AND COALESCE(rs.archived, 0)=0
+       AND COALESCE(json_extract(rs.configuration, '$.incognito'), 0)=0
+       AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=rs.id AND d.remove_session=1)
+     ORDER BY m.member_session ASC, m.session ASC";
+
+struct WatchSharedRooms(RunOwner, String);
+impl Query for WatchSharedRooms {
+    type Output = Vec<String>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        // Intentionally keeps archived/incognito peer rooms so unarchiving or toggling
+        // incognito off wakes watchers of the current Room.
+        Ok(c.prepare_cached(WATCH_SHARED_ROOMS_SQL)?
+            .query_map(params![owner, self.1], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, StoreError> {
     let room_row: Option<(i64, Option<String>)> = c
         .query_row(
@@ -1345,6 +1424,8 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
                 COALESCE(NULLIF(TRIM(m.display_name), ''), json_extract(s.configuration, '$.title'), s.id),
                 s.id IS NOT NULL,
                 COALESCE(s.archived, 0),
+                COALESCE(json_extract(s.configuration, '$.backend'), ''),
+                COALESCE(json_extract(s.configuration, '$.appliedRole.backendLabel'), ''),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1),
                 EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=m.member_session AND w.live=1 AND w.blocked=1),
                 (SELECT COUNT(*) FROM agent_interaction_pending p
@@ -1368,28 +1449,52 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
             r.get::<_, Option<String>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
             r.get::<_, i64>(6)?,
             r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?,
-            r.get::<_, String>(9)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
         ))
     })?;
     for row in rows {
-        let (id, title, exists, archived, live, blocked, pending, seq, stopped, terminal) = row?;
+        let (
+            id,
+            title,
+            exists,
+            archived,
+            backend,
+            applied_label,
+            live,
+            blocked,
+            pending,
+            seq,
+            stopped,
+            terminal,
+        ) = row?;
         mix_bytes(&mut hash, id.as_bytes());
         if let Some(t) = title {
             mix_bytes(&mut hash, t.as_bytes());
         }
         mix_u64(&mut hash, exists as u64);
         mix_u64(&mut hash, archived as u64);
+        mix_bytes(&mut hash, backend.as_bytes());
+        mix_bytes(&mut hash, applied_label.as_bytes());
         mix_u64(&mut hash, live as u64);
         mix_u64(&mut hash, blocked as u64);
         mix_u64(&mut hash, pending as u64);
         mix_u64(&mut hash, seq as u64);
         mix_u64(&mut hash, stopped as u64);
         mix_bytes(&mut hash, terminal.as_bytes());
+    }
+    let mut other_rooms = c.prepare_cached(WATCH_REVISION_SHARED_ROOMS_SQL)?;
+    let mut rows = other_rooms.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        mix_bytes(&mut hash, row.get::<_, String>(0)?.as_bytes());
+        mix_bytes(&mut hash, row.get::<_, String>(1)?.as_bytes());
+        mix_bytes(&mut hash, row.get::<_, String>(2)?.as_bytes());
     }
     let mut statement = c.prepare_cached(
         "SELECT member_root, member_session, COALESCE(NULLIF(TRIM(display_name), ''), member_title, '')
@@ -1566,7 +1671,18 @@ impl Query for StateQuery {
         let owner_display_name =
             owner_display_name.and_then(|value| invite::non_empty_name(&value));
         let owner_avatar_id = owner_avatar_id.filter(|id| is_valid_room_avatar_id(id));
-        let members = load_members(c, &owner, &self.session)?;
+        let (mut members, configs) = load_members(c, &owner, &self.session)?;
+        let shared = load_room_shared_rooms(c, &owner, &self.session)?;
+        for member in &mut members {
+            if member.root_id.is_some() {
+                continue;
+            }
+            member.shared_rooms = shared.get(&member.session_id).cloned().unwrap_or_default();
+            if let Some(config) = configs.get(&member.session_id) {
+                member.backend_label =
+                    resolve_member_backend_label(c, &self.owner, &member.session_id, config)?;
+            }
+        }
         let mut pinned = load_pinned_messages(c, &owner, &self.session, None)?;
         enrich_messages(c, &owner, &self.session, &mut pinned)?;
         Ok(RoomState {
@@ -1619,7 +1735,7 @@ impl Query for ContextSnapshotQuery {
         for msg in recent.iter().chain(pinned.iter()) {
             collect_message_sessions(msg, &mut member_ids);
         }
-        let roster = load_members(c, &owner, &self.session)?;
+        let (roster, _) = load_members(c, &owner, &self.session)?;
         let mut known_ids: HashSet<String> = roster.iter().map(|m| m.session_id.clone()).collect();
         let mut members = roster;
         let extra: Vec<String> = member_ids
@@ -1627,7 +1743,7 @@ impl Query for ContextSnapshotQuery {
             .filter(|id| known_ids.insert(id.clone()))
             .collect();
         if !extra.is_empty() {
-            members.extend(resolve_participants(c, &owner, &extra, &HashMap::new())?);
+            members.extend(resolve_participants(c, &owner, &extra, &HashMap::new())?.0);
         }
         Ok(RoomContextSnapshot {
             topic,
@@ -1809,7 +1925,7 @@ impl Query for Page {
             .into_iter()
             .filter(|id| !id.starts_with("guest_human_") && !id.starts_with("guest_agent_"))
             .collect();
-        let mut participants = resolve_participants(c, &owner, &ids, &roster_meta)?;
+        let mut participants = resolve_participants(c, &owner, &ids, &roster_meta)?.0;
         participants.extend(load_remote_members(c, &owner, &self.session)?);
         participants.extend(load_page_guests(
             c,
@@ -1966,6 +2082,8 @@ fn load_remote_members(
             session_id: id,
             role_name: None,
             role_slug: None,
+            backend_label: None,
+            shared_rooms: Vec::new(),
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,
@@ -2088,7 +2206,11 @@ fn load_page_guests(
     Ok(members)
 }
 
-fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMember>, StoreError> {
+fn load_members(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(Vec<RoomMember>, HashMap<String, String>), StoreError> {
     let mut ordered_ids = Vec::new();
     let mut roster_meta = HashMap::new();
     let mut stmt = c.prepare_cached(
@@ -2117,7 +2239,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             },
         );
     }
-    let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
+    let (mut members, configs) = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
     members.extend(load_remote_members(c, owner, session)?);
     let mut guests = c.prepare_cached(
         "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at,human_avatar_id,agent_avatar_id
@@ -2144,7 +2266,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             );
         }
     }
-    Ok(members)
+    Ok((members, configs))
 }
 
 fn resolve_participants(
@@ -2152,11 +2274,12 @@ fn resolve_participants(
     owner: &str,
     ids: &[String],
     roster_meta: &HashMap<String, RosterMeta>,
-) -> Result<Vec<RoomMember>, StoreError> {
+) -> Result<(Vec<RoomMember>, HashMap<String, String>), StoreError> {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let mut result = Vec::with_capacity(ids.len());
+    let mut configs = HashMap::new();
     let mut stmt = c.prepare_cached(
         "SELECT
             COALESCE(json_extract(s.configuration, '$.title'), s.id) AS title,
@@ -2164,6 +2287,7 @@ fn resolve_participants(
             json_extract(s.configuration, '$.appliedRole.slug') AS role_slug,
             COALESCE(json_extract(b.workspace_json, '$.path'), '') AS workspace_path,
             s.archived,
+            s.configuration,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1) AS working,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1 AND w.blocked=1) AS blocked,
             (SELECT COUNT(*) FROM agent_interaction_pending p
@@ -2186,9 +2310,10 @@ fn resolve_participants(
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, bool>(4)?,
-                    r.get::<_, bool>(5)?,
+                    r.get::<_, String>(5)?,
                     r.get::<_, bool>(6)?,
-                    r.get::<_, i64>(7)?,
+                    r.get::<_, bool>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })
             .optional()?;
@@ -2198,6 +2323,7 @@ fn resolve_participants(
             role_slug,
             workspace_path,
             archived,
+            configuration,
             working,
             blocked,
             pending,
@@ -2214,6 +2340,7 @@ fn resolve_participants(
             let display_title = meta
                 .and_then(|entry| entry.display_name.clone())
                 .unwrap_or(title);
+            configs.insert(id.clone(), configuration);
             result.push(RoomMember {
                 root_id: None,
                 root_name: None,
@@ -2222,6 +2349,8 @@ fn resolve_participants(
                 owner_name: None,
                 role_name,
                 role_slug,
+                backend_label: None,
+                shared_rooms: Vec::new(),
                 workspace_path,
                 activity,
                 pending_interactions,
@@ -2241,6 +2370,8 @@ fn resolve_participants(
                 owner_name: None,
                 role_name: None,
                 role_slug: None,
+                backend_label: None,
+                shared_rooms: Vec::new(),
                 workspace_path: String::new(),
                 activity: RoomParticipantActivity::Idle,
                 pending_interactions: 0,
@@ -2251,7 +2382,96 @@ fn resolve_participants(
             });
         }
     }
-    Ok(result)
+    Ok((result, configs))
+}
+
+fn load_room_shared_rooms(
+    c: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<HashMap<String, Vec<RoomSharedRoom>>, StoreError> {
+    // `+m.owner=?1` disqualifies the covering (owner,session,member_session) primary key,
+    // forcing SQLite to seek the agent_room_members_member index without ANALYZE statistics.
+    let mut stmt = c.prepare_cached(LOAD_ROOM_SHARED_ROOMS_SQL)?;
+    let mut map: HashMap<String, Vec<RoomSharedRoom>> = HashMap::new();
+    let rows = stmt.query_map(params![owner, room], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            RoomSharedRoom {
+                session_id: row.get(1)?,
+                title: row.get(2)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (member, shared) = row?;
+        map.entry(member).or_default().push(shared);
+    }
+    Ok(map)
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_executor_selection(selection: &Selection) -> Option<String> {
+    let runtime_label = non_empty(selection.settings.runtime.as_deref()).map(|rt| {
+        rt.parse::<NativeRuntime>()
+            .map(|n| n.name().to_owned())
+            .unwrap_or_else(|_| rt.to_owned())
+    });
+    if let Some(model) = non_empty(selection.settings.model.as_deref()) {
+        return Some(match runtime_label {
+            Some(label) => format!("{label} · {model}"),
+            None => model,
+        });
+    }
+    if let Some(label) = runtime_label {
+        return Some(label);
+    }
+    non_empty(Some(selection.executor.as_str()))
+}
+
+fn format_backend_preference(pref: &BackendPreference) -> Option<String> {
+    match pref {
+        BackendPreference::Model { model_id, .. } => non_empty(Some(model_id.as_str())),
+        BackendPreference::Executor { selection } => format_executor_selection(selection),
+    }
+}
+
+fn format_backend_spec(spec: &BackendSpec) -> Option<String> {
+    match spec {
+        BackendSpec::Model { binding, .. } => non_empty(Some(binding.model.as_str())),
+        BackendSpec::Executor { selection, .. } => format_executor_selection(selection),
+        BackendSpec::Historical {} => None,
+    }
+}
+
+fn resolve_member_backend_label(
+    c: &Connection,
+    owner: &RunOwner,
+    session_id: &str,
+    config_json: &str,
+) -> Result<Option<String>, StoreError> {
+    let value = serde_json::from_str::<serde_json::Value>(config_json).ok();
+    if let Some(backend_val) = value
+        .as_ref()
+        .and_then(|v| v.get("backend"))
+        .filter(|v| !v.is_null())
+    {
+        if let Ok(pref) = serde_json::from_value::<BackendPreference>(backend_val.clone()) {
+            return Ok(format_backend_preference(&pref));
+        }
+    }
+    if let Some((_, spec)) = crate::store::latest_message_backend(c, owner, session_id)? {
+        if let Some(label) = format_backend_spec(&spec) {
+            return Ok(Some(label));
+        }
+    }
+    Ok(value.and_then(|v| non_empty(v["appliedRole"]["backendLabel"].as_str())))
 }
 
 fn short_session_label(id: &str) -> String {

@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "這些設定已在別處變更，請重新載入後再儲存。",
   "Could not load or save prompt templates.": "無法讀取或儲存快捷提示詞。",
   "Pinned · Send": "已固定 · 傳送",
-  "Pinned · Insert": "已固定 · 填入"
+  "Pinned · Insert": "已固定 · 填入",
+  "New from role": "從角色新增",
+  "Shared context": "共用內容",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {也在 # 個房間} other {也在 # 個房間}}"
 }

@@ -5218,5 +5218,9 @@
   "All available items are in the menu.": "Все доступные пункты уже добавлены в меню.",
   "{count} available": "Доступно: {count}",
   "{count} commands": "Команд: {count}",
-  "{names} share one switch.": "{names} используют общий переключатель."
+  "{names} share one switch.": "{names} используют общий переключатель.",
+  "Add existing conversation": "Добавить существующий диалог",
+  "Creates a new agent with its own context": "Создаёт нового агента с собственным контекстом",
+  "Shares context with that conversation": "Делится контекстом с этим диалогом",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Также в # комнате} few {Также в # комнатах} many {Также в # комнатах} other {Также в # комнате}}"
 }

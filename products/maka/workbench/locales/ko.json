@@ -5218,5 +5218,9 @@
   "All available items are in the menu.": "사용 가능한 모든 항목이 메뉴에 추가되어 있습니다.",
   "{count} available": "{count}개 추가 가능",
   "{count} commands": "명령 {count}개",
-  "{names} share one switch.": "{names}은(는) 스위치를 공유합니다."
+  "{names} share one switch.": "{names}은(는) 스위치를 공유합니다.",
+  "Add existing conversation": "기존 대화 추가",
+  "Creates a new agent with its own context": "독립된 컨텍스트를 가진 새 에이전트를 만듭니다",
+  "Shares context with that conversation": "해당 대화와 컨텍스트를 공유합니다",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, other {#개 룸에도 표시}}"
 }

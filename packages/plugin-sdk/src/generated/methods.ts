@@ -12541,6 +12541,8 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
+  backendLabel?: string | null;
+  sharedRooms?: AgentSessionReadOutput_AgentRoomSharedRoom[];
   workspacePath: string;
   activity: AgentSessionReadOutput_AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -12548,6 +12550,10 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+}
+export interface AgentSessionReadOutput_AgentRoomSharedRoom {
+  sessionId: string;
+  title: string;
 }
 export interface AgentSessionReadOutput_AgentTranscriptEntry {
   role: string;

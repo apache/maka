@@ -5218,5 +5218,9 @@
   "All available items are in the menu.": "所有可用项均已在菜单中。",
   "{count} available": "{count} 项可添加",
   "{count} commands": "{count} 个命令",
-  "{names} share one switch.": "{names} 共用一个开关。"
+  "{names} share one switch.": "{names} 共用一个开关。",
+  "Add existing conversation": "添加已有对话",
+  "Creates a new agent with its own context": "创建一个拥有独立上下文的新 Agent",
+  "Shares context with that conversation": "与该对话共享上下文",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, other {也出现在 # 个房间}}"
 }
