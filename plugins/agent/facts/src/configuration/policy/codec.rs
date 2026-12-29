@@ -263,7 +263,7 @@ fn dictation_polish(value: &mut DictationPolishPolicy) -> Result<(), String> {
     }
     if value.dictionary_terms.len() > MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT {
         return Err(format!(
-            "dictation.polish.dictionaryTerms accepts at most {MAX_DICTATION_POLISH_DICTIONARY_TERMS} terms"
+            "dictation.polish.dictionaryTerms accepts at most {MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT} raw entries"
         ));
     }
     let mut seen = BTreeSet::new();
@@ -758,6 +758,27 @@ mod tests {
                 }
             }))
             .is_err()
+        );
+
+        // Reject > 1000 raw input entries with accurate raw cap in error message.
+        let raw_flood: Vec<String> = (0..=MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT)
+            .map(|_| String::new())
+            .collect();
+        let flood_err = normalize_mutation(json!({
+            "expectedRevision": 5,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "dictionaryTerms": raw_flood
+                    }
+                }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            flood_err.contains(&MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT.to_string()),
+            "expected raw cap 1000 in error, got: {flood_err}"
         );
 
         // Reject control characters in dictionary terms.

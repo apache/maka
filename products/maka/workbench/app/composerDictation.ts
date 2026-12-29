@@ -40,6 +40,25 @@ export async function dictateIntoDraft(
  * as a separate editor operation so Cmd+Z cleanly reverts to the raw transcript.
  * Never overwrites if the user has already edited or moved the cursor.
  */
+/**
+ * Tracks monotonically increasing per-composer dictation generations so stale
+ * async post-processing responses cannot write back after a newer recording
+ * starts, cancels, or detaches (even if the session controller is recreated).
+ */
+export function createPolishEpochTracker() {
+  const epochs = new Map<string, number>();
+  return {
+    bump(id: string): number {
+      const next = (epochs.get(id) ?? 0) + 1;
+      epochs.set(id, next);
+      return next;
+    },
+    isCurrent(id: string, epoch: number): boolean {
+      return epochs.get(id) === epoch;
+    },
+  };
+}
+
 export async function applyPolishedSpan(
   editor: ComposerEditor,
   expectedBefore: string,

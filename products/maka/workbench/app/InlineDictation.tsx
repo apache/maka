@@ -39,7 +39,12 @@ import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/co
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
-import { applyPolishedSpan, dictateIntoDraft, speechEndpoint } from './composerDictation';
+import {
+  applyPolishedSpan,
+  createPolishEpochTracker,
+  dictateIntoDraft,
+  speechEndpoint,
+} from './composerDictation';
 
 type Attachment = {
   quickLauncher?: boolean;
@@ -53,6 +58,7 @@ type Attachment = {
 };
 type Phase = 'idle' | 'starting' | 'recording' | 'paused' | 'upload' | 'retry' | 'insert';
 const sessions = new Map<string, ReturnType<typeof controller>>();
+const polishEpochs = createPolishEpochTracker();
 const authorizing = signal(false);
 
 const NATIVE_DICTATION_ERROR_KEYS = {
@@ -142,6 +148,7 @@ function controller(id: string, open: () => Recording) {
     timer = undefined;
   };
   const cancel = () => {
+    polishEpochs.bump(id);
     stopTimer();
     recorder?.cancel();
     recorder = null;
@@ -224,6 +231,7 @@ function controller(id: string, open: () => Recording) {
         view.error(localizeDictationError(reason));
         return;
       }
+      polishEpochs.bump(id);
       recorder = native;
       sessions.set(id, api);
       sendOnFinish = false;
@@ -346,9 +354,11 @@ function controller(id: string, open: () => Recording) {
           if (recorder !== native) return;
           if (!result && original === view && original.active()) {
             cancel();
+            const epoch = polishEpochs.bump(id);
             // Apply post-processing asynchronously as a second undoable edit so rawText
             // lands immediately (zero loss) and Cmd+Z reverts cleanly to rawText.
             void dictationPreferences.polishTranscript(rawText).then((polished) => {
+              if (!polishEpochs.isCurrent(id, epoch)) return;
               if (!polished.polished || polished.text === rawText) return;
               void applyPolishedSpan(
                 editor,
@@ -356,7 +366,7 @@ function controller(id: string, open: () => Recording) {
                 insertRange,
                 rawText,
                 polished.text,
-                () => original === view && original.active(),
+                () => polishEpochs.isCurrent(id, epoch) && original === view && original.active(),
               ).catch(() => {});
             });
             return;

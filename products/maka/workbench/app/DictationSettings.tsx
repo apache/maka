@@ -141,9 +141,11 @@ export function createDictationDraft() {
     syncedSignature.set(snapshotSignature(currentStatus));
   };
 
+  const isPolishEnabled = () => Boolean(dictation.status()?.policy.polish?.enabled);
+
   const dirty = () =>
     isTextDraftDirty({ model: model(), language: language(), prompt: prompt() }, saved()) ||
-    isPolishDictionaryDirty(dictionaryText(), savedDictionary());
+    (isPolishEnabled() && isPolishDictionaryDirty(dictionaryText(), savedDictionary()));
 
   const confirm = createSettingsDiscard(dirty, reset);
 
@@ -204,7 +206,8 @@ export function createDictationDraft() {
     return protocolSupportsModelAndHints(protocol);
   };
 
-  const canSave = () => !dictation.busy() && dirty() && dictionaryErrorKey() === null;
+  const canSave = () =>
+    !dictation.busy() && dirty() && (!isPolishEnabled() || dictionaryErrorKey() === null);
 
   const adoptLocalDiscreteCommit = (outcome: DiscreteCommitOutcome | null) => {
     if (!outcome) return;
@@ -221,8 +224,9 @@ export function createDictationDraft() {
 
   const save = async () => {
     if (!canSave()) return;
-    const parsedDict = parsedDictionary();
-    if (parsedDict.errorKey !== null) return;
+    const polishOn = isPolishEnabled();
+    const parsedDict = polishOn ? parsedDictionary() : null;
+    if (parsedDict && parsedDict.errorKey !== null) return;
     const currentStatus = dictation.status();
     const expectedRevision = resolveExpectedTextRevision(
       baselineRevision(),
@@ -234,7 +238,7 @@ export function createDictationDraft() {
           ...(supportsModelAndHints() ? { model: model() } : {}),
           language: language(),
           prompt: prompt(),
-          polishDictionaryTerms: parsedDict.terms,
+          ...(parsedDict ? { polishDictionaryTerms: parsedDict.terms } : {}),
         },
         expectedRevision,
       );
@@ -916,7 +920,7 @@ export function DictationSettings(props: {
               >
                 <SettingsTextArea
                   label={tr('Custom dictionary')}
-                  placeholder="Maka\nQwen3-ASR\nAppKit\nTypeScript"
+                  placeholder={'Maka\nQwen3-ASR\nAppKit\nTypeScript'}
                   value={draft.dictionaryText()}
                   change={(value) => draft.dictionaryText.set(value)}
                   lines={4}

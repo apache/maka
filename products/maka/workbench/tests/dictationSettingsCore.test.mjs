@@ -49,7 +49,7 @@ import {
   savedPolishDictionaryDraft,
   savedTextDraft,
 } from '../app/dictationSettingsCore.ts';
-import { applyPolishedSpan } from '../app/composerDictation.ts';
+import { applyPolishedSpan, createPolishEpochTracker } from '../app/composerDictation.ts';
 
 function cloudChoice(overrides = {}) {
   return {
@@ -2082,4 +2082,25 @@ test('applyPolishedSpan replaces only untouched raw span so Cmd+Z reverts to raw
     await applyPolishedSpan(editor, 'Hello !', { start: 6, end: 6 }, 'raw', 'clean', () => false),
     false,
   );
+
+  // Stale async polish from an earlier recording generation must not write back
+  // once a new recording starts or cancels on the same composer id.
+  const epochs = createPolishEpochTracker();
+  const epoch1 = epochs.bump('composer-1');
+  assert.equal(epochs.isCurrent('composer-1', epoch1), true);
+  // Simulate starting a new recording on the same composer id while polish #1 is in flight.
+  const epoch2 = epochs.bump('composer-1');
+  assert.equal(epochs.isCurrent('composer-1', epoch1), false);
+  assert.equal(epochs.isCurrent('composer-1', epoch2), true);
+  const callsBefore = calls.length;
+  const staleApplied = await applyPolishedSpan(
+    editor,
+    'Hello !',
+    { start: 6, end: 6 },
+    '呃 world',
+    'World.',
+    () => epochs.isCurrent('composer-1', epoch1),
+  );
+  assert.equal(staleApplied, false);
+  assert.equal(calls.length, callsBefore);
 });

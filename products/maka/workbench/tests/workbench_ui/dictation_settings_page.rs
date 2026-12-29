@@ -1274,4 +1274,31 @@ fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
         saved_terms,
         vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
     );
+
+    // Enter an invalid >64-char dictionary term, then toggle Polish transcripts OFF:
+    // the hidden dictionary error must not block saving Model changes.
+    let overlong = format!(", {}", "x".repeat(70));
+    app.type_text("label:Custom dictionary", &overlong).unwrap();
+    app.wait_for("text:Each dictionary term can be at most 64 characters.")
+        .unwrap();
+    app.press("role:switch[Polish transcripts]").unwrap();
+    app.wait_for_gone("text:Custom dictionary", std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(!state.lock().unwrap().polish_enabled);
+
+    app.type_text("label:Model", "-v2").unwrap();
+    app.wait_for("role:button[Save dictation settings]")
+        .unwrap();
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for_gone("text:Discard changes", std::time::Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().target_model.as_deref(),
+        Some("gpt-4o-mini-transcribe-v2")
+    );
+    // Previously saved valid dictionary terms remain intact (invalid hidden draft was not submitted).
+    assert_eq!(
+        state.lock().unwrap().polish_dictionary_terms,
+        vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
+    );
 }
