@@ -161,7 +161,7 @@ function needsSpaceBetween(left: string, right: string): boolean {
   const prev = lastChar(left);
   const next = firstChar(right);
   if (!prev || !next) return false;
-  if (/s/.test(prev) || /s/.test(next)) return false;
+  if (/\s/.test(prev) || /\s/.test(next)) return false;
   if (ATTACHING_PUNCTUATION.has(next)) return false;
   if (isCjkOrIdeograph(prev) && isCjkOrIdeograph(next)) return false;
   return true;

@@ -29,6 +29,8 @@ import {
 test('joinDictationSegments applies CJK and punctuation-aware spacing', () => {
   assert.equal(joinDictationSegments(['你好', '世界']), '你好世界');
   assert.equal(joinDictationSegments(['Hello', 'world']), 'Hello world');
+  assert.equal(joinDictationSegments(['this', 'is']), 'this is');
+  assert.equal(joinDictationSegments(['Hello', 'stream']), 'Hello stream');
   assert.equal(joinDictationSegments(['Hello', '!', 'Next.']), 'Hello! Next.');
   assert.equal(
     joinDictationSegments(['今天天气不错，', '我们出发吧。']),
@@ -148,6 +150,19 @@ test('Latin streaming preserves word boundary space between stablePrefix and uns
   assert.equal(tracker.snapshot().stableText, 'Ship the');
   assert.equal(tracker.snapshot().unstableTail, ' release');
   assert.equal(tracker.snapshot().fullText, 'Ship the release');
+
+  // Trailing whitespace in stablePrefix must not produce a double space
+  const trailingSpaceTracker = createStreamingDictationTracker();
+  const snap = trailingSpaceTracker.applyRaw({
+    seq: 1,
+    type: 'partial',
+    stablePrefix: 'hello ',
+    unstableTail: 'world',
+    partialSeq: 1,
+  });
+  assert.equal(snap?.stableText, 'hello ');
+  assert.equal(snap?.unstableTail, 'world');
+  assert.equal(snap?.fullText, 'hello world');
 });
 
 test('cancel and rollback clear all preview text and block late events', () => {

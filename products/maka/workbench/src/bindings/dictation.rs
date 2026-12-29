@@ -24,37 +24,48 @@ mod wasapi;
 
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "macos", windows, test))]
 use maka_settings_native::dictation::{
     assets::{VoiceAssetManager, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir},
     local_asr::{LocalWhisperEngine, inspect_local_asr_readiness, resolve_whisper_asset_paths},
+    pipeline::StreamingPipelineConfig,
+    silero_vad::VadSelectionPolicy,
+    streaming::{AudioChunk, AudioFormat, VOICE_SAMPLE_RATE_HZ, VoiceSessionConfig},
+    vad::VadConfig,
+};
+use maka_settings_native::dictation::{
     pipeline::{
-        SequencedVoiceEvent, StreamingEventReceiver, StreamingPipelineConfig,
-        StreamingVoiceCoordinator, StreamingVoiceEvent, VoiceCancellationHandle,
+        SequencedVoiceEvent, StreamingEventReceiver, StreamingVoiceCoordinator,
+        StreamingVoiceEvent, VoiceCancellationHandle,
     },
-    silero_vad::{VadBackendKind, VadSelectionPolicy},
-    streaming::{
-        AudioChunk, AudioFormat, TranscriptEvent, VOICE_SAMPLE_RATE_HZ, VoiceBackendTier,
-        VoiceError, VoiceSessionConfig,
-    },
-    vad::{EndpointReason, VadConfig},
+    silero_vad::VadBackendKind,
+    streaming::{TranscriptEvent, VoiceBackendTier, VoiceError},
+    vad::EndpointReason,
 };
 use nsh_core::prelude::*;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", windows, test))]
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", windows, test))]
+use std::time::SystemTime;
+#[cfg(any(target_os = "macos", windows, test))]
 use tokio::sync::mpsc;
 #[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// Bounded PCM chunk channel capacity (~16 seconds at 64 ms / chunk, ~512 KiB max).
-const PCM_CHANNEL_CAPACITY: usize = 256;
+/// Bounded PCM chunk channel capacity (~10 seconds even with 10 ms Windows WASAPI packets).
+#[cfg(any(target_os = "macos", windows, test))]
+const PCM_CHANNEL_CAPACITY: usize = 1024;
 /// Coalesce queued mic chunks up to 1 second per coordinator push to avoid falling behind real time.
+#[cfg(any(target_os = "macos", windows, test))]
 const MAX_COALESCED_SAMPLES: usize = VOICE_SAMPLE_RATE_HZ as usize;
 
 #[cfg(target_os = "macos")]
@@ -148,6 +159,7 @@ extern "C" fn sampled(context: *mut c_void, value: f64) {
     let _ = sender.send(value);
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     path: PathBuf,
@@ -155,6 +167,7 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 impl FileStamp {
     fn of(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
@@ -166,6 +179,7 @@ impl FileStamp {
     }
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalEngineFingerprint {
     model_id: String,
@@ -175,22 +189,26 @@ struct LocalEngineFingerprint {
     ort_dylib: FileStamp,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 struct CachedLocalEngine {
     fingerprint: LocalEngineFingerprint,
     engine: LocalWhisperEngine,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn local_engine_cache() -> &'static Mutex<Option<CachedLocalEngine>> {
     static CACHE: OnceLock<Mutex<Option<CachedLocalEngine>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalNativeRequest {
     model_id: String,
     language: Option<String>,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn parse_local_native_request(
     connection: Option<&serde_json::Value>,
 ) -> Option<LocalNativeRequest> {
@@ -214,6 +232,7 @@ fn parse_local_native_request(
     Some(LocalNativeRequest { model_id, language })
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 async fn resolve_cached_local_engine(
     model_id: String,
 ) -> Result<(VoiceAssetManager, LocalWhisperEngine), String> {
@@ -282,6 +301,7 @@ struct PcmPumpOutcome {
     fatal_error: Option<String>,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 async fn run_pcm_pump(
     mut pcm_rx: mpsc::Receiver<Vec<i16>>,
     mut coordinator: StreamingVoiceCoordinator,

@@ -1522,7 +1522,7 @@ impl<B: WhisperInferenceBackend> WhisperTranscriber<B> {
                 segments.push(text);
             }
         }
-        Ok(segments.join(" "))
+        Ok(join_transcript_segments(&segments))
     }
 
     fn transcribe_window(
@@ -2070,14 +2070,95 @@ impl VoiceSession for LocalWhisperSession {
             }
 
             self.utterance_samples.extend_from_slice(chunk.samples());
-            if !chunk_voiced {
-                return Ok(Vec::new());
+            if chunk_voiced {
+                self.utterance_has_speech = true;
+                self.utterance_voiced_samples = self
+                    .utterance_voiced_samples
+                    .saturating_add(chunk.samples().len());
             }
 
-            self.utterance_has_speech = true;
-            self.utterance_voiced_samples = self
-                .utterance_voiced_samples
-                .saturating_add(chunk.samples().len());
+            // When a single continuous utterance exceeds Whisper's 30 s encoder window,
+            // commit each full 30 s head segment as an Endpoint and reset the active
+            // utterance prefix so subsequent partials never compare a shifted window
+            // against an older window's `current_stable_prefix`.
+            let mut emitted = Vec::new();
+            while self.utterance_samples.len() > WHISPER_CHUNK_SAMPLES {
+                let head: Vec<i16> = self
+                    .utterance_samples
+                    .drain(..WHISPER_CHUNK_SAMPLES)
+                    .collect();
+                let start_ms = self
+                    .lifecycle
+                    .format()
+                    .duration_ms_for_samples(self.utterance_start_sample);
+                let head_end_sample = self
+                    .utterance_start_sample
+                    .saturating_add(WHISPER_CHUNK_SAMPLES);
+                let end_ms = self
+                    .lifecycle
+                    .format()
+                    .duration_ms_for_samples(head_end_sample)
+                    .max(start_ms);
+                self.utterance_start_sample = head_end_sample;
+
+                let had_head_speech = self.utterance_has_speech || Self::has_speech_energy(&head);
+                let had_prior_prefix = !self.current_stable_prefix.is_empty();
+                self.previous_hypothesis.clear();
+                self.current_stable_prefix.clear();
+                self.last_emitted_partial = None;
+                self.last_partial_voiced_samples = 0;
+
+                let tail_voiced = Self::has_speech_energy(&self.utterance_samples);
+                self.utterance_has_speech = tail_voiced;
+                self.utterance_voiced_samples = if tail_voiced {
+                    self.utterance_samples.len()
+                } else {
+                    0
+                };
+
+                if had_head_speech {
+                    let raw = match self
+                        .worker
+                        .transcribe_pcm16(head, self.language_hint.clone(), self.cancel.clone())
+                        .await
+                    {
+                        Ok(text) => text,
+                        Err(VoiceError::SessionCancelled) => {
+                            let _ = self.lifecycle.cancel();
+                            return Err(VoiceError::SessionCancelled);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let text = raw.trim().to_owned();
+                    if !text.is_empty() {
+                        self.committed_segments.push(text.clone());
+                        let ep = self.lifecycle.emit_endpoint(
+                            text,
+                            false,
+                            UtteranceRangeMs { start_ms, end_ms },
+                        )?;
+                        emitted.push(ep);
+                    } else if had_prior_prefix {
+                        let ep = self.lifecycle.emit_endpoint(
+                            String::new(),
+                            false,
+                            UtteranceRangeMs { start_ms, end_ms },
+                        )?;
+                        emitted.push(ep);
+                    }
+                } else if had_prior_prefix {
+                    let ep = self.lifecycle.emit_endpoint(
+                        String::new(),
+                        false,
+                        UtteranceRangeMs { start_ms, end_ms },
+                    )?;
+                    emitted.push(ep);
+                }
+            }
+
+            if !chunk_voiced {
+                return Ok(emitted);
+            }
 
             if self.utterance_voiced_samples < self.partial_min_samples
                 || self
@@ -2085,15 +2166,11 @@ impl VoiceSession for LocalWhisperSession {
                     .saturating_sub(self.last_partial_voiced_samples)
                     < self.partial_step_samples
             {
-                return Ok(Vec::new());
+                return Ok(emitted);
             }
 
-            let active_len = self.utterance_samples.len();
-            let window_start = active_len.saturating_sub(WHISPER_CHUNK_SAMPLES);
-            let window = &self.utterance_samples[window_start..];
-
             self.last_partial_voiced_samples = self.utterance_voiced_samples;
-            let samples = window.to_vec();
+            let samples = self.utterance_samples.clone();
             let raw = match self
                 .worker
                 .transcribe_pcm16(samples, self.language_hint.clone(), self.cancel.clone())
@@ -2109,7 +2186,7 @@ impl VoiceSession for LocalWhisperSession {
 
             let trimmed = raw.trim().to_owned();
             if trimmed.is_empty() {
-                return Ok(Vec::new());
+                return Ok(emitted);
             }
 
             let (next_stable, unstable_tail) = compute_partial_parts(
@@ -2122,11 +2199,12 @@ impl VoiceSession for LocalWhisperSession {
 
             let pair = (next_stable.clone(), unstable_tail.clone());
             if self.last_emitted_partial.as_ref() == Some(&pair) {
-                return Ok(Vec::new());
+                return Ok(emitted);
             }
             self.last_emitted_partial = Some(pair);
             let ev = self.lifecycle.emit_partial(next_stable, unstable_tail)?;
-            Ok(vec![ev])
+            emitted.push(ev);
+            Ok(emitted)
         })
     }
 
@@ -2137,6 +2215,7 @@ impl VoiceSession for LocalWhisperSession {
     fn flush_endpoint(&mut self) -> BoxFuture<'_, Result<Option<TranscriptEvent>, VoiceError>> {
         Box::pin(async move {
             self.lifecycle.ensure_active()?;
+            let had_speech = self.utterance_has_speech;
             let samples = std::mem::take(&mut self.utterance_samples);
             let start_ms = self
                 .lifecycle
@@ -2145,7 +2224,7 @@ impl VoiceSession for LocalWhisperSession {
             let end_ms = self.lifecycle.total_duration_ms().max(start_ms);
             self.reset_active_utterance_state();
 
-            if !Self::has_speech_energy(&samples) {
+            if !(had_speech || Self::has_speech_energy(&samples)) {
                 return Ok(None);
             }
 
@@ -2178,6 +2257,7 @@ impl VoiceSession for LocalWhisperSession {
     fn finish(&mut self) -> BoxFuture<'_, Result<TranscriptEvent, VoiceError>> {
         Box::pin(async move {
             self.lifecycle.begin_finish()?;
+            let had_speech = self.utterance_has_speech;
             let samples = std::mem::take(&mut self.utterance_samples);
             self.utterance_samples.shrink_to_fit();
             self.reset_active_utterance_state();
@@ -2187,7 +2267,7 @@ impl VoiceSession for LocalWhisperSession {
                 return Err(VoiceError::EmptyAudio);
             }
 
-            if Self::has_speech_energy(&samples) {
+            if had_speech || Self::has_speech_energy(&samples) {
                 match self
                     .worker
                     .transcribe_pcm16(samples, self.language_hint.clone(), self.cancel.clone())
@@ -3052,6 +3132,237 @@ mod tests {
             e.event,
             StreamingVoiceEvent::Transcript(TranscriptEvent::Final { .. })
         )));
+    }
+
+    #[tokio::test]
+    async fn local_whisper_preserves_short_soft_speech_followed_by_long_silence() {
+        // 1 s soft speech (amplitude 200 -> RMS ~0.0061 >= 0.004) + 9 s silence
+        // Whole-utterance RMS would be ~0.0019 < 0.004, so flush_endpoint and finish
+        // must preserve the remembered `utterance_has_speech` flag instead of dropping it.
+        let soft_speech = vec![200i16; WHISPER_SAMPLE_RATE];
+        let long_silence = vec![0i16; WHISPER_SAMPLE_RATE * 9];
+
+        // Path 1: explicit flush_endpoint
+        let worker_ep = LocalAsrWorker::spawn_with_loader(|| {
+            let table = make_test_token_table();
+            let backend = MockWhisperBackend::new(vec![10, 11, WHISPER_DEFAULT_EOT]);
+            Ok(WhisperTranscriber::with_backend(backend, table))
+        });
+        let engine_ep = LocalWhisperEngine::with_worker(worker_ep)
+            .with_partial_cadence(WHISPER_CHUNK_SAMPLES, WHISPER_CHUNK_SAMPLES);
+        let mut sess_ep = engine_ep
+            .start_session(VoiceSessionConfig::default())
+            .await
+            .unwrap();
+        sess_ep
+            .push_audio(AudioChunk::pcm_16khz_mono(soft_speech.clone(), Some(0)).unwrap())
+            .await
+            .unwrap();
+        sess_ep
+            .push_audio(AudioChunk::pcm_16khz_mono(long_silence.clone(), Some(1000)).unwrap())
+            .await
+            .unwrap();
+        let ep = sess_ep
+            .flush_endpoint()
+            .await
+            .unwrap()
+            .expect("1s soft speech + 9s silence must not be dropped by flush_endpoint");
+        assert!(matches!(
+            ep,
+            TranscriptEvent::Endpoint { ref text, .. } if text == "你好"
+        ));
+        let fin_ep = sess_ep.finish().await.unwrap();
+        assert_eq!(
+            fin_ep,
+            TranscriptEvent::Final {
+                text: "你好".to_owned(),
+                refined: false,
+            }
+        );
+
+        // Path 2: finish() directly without prior flush_endpoint
+        let worker_fin = LocalAsrWorker::spawn_with_loader(|| {
+            let table = make_test_token_table();
+            let backend = MockWhisperBackend::new(vec![10, 11, WHISPER_DEFAULT_EOT]);
+            Ok(WhisperTranscriber::with_backend(backend, table))
+        });
+        let engine_fin = LocalWhisperEngine::with_worker(worker_fin)
+            .with_partial_cadence(WHISPER_CHUNK_SAMPLES, WHISPER_CHUNK_SAMPLES);
+        let mut sess_fin = engine_fin
+            .start_session(VoiceSessionConfig::default())
+            .await
+            .unwrap();
+        sess_fin
+            .push_audio(AudioChunk::pcm_16khz_mono(soft_speech, Some(0)).unwrap())
+            .await
+            .unwrap();
+        sess_fin
+            .push_audio(AudioChunk::pcm_16khz_mono(long_silence, Some(1000)).unwrap())
+            .await
+            .unwrap();
+        let fin = sess_fin.finish().await.unwrap();
+        assert_eq!(
+            fin,
+            TranscriptEvent::Final {
+                text: "你好".to_owned(),
+                refined: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn local_whisper_rolls_over_30s_utterance_without_prefix_duplication_and_joins_cjk_cleanly()
+     {
+        // Part A: batch transcribe_pcm16 across >30s CJK windows must not insert an ASCII space.
+        let mut batch_transcriber = WhisperTranscriber::with_backend(
+            MockWhisperBackend::new(vec![
+                10,
+                11,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                WHISPER_DEFAULT_EOT,
+            ]),
+            make_test_token_table(),
+        );
+        let two_windows = vec![2000i16; WHISPER_CHUNK_SAMPLES + 16_000];
+        let joined_cjk = batch_transcriber
+            .transcribe_pcm16(&two_windows, Some("zh"), &CancellationToken::new())
+            .expect("multi-window CJK transcription succeeds");
+        assert_eq!(joined_cjk, "你好你好");
+
+        // Part B: streaming single utterance crossing 30s commits the 30s head as an Endpoint,
+        // resets active prefix, and emits a clean post-rollover Partial without duplication.
+        // Scripted passes:
+        // 1) Partial 1 @ 10s -> "你好"
+        // 2) Partial 2 @ 20s -> "你好 Rust" (stable_prefix = "你好")
+        // 3) 30s head rollover Endpoint -> "你好 Rust"
+        // 4) Post-rollover Partial @ 35s (5s into window 2) -> "你好" (stable_prefix = "")
+        // 5) Final window 2 -> "你好"
+        // Scripted passes:
+        // 1) Partial 1 @ 10s -> "你好"
+        // 2) Partial 2 @ 20s -> "你好 Rust" (stable_prefix = "你好")
+        // 3) Partial 3 @ 30s -> "你好 Rust" (unchanged -> suppressed)
+        // 4) 30s head rollover Endpoint @ 35s -> "你好 Rust"
+        // 5) Post-rollover Partial @ 35s (5s into window 2) -> "你好" (stable_prefix = "")
+        // 6) Final window 2 -> "你好"
+        let worker = LocalAsrWorker::spawn_with_loader(|| {
+            let backend = MockWhisperBackend::new(vec![
+                10,
+                11,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                12,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                12,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                12,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                WHISPER_DEFAULT_EOT,
+                10,
+                11,
+                WHISPER_DEFAULT_EOT,
+            ]);
+            Ok(WhisperTranscriber::with_backend(
+                backend,
+                make_test_token_table(),
+            ))
+        });
+        let engine = LocalWhisperEngine::with_worker(worker)
+            .with_partial_cadence(WHISPER_SAMPLE_RATE * 5, WHISPER_SAMPLE_RATE * 5);
+        let mut session = engine
+            .start_session(VoiceSessionConfig {
+                language_hint: Some("zh".into()),
+                vad: None,
+                ..VoiceSessionConfig::default()
+            })
+            .await
+            .unwrap();
+
+        let ev1 = session
+            .push_audio(
+                AudioChunk::pcm_16khz_mono(vec![3000i16; WHISPER_SAMPLE_RATE * 10], Some(0))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ev1,
+            vec![TranscriptEvent::Partial {
+                stable_prefix: "".into(),
+                unstable_tail: "你好".into(),
+                seq: 1,
+            }]
+        );
+
+        let ev2 = session
+            .push_audio(
+                AudioChunk::pcm_16khz_mono(vec![3000i16; WHISPER_SAMPLE_RATE * 10], Some(10_000))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ev2,
+            vec![TranscriptEvent::Partial {
+                stable_prefix: "你好".into(),
+                unstable_tail: " Rust".into(),
+                seq: 2,
+            }]
+        );
+
+        // Push up to 30s (within single window)
+        let _ev_at_30 = session
+            .push_audio(
+                AudioChunk::pcm_16khz_mono(vec![3000i16; WHISPER_SAMPLE_RATE * 10], Some(20_000))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Push 5s more (total 35s): crosses 30s -> emits Endpoint for [0..30s],
+        // resets prefix, then emits clean Partial for remaining 5s window [30..35s].
+        let ev3 = session
+            .push_audio(
+                AudioChunk::pcm_16khz_mono(vec![3000i16; WHISPER_SAMPLE_RATE * 5], Some(30_000))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev3.len(), 2);
+        assert!(matches!(
+            &ev3[0],
+            TranscriptEvent::Endpoint {
+                utterance_id: 1,
+                text,
+                range_ms: UtteranceRangeMs { start_ms: 0, end_ms: 30_000 },
+                ..
+            } if text == "你好 Rust"
+        ));
+        assert_eq!(
+            ev3[1],
+            TranscriptEvent::Partial {
+                stable_prefix: "".into(),
+                unstable_tail: "你好".into(),
+                seq: 4,
+            }
+        );
+
+        let final_ev = session.finish().await.unwrap();
+        assert_eq!(
+            final_ev,
+            TranscriptEvent::Final {
+                text: "你好 Rust 你好".into(),
+                refined: false,
+            }
+        );
     }
 
     #[test]
