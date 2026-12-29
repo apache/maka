@@ -620,6 +620,12 @@ export function createReplyActions(
     sources().length > 0 &&
     !limitReached() &&
     (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
+  const canCopy = () => {
+    const { bodies, folded } = turn();
+    return (
+      bodies.length > 0 && (folded !== undefined ? canLoad() : bodies.every(isCompleteHistoryRow))
+    );
+  };
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
       const { bodies, folded } = turn();
@@ -641,7 +647,7 @@ export function createReplyActions(
         );
     });
   };
-  return { sources, canQuote, withReply, quoteReply };
+  return { sources, canQuote, canCopy, withReply, quoteReply };
 }
 
 export function ReplyActions(props: {
@@ -650,6 +656,7 @@ export function ReplyActions(props: {
   menuEnabled?: boolean;
   senderInset?: number;
   bottomMenu?: boolean;
+  preserveMenuSpace?: boolean;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -661,7 +668,7 @@ export function ReplyActions(props: {
   onAskSide?: () => void;
   fork?: { disabled: boolean; onPress: () => void };
 }) {
-  const { sources, canQuote, withReply, quoteReply } = props.actions;
+  const { sources, canQuote, canCopy, withReply, quoteReply } = props.actions;
   const copy = createTextCopy();
   const copyReply = () =>
     void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
@@ -674,7 +681,7 @@ export function ReplyActions(props: {
         icon: 'quote.bubble',
         disabled: !canQuote(),
       });
-    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc', disabled: !canCopy() });
     menu.push({ id: 'details', label: props.details.label, icon: 'info.circle' });
     if (props.share)
       menu.push({
@@ -728,6 +735,7 @@ export function ReplyActions(props: {
           accessibilityLabel={tr('Copy reply')}
           style={replyActionStyle}
           onPress={copyReply}
+          disabled={!canCopy()}
           accessibilityActions={props.bottomMenu ? voiceOver.actions() : undefined}
           onAccessibilityAction={props.bottomMenu ? voiceOver.perform : undefined}
         >
@@ -774,10 +782,7 @@ export function ReplyActions(props: {
                 textOverflow: 'ellipsis',
               }}
             >
-              {(props.bottomMenu
-                ? (sources().at(-1) ?? props.bodies.at(-1))
-                : props.bodies.at(-1)
-              )?.text.slice(0, 256)}
+              {(sources().at(-1) ?? props.bodies.at(-1))?.text.slice(0, 256)}
             </Text>
           </View>
         }
@@ -794,7 +799,21 @@ export function ReplyActions(props: {
         </If>
       </If>
       {props.children}
-      <If when={props.bottomMenu && menuEnabled()} else={<If when={props.enabled}>{toolbar()}</If>}>
+      <If
+        when={props.bottomMenu && menuEnabled() && props.enabled}
+        else={
+          <If
+            when={props.enabled || (props.bottomMenu && menuEnabled())}
+            else={
+              <If when={props.bottomMenu && props.preserveMenuSpace}>
+                <View style={{ height: spacing.rowMinHeight }} />
+              </If>
+            }
+          >
+            {toolbar()}
+          </If>
+        }
+      >
         {menu(toolbar())}
       </If>
     </>

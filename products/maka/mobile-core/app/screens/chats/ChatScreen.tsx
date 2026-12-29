@@ -2895,12 +2895,12 @@ export function ChatScreen(
         }}
         style={{ flexDirection: 'row' }}
       >
-        <If when={selection.active() ? candidate() : undefined}>
+        <If when={editingLayout() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : assistantName()}
               position={selection.index(key())! + 1}
-              overlay={!editingLayout()}
+              overlay={false}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -2928,6 +2928,18 @@ export function ChatScreen(
             />
           </SwipeReply>
         </View>
+        <If when={selection.active() && !editingLayout() ? candidate() : undefined}>
+          {(message) => (
+            <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : assistantName()}
+              position={selection.index(key())! + 1}
+              overlay
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
       </View>
     );
   };
@@ -2971,13 +2983,12 @@ export function ChatScreen(
             style={{
               width: '100%',
               gap: 4,
-              paddingLeft:
-                compactReply() && selection.active() && !editingLayout() ? spacing.rowMinHeight : 0,
             }}
           >
             <ReplyActions
               sender={assistantName()}
               bottomMenu={compactReply()}
+              preserveMenuSpace={strokeMode() === 'starting' && props.hasReply}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
