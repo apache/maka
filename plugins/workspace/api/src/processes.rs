@@ -72,7 +72,7 @@ impl ProcessResult {
     pub fn method_is_error(method: &str, value: &Value) -> bool {
         if !matches!(
             method,
-            "execute" | "read" | "health" | "writeStdin" | "stop"
+            "execute" | "read" | "health" | "healthStatus" | "writeStdin" | "stop"
         ) {
             return false;
         }
@@ -95,7 +95,7 @@ pub struct Reference {
     #[serde(rename = "ref")]
     pub reference: String,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "WorkspaceProcessHealth")]
 pub struct Health {
@@ -104,6 +104,15 @@ pub struct Health {
     #[serde(default)]
     pub include_logs: bool,
     pub url: Option<String>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "WorkspaceProcessHealthStatus")]
+pub struct HealthStatus {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub include_logs: bool,
 }
 pub fn contract() -> Contract {
     let methods = [
@@ -121,6 +130,11 @@ pub fn contract() -> Contract {
             "health",
             MethodMode::Mutation,
             schemars::schema_for!(Health).into(),
+        ),
+        (
+            "healthStatus",
+            MethodMode::Query,
+            schemars::schema_for!(HealthStatus).into(),
         ),
         (
             "writeStdin",

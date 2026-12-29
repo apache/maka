@@ -37,6 +37,7 @@ import {
   type Signal,
 } from 'nsh';
 import { BakaPanelToggle } from './BakaPanel';
+import { qualifiedRoomSession } from './roomMessage';
 import { visualState, workbenchAvatar } from './bakaAvatarState';
 import {
   sameSession,
@@ -1505,14 +1506,19 @@ function App(
     let parentKind: 'agent' | 'room' | undefined;
     if (!atParent()) {
       try {
-        parentKind =
-          root === rootId() && session()
-            ? await session()!.kind(parent)
-            : (
-                await rootClient(root).query('agent', 'observe', {
-                  sessionId: parent,
-                })
-              ).session.kind;
+        if (root === rootId() && session()) {
+          parentKind = await session()!.kind(parent);
+        } else if (qualifiedRoomSession(parent)) {
+          parentKind = 'room';
+        } else {
+          const meta = (
+            await rootClient(root).query('agent', 'sessionMetadata', {
+              sessionIds: [parent],
+            })
+          ).sessions[0];
+          if (!meta) throw new Error('agent_session_unavailable');
+          parentKind = meta.kind;
+        }
       } catch (reason) {
         if (!current()) return false;
         if (isUnavailableSession(reason)) {
@@ -1985,8 +1991,17 @@ function App(
           ? 'agent'
           : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
-                .kind);
+            : qualifiedRoomSession(id)
+              ? 'room'
+              : await (async () => {
+                  const meta = (
+                    await rootClient(targetRoot).query('agent', 'sessionMetadata', {
+                      sessionIds: [id],
+                    })
+                  ).sessions[0];
+                  if (!meta) throw new Error('agent_session_unavailable');
+                  return meta.kind;
+                })());
       if (
         !current() ||
         !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
@@ -2577,8 +2592,16 @@ function App(
       });
       return page.sessions;
     },
-    async observeSession(rootId, sessionId) {
-      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    async sessionMetadata(rootId, sessionIds) {
+      if (sessionIds.length === 0) return [];
+      const sessions = [];
+      for (let i = 0; i < sessionIds.length; i += 128) {
+        const page = await rootClient(rootId).query('agent', 'sessionMetadata', {
+          sessionIds: sessionIds.slice(i, i + 128),
+        });
+        sessions.push(...page.sessions);
+      }
+      return sessions;
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);

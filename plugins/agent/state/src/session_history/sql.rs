@@ -228,7 +228,7 @@ pub(super) fn content(
     spec(c, history, run)?;
     crate::sql::owned_content(c, run, reference)
 }
-fn run_fact_through(
+pub(super) fn run_fact_through(
     c: &Connection,
     run: &str,
     bound: u64,
@@ -2695,6 +2695,46 @@ pub(super) fn tool_position(
             source_sequence: *sequence,
             item_index: 0,
         }))
+}
+pub(super) fn tool_positions_batch(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    ids: &[String],
+) -> Result<Vec<(String, u64)>, StoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, Some(ns_id)) = resolve_cut(c, history, cut)? else {
+        return Ok(Vec::new());
+    };
+    let encoded_ids = serde_json::to_string(ids)?;
+    let mut statement = c.prepare_cached(
+        "SELECT h.tool_use_id, h.sequence
+         FROM json_each(?1) ids
+         CROSS JOIN agent_session_history h
+           ON h.namespace_id=?2 AND h.tool_use_id=ids.value
+         WHERE h.tool_use_id IS NOT NULL AND h.tool_start=1 AND h.sequence<=?3
+         ORDER BY h.tool_use_id, h.sequence",
+    )?;
+    let mut rows = statement.query(params![encoded_ids, ns_id, bind_u64(cut.through_sequence)?])?;
+    let mut found = std::collections::HashMap::<String, u64>::with_capacity(ids.len());
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let sequence = read_u64(row, 1)?;
+        if found.insert(id, sequence).is_some() {
+            return Err(invalid(
+                "tool display identity has multiple original call sources",
+            ));
+        }
+    }
+    let mut seeds = Vec::with_capacity(found.len());
+    for id in ids {
+        if let Some(sequence) = found.get(id) {
+            seeds.push((id.clone(), *sequence));
+        }
+    }
+    Ok(seeds)
 }
 pub(super) fn tool_page(
     c: &Connection,

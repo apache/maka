@@ -42,6 +42,8 @@ pub struct ExternalTask {
     pub model_time_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_usage: Option<maka_agent_facts::executor::TurnUsage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observation_projected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_title: Option<String>,
     pub closed: Option<ExternalClosure>,
@@ -98,6 +100,7 @@ impl RunView {
                         context_usage: None,
                         model_time_ms: None,
                         turn_usage: None,
+                        observation_projected: true,
                         session_title: None,
                         closed: None,
                         cleanup: OperationCleanup::Unconfirmed,

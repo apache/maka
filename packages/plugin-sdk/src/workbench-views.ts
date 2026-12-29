@@ -46,7 +46,20 @@ export interface RoomDirectory {
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;
   }>;
-  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  sessionMetadata(
+    rootId: string,
+    sessionIds: string[],
+  ): Promise<
+    {
+      id: string;
+      kind: 'agent' | 'room';
+      title: string;
+      workspacePath?: string | null;
+      parentSessionId?: string | null;
+      ancestorIds: string[];
+      archived: boolean;
+    }[]
+  >;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
   bakaSessionId?(rootId: string): string | null;
   openBaka?(rootId: string): Promise<string | null>;

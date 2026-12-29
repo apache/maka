@@ -364,7 +364,7 @@ async fn execute(
                 );
                 let cut = history.capture().await.map_err(failed)?;
                 let tree =
-                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+                    maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut, Some(cancellation))
                         .await
                         .map_err(failed)?;
                 let budget: Arc<dyn SourceBudget> = Arc::new(archive::Budget(Arc::new(
@@ -579,7 +579,9 @@ async fn execute(
                     );
                     let cut = history.capture().await.map_err(failed)?;
                     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(
-                        &history, &cut,
+                        &history,
+                        &cut,
+                        Some(cancellation),
                     )
                     .await
                     .map_err(failed)?;

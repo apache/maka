@@ -887,8 +887,9 @@ export function JoinedRoomInfoSheet(props: {
       if (!head.sessionId) return null;
       let bakaTitle = tr('Local Baka');
       try {
-        const observed = await rpc.query('agent', 'observe', { sessionId: head.sessionId });
-        if (observed.session.title) bakaTitle = observed.session.title;
+        const meta = (await rpc.query('agent', 'sessionMetadata', { sessionIds: [head.sessionId] }))
+          .sessions[0];
+        if (meta?.title) bakaTitle = meta.title;
       } catch {
         // Keep fallback label.
       }

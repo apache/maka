@@ -186,6 +186,38 @@ impl Owner {
         .await
     }
 
+    pub(crate) fn decode_remembered_backend(
+        backend: &BackendSpec,
+        descriptor_bytes: Option<&[u8]>,
+    ) -> Result<BackendPreference, String> {
+        match backend {
+            BackendSpec::Model { .. } => {
+                let bytes = descriptor_bytes.ok_or("agent_message_backend_unavailable")?;
+                let accepted = crate::model::AcceptedModel::from_backend(backend, bytes)
+                    .map_err(|error| error.to_string())?;
+                Ok(BackendPreference::Model {
+                    host_root_id: accepted.binding.host_root_id,
+                    connection_id: accepted.binding.connection_id,
+                    model_id: accepted.binding.model,
+                    service_tier: accepted.service_tier,
+                    thinking_level: accepted.thinking_level,
+                })
+            }
+            BackendSpec::Executor { selection, .. } => {
+                let bytes = descriptor_bytes.ok_or("agent_message_backend_unavailable")?;
+                let accepted: crate::executor::Accepted = serde_json::from_slice(bytes)
+                    .map_err(|error| format!("agent_executor_descriptor_invalid: {error}"))?;
+                if &accepted.selection != selection {
+                    return Err("agent_executor_descriptor_changed".into());
+                }
+                Ok(BackendPreference::Executor {
+                    selection: accepted.selection,
+                })
+            }
+            BackendSpec::Historical {} => Err("agent_message_backend_unavailable".into()),
+        }
+    }
+
     pub async fn remembered_backend(
         &self,
         session: &str,
@@ -199,44 +231,21 @@ impl Owner {
         else {
             return Ok(None);
         };
-        let preference = match &backend {
-            BackendSpec::Model { descriptor, .. } => {
-                let bytes = self
-                    .durable
-                    .content(run, descriptor.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let accepted = crate::model::AcceptedModel::from_backend(&backend, &bytes)
-                    .map_err(|error| error.to_string())?;
-                BackendPreference::Model {
-                    host_root_id: accepted.binding.host_root_id,
-                    connection_id: accepted.binding.connection_id,
-                    model_id: accepted.binding.model,
-                    service_tier: accepted.service_tier,
-                    thinking_level: accepted.thinking_level,
-                }
+        let bytes = match &backend {
+            BackendSpec::Model { descriptor, .. } | BackendSpec::Executor { descriptor, .. } => {
+                Some(
+                    self.durable
+                        .content(run, descriptor.clone())
+                        .await
+                        .map_err(|error| error.to_string())?,
+                )
             }
-            BackendSpec::Executor {
-                descriptor,
-                selection,
-            } => {
-                let bytes = self
-                    .durable
-                    .content(run, descriptor.clone())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let accepted: crate::executor::Accepted = serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("agent_executor_descriptor_invalid: {error}"))?;
-                if &accepted.selection != selection {
-                    return Err("agent_executor_descriptor_changed".into());
-                }
-                BackendPreference::Executor {
-                    selection: accepted.selection,
-                }
-            }
-            BackendSpec::Historical {} => return Err("agent_message_backend_unavailable".into()),
+            BackendSpec::Historical {} => None,
         };
-        Ok(Some(preference))
+        Ok(Some(Self::decode_remembered_backend(
+            &backend,
+            bytes.as_deref(),
+        )?))
     }
 
     pub(super) async fn prepare_configuration<F>(

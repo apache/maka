@@ -816,7 +816,7 @@ mod tests {
 
         let stop = tokio_util::sync::CancellationToken::new();
         let cut1 = history.capture().await.unwrap();
-        let live = SourceTree::live(history, &cut1).await.unwrap();
+        let live = SourceTree::live(history, &cut1, None).await.unwrap();
         let snapshot = history
             .capture_snapshot(
                 CaptureRequest {
@@ -901,7 +901,7 @@ mod tests {
             .unwrap();
 
         let cut2 = history.capture().await.unwrap();
-        let tree2 = SourceTree::live(history, &cut2).await.unwrap();
+        let tree2 = SourceTree::live(history, &cut2, None).await.unwrap();
         assert!(matches!(
             stages(&tree2, None).await,
             ToolStageResolution::Resolved {
@@ -1017,7 +1017,7 @@ mod tests {
             .unwrap();
 
         let cut2 = history.capture().await.unwrap();
-        let latest = SourceTree::live(history, &cut2)
+        let latest = SourceTree::live(history, &cut2, None)
             .await
             .unwrap()
             .source_for_path(&[], None)
@@ -1028,7 +1028,7 @@ mod tests {
             .await
             .unwrap();
         let stop = CancellationToken::new();
-        let live = SourceTree::live(history, &cut1).await.unwrap();
+        let live = SourceTree::live(history, &cut1, None).await.unwrap();
         let snapshot = history
             .capture_snapshot(
                 CaptureRequest {
@@ -1072,5 +1072,682 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&latest_view, &cached_latest));
+    }
+
+    #[tokio::test]
+    async fn live_observation_reads_executor_projection_without_replay_and_batches_tool_seeds() {
+        use maka_agent_facts::durable::Terminal;
+        let ExecutorFixture {
+            history,
+            store,
+            run,
+            head,
+            ..
+        } = &executor_fixture().await;
+        let (run, head) = (*run, *head);
+        let claim = store.claim(run).await.unwrap();
+        let task = ExternalTaskId::new();
+        let descriptor = ContentBlob::json(&json!({"executor": "codex"})).unwrap();
+
+        let observed = |index, output, model_time_ms| {
+            Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: serde_json::from_value(output).unwrap(),
+                    model_time_ms,
+                },
+                UnixMillis(40 + i64::try_from(index).unwrap()),
+            )
+        };
+        let head = store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: descriptor.reference().clone(),
+                            live_workspace: false,
+                        },
+                        UnixMillis(20),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(30)),
+                    observed(
+                        0,
+                        json!({"type":"context_usage","used":12000,"window":200000,"model":"codex-mini"}),
+                        None,
+                    ),
+                    observed(
+                        1,
+                        json!({"type":"tool_start","toolCallId":"t1","name":"shell","input":{}}),
+                        None,
+                    ),
+                    observed(
+                        2,
+                        json!({"type":"tool_start","toolCallId":"t2","name":"read","input":{}}),
+                        None,
+                    ),
+                    observed(
+                        3,
+                        json!({"type":"turn_usage","usage":{"tokens":{"input_tokens":1000,"output_tokens":250}}}),
+                        Some(500),
+                    ),
+                ],
+                vec![descriptor],
+            )
+            .await
+            .unwrap()
+            .head;
+
+        let cold_before = cold_loads(run);
+        let replays_before = super::super::live_observation_replay_count();
+        let active = history.live_observation().await.unwrap();
+        assert_eq!(cold_loads(run), cold_before);
+        assert_eq!(
+            super::super::live_observation_replay_count(),
+            replays_before
+        );
+        let latest = active.latest.expect("active latest run");
+        assert!(latest.view.terminal.is_none());
+        let ext = latest.view.external.as_ref().expect("external task");
+        assert!(ext.observation_projected);
+        assert_eq!(
+            ext.context_usage.as_ref().map(|c| (c.used, c.window.get())),
+            Some((12000, 200000))
+        );
+        assert_eq!(ext.model_time_ms, Some(500));
+        assert_eq!(
+            ext.turn_usage.as_ref().and_then(|u| u.tokens.output_tokens),
+            Some(250)
+        );
+        let t1_id = maka_agent_facts::tool_call::tool_use_id(run, &format!("{task}:t1"));
+        let t2_id = maka_agent_facts::tool_call::tool_use_id(run, &format!("{task}:t2"));
+        assert_eq!(latest.tool_seeds.len(), 2);
+        assert_eq!(latest.tool_seeds[0].0, t1_id);
+        assert_eq!(latest.tool_seeds[1].0, t2_id);
+        assert!(latest.tool_seeds[0].1 < latest.tool_seeds[1].1);
+        assert!(active.remembered_backend.is_some());
+
+        store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task,
+                            outcome: Terminal::Failed,
+                            diagnostic: Some("done".into()),
+                            final_message: None,
+                        },
+                        UnixMillis(90),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Failed,
+                            diagnostic: Some("done".into()),
+                        },
+                        UnixMillis(91),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cold_before = cold_loads(run);
+        let replays_before = super::super::live_observation_replay_count();
+        let finished = history.live_observation().await.unwrap();
+        assert_eq!(cold_loads(run), cold_before);
+        assert_eq!(
+            super::super::live_observation_replay_count(),
+            replays_before
+        );
+        let latest = finished.latest.expect("terminated latest run");
+        assert_eq!(latest.view.terminal, Some(Terminal::Failed));
+        let ext = latest.view.external.as_ref().expect("external task");
+        assert_eq!(ext.context_usage.as_ref().map(|c| c.used), Some(12000));
+        assert_eq!(ext.model_time_ms, Some(500));
+        assert_eq!(
+            ext.turn_usage.as_ref().and_then(|u| u.tokens.output_tokens),
+            Some(250)
+        );
+        assert!(latest.tool_seeds.is_empty());
+
+        // Simulate a pre-upgrade agent_runs.external row without observationProjected.
+        struct StripProjected(RunId);
+        impl maka_event_log::writeback::Statement for StripProjected {
+            type Value = ();
+            type Output = ();
+            fn execute(
+                &self,
+                c: &rusqlite::Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError>
+            {
+                let raw: String = c.query_row(
+                    "SELECT external FROM agent_runs WHERE run=?",
+                    [self.0.to_string()],
+                    |r| r.get(0),
+                )?;
+                let mut doc: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.remove("observationProjected");
+                    obj.remove("contextUsage");
+                    obj.remove("modelTimeMs");
+                    obj.remove("turnUsage");
+                    obj.remove("activeTools");
+                }
+                c.execute(
+                    "UPDATE agent_runs SET external=?1 WHERE run=?2",
+                    rusqlite::params![serde_json::to_string(&doc)?, self.0.to_string()],
+                )?;
+                Ok(maka_event_log::writeback::Prepared {
+                    value: (),
+                    changed: true,
+                    notification: maka_event_log::writeback::Notification::NONE,
+                })
+            }
+            fn committed(_value: ()) {}
+            fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+                false
+            }
+        }
+        history.data.write(StripProjected(run)).await.unwrap();
+
+        let cold_before = cold_loads(run);
+        let legacy1 = history.live_observation().await.unwrap();
+        assert_eq!(cold_loads(run), cold_before + 1);
+        let ext1 = legacy1.latest.unwrap().view.external.clone().unwrap();
+        assert_eq!(ext1.context_usage.as_ref().map(|c| c.used), Some(12000));
+        assert_eq!(ext1.model_time_ms, Some(500));
+
+        // Second observe of the same legacy run hits executor_cache without another cold load.
+        let legacy2 = history.live_observation().await.unwrap();
+        assert_eq!(cold_loads(run), cold_before + 1);
+        let ext2 = legacy2.latest.unwrap().view.external.clone().unwrap();
+        assert_eq!(ext2.context_usage.as_ref().map(|c| c.used), Some(12000));
+        assert_eq!(ext2.model_time_ms, Some(500));
+    }
+
+    #[tokio::test]
+    async fn latest_message_backend_and_live_observation_bypass_writer_barrier() {
+        let fx = executor_fixture().await;
+        let ExecutorFixture {
+            history,
+            store,
+            run,
+            ..
+        } = &fx;
+        let run = *run;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct HoldWriter {
+            entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl maka_event_log::writeback::Statement for HoldWriter {
+            type Value = ();
+            type Output = ();
+            fn execute(
+                &self,
+                _c: &rusqlite::Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError>
+            {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release.lock().unwrap().recv();
+                Ok(maka_event_log::writeback::Prepared {
+                    value: (),
+                    changed: false,
+                    notification: maka_event_log::writeback::Notification::NONE,
+                })
+            }
+            fn committed(_value: ()) {}
+            fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+                false
+            }
+        }
+
+        let writer = history.data.clone();
+        let blocker = tokio::spawn(async move {
+            writer
+                .write(HoldWriter {
+                    entered: std::sync::Mutex::new(Some(entered_tx)),
+                    release: std::sync::Mutex::new(release_rx),
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let owner = history.namespace.owner.clone();
+        let session = history.namespace.session.clone();
+        let backend = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.latest_message_backend(owner, session),
+        )
+        .await
+        .expect("latest_message_backend must not wait on the writer FIFO")
+        .unwrap();
+        assert_eq!(backend.map(|(id, _)| id), Some(run));
+
+        let observed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            history.live_observation(),
+        )
+        .await
+        .expect("live_observation must not wait on the writer FIFO")
+        .unwrap();
+        assert_eq!(observed.latest.map(|l| l.source.run), Some(run));
+        assert!(observed.remembered_backend.is_some());
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_tree_live_respects_through_cut_and_cancellation() {
+        use super::super::source_tree::SourceTree;
+        let fx = executor_fixture().await;
+        let ExecutorFixture {
+            history,
+            store,
+            run,
+            head,
+            ..
+        } = &fx;
+        let (run, head) = (*run, *head);
+        let claim = store.claim(run).await.unwrap();
+        let task = ExternalTaskId::new();
+        let descriptor = ContentBlob::json(&json!({"executor": "codex"})).unwrap();
+        let observed = |index, text: &str| {
+            Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: serde_json::from_value(json!({
+                        "type": "output_delta",
+                        "messageId": format!("m{index}"),
+                        "text": text,
+                    }))
+                    .unwrap(),
+                    model_time_ms: None,
+                },
+                UnixMillis(40 + i64::try_from(index).unwrap()),
+            )
+        };
+        let head = store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: descriptor.reference().clone(),
+                            live_workspace: false,
+                        },
+                        UnixMillis(20),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(30)),
+                    observed(0, "before cut1"),
+                ],
+                vec![descriptor],
+            )
+            .await
+            .unwrap()
+            .head;
+
+        let cut1 = history.capture().await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _tree1 = SourceTree::live(&history, &cut1, Some(&stop))
+            .await
+            .unwrap();
+
+        struct ReadRecallHead(RunOwner, String);
+        impl maka_event_log::connection::Query for ReadRecallHead {
+            type Output = Option<u64>;
+            fn execute(
+                self,
+                c: &rusqlite::Connection,
+            ) -> Result<Option<u64>, maka_event_log::StoreError> {
+                use rusqlite::OptionalExtension;
+                let owner = serde_json::to_string(&self.0)?;
+                let seq: Option<i64> = c
+                    .query_row(
+                        "SELECT sequence FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+                        rusqlite::params![owner, self.1],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(seq.map(|v| u64::try_from(v).unwrap()))
+            }
+        }
+        let head1 = history
+            .data
+            .query(ReadRecallHead(
+                history.namespace.owner.clone(),
+                history.namespace.session.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(head1, Some(cut1.through_sequence));
+
+        store
+            .append(
+                &claim,
+                head,
+                vec![observed(1, "after cut1"), observed(2, "even later")],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let cut2 = history.capture().await.unwrap();
+        assert!(cut2.through_sequence > cut1.through_sequence);
+
+        // Reading at cut1 must NOT advance agent_recall_heads past cut1.
+        let _tree1_again = SourceTree::live(&history, &cut1, Some(&stop))
+            .await
+            .unwrap();
+        let head_after_cut1 = history
+            .data
+            .query(ReadRecallHead(
+                history.namespace.owner.clone(),
+                history.namespace.session.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(head_after_cut1, Some(cut1.through_sequence));
+
+        // Reading at cut2 with a cancelled token must abort without advancing agent_recall_heads.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = SourceTree::live(&history, &cut2, Some(&cancelled)).await;
+        assert!(err.is_err());
+        let head_after_cancel = history
+            .data
+            .query(ReadRecallHead(
+                history.namespace.owner.clone(),
+                history.namespace.session.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(head_after_cancel, Some(cut1.through_sequence));
+    }
+
+    #[tokio::test]
+    async fn live_observation_skips_settled_retry_charged_attempts_after_streak_clears() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            durable::{AttemptRecovery, ModelAttemptId, SCHEMA_VERSION, StepId},
+            model::{ModelPart, TextKind, retry_transport::RetryTransportPhase},
+        };
+        use maka_plugin_core::operation::OperationCleanup;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_owner = RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .unwrap();
+        let session = "retry-projection-session";
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let empty_ref = empty.reference().clone();
+        let empty_json = serde_json::to_string(&empty_ref).unwrap();
+        let input_text = MessageInput::from("retry test".to_string());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let input_json = serde_json::to_string(input.reference()).unwrap();
+        let spec: RunSpec = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"{session}","owner":{},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{empty_json}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{empty_json},"toolSelection":{empty_json},"input":{input_json},"budget":{{"retries":9}}}}"#,
+            serde_json::to_string(&owner).unwrap(),
+            Uuid::new_v4(),
+        ))
+        .unwrap();
+        let run = RunId::new();
+        let mut head = store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(10),
+                vec![input, empty.clone()],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = store.claim(run).await.unwrap();
+        let history = super::super::SessionHistory::new(data, owner, session.into());
+        let step1 = StepId::new();
+        let a0 = ModelAttemptId::new();
+        let a1 = ModelAttemptId::new();
+        let a2 = ModelAttemptId::new();
+        let mut ts = 20i64;
+        let mut make_changes = |facts: Vec<Fact>| -> Vec<Change> {
+            facts
+                .into_iter()
+                .map(|fact| {
+                    ts += 1;
+                    let at = UnixMillis(ts);
+                    if let Fact::RetryCharged { due_at, .. } = &fact {
+                        ts = ts.max(due_at.0);
+                    }
+                    Change::new(fact, at)
+                })
+                .collect()
+        };
+
+        let surface = ContentBlob::json(&json!({"tools": [], "sources": []})).unwrap();
+        let surface_ref = surface.reference().clone();
+        let step_req_blob = |step: StepId| {
+            ContentBlob::json(&json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "step": step,
+                "composition": {
+                    "surface": surface_ref,
+                    "dynamicContext": [],
+                    "toolCatalogDigest": empty_ref.digest
+                },
+                "sourceCapture": empty_ref,
+                "sourceDigest": empty_ref.digest,
+                "effectiveSourceDigest": empty_ref.digest,
+                "provenance": empty_ref,
+                "adjudications": [],
+                "steering": [],
+                "request": empty_ref,
+                "protocol": "maka.agent.native.model/v1",
+                "protocolVersion": 1,
+                "recoveryContract": empty_ref,
+                "requestContents": [empty_ref],
+                "accounting": {
+                    "binding": { "connection_id": "c", "connection_slug": "c", "model": "m" },
+                    "modelId": "m",
+                    "purpose": "main"
+                }
+            }))
+            .unwrap()
+        };
+        let req1 = step_req_blob(step1);
+
+        // Step 1, attempt 0 fails with interruption and charges retry.
+        head = store
+            .append(
+                &claim,
+                head,
+                make_changes(vec![
+                    Fact::StepPrepared {
+                        step: step1,
+                        request: req1.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: a0,
+                        step: step1,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: a0,
+                        upstream: json!({}),
+                    },
+                    Fact::ModelInterrupted {
+                        attempt: a0,
+                        diagnostic: "ws".into(),
+                    },
+                    Fact::AttemptRecoveryRecorded {
+                        attempt: a0,
+                        recovery: AttemptRecovery::FrozenRetrySafe { not_before: None },
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: a0,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    Fact::RetryCharged {
+                        attempt: a0,
+                        phase: RetryTransportPhase::Primary,
+                        due_at: UnixMillis(200),
+                        diagnostic: "ws".into(),
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: a1,
+                        step: step1,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: a1,
+                        upstream: json!({}),
+                    },
+                ]),
+                vec![req1, surface.clone()],
+            )
+            .await
+            .unwrap()
+            .head;
+
+        // 1. Active retry streak before a1 observes tokens MUST load a0 so run_recovery sees due_at.
+        let retrying = history.live_observation().await.unwrap();
+        let view = &retrying.latest.unwrap().view;
+        assert_eq!(view.retries, 1);
+        assert!(view.attempts.contains_key(&a1));
+        assert!(
+            view.attempts.contains_key(&a0),
+            "active retry streak before observed tokens must load charged retry attempt"
+        );
+
+        // 2. Once a1 observes tokens, settled historical retry attempt a0 must be skipped.
+        head = store
+            .append(
+                &claim,
+                head,
+                vec![Change::new(
+                    Fact::ModelObserved {
+                        attempt: a1,
+                        index: 0,
+                        part: ModelPart::Text {
+                            text_kind: TextKind::Text,
+                            text: "ok".into(),
+                            provider_options: None,
+                        },
+                        continuation: None,
+                    },
+                    UnixMillis(300),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap()
+            .head;
+        let streaming = history.live_observation().await.unwrap();
+        let view = &streaming.latest.unwrap().view;
+        assert!(view.attempts.contains_key(&a1));
+        assert!(
+            !view.attempts.contains_key(&a0),
+            "once active attempt observes tokens, settled retry attempt must be skipped"
+        );
+
+        // 3. After a1 completes cleanly, retries stays 1 cumulatively while retry_streak resets.
+        //    Next step's new attempt a2 (observed == 0) must NOT reload historical a0.
+        let step2 = StepId::new();
+        let req2 = step_req_blob(step2);
+        let _head = store
+            .append(
+                &claim,
+                head,
+                make_changes(vec![
+                    Fact::ModelClosed {
+                        attempt: a1,
+                        outcome: Outcome::Success,
+                        diagnostic: None,
+                        usage: Default::default(),
+                        protocol: json!({}),
+                    },
+                    Fact::ModelCleanupObserved {
+                        attempt: a1,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    Fact::StepPrepared {
+                        step: step2,
+                        request: req2.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    Fact::ModelAttemptPrepared {
+                        attempt: a2,
+                        step: step2,
+                    },
+                    Fact::ModelAttemptAdmitted {
+                        attempt: a2,
+                        upstream: json!({}),
+                    },
+                ]),
+                vec![req2],
+            )
+            .await
+            .unwrap()
+            .head;
+        let next_step = history.live_observation().await.unwrap();
+        let view = &next_step.latest.unwrap().view;
+        assert_eq!(view.retries, 1);
+        assert!(view.attempts.contains_key(&a2));
+        assert!(
+            !view.attempts.contains_key(&a0),
+            "settled historical retry_charged attempt must not be reloaded after retry_streak clears"
+        );
     }
 }

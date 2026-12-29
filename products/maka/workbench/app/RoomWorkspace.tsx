@@ -225,8 +225,11 @@ const SENDING_PLACEHOLDER: AgentRoomMessage = {
   deliveries: [],
 };
 
+type RoomSessionMeta = Output<'agent', 'sessionMetadata'>['sessions'][number];
+
 export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDirectory) {
   const known = signal(new Map<string, AgentSession>());
+  const knownMeta = signal(new Map<string, RoomSessionMeta>());
   const participants = signal(new Map<string, AgentRoomMember>());
   const unavailableIds = new Set<string>();
   const resolvingRemote = new Set<string>();
@@ -238,6 +241,20 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
   const remember = (sessions: AgentSession[]) => {
     if (!alive || sessions.length === 0) return;
     known.set(new Map([...known(), ...sessions.map((session) => [session.id, session] as const)]));
+  };
+
+  const rememberMeta = (items: readonly { id: string; meta: RoomSessionMeta }[]) => {
+    if (!alive || items.length === 0) return;
+    const next = new Map(knownMeta());
+    for (const item of items) next.set(item.id, item.meta);
+    knownMeta.set(next);
+  };
+
+  const forgetMeta = (id: string) => {
+    if (!alive || !knownMeta().has(id)) return;
+    const next = new Map(knownMeta());
+    next.delete(id);
+    knownMeta.set(next);
   };
 
   const rememberParticipants = (items: readonly AgentRoomMember[]) => {
@@ -252,8 +269,11 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 
   return {
     known,
+    knownMeta,
     participants,
     remember,
+    rememberMeta,
+    forgetMeta,
     rememberParticipants,
     name: (id: string) => {
       const remote = qualifiedRoomSession(id);
@@ -262,6 +282,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
         const title =
           (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
           known().get(id)?.title ||
+          knownMeta().get(id)?.title ||
           tr('Untitled conversation');
         return (
           title + ' · ' + (p?.rootName || roomRootLabel(directory?.roots() ?? [], remote.rootId))
@@ -269,48 +290,91 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
       }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
-      return known().get(id)?.title ?? (unavailableIds.has(id) ? tr('Deleted session') : id);
+      return (
+        known().get(id)?.title ??
+        knownMeta().get(id)?.title ??
+        (unavailableIds.has(id) ? tr('Deleted session') : id)
+      );
     },
     async resolveNames(ids: string[]) {
-      const missing = [...new Set(ids)].flatMap<{ id: string; sessionId: string; rootId?: string }>(
-        (id) => {
-          if (known().has(id) || unavailableIds.has(id) || guestMember(id)) return [];
-          const remote = qualifiedRoomSession(id);
-          if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
-          if (
-            resolvingRemote.has(id) ||
-            !directory
-              ?.roots()
-              .some(
-                (root) =>
-                  root.rootId === remote.rootId &&
-                  root.connected &&
-                  root.endpoints.includes('agent'),
-              )
-          )
-            return [];
-          resolvingRemote.add(id);
-          return [{ id, ...remote }];
-        },
-      );
-      if (missing.length === 0) return;
-      const settled = await Promise.allSettled(
-        missing.map(async ({ sessionId, rootId }) =>
-          rootId
-            ? directory!.observeSession(rootId, sessionId)
-            : (await host.query('agent', 'observe', { sessionId })).session,
-        ),
-      );
-      if (!alive) return;
-      const next = new Map(known());
-      for (let i = 0; i < settled.length; i++) {
-        const result = settled[i]!;
-        const { id, rootId } = missing[i]!;
-        if (rootId) resolvingRemote.delete(id);
-        if (result.status === 'fulfilled') next.set(id, result.value);
-        else if (!rootId) unavailableIds.add(id);
+      const localMissing: string[] = [];
+      const remoteByRoot = new Map<string, { id: string; sessionId: string }[]>();
+      for (const id of new Set(ids)) {
+        if (known().has(id) || knownMeta().has(id) || unavailableIds.has(id) || guestMember(id))
+          continue;
+        const remote = qualifiedRoomSession(id);
+        if (!remote) {
+          if (!participants().has(id)) localMissing.push(id);
+          continue;
+        }
+        if (
+          resolvingRemote.has(id) ||
+          !directory
+            ?.roots()
+            .some(
+              (root) =>
+                root.rootId === remote.rootId && root.connected && root.endpoints.includes('agent'),
+            )
+        )
+          continue;
+        resolvingRemote.add(id);
+        const list = remoteByRoot.get(remote.rootId) ?? [];
+        list.push({ id, sessionId: remote.sessionId });
+        remoteByRoot.set(remote.rootId, list);
       }
-      known.set(next);
+      if (localMissing.length === 0 && remoteByRoot.size === 0) return;
+
+      const resolved: { id: string; meta: RoomSessionMeta }[] = [];
+      const tasks: Promise<void>[] = [];
+
+      if (localMissing.length > 0) {
+        tasks.push(
+          (async () => {
+            const found = new Map<string, RoomSessionMeta>();
+            try {
+              for (let i = 0; i < localMissing.length; i += 128) {
+                const page = await host.query('agent', 'sessionMetadata', {
+                  sessionIds: localMissing.slice(i, i + 128),
+                });
+                for (const item of page.sessions) found.set(item.id, item);
+              }
+            } catch {
+              return;
+            }
+            for (const id of localMissing) {
+              const item = found.get(id);
+              if (item) resolved.push({ id, meta: item });
+              else unavailableIds.add(id);
+            }
+          })(),
+        );
+      }
+
+      for (const [rootId, items] of remoteByRoot) {
+        tasks.push(
+          (async () => {
+            try {
+              const rows = await directory!.sessionMetadata(
+                rootId,
+                items.map((item) => item.sessionId),
+              );
+              const byId = new Map(rows.map((row) => [row.id, row] as const));
+              for (const item of items) {
+                const row = byId.get(item.sessionId);
+                if (row) resolved.push({ id: item.id, meta: row });
+              }
+            } catch {
+              // Ignore transient remote root errors.
+            } finally {
+              for (const item of items) resolvingRemote.delete(item.id);
+            }
+          })(),
+        );
+      }
+
+      await Promise.all(tasks);
+      if (!alive) return;
+      rememberMeta(resolved);
     },
     async searchSessions(query: string) {
       const [rooms, conversations] = await Promise.all([
@@ -356,8 +420,17 @@ export function createRoomWorkspace(options: {
   const browser = createBrowsing(host, 'room', { onRevision: () => loadJoined() });
   const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
-  const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
-    createRoomPeople(host, options.directory);
+  const {
+    known,
+    knownMeta,
+    remember,
+    rememberMeta,
+    forgetMeta,
+    rememberParticipants,
+    name,
+    resolveNames,
+    searchSessions,
+  } = createRoomPeople(host, options.directory);
   const local = Boolean(host.rootId) && platform.os !== 'web' && host.rootId === nativeHost.rootId;
   const joined = signal(new Map<string, JoinedRoom>());
   const joinedError = signal('');
@@ -632,7 +705,11 @@ export function createRoomWorkspace(options: {
 
   const title = () => {
     const id = selected();
-    return (id ? (joined().get(id)?.title ?? known().get(id)?.title) : undefined) ?? tr('Rooms');
+    return (
+      (id
+        ? (joined().get(id)?.title ?? known().get(id)?.title ?? knownMeta().get(id)?.title)
+        : undefined) ?? tr('Rooms')
+    );
   };
 
   const canLeave = async (id: string) => {
@@ -652,7 +729,7 @@ export function createRoomWorkspace(options: {
       if (id && qualifiedRoomSession(id)) {
         if (!joined().has(id)) await refreshJoined();
         if (!joined().has(id)) return false;
-      } else if (id && !known().has(id)) await resolveNames([id]);
+      } else if (id && !known().has(id) && !knownMeta().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
       const origin = selected();
       if (origin && origin !== id && (!(await canLeave(origin)) || generation !== navigation))
@@ -678,20 +755,23 @@ export function createRoomWorkspace(options: {
     const currentAgent = options.agentSession();
     const currentId = currentRoomId();
     const currentRoom = currentId ? known().get(currentId) : undefined;
-    if (currentRoom) {
-      createWorkspace.set({ kind: 'session', sessionId: currentRoom.id });
-      createWorkspaceLabel.set(workspaceTailName(currentRoom.workspace.path));
+    const currentRoomPath =
+      currentRoom?.workspace.path ??
+      (currentId ? (knownMeta().get(currentId)?.workspacePath ?? undefined) : undefined);
+    if (currentId && currentRoomPath) {
+      createWorkspace.set({ kind: 'session', sessionId: currentId });
+      createWorkspaceLabel.set(workspaceTailName(currentRoomPath));
     } else if (currentAgent) {
+      const existingPath =
+        known().get(currentAgent)?.workspace.path ?? knownMeta().get(currentAgent)?.workspacePath;
       createWorkspace.set({ kind: 'session', sessionId: currentAgent });
-      createWorkspaceLabel.set(
-        known().get(currentAgent)?.workspace.path
-          ? workspaceTailName(known().get(currentAgent)!.workspace.path)
-          : '',
-      );
-      if (!known().has(currentAgent)) {
+      createWorkspaceLabel.set(existingPath ? workspaceTailName(existingPath) : '');
+      if (!existingPath) {
         void host
-          .query('agent', 'observe', { sessionId: currentAgent })
-          .then(({ session }) => {
+          .query('agent', 'sessionMetadata', { sessionIds: [currentAgent] })
+          .then(({ sessions }) => {
+            const meta = sessions[0];
+            if (!meta) return;
             const workspace = createWorkspace();
             if (
               alive &&
@@ -699,9 +779,9 @@ export function createRoomWorkspace(options: {
               workspace?.kind === 'session' &&
               workspace.sessionId === currentAgent
             ) {
-              remember([session]);
-              if (!createWorkspaceLabel())
-                createWorkspaceLabel.set(workspaceTailName(session.workspace.path));
+              rememberMeta([{ id: currentAgent, meta }]);
+              if (!createWorkspaceLabel() && meta.workspacePath)
+                createWorkspaceLabel.set(workspaceTailName(meta.workspacePath));
             }
           })
           .catch((reason) => {
@@ -903,6 +983,7 @@ export function createRoomWorkspace(options: {
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
+      forgetMeta(session.id);
       removing.set(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
@@ -1427,7 +1508,7 @@ export function createRoomWorkspace(options: {
   };
 
   const roomTitleFor = (id: string) =>
-    joined().get(id)?.title ?? known().get(id)?.title ?? tr('Rooms');
+    joined().get(id)?.title ?? known().get(id)?.title ?? knownMeta().get(id)?.title ?? tr('Rooms');
   const mountedSlots = computed(() => {
     const guestMap = joined();
     return hotPool().mounted.map((id) => {
@@ -1509,7 +1590,11 @@ export function createRoomWorkspace(options: {
                     title={() => roomTitleFor(roomKey)}
                     browser={options.browser}
                     inspecting={options.inspecting}
-                    workspacePath={() => known().get(roomKey)?.workspace.path}
+                    workspacePath={() =>
+                      known().get(roomKey)?.workspace.path ??
+                      knownMeta().get(roomKey)?.workspacePath ??
+                      undefined
+                    }
                     activeStageContext={guest ? undefined : options.activeStageContext}
                     directory={guest ? undefined : options.directory}
                     historyCache={historyCache}
@@ -1788,11 +1873,22 @@ export function createRoomWorkspace(options: {
     </HostProvider>
   );
 
+  const loadingRoomIds = new Set<string>();
   effect(() => {
     const id = selected();
-    if (id && !qualifiedRoomSession(id) && !untracked(known).has(id))
-      void untracked(() => resolveNames([id])).catch((reason) => {
+    if (!id || qualifiedRoomSession(id) || untracked(known).has(id) || loadingRoomIds.has(id))
+      return;
+    loadingRoomIds.add(id);
+    void host
+      .query('agent', 'observe', { sessionId: id })
+      .then(({ session }) => {
+        if (alive && untracked(selected) === id) remember([session]);
+      })
+      .catch((reason) => {
         if (alive) error.set(reasonText(reason));
+      })
+      .finally(() => {
+        loadingRoomIds.delete(id);
       });
   });
 
@@ -1810,7 +1906,12 @@ export function createRoomWorkspace(options: {
     flushForLeave: () => activeComposer()?.flushForLeave() ?? Promise.resolve(),
     deliverPrompt: (action: RoomComposerPromptAction) =>
       activeComposer()?.deliverPrompt(action) ?? false,
-    directory: () => (selected() ? known().get(selected()!)?.workspace.path : undefined),
+    directory: () =>
+      selected()
+        ? (known().get(selected()!)?.workspace.path ??
+          knownMeta().get(selected()!)?.workspacePath ??
+          undefined)
+        : undefined,
     report,
   };
 }
@@ -2308,23 +2409,22 @@ export function RoomTimeline(props: {
     spacesOpen.set(true);
   };
 
+  const applyRoomLayout = (raw: RoomLayout): void => {
+    const next = normalizeRoomLayout(raw);
+    const prevPrimary = untracked(roomLayout).primary;
+    roomLayout.set(next);
+    if (next.primary !== prevPrimary) {
+      localEscapedToChat.set(false);
+    }
+  };
+
   const loadRoomLayout = async (): Promise<void> => {
     try {
-      const res = roomResult<RoomManageOutput>(
-        (
-          await props.host.control('roomManage', {
-            sessionId: props.sessionId,
-            action: { kind: 'read_core' },
-          })
-        ).reply,
-      );
-      if (!alive || res.kind !== 'core') return;
-      const next = normalizeRoomLayout(res.core.layout);
-      const prevPrimary = untracked(roomLayout).primary;
-      roomLayout.set(next);
-      if (next.primary !== prevPrimary) {
-        localEscapedToChat.set(false);
-      }
+      const core = await props.host.query('agent', 'roomCore', {
+        sessionId: props.sessionId,
+      });
+      if (!alive) return;
+      applyRoomLayout(core.layout);
     } catch {
       // Rooms without core layout fall back to built-in chat.
     }
@@ -2390,8 +2490,9 @@ export function RoomTimeline(props: {
       ownerAvatarId.set(state.ownerAvatarId ?? undefined);
       members.set(state.members);
       pinnedMessages.set(state.pinned);
+      if (state.layout) applyRoomLayout(state.layout);
     });
-    if (options?.reloadLayout ?? true) void loadRoomLayout();
+    if (!state.layout && (options?.reloadLayout ?? true)) void loadRoomLayout();
     if (guest) return;
     props.rememberParticipants?.(state.members);
     void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
