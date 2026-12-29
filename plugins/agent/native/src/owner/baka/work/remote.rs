@@ -253,6 +253,7 @@ impl Owner {
             mode,
             adopted,
             notified: finished,
+            created_at: now(),
             remote: Some(RemoteWork {
                 manager_session_id: intent.manager,
                 binding_id: binding,

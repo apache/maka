@@ -55,6 +55,7 @@ pub(super) struct Watch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) notified: Option<RunId>,
     pub(super) report: Report,
+    pub(super) created_at: u64,
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -291,7 +292,7 @@ impl Owner {
                 return Ok(Vec::new());
             };
             self.require_work_baka().await?;
-            return Watch::adopted(mode, None)
+            return Watch::adopted(mode, None, now())
                 .initial_mutations(worker, &self.data_source.state_domain)
                 .map_err(|error| error.to_string());
         };
@@ -316,6 +317,7 @@ impl Owner {
         }
         Watch {
             mode: mode.unwrap_or_default(),
+            created_at: now(),
             ..Default::default()
         }
         .initial_mutations(worker, &self.data_source.state_domain)
