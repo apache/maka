@@ -135,6 +135,7 @@ import {
   type RoomComposerPromptAction,
 } from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
+import { RoomRemovalDialog, type RoomRemoval } from './RoomRemovalDialog';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
   countSelectedExportables,
@@ -330,7 +331,7 @@ export function createRoomWorkspace(options: {
   openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
   const host = options.host;
-  const browser = createBrowsing(host, 'room');
+  const browser = createBrowsing(host, 'room', { onRevision: () => loadJoined() });
   const showRoomsLoading = delayed(browser.loading, LOADING_DELAY_MS);
   const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
@@ -339,7 +340,6 @@ export function createRoomWorkspace(options: {
   const joined = signal(new Map<string, JoinedRoom>());
   const joinedError = signal('');
   const leaving = signal<JoinedRoom | null>(null);
-  const archiveTarget = signal<AgentSession | null>(null);
   const archive = signal(false);
   const info = signal<RoomRow | null>(null);
   const expanded = signal(true);
@@ -405,7 +405,7 @@ export function createRoomWorkspace(options: {
   effect(() => {
     const id = currentRoomId();
     if (id) expanded.set(true);
-    if (joinedRevision === 0 || (id && qualifiedRoomSession(id) && !untracked(joined).has(id)))
+    if (joinedRevision > 0 && id && qualifiedRoomSession(id) && !untracked(joined).has(id))
       loadJoined();
   });
 
@@ -659,7 +659,7 @@ export function createRoomWorkspace(options: {
     remember([result.session]);
   };
 
-  const remove = async () => {
+  const remove = async (removal: RoomRemoval) => {
     const session = removing();
     if (!session || createBusy()) return;
     createBusy.set(true);
@@ -671,7 +671,7 @@ export function createRoomWorkspace(options: {
           await host.control('changeSession', {
             sessionId: session.id,
             expectedRevision: session.revision,
-            action: 'remove',
+            ...removal,
           })
         ).reply,
       );
@@ -689,35 +689,29 @@ export function createRoomWorkspace(options: {
     }
   };
 
-  const askLeave = async (room: JoinedRoom) => {
+  const askLeave = (room: JoinedRoom) => {
     options.closeNavigation();
     error.set('');
     archive.set(false);
-    archiveTarget.set(null);
     leaving.set(room);
-    const id = room.localSessionId;
-    if (!id) return;
-    try {
-      const [{ session }, { isBaka }] = await Promise.all([
-        host.query('agent', 'observe', { sessionId: id }),
-        host.query('agent', 'bakaOutbox', { sessionId: id, limit: 0 }),
-      ]);
-      if (alive && leaving() === room && !isBaka && !session.archived) archiveTarget.set(session);
-    } catch (reason) {
-      if (alive && leaving() === room) error.set(reasonText(reason));
-    }
   };
 
   const leave = async () => {
     const room = leaving();
     if (!room || createBusy()) return;
     const { sessionId, membershipId } = room;
-    const target = archive() ? archiveTarget() : null;
     createBusy.set(true);
     error.set('');
     try {
       if (currentRoomId() === sessionId) await composer?.flush();
-      roomResult((await host.control('leaveRoom', { sessionId })).reply);
+      roomResult(
+        (
+          await host.control('leaveRoom', {
+            sessionId,
+            ...(archive() ? { archiveAgent: true } : {}),
+          })
+        ).reply,
+      );
       joinedRevision++;
       if (alive && currentRoomId() === sessionId) options.selectRoom(null);
       const remaining = new Map(joined());
@@ -728,7 +722,6 @@ export function createRoomWorkspace(options: {
       await Promise.all([
         Storage.removeItem('maka.room.read.' + membershipId),
         Storage.removeItem('maka.room.draft.' + membershipId),
-        target && archiveSession(target),
       ]);
     } catch (reason) {
       if (leaving()) error.set(reasonText(reason));
@@ -739,10 +732,13 @@ export function createRoomWorkspace(options: {
   };
 
   const leaveAction = (room: JoinedRoom) => (
-    <RoomMenuItem label={tr('Leave room')} danger select={() => void askLeave(room)} />
+    <RoomMenuItem label={tr('Leave room')} danger select={() => askLeave(room)} />
   );
 
   const sharedRooms = computed(() => [...joined().values()]);
+  const hasWaitingRoom = () =>
+    browser.sessions().some((room) => room.activity === 'waiting') ||
+    sharedRooms().some((room) => room.activity === 'waiting');
 
   const roomActions = (session: AgentSession, extra?: JSX.Element) => (
     <>
@@ -828,18 +824,21 @@ export function createRoomWorkspace(options: {
 
   const roomRow = (room: () => RoomRow) => {
     const active = () => currentRoomId() === roomId(room());
+    const waiting = () => room().activity === 'waiting';
     const unread = () => {
       const item = room();
       return 'hasUnread' in item && item.hasUnread && !active();
     };
     const label = () => {
       const item = room();
-      return 'hostName' in item
-        ? tr('{title} on {computer}', {
-            title: item.title,
-            computer: item.hostName,
-          })
-        : item.title;
+      const title =
+        'hostName' in item
+          ? tr('{title} on {computer}', {
+              title: item.title,
+              computer: item.hostName,
+            })
+          : item.title;
+      return waiting() ? `${title} · ${tr('Waiting for you')}` : title;
     };
     const glyph = () => {
       const item = room();
@@ -909,7 +908,7 @@ export function createRoomWorkspace(options: {
                 width: 6,
                 height: 6,
                 borderRadius: 3,
-                backgroundColor: unread() ? C.accent : 'transparent',
+                backgroundColor: waiting() ? C.warning : unread() ? C.accent : 'transparent',
               }}
             />
           </View>
@@ -949,7 +948,10 @@ export function createRoomWorkspace(options: {
       const id = currentRoomId();
       return list.filter(
         (item, index) =>
-          index < ROOM_LIMIT || roomId(item) === id || ('pinned' in item && item.pinned),
+          index < ROOM_LIMIT ||
+          roomId(item) === id ||
+          item.activity === 'waiting' ||
+          ('pinned' in item && item.pinned),
       );
     });
     const hidden = () => items().length - limited().length;
@@ -1131,10 +1133,13 @@ export function createRoomWorkspace(options: {
               <If
                 when={
                   !expanded() &&
-                  browser.sessions().some((room) => room.hasUnread && room.id !== currentRoomId())
+                  (hasWaitingRoom() ||
+                    browser
+                      .sessions()
+                      .some((room) => room.hasUnread && room.id !== currentRoomId()))
                 }
               >
-                <Icon name="unread" color={C.accentText} />
+                <Icon name="unread" color={hasWaitingRoom() ? C.warning : C.accentText} />
               </If>
             </Button>
             <Menu
@@ -1450,9 +1455,9 @@ export function createRoomWorkspace(options: {
           }}
         >
           <DialogHeader title={tr('Leave “{title}”?', { title: leaving()!.title })} wrapTitle />
-          <If when={archiveTarget()}>
+          <If when={leaving()?.canArchiveAgent}>
             <Checkbox
-              accessibilityLabel={tr('Archive conversation')}
+              accessibilityLabel={tr('Also archive this agent')}
               checked={archive()}
               disabled={createBusy()}
               indicator={
@@ -1462,7 +1467,7 @@ export function createRoomWorkspace(options: {
               style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
             >
               <Text style={{ ...bodyTextStyle, flex: 1, color: C.text }}>
-                {tr('Archive conversation')} · {archiveTarget()!.title}
+                {tr('Also archive this agent')}
               </Text>
             </Checkbox>
           </If>
@@ -1488,38 +1493,14 @@ export function createRoomWorkspace(options: {
       </If>
 
       <If when={removing()}>
-        <ModalDialog
-          size="alert"
-          role="alertdialog"
-          accessibilityLabel={tr('Delete room')}
-          onCancel={() => {
-            if (!createBusy()) removing.set(null);
-          }}
-        >
-          <DialogHeader
-            title={tr('Delete “{title}” and its messages?', { title: removing()!.title })}
-            wrapTitle
-          />
-          <If when={error()}>
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-          </If>
-          <DialogFooter>
-            <ActionButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              onPress={() => removing.set(null)}
-              disabled={createBusy()}
-            />
-            <ActionButton
-              label={tr('Delete')}
-              accessibilityLabel={tr('Confirm delete room')}
-              tone="danger"
-              onPress={() => void remove()}
-              disabled={createBusy()}
-            />
-          </DialogFooter>
-        </ModalDialog>
+        <RoomRemovalDialog
+          sessionId={removing()!.id}
+          title={removing()!.title}
+          busy={createBusy()}
+          error={error()}
+          onCancel={() => removing.set(null)}
+          onConfirm={(removal) => void remove(removal)}
+        />
       </If>
     </HostProvider>
   );

@@ -724,6 +724,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
     )
     .with_configure(maka_event_log::content::register_sql_functions)
     .with_data(migrate_v118::migrate),
+    maka_event_log::migration::Migration::sql(
+        119,
+        "room agent membership and archive ownership",
+        include_str!("../migrations/0119_room_agent_home.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

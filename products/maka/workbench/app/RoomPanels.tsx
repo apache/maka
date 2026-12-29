@@ -39,9 +39,14 @@ import type {
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import type { Host, Output } from './host';
+import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
+import { createHost, type Host, type Output } from './host';
 import { Icon } from './Icon';
+import { RoomHomeLabel, roomRoleAccess } from './RoomAgentLabels';
 import { RoomInvites } from './RoomInvites';
+import { changeRoomMember, type RoomMemberChange } from './roomMembership';
+import { scopeRoot } from './rootClient';
+import { toast } from './toastStore';
 import {
   pickRoomAvatarBase64,
   RoomAvatar,
@@ -1563,34 +1568,53 @@ export function RoomMembersModal(props: {
       .slice(0, 8);
   };
 
-  const changeMember = async (
-    kind: 'add' | 'remove',
-    sessionId: string,
-    rootId?: string | null,
-  ) => {
-    busy.set(true);
-    error.set('');
+  const restoreMember = async (sessionId: string) => {
     try {
-      roomResult(
+      const { session } = await props.host.query('agent', 'observe', { sessionId });
+      const result = roomResult<Output<'agent', 'changeSession'>>(
         (
-          await props.host.control('roomManage', {
-            sessionId: props.sessionId,
-            action: rootId
-              ? {
-                  kind: kind === 'add' ? 'add_remote_member' : 'remove_remote_member',
-                  rootId,
-                  sessionId,
-                }
-              : {
-                  kind: kind === 'add' ? 'add_members' : 'remove_members',
-                  memberSessionIds: [sessionId],
-                },
+          await props.host.control('changeSession', {
+            sessionId,
+            expectedRevision: session.revision,
+            action: 'restore',
           })
         ).reply,
       );
+      if (result.kind !== 'changed') throw new Error(result.kind);
+    } catch (reason) {
+      toast.show({
+        tone: 'danger',
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+    }
+  };
+
+  const changeMember = async (change: RoomMemberChange) => {
+    busy.set(true);
+    error.set('');
+    try {
+      const result = await changeRoomMember(props.host, props.sessionId, change, async (rootId) =>
+        createHost((await scopeRoot(rootId)) as unknown as UiHost),
+      );
+      if (change.kind === 'remove' && result.kind === 'members_removed') {
+        const { sessionId } = change;
+        const title = props.name(sessionId);
+        if (result.archived.includes(sessionId)) {
+          props.onClose();
+          toast.show({
+            message: tr('Archived “{title}”', { title }),
+            actions: [{ label: tr('Undo'), onPress: () => void restoreMember(sessionId) }],
+          });
+        } else if (result.promoted.includes(sessionId)) {
+          props.onClose();
+          toast.show({ message: tr('Moved “{title}” to Conversations', { title }) });
+        }
+      }
       await props.onChanged();
     } catch (reason) {
-      error.set(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      if (alive) error.set(message);
+      else toast.show({ tone: 'danger', message });
     } finally {
       busy.set(false);
     }
@@ -1612,6 +1636,7 @@ export function RoomMembersModal(props: {
           (
             await props.host.control('create', {
               kind: 'agent',
+              homeRoom: { kind: 'local', roomSessionId: props.sessionId },
               title: role.name,
               labels: [],
               role: role.slug,
@@ -1977,7 +2002,11 @@ export function RoomMembersModal(props: {
                         accessibilityLabel={tr('Remove member')}
                         disabled={busy()}
                         onPress={() =>
-                          void changeMember('remove', member().sessionId, member().rootId)
+                          void changeMember({
+                            kind: 'remove',
+                            sessionId: member().sessionId,
+                            rootId: member().rootId,
+                          })
                         }
                         style={{ ...controlStyle(), minHeight: 24 }}
                         surface="filled"
@@ -2150,6 +2179,7 @@ export function RoomMembersModal(props: {
                     return (
                       <Button
                         accessibilityLabel={label()}
+                        accessibilityDescription={session().homeRoomTitle ?? undefined}
                         selected={selected()}
                         disabled={guestMutationsDisabled()}
                         onPress={() => {
@@ -2176,6 +2206,7 @@ export function RoomMembersModal(props: {
                         >
                           {label()}
                         </Text>
+                        <RoomHomeLabel title={() => session().homeRoomTitle} />
                         <If when={selected()}>
                           <Icon name="check" size={14} color={C.accentText} />
                         </If>
@@ -2284,18 +2315,18 @@ export function RoomMembersModal(props: {
                               .filter(Boolean)
                               .join(' · ')
                           : tr('Follow default'),
-                        role().permissions === 'read_only'
-                          ? tr('Read-only')
-                          : role().permissions === 'workspace_write'
-                            ? tr('Workspace write')
-                            : null,
+                        role().permissions === 'inherit'
+                          ? tr('This agent will run with full access.')
+                          : roomRoleAccess(role().permissions),
                         role().workspace === 'worktree' ? tr('Worktree') : null,
                       ].filter(Boolean);
                       return parts.join(' · ');
                     };
                     return (
                       <Button
-                        accessibilityLabel={role().name}
+                        accessibilityLabel={
+                          role().name + ' · ' + roomRoleAccess(role().permissions)
+                        }
                         tooltip={textTooltip(tip)}
                         disabled={disabled()}
                         onPress={() => void spawnRole(role())}
@@ -2318,6 +2349,9 @@ export function RoomMembersModal(props: {
                           color={unavailable() ? C.muted : C.accentText}
                         />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
+                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                          {roomRoleAccess(role().permissions)}
+                        </Text>
                       </Button>
                     );
                   }}
@@ -2402,10 +2436,9 @@ export function RoomMembersModal(props: {
                 return (
                   <Button
                     accessibilityLabel={label()}
+                    accessibilityDescription={candidate().session.homeRoomTitle ?? undefined}
                     disabled={busy()}
-                    onPress={() =>
-                      void changeMember('add', candidate().session.id, candidate().rootId)
-                    }
+                    onPress={() => void changeMember({ kind: 'add', ...candidate() })}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -2421,6 +2454,7 @@ export function RoomMembersModal(props: {
                     >
                       {label()}
                     </Text>
+                    <RoomHomeLabel title={() => candidate().session.homeRoomTitle} />
                   </Button>
                 );
               }}

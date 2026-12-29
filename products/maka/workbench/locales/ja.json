@@ -5319,5 +5319,13 @@
   "Stage": "ワークスペース",
   "Toggle right panel": "右パネルを切り替え",
   "Appearance…": "外観…",
-  "Start over…": "最初からやり直す…"
+  "Start over…": "最初からやり直す…",
+  "This agent will run with full access.": "このエージェントはフルアクセス権限で実行されます。",
+  "Move to Conversations": "会話に移動",
+  "Moved “{title}” to Conversations": "「{title}」を会話に移動しました",
+  "Also archive this agent": "このエージェントもアーカイブ",
+  "Keep room agents in Conversations": "ルーム専用エージェントを会話に残す",
+  "Room agents that will also be deleted ({count})": "ルーム専用エージェントも {count} 件削除されます。",
+  "Others collaborating in this room ({count})": "このルームでは他に {count} 人が共同作業中です。",
+  "Deleting rooms keeps agents outside this selection.": "ルームを削除しても、選択していないエージェントは残ります。"
 }

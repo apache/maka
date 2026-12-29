@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} требует участия",
   "Mute reminder": "Отключить напоминание",
   "Unmute reminder": "Включить напоминание",
-  "Mark as done": "Отметить как выполненную"
+  "Mark as done": "Отметить как выполненную",
+  "This agent will run with full access.": "Этот агент будет работать с полным доступом.",
+  "Move to Conversations": "Переместить в диалоги",
+  "Moved “{title}” to Conversations": "«{title}» перемещено в диалоги",
+  "Also archive this agent": "Также архивировать этого агента",
+  "Keep room agents in Conversations": "Оставить агентов комнаты в диалогах",
+  "Room agents that will also be deleted ({count})": "Агенты комнаты, которые также будут удалены ({count})",
+  "Others collaborating in this room ({count})": "Другие участники, работающие в комнате ({count})",
+  "Create a new agent": "Создать агента",
+  "Undo": "Отменить",
+  "Back to {name}": "Назад к {name}",
+  "Archived “{title}”": "«{title}» в архиве",
+  "Search chats": "Поиск диалогов"
 }

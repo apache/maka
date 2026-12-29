@@ -20,6 +20,7 @@
 pub mod core;
 pub mod guest;
 pub mod invite;
+pub mod lifecycle;
 pub mod projection;
 
 use crate::{artifacts::PreparedUpload, store::invalid};

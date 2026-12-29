@@ -1005,6 +1005,7 @@ impl Owner {
         let value = BakaWorkChanged { id };
         let change = if let Some((session_id, expected_revision)) = archive.pop() {
             let input = ChangeSession {
+                confirmed_member_ids: Vec::new(),
                 session_id,
                 expected_revision,
                 action: SessionAction::Archive,

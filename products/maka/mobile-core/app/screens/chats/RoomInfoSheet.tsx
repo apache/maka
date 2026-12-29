@@ -32,12 +32,14 @@ import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
 import type { createConversationController } from '../../state/chat';
-import { activeHostInfo } from '../../state/hostPool';
+import { activeHostInfo, showToast } from '../../state/hostPool';
+import { archivableGuestAgent } from '../../state/roomInvite';
 import { roomReply } from '../../state/roomDraft';
 import {
-  hostSessions,
+  roomInviteCandidates,
+  changeSessionArchive,
   refreshJoinedRooms,
-  scopedJoinedRooms,
+  joinedRoomForMember,
   type JoinedRoom,
   spawnRoomMember,
   type ScopedSession,
@@ -47,7 +49,16 @@ import {
 
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupDivider, GroupRow, Icon, InsetGroup } from '../../ui';
+import { SettingSwitch } from '../settings/SettingsForm';
+import {
+  ActionButton,
+  BannerNotice,
+  GroupDivider,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  SearchField,
+} from '../../ui';
 import {
   pickRoomAvatarBase64,
   roomAvatarTargetForMember,
@@ -77,9 +88,10 @@ export function RoomInfoSheet(props: {
   onClose: () => void;
   onJump: (id: string) => void;
   onFiles: () => void;
+  onOpenMember(id: string): void;
 }) {
   const ctrl = props.ctrl;
-  const { rootId } = props.item;
+  const { rootId, hostName } = props.item;
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const generation = () => activeHostInfo(rootId)?.generation;
   const state = ctrl.roomState;
@@ -107,19 +119,29 @@ export function RoomInfoSheet(props: {
   const membersById = computed(
     () => new Map(members().map((member) => [roomMemberId(member), member])),
   );
+  const invite = roomInviteCandidates(() => (props.invitesOnly ? undefined : rootId));
   const choices = computed((): MenuButtonItem[] => {
     const ids = new Set(members().map(roomMemberId));
     return [
       ...roles().map((role) => ({
         id: 'role:' + role.slug,
-        label: role.name + ' · ' + tr('New from role'),
+        label: [
+          role.name,
+          tr('New from role'),
+          role.permissions === 'read_only'
+            ? tr('Read-only')
+            : role.permissions === 'workspace_write'
+              ? tr('Workspace write')
+              : tr('This agent will run with full access.'),
+        ].join(' · '),
         icon: 'person.badge.plus',
       })),
-      ...hostSessions(rootId)
-        .filter(({ session: s }) => s.kind === 'agent' && !s.archived && !ids.has(s.id))
-        .map(({ session: s }) => ({
+      ...invite
+        .agents()
+        .filter((s) => !ids.has(s.id))
+        .map((s) => ({
           id: 'session:' + s.id,
-          label: s.title + ' · ' + tr('Shared context'),
+          label: [s.title, s.homeRoomTitle, tr('Shared context')].filter(Boolean).join(' · '),
           icon: 'bubble.left',
         })),
     ];
@@ -239,12 +261,32 @@ export function RoomInfoSheet(props: {
         { id: 'remove', label: tr('Remove'), role: 'destructive' },
       ],
     });
-    if (action === 'remove' && connection === generation())
-      await ctrl.changeRoom(
-        member.rootId
-          ? { kind: 'remove_remote_member', sessionId: member.sessionId, rootId: member.rootId }
-          : { kind: 'remove_members', memberSessionIds: [member.sessionId] },
-      );
+    if (action !== 'remove' || connection === undefined || connection !== generation()) return;
+    const result = await ctrl.changeRoom(
+      member.rootId
+        ? { kind: 'remove_remote_member', sessionId: member.sessionId, rootId: member.rootId }
+        : { kind: 'remove_members', memberSessionIds: [member.sessionId] },
+    );
+    if (!result || result.kind !== 'members_removed') return;
+    const { sessionId, title } = member;
+    if (result.archived.includes(sessionId)) {
+      props.onClose();
+      showToast(tr('Archived “{title}”', { title }), () => {
+        void settingsRpc(rootId, undefined, () => connection)
+          .query('agent', 'observe', { sessionId })
+          .then(({ session }) => {
+            if (session.archived)
+              return changeSessionArchive(
+                { rootId, hostName, key: rootId + '::' + sessionId, session },
+                connection,
+              );
+          })
+          .catch((cause) => showToast(String(cause)));
+      });
+    } else if (result.promoted.includes(sessionId)) {
+      props.onClose();
+      showToast(tr('Moved “{title}” to Conversations', { title }));
+    }
   };
   const pending = new Map<string, RoomMemberAttempt>();
   const add = async (id: string) => {
@@ -495,6 +537,11 @@ export function RoomInfoSheet(props: {
                           />
                         }
                         title={label()}
+                        onPress={
+                          target()?.kind === 'member'
+                            ? () => props.onOpenMember(member().sessionId)
+                            : undefined
+                        }
                         subtitle={[
                           activity(member()),
                           (member().sharedRooms?.length ?? 0) > 0
@@ -565,6 +612,14 @@ export function RoomInfoSheet(props: {
                     );
                   }}
                 </Each>
+                <SearchField
+                  placeholder={tr('Search chats')}
+                  value={invite.query()}
+                  onChange={invite.query.set}
+                />
+                <If when={invite.error()}>
+                  <BannerNotice title={String(invite.error())} tone="destructive" />
+                </If>
                 <MenuButton
                   items={choices()}
                   accessibilityLabel={tr('Add member')}
@@ -811,21 +866,19 @@ export function JoinedRoomInfoSheet(props: {
   link?: () => RoomLink | null;
   onClose(): void;
   onLeave(): void;
+  onOpenMember(id: string): void;
 }) {
   const { rootId, sessionId, membershipId, hostName, title } = props.room;
   const work = settingsWork(rootId, () => props.generation() !== undefined);
   const rpc = settingsRpc(rootId, work.writeGeneration, props.generation);
   const generation = props.generation;
   const state = resource(generation, () => rpc.query('agent', 'roomState', { sessionId }));
-  const liveRoom = computed(() => {
-    for (const group of scopedJoinedRooms()) {
-      if (group.rootId !== rootId || !('rooms' in group)) continue;
-      const found = group.rooms.find((r) => r.membershipId === membershipId);
-      if (found) return { rootId, ...found };
-    }
-    return props.room;
-  });
+  const summary = computed(() => joinedRoomForMember(rootId, membershipId)?.room);
+  const liveRoom = () => summary() ?? props.room;
+  const exclusive = () => archivableGuestAgent(summary());
+  const archiveAgent = signal<string>();
   const canManageAgent = () => liveRoom().mode === 'collaborate';
+  const invite = roomInviteCandidates(() => (canManageAgent() ? rootId : undefined));
   const canMutate = () => !work.busy() && generation() !== undefined && !state.error();
   const baka = resource(
     () => (canManageAgent() ? generation() : undefined),
@@ -865,8 +918,7 @@ export function JoinedRoomInfoSheet(props: {
         icon: boundId === localBaka.id ? 'checkmark' : 'sparkles',
       });
     }
-    for (const item of hostSessions(rootId)) {
-      const candidate = item.session;
+    for (const candidate of invite.agents()) {
       if (
         candidate.archived ||
         candidate.incognito ||
@@ -877,7 +929,9 @@ export function JoinedRoomInfoSheet(props: {
       }
       items.push({
         id: candidate.id,
-        label: candidate.title || candidate.id,
+        label: [candidate.title || candidate.id, candidate.homeRoomTitle]
+          .filter(Boolean)
+          .join(' · '),
         icon: boundId === candidate.id ? 'checkmark' : 'bubble.left',
       });
     }
@@ -890,8 +944,7 @@ export function JoinedRoomInfoSheet(props: {
       const sessionTitle =
         localBaka?.id === targetSessionId
           ? localBaka.title
-          : hostSessions(rootId).find((s) => s.session.id === targetSessionId)?.session.title ||
-            targetSessionId;
+          : invite.agents().find((s) => s.id === targetSessionId)?.title || targetSessionId;
       const currentAgentTitle = ownGuestAgent()?.title;
       const defaultName = currentAgentTitle || sessionTitle;
       const { action, value } = await AlertDialog.show({
@@ -1001,7 +1054,10 @@ export function JoinedRoomInfoSheet(props: {
         ],
       });
       if (action !== 'leave' || !work.canWrite()) return;
-      await rpc.mutate('agent', 'leaveRoom', { sessionId });
+      await rpc.mutate('agent', 'leaveRoom', {
+        sessionId,
+        ...(archiveAgent() && archiveAgent() === exclusive() && { archiveAgent: true }),
+      });
       if (!work.canWrite()) return;
       void refreshJoinedRooms(rootId);
       props.onLeave();
@@ -1072,9 +1128,16 @@ export function JoinedRoomInfoSheet(props: {
                         />
                       }
                       title={displayTitle()}
+                      onPress={
+                        member() === ownGuestAgent() && liveRoom().localSessionId
+                          ? () => props.onOpenMember(liveRoom().localSessionId!)
+                          : undefined
+                      }
                       subtitle={
-                        guestLabel(member().sessionId) ??
-                        (member().sessionId === 'human' ? tr('Room owner') : tr('Agent'))
+                        member() === ownGuestAgent() && summary()?.activity === 'waiting'
+                          ? tr('Waiting for your response')
+                          : (guestLabel(member().sessionId) ??
+                            (member().sessionId === 'human' ? tr('Room owner') : tr('Agent')))
                       }
                       trailing={
                         !canEditOwn() ? undefined : (
@@ -1107,6 +1170,14 @@ export function JoinedRoomInfoSheet(props: {
                 }}
               </Each>
               <If when={canManageAgent()}>
+                <SearchField
+                  placeholder={tr('Search chats')}
+                  value={invite.query()}
+                  onChange={invite.query.set}
+                />
+                <If when={invite.error()}>
+                  <BannerNotice title={String(invite.error())} tone="destructive" />
+                </If>
                 <If
                   when={ownGuestAgent()}
                   else={
@@ -1154,6 +1225,17 @@ export function JoinedRoomInfoSheet(props: {
           )}
         </If>
         <InsetGroup elevated>
+          <If when={exclusive()}>
+            {(id) => (
+              <SettingSwitch
+                title={tr('Also archive this agent')}
+                checked={archiveAgent() === id()}
+                disabled={work.busy()}
+                change={(checked) => archiveAgent.set(checked ? id() : undefined)}
+                divider
+              />
+            )}
+          </If>
           <GroupRow
             tone="destructive"
             title={tr('Leave Room')}

@@ -77,6 +77,7 @@ export type SessionActionTarget = Pick<
 > & {
   workspace: Pick<AgentSession['workspace'], 'path'>;
   groupId?: AgentSession['groupId'];
+  homeRoom?: AgentSession['homeRoom'];
   appliedRole?: AgentSession['appliedRole'];
   backend?: AgentSession['backend'];
   hasSystemPrompt?: boolean;
@@ -87,7 +88,10 @@ export type SessionAction =
   | { kind: 'fork'; session: SessionActionTarget; title: string; position: AgentForkPosition }
   | { kind: 'compaction_prompt'; session: SessionActionTarget; prompt: string | null }
   | { kind: 'system_prompt'; session: SessionActionTarget; prompt: string | null }
-  | { kind: 'archive' | 'restore' | 'remove' | 'pin' | 'unpin'; session: SessionActionTarget };
+  | {
+      kind: 'archive' | 'restore' | 'remove' | 'pin' | 'unpin' | 'move_to_conversations';
+      session: SessionActionTarget;
+    };
 
 export type SessionActionResult =
   | { kind: 'updated' | 'forked'; session: AgentSession }
@@ -102,12 +106,18 @@ export async function performSessionAction(
   const session = action.session;
   const identity = { sessionId: session.id, expectedRevision: session.revision };
   const result =
-    action.kind === 'rename' || action.kind === 'pin' || action.kind === 'unpin'
+    action.kind === 'rename' ||
+    action.kind === 'pin' ||
+    action.kind === 'unpin' ||
+    action.kind === 'move_to_conversations'
       ? await control('metadata', {
           ...identity,
           title: action.kind === 'rename' ? action.title : session.title,
           labels: [...session.labels],
-          ...(action.kind === 'rename' ? {} : { pinned: action.kind === 'pin' }),
+          ...(action.kind === 'pin' || action.kind === 'unpin'
+            ? { pinned: action.kind === 'pin' }
+            : {}),
+          ...(action.kind === 'move_to_conversations' ? { moveToConversations: true } : {}),
         })
       : action.kind === 'fork'
         ? await control('fork', {

@@ -5319,5 +5319,13 @@
   "Stage": "Área de trabajo",
   "Toggle right panel": "Alternar panel derecho",
   "Appearance…": "Apariencia…",
-  "Start over…": "Empezar de nuevo…"
+  "Start over…": "Empezar de nuevo…",
+  "This agent will run with full access.": "Este agente se ejecutará con acceso total.",
+  "Move to Conversations": "Mover a Conversaciones",
+  "Moved “{title}” to Conversations": "Se movió «{title}» a Conversaciones",
+  "Also archive this agent": "Archivar también este agente",
+  "Keep room agents in Conversations": "Conservar los agentes de la sala en Conversaciones",
+  "Room agents that will also be deleted ({count})": "Agentes de la sala que también se eliminarán ({count})",
+  "Others collaborating in this room ({count})": "Otras personas que colaboran en esta sala ({count})",
+  "Deleting rooms keeps agents outside this selection.": "Al eliminar salas, se conservarán los agentes no seleccionados."
 }

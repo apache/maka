@@ -414,6 +414,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       attach: side.attach,
                       shell: {
                         sessionId: side.sessionId,
+                        takeRecallAnchor: side.takeRecallAnchor,
                         roomDirectory: side.directory,
                         visible: side.visible,
                         paneVisible: side.visible,

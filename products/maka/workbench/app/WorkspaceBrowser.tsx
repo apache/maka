@@ -1699,11 +1699,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     <View style={{ flexShrink: 0 }}>
       <If when={platform.idiom !== 'terminal'}>
         <If
-          when={browser.filter() !== 'archived'}
+          when={browser.filter() === 'all'}
           else={
             <Button
               accessibilityLabel={tr('Show active conversations')}
-              onPress={() => browser.setFilter('all')}
+              onPress={() => chooseFilter('all')}
               style={{
                 ...controlStyle(),
                 flexDirection: 'row',
@@ -1727,7 +1727,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   fontWeight: fontWeights.medium,
                 }}
               >
-                {tr('Archived')}
+                {browser.filter() === 'needs_you' ? tr('Needs you') : tr('Archived')}
               </Text>
             </Button>
           }
@@ -1783,6 +1783,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   </Button>
                 }
               >
+                <MenuItem
+                  accessibilityLabel={tr('Needs you')}
+                  onSelect={() => chooseFilter('needs_you')}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="inbox" size={14} color={C.secondary} />
+                  <Text style={{ ...sidebarLabelStyle, color: C.text }}>{tr('Needs you')}</Text>
+                </MenuItem>
                 <MenuItem
                   accessibilityLabel={tr('Show archived conversations')}
                   onSelect={() => browser.setFilter('archived')}
@@ -2303,12 +2313,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               <Text style={{ color: C.muted }}>
                                 {browser.filter() === 'archived'
                                   ? tr('No archived conversations.')
-                                  : tr('No conversations yet.')}
+                                  : browser.filter() === 'needs_you'
+                                    ? tr('No pending requests')
+                                    : tr('No conversations yet.')}
                               </Text>
                               <If
                                 when={
-                                  browser.filter() !== 'archived' &&
-                                  Boolean(props.importConversation)
+                                  browser.filter() === 'all' && Boolean(props.importConversation)
                                 }
                               >
                                 <Button
@@ -3584,7 +3595,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       const subtitleTokens = () => {
                         const current = session();
                         if (!current || isBubble() || platform.idiom === 'terminal') return [];
-                        const parentLabel = current.pinned ? creatorTitle() : '';
+                        const parentLabel =
+                          current.homeRoomTitle || (current.pinned ? creatorTitle() : '');
                         const pinnedFrom = parentLabel
                           ? tr('From {title}', { title: parentLabel })
                           : '';
@@ -3745,10 +3757,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   if (!isRemote()) prefetchNow(key());
                                 }}
                                 onPress={() => {
-                                  if (isRemote()) {
+                                  if (isRemote() || (props.fleet && session()?.homeRoomSessionId)) {
                                     selectSequence += 1;
                                     invalidateRemoteActionIntent();
-                                    props.fleet?.openSession(entry()!.ref);
+                                    props.fleet?.openSession(
+                                      entry()!.ref,
+                                      session()?.homeRoomSessionId,
+                                    );
                                     return;
                                   }
                                   inputAction(select, { id: key(), origin: props.selected() })();
@@ -3944,9 +3959,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     {session() && branchCaption(session()!)
                                       ? `${branchCaption(session()!)} · `
                                       : ''}
-                                    {session()?.workspace.path
-                                      ? pathBasename(session()!.workspace.path)
-                                      : undefined}
+                                    {session()?.homeRoomTitle
+                                      ? tr('From {title}', { title: session()!.homeRoomTitle! })
+                                      : session()?.workspace.path
+                                        ? pathBasename(session()!.workspace.path)
+                                        : undefined}
                                   </Text>
                                 </If>
                               </Button>

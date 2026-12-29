@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} requiere atención",
   "Mute reminder": "Silenciar aviso",
   "Unmute reminder": "Reactivar aviso",
-  "Mark as done": "Marcar como hecha"
+  "Mark as done": "Marcar como hecha",
+  "This agent will run with full access.": "Este agente se ejecutará con acceso total.",
+  "Move to Conversations": "Mover a Conversaciones",
+  "Moved “{title}” to Conversations": "Se movió «{title}» a Conversaciones",
+  "Also archive this agent": "Archivar también este agente",
+  "Keep room agents in Conversations": "Conservar los agentes de la sala en Conversaciones",
+  "Room agents that will also be deleted ({count})": "Agentes de la sala que también se eliminarán ({count})",
+  "Others collaborating in this room ({count})": "Otras personas que colaboran en esta sala ({count})",
+  "Create a new agent": "Crear un agente",
+  "Undo": "Deshacer",
+  "Back to {name}": "Volver a {name}",
+  "Archived “{title}”": "Se archivó «{title}»",
+  "Search chats": "Buscar conversaciones"
 }

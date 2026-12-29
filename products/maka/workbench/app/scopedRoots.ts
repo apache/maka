@@ -66,6 +66,9 @@ export type CatalogSession = Pick<
       | 'appliedRole'
       | 'backend'
       | 'groupId'
+      | 'homeRoom'
+      | 'homeRoomTitle'
+      | 'homeRoomSessionId'
       | 'parentSessionId'
       | 'ancestorIds'
     >

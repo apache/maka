@@ -1233,14 +1233,17 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<Created>, String> {
-        if input.baka_work_mode.is_some()
+        if (input.baka_work_mode.is_some() || input.home_room.is_some() || input.guest_agent)
             && (!matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
             ) || self.store.checkpoint_execution().is_some()
                 || matches!(input.kind, SessionKind::Room))
         {
-            return Err("bakaWorkMode requires a user-created ordinary Agent conversation".into());
+            return Err("agent_user_created_conversation_required".into());
+        }
+        if input.home_room.is_some() && input.guest_agent {
+            return Err("guestAgent cannot be combined with homeRoom".into());
         }
         let operation = operation.clone();
         self.resource_work(scope, move |owner, scope| {
@@ -1355,19 +1358,23 @@ impl Owner {
         let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
             match caller {
                 None => {
-                    let defaults = self
-                        .configuration
-                        .runtime_policy()
-                        .await
-                        .map_err(|_| "agent_settings_unavailable")?
-                        .policy
-                        .chat_defaults;
+                    let sandbox_mode = if input.home_room.is_some() || input.guest_agent {
+                        SandboxMode::DangerFullAccess
+                    } else {
+                        self.configuration
+                            .runtime_policy()
+                            .await
+                            .map_err(|_| "agent_settings_unavailable")?
+                            .policy
+                            .chat_defaults
+                            .sandbox_mode
+                    };
                     let permissions = self
                         .initial_permissions
                         .clone()
                         .filter(|_| managed.is_some())
                         .unwrap_or(WorkspacePermissions {
-                            access: match defaults.sandbox_mode {
+                            access: match sandbox_mode {
                                 SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
                                 SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
                                 SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
@@ -1725,6 +1732,7 @@ impl Owner {
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
+                home_room: input.home_room.clone(),
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,
@@ -1751,7 +1759,9 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if (input.permissions.is_some() || input.host_capabilities.is_some())
+        if (input.permissions.is_some()
+            || input.host_capabilities.is_some()
+            || input.move_to_conversations)
             && !matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
@@ -1836,6 +1846,7 @@ impl Owner {
         self.prepare_configuration(record, ordered, guard, move |configuration| {
             if (input.permissions.is_none()
                 && input.host_capabilities.is_none()
+                && !input.move_to_conversations
                 && input.pinned.is_none())
                 || configuration.title != input.title
             {
@@ -1845,6 +1856,9 @@ impl Owner {
             configuration.labels = input.labels;
             if let Some(pinned) = input.pinned {
                 configuration.pinned = pinned;
+            }
+            if input.move_to_conversations || input.pinned == Some(true) {
+                configuration.home_room = None;
             }
             if let Some(change) = input.permissions {
                 if change.settings.access != configuration.permissions.access {

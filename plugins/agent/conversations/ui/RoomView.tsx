@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, platform, signal, type JSX } from 'nsh';
+import { batch, computed, platform, signal, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
@@ -26,6 +26,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import type {
   ConversationSessionHandle,
+  RecallAnchor,
   RoomWorkspaceInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
@@ -55,6 +56,7 @@ export type RoomSidePaneHandle = Pick<
 export type RoomSidePaneFactory = (
   options: Pick<WorkspaceViewHandle, 'openLink' | 'openAttachment'> & {
     sessionId: () => string;
+    takeRecallAnchor: (sessionId: string) => RecallAnchor | undefined;
     directory: RoomWorkspaceInput['directory'];
     active: () => boolean;
     visible: () => boolean;
@@ -81,13 +83,21 @@ export function RoomView(props: {
   const input = props.input;
   const selected = input.sessionId;
   const sideId = signal<string | null>(null);
+  const sideAnchor = signal<RecallAnchor | undefined>(undefined);
   let sideHandle: RoomSidePaneHandle | null = null;
 
   let sideNavigation = 0;
-  const setSide = async (next: string | null, expectedCurrent?: string): Promise<boolean> => {
+  const setSide = async (
+    next: string | null,
+    expectedCurrent?: string,
+    anchor?: RecallAnchor,
+  ): Promise<boolean> => {
     const current = sideId();
     if (expectedCurrent !== undefined && current !== expectedCurrent) return true;
-    if (next === current) return true;
+    if (next === current) {
+      if (anchor) sideAnchor.set(anchor);
+      return true;
+    }
     if (next !== null && next === selected()) return false;
     const generation = ++sideNavigation;
     const valid = () => generation === sideNavigation && sideId() === current;
@@ -103,7 +113,10 @@ export function RoomView(props: {
     if (current && !(await resources.confirmLeaveSession(current, valid))) return false;
     if (!valid()) return false;
     sideHandle = null;
-    sideId.set(next);
+    batch(() => {
+      sideId.set(next);
+      sideAnchor.set(anchor);
+    });
     return true;
   };
 
@@ -158,9 +171,9 @@ export function RoomView(props: {
   const canOpenSide = () =>
     Boolean(props.renderSide) && platform.idiom !== 'terminal' && layout().sideLimit > 0;
 
-  const openBeside = (id: string) => {
+  const openBeside = (id: string, anchor?: RecallAnchor) => {
     closeNavigation();
-    void setSide(id).catch(rooms.report);
+    void setSide(id, undefined, anchor).catch(rooms.report);
   };
   const openAgentFromRoom = (id: string) => {
     if (canOpenSide()) openBeside(id);
@@ -216,6 +229,12 @@ export function RoomView(props: {
         render: () =>
           factory({
             sessionId: () => id,
+            takeRecallAnchor(sessionId) {
+              if (sessionId !== sideId()) return;
+              const anchor = sideAnchor();
+              if (anchor) sideAnchor.set(undefined);
+              return anchor;
+            },
             directory: input.directory,
             openLink: resources.openLink,
             openAttachment: resources.openAttachment,

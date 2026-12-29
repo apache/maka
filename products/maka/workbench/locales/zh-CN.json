@@ -5319,5 +5319,13 @@
   "Stage": "工作台",
   "Toggle right panel": "切换右侧面板",
   "Appearance…": "外观…",
-  "Start over…": "重新开始…"
+  "Start over…": "重新开始…",
+  "This agent will run with full access.": "此 Agent 将以完全访问权限运行。",
+  "Move to Conversations": "移到对话",
+  "Moved “{title}” to Conversations": "已将“{title}”移到对话",
+  "Also archive this agent": "同时归档此 Agent",
+  "Keep room agents in Conversations": "将房间专属 Agent 保留到对话",
+  "Room agents that will also be deleted ({count})": "还会删除 {count} 个房间专属 Agent。",
+  "Others collaborating in this room ({count})": "房间里还有 {count} 人正在协作。",
+  "Deleting rooms keeps agents outside this selection.": "删除房间时将保留未选中的 Agent。"
 }

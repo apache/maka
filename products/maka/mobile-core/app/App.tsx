@@ -145,6 +145,7 @@ import {
   clearPendingDeepLink,
   currentPendingTicket,
   currentToastMessage,
+  toastUndo,
   dismissToast,
   hasPairedHosts,
   hasOfflineMirror,
@@ -179,13 +180,14 @@ import {
   catalogHeadDeferred,
   findScopedSession,
   runningChats,
+  joinedRoomForMember,
   startSessionsStore,
   type JoinedRoom,
   type ScopedSession,
 } from './state/sessions';
 import { motion, spacing, type } from './theme/tokens';
 import { replaceMemberRoutes } from './state/bakaWorkItems';
-import { BannerNotice, ScreenHeader } from './ui';
+import { ActionButton, BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
   | { name: 'welcome' }
@@ -973,6 +975,10 @@ function MainTabShell() {
         <JoinedRoomScreen
           room={route.room}
           computer={route.computer}
+          onOpenMember={(id) => {
+            const { rootId } = route.room;
+            openConversation(rootId, id, hostById(rootId)!.hostName, undefined);
+          }}
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           back={() => nav.remove(route)}
         />
@@ -1056,6 +1062,38 @@ function MainTabShell() {
           active={() => activeTab() === tab && nav.routes().at(-1) === route}
           onAskSideQuestion={(request) => nav.push({ name: 'sideDraft', request })}
           onBakaRestarted={(item) => nav.replace({ name: 'chat', item })}
+          onHomeRoom={({ homeRoom, homeRoomSessionId }) => {
+            if (!homeRoom || !homeRoomSessionId) return;
+            const { rootId, hostName } = route.item;
+            const previous = nav.routes().at(-2);
+            if (homeRoom.kind === 'local') {
+              if (
+                previous?.name === 'chat' &&
+                previous.item.rootId === rootId &&
+                previous.item.session.id === homeRoomSessionId
+              )
+                return nav.pop();
+              openConversation(
+                rootId,
+                homeRoomSessionId,
+                hostName,
+                findScopedSession(rootId, homeRoomSessionId),
+                { replace: true },
+              );
+              return;
+            }
+            const joined = joinedRoomForMember(rootId, homeRoom.membershipId);
+            if (!joined) return showToast(tr('Unavailable'));
+            if (
+              previous?.name === 'joinedRoom' &&
+              previous.room.rootId === rootId &&
+              previous.room.membershipId === homeRoom.membershipId &&
+              previous.computer.scope === joined.computer.scope
+            )
+              return nav.pop();
+            const destination = joinedRoomRoute(joined.room, joined.computer);
+            if (destination) nav.replace(destination);
+          }}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent' || target.kind === 'member') {
@@ -1844,6 +1882,21 @@ function ToastOverlay() {
                 {currentToastMessage()}
               </Text>
             </View>
+            <If when={toastUndo()}>
+              {(undo) => (
+                <ActionButton
+                  title={tr('Undo')}
+                  variant="glassQuiet"
+                  compact
+                  minHeight={44}
+                  onPress={() => {
+                    const restore = undo();
+                    dismissToast();
+                    restore();
+                  }}
+                />
+              )}
+            </If>
           </Toast>
         </If>
       </ToastStack>
