@@ -43,6 +43,17 @@ export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state' | 'serverConnectFai
   wslDistro?: string | null;
 };
 
+export function runtimeAdmission(
+  root: Pick<RootInfo, 'rootId' | 'connected' | 'admission' | 'state'>,
+  requested: boolean,
+  previous: string | undefined,
+  ready: boolean,
+) {
+  if (!root.connected) return requested && root.state === 'reconnecting' ? previous : undefined;
+  const admission = root.admission ?? root.rootId;
+  return requested || (ready && previous === admission) ? admission : undefined;
+}
+
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined
     ? roots.find(({ kind }) => kind === 'local')

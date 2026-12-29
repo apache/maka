@@ -26,7 +26,7 @@ import {
   mergeGroupedSessions,
   desktopSidebarGroups,
 } from '../app/conversationGroups.ts';
-import { mergeCatalogHeads, sessionKey } from '../app/scopedRoots.ts';
+import { mergeCatalogHeads, runtimeAdmission, sessionKey } from '../app/scopedRoots.ts';
 import { workspaceSessions } from '../app/sessionNesting.ts';
 import assert from 'node:assert/strict';
 import {
@@ -760,4 +760,20 @@ test('workItemPreview picks the highest-priority non-empty member preview and no
     }),
     undefined,
   );
+});
+
+test('switching away keeps only ready runtimes on their original live admission', () => {
+  const root = { rootId: 'remote', connected: true, admission: 'first' };
+  const visit = runtimeAdmission(root, true, undefined, false);
+  assert.equal(visit, 'first');
+  assert.equal(runtimeAdmission(root, false, undefined, false), undefined);
+  assert.equal(runtimeAdmission(root, false, visit, false), undefined);
+  assert.equal(runtimeAdmission(root, false, visit, true), visit);
+  const offline = { ...root, connected: false, state: 'reconnecting' };
+  assert.equal(runtimeAdmission(offline, true, visit, true), visit);
+  assert.equal(runtimeAdmission(offline, false, visit, true), undefined);
+  assert.equal(runtimeAdmission({ ...offline, state: 'offline' }, true, visit, true), undefined);
+  const replaced = { ...root, admission: 'second' };
+  assert.equal(runtimeAdmission(replaced, false, visit, true), undefined);
+  assert.equal(runtimeAdmission(replaced, true, visit, true), 'second');
 });

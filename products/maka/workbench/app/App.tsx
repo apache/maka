@@ -207,6 +207,7 @@ import {
 import { createRootWrites, rootWrite } from './rootWrites';
 import {
   creationTarget,
+  runtimeAdmission,
   sessionKey,
   type ProjectCheckout,
   type RootInfo,
@@ -570,12 +571,19 @@ function App(
       const id = activeSettingsRootId();
       if (id) ids.add(id);
     }
+    const prior = new Map(previous?.map((entry) => [entry.rootId, entry.admission]));
     return roots().flatMap((root) => {
       const id = root.rootId;
-      if (isLocalRoot(id) || !ids.has(id)) return [];
-      if (root.connected) return [{ rootId: id, admission: root.admission ?? id }];
-      const prior = root.state === 'reconnecting' && previous?.find((entry) => entry.rootId === id);
-      return prior ? [prior] : [];
+      if (isLocalRoot(id)) return [];
+      const requested = ids.has(id);
+      const cached = !requested && prior.has(id) ? scopedUis().get(id) : undefined;
+      const admission = runtimeAdmission(
+        root,
+        requested,
+        prior.get(id),
+        Boolean(cached?.runtime.ready() && cached.runtime.updateError() === null),
+      );
+      return admission === undefined ? [] : [{ rootId: id, admission }];
     });
   });
   const besides = (root = rootId()) =>
