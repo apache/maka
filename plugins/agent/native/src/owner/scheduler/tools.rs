@@ -169,7 +169,7 @@ fn default_timezone() -> String {
 pub(super) fn agent_can_access_plan(is_baka: bool, session_id: &str, plan: &Plan) -> bool {
     is_baka
         || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
-            && plan.task.effect.target().session_id == session_id)
+            && plan.task.effect.session_id() == Some(session_id))
 }
 #[derive(Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -843,7 +843,8 @@ impl Owner {
                                     )
                                     .await?
                                 }
-                                Approval::CancelledDiscovery { .. } => {
+                                Approval::CancelledDiscovery { .. }
+                                | Approval::RoomMessage { .. } => {
                                     return Err("scheduler_execution_unavailable".into());
                                 }
                             };
@@ -2844,6 +2845,358 @@ mod tests {
             1,
             "TriggerNow should fire exactly once"
         );
+        fx.shutdown().await;
+    }
+    async fn create_test_room(fx: &Boundary, title: &str) -> String {
+        let room = fx
+            .mutate(
+                "create",
+                json!({
+                    "title": title,
+                    "kind": "room",
+                    "labels": [],
+                    "workspace": {"kind": "directory", "path": fx.ws_path}
+                }),
+            )
+            .await;
+        assert_eq!(room["kind"], "created", "{room}");
+        room["session"]["id"].as_str().unwrap().to_owned()
+    }
+
+    fn room_schedule_input(
+        room: &str,
+        body: &str,
+        schedule: Value,
+        mentions: Vec<String>,
+    ) -> Value {
+        json!({
+            "timezone": "UTC",
+            "misfire": "skip",
+            "task": {
+                "title": "Room reminder",
+                "intentBody": body,
+                "schedule": schedule,
+                "effect": {
+                    "kind": "room_message",
+                    "roomId": room,
+                    "mentions": mentions
+                }
+            }
+        })
+    }
+
+    async fn room_messages(fx: &Boundary, room: &str) -> Vec<Value> {
+        let page = fx
+            .query(
+                "history",
+                json!({"sessionId": room, "position": {"kind": "tail"}}),
+            )
+            .await;
+        page["page"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn wait_room_messages(fx: &Boundary, room: &str) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let messages = room_messages(fx, room).await;
+                if !messages.is_empty() {
+                    break messages;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scheduled Room message should be posted")
+    }
+
+    #[tokio::test]
+    async fn room_scheduled_message_posts_once_without_agent_turn() {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let calls = model_calls.clone();
+        let mock = mock_ai(Arc::default(), move |_, _, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply("unexpected model call")
+            }
+        })
+        .await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let room = create_test_room(&fx, "Scheduled Room").await;
+        let input = room_schedule_input(
+            &room,
+            "Scheduled room message",
+            json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+            Vec::new(),
+        );
+        let created = fx
+            .mutate("schedule", json!({"kind": "create", "input": input}))
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let listed = fx
+            .query("schedules", json!({"kind": "list", "sessionId": room}))
+            .await;
+        let tasks = listed["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{listed}");
+        assert_eq!(tasks[0]["room"], true, "{listed}");
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert_eq!(
+            detail["detail"]["task"]["effect"]["kind"], "room_message",
+            "{detail}"
+        );
+        let revision = detail["detail"]["revision"].as_u64().unwrap();
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "trigger_now", "taskId": task_id, "revision": revision}),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
+        let messages = wait_room_messages(&fx, &room).await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["author"], json!({"kind": "scheduled"}));
+        assert_eq!(messages[0]["content"]["text"], "Scheduled room message");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(room_messages(&fx, &room).await.len(), 1);
+        assert_eq!(
+            model_calls.load(Ordering::SeqCst),
+            0,
+            "a Room schedule without mentions must not call a model"
+        );
+        let settled = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert_eq!(
+            settled["detail"]["task"]["runs"][0]["outcome"], "ok",
+            "{settled}"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_script_schedule_posts_when_condition_matches() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("unexpected") }).await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let room = create_test_room(&fx, "Script Room").await;
+        let input = room_schedule_input(
+            &room,
+            "Script room message",
+            json!({
+                "kind": "script",
+                "source": "return true;",
+                "everySeconds": 1,
+                "startAt": now_ms() + 50
+            }),
+            Vec::new(),
+        );
+        let created = fx
+            .mutate("schedule", json!({"kind": "create", "input": input}))
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let messages = wait_room_messages(&fx, &room).await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["author"], json!({"kind": "scheduled"}));
+        assert_eq!(messages[0]["content"]["text"], "Script room message");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_schedule_requires_existing_room_and_follows_lifecycle() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("unexpected") }).await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let missing = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        "missing-room",
+                        "No room",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        Vec::new()
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(missing["kind"], "rejected", "{missing}");
+        assert_eq!(missing["reason"], "scheduler_room_unavailable");
+
+        let room = create_test_room(&fx, "Lifecycle Room").await;
+        let invalid_mention = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "Invalid mention",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        vec!["maka://root/".into()]
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(invalid_mention["kind"], "rejected", "{invalid_mention}");
+        assert_eq!(invalid_mention["reason"], "scheduler_room_mention_invalid");
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "Lifecycle room message",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        Vec::new()
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let observed = fx.query("observe", json!({"sessionId": room})).await;
+        let revision = observed["session"]["revision"].as_u64().unwrap();
+        let archived = fx
+            .mutate(
+                "changeSession",
+                json!({"sessionId": room, "action": "archive", "expectedRevision": revision}),
+            )
+            .await;
+        assert_eq!(archived["kind"], "changed", "{archived}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detail = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                if detail["detail"]["task"]["status"] == "paused" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("archiving a Room should pause its schedules");
+        let revision = archived["session"]["revision"].as_u64().unwrap();
+        let restored = fx
+            .mutate(
+                "changeSession",
+                json!({"sessionId": room, "action": "restore", "expectedRevision": revision}),
+            )
+            .await;
+        assert_eq!(restored["kind"], "changed", "{restored}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        assert_eq!(
+            detail["detail"]["task"]["status"], "paused",
+            "restoring a Room must not resume schedules automatically: {detail}"
+        );
+        let revision = restored["session"]["revision"].as_u64().unwrap();
+        let removed = fx
+            .mutate(
+                "changeSession",
+                json!({"sessionId": room, "action": "remove", "expectedRevision": revision}),
+            )
+            .await;
+        assert_eq!(removed["kind"], "removed", "{removed}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detail = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                if detail["detail"].is_null() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("removing a Room should delete its schedules");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_scheduled_message_wakes_explicitly_mentioned_member() {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let calls = model_calls.clone();
+        let mock = mock_ai(Arc::default(), move |_, _, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply("done")
+            }
+        })
+        .await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let room = create_test_room(&fx, "Wake Room").await;
+        let worker = fx
+            .create_session_with_tools("Room worker", &["SessionSend"])
+            .await;
+        let added = fx
+            .mutate(
+                "roomManage",
+                json!({
+                    "sessionId": room,
+                    "action": {"kind": "add_members", "memberSessionIds": [worker]}
+                }),
+            )
+            .await;
+        assert_eq!(added["added"], json!([worker]), "{added}");
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "Please check the queue",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        vec![worker.clone()]
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let detail = fx
+            .query("schedules", json!({"kind": "get", "taskId": task_id}))
+            .await;
+        let revision = detail["detail"]["revision"].as_u64().unwrap();
+        let triggered = fx
+            .mutate(
+                "schedule",
+                json!({"kind": "trigger_now", "taskId": task_id, "revision": revision}),
+            )
+            .await;
+        assert_eq!(triggered["kind"], "committed", "{triggered}");
+        let messages = wait_room_messages(&fx, &room).await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["mentions"], json!([worker]), "{messages:?}");
+        assert!(
+            messages[0]["deliveries"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|delivery| {
+                    delivery["kind"] == "accepted" && delivery["sessionId"] == worker
+                })),
+            "{messages:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if model_calls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("mentioned Room member should be woken");
         fx.shutdown().await;
     }
 }

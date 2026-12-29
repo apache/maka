@@ -38,6 +38,12 @@ use repository::Saved;
 use std::sync::{OnceLock, Weak};
 use tokio::sync::Notify;
 type Plan = TaskPlan<ScheduledEffect, Approval>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::owner) enum RoomScheduleLifecycle {
+    Archived,
+    Removed,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::owner) enum Approval {
@@ -52,6 +58,9 @@ pub(in crate::owner) enum Approval {
     CancelledDiscovery {
         approval: super::notifications::BackgroundApproval,
         tools: DiscoveryToolGrant,
+    },
+    RoomMessage {
+        room_id: String,
     },
 }
 
@@ -107,6 +116,7 @@ impl Approval {
             Self::Discovery { approval, .. } | Self::CancelledDiscovery { approval, .. } => {
                 approval.sandbox_ceiling.as_ref()
             }
+            Self::RoomMessage { .. } => None,
         }
     }
 
@@ -244,7 +254,12 @@ impl PlanCountContribution {
             return None;
         }
         let errored = u32::from(plan.task.last_error.is_some());
-        let session_id = plan.task.effect.target().session_id.clone();
+        let session_id = plan
+            .task
+            .effect
+            .session_id()
+            .expect("non-discovery effect has a session or room id")
+            .to_owned();
         match plan.task.status {
             Status::Active => Some(Self {
                 session_id,
@@ -399,27 +414,86 @@ impl Owner {
     }
 
     async fn hydrate_summary_sessions(&self, tasks: &mut [ScheduledSummary]) {
-        let mut titles: std::collections::HashMap<String, Option<String>> =
+        let mut sessions: std::collections::HashMap<String, Option<(String, String)>> =
             std::collections::HashMap::new();
         for task in tasks.iter() {
-            if !titles.contains_key(&task.session_id) {
-                let title = self
-                    .session(&task.session_id)
-                    .await
-                    .ok()
-                    .map(|session| session.configuration.title);
-                titles.insert(task.session_id.clone(), title);
+            if !sessions.contains_key(&task.session_id) {
+                let session = self.session(&task.session_id).await.ok().map(|session| {
+                    (
+                        session.configuration.title,
+                        session.configuration.workspace.path,
+                    )
+                });
+                sessions.insert(task.session_id.clone(), session);
             }
         }
         for task in tasks.iter_mut() {
-            if let Some(Some(title)) = titles.get(&task.session_id) {
+            if let Some(Some((title, workspace_path))) = sessions.get(&task.session_id) {
                 task.session_title = Some(title.clone());
+                if task.room && task.workspace_path.is_empty() {
+                    task.workspace_path = workspace_path.clone();
+                }
             }
         }
     }
 
     pub fn schedule_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.scheduler.changed.subscribe()
+    }
+    pub(in crate::owner) async fn sync_room_schedules_after_lifecycle(
+        self: &Arc<Self>,
+        room_id: &str,
+        lifecycle: RoomScheduleLifecycle,
+    ) -> Result<(), String> {
+        let _gate = self.scheduler.gate.lock().await;
+        let mut catalog = self.scheduler.load().await?;
+        let matching: Vec<String> = catalog
+            .plans
+            .iter()
+            .filter_map(|(id, saved)| match &saved.plan.task.effect {
+                ScheduledEffect::RoomMessage {
+                    room_id: target, ..
+                } if target == room_id => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in matching {
+            let Some(saved) = catalog.plans.get(&id).cloned() else {
+                continue;
+            };
+            match lifecycle {
+                RoomScheduleLifecycle::Removed => {
+                    self.scheduler.commit(&mut catalog, &id, None, None).await?;
+                }
+                RoomScheduleLifecycle::Archived if saved.plan.task.status == Status::Active => {
+                    let mut paused = saved.plan.pause(now() as i64);
+                    paused.pause_source = Some(PauseSource::Archived);
+                    self.scheduler
+                        .commit(&mut catalog, &id, Some(paused), None)
+                        .await?;
+                }
+                RoomScheduleLifecycle::Archived => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_scheduled_room(
+        &self,
+        room_id: &str,
+        mentions: &[String],
+    ) -> Result<(), String> {
+        if !self.owns(room_id) || !self.rooms()?.exists(room_id).await.map_err(reason)? {
+            return Err("scheduler_room_unavailable".into());
+        }
+        if self.session(room_id).await?.archived {
+            return Err("scheduler_authorization_changed".into());
+        }
+        for mention in mentions {
+            super::cross_root::session_target(None, mention)
+                .map_err(|_| "scheduler_room_mention_invalid".to_string())?;
+        }
+        Ok(())
     }
     pub async fn schedules(
         &self,
@@ -556,7 +630,7 @@ impl Owner {
                     .filter(|saved| {
                         !matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. })
                             && session_id.as_ref().is_none_or(|target| {
-                                saved.plan.task.effect.target().session_id == *target
+                                saved.plan.task.effect.session_id() == Some(target.as_str())
                             })
                     })
                     .collect();
@@ -763,6 +837,16 @@ impl Owner {
         change: &ScheduleChange,
         writer: &maka_event_log::root_store::DataWriter,
     ) -> Result<PreparedBackgroundGrant, String> {
+        if let ScheduledEffect::RoomMessage { room_id, mentions } = &plan.task.effect {
+            self.validate_scheduled_room(room_id, mentions).await?;
+            return Ok(PreparedBackgroundGrant {
+                authorization: Approval::RoomMessage {
+                    room_id: room_id.clone(),
+                },
+                metadata: None,
+                effect: plan.task.effect.clone(),
+            });
+        }
         let previous = saved.and_then(|saved| saved.plan.authorization.as_ref());
         let sandbox_ceiling = previous.and_then(Approval::sandbox_ceiling);
         let expected_tools = match change {
@@ -800,7 +884,12 @@ impl Owner {
             if is_discovery && matches!(change, ScheduleChange::Resume { .. }) {
                 return Err("scheduler_user_approval_required".into());
             }
-            let session = &plan.task.effect.target().session_id;
+            let session = plan
+                .task
+                .effect
+                .target()
+                .map(|target| &target.session_id)
+                .ok_or_else(|| "scheduler_execution_unavailable".to_string())?;
             let allow_baka_memory = match (change, previous) {
                 (ScheduleChange::Create { .. }, None) => self.is_baka_memory_session(session),
                 (
@@ -830,9 +919,17 @@ impl Owner {
             authorized
         };
         let target = match &authorization {
-            Approval::Execution { approval } => approval.target(),
+            Approval::Execution { approval } => Some(approval.target()),
             Approval::Discovery { approval, .. }
-            | Approval::CancelledDiscovery { approval, .. } => &approval.target,
+            | Approval::CancelledDiscovery { approval, .. } => Some(&approval.target),
+            Approval::RoomMessage { .. } => None,
+        };
+        let Some(target) = target else {
+            return Ok(PreparedBackgroundGrant {
+                authorization,
+                metadata: None,
+                effect: plan.task.effect.clone(),
+            });
         };
         let current = self.mutable_session(&target.session_id).await?;
         if current.archived

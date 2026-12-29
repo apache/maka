@@ -139,6 +139,9 @@ impl MessageOrigin {
                     RoomAuthor::RemoteHuman { .. }
                     | RoomAuthor::GuestHuman { .. }
                     | RoomAuthor::GuestAgent { .. } => format!("{author} mentioned you in a Room."),
+                    RoomAuthor::Scheduled => {
+                        "A scheduled message mentioned you in a Room.".to_owned()
+                    }
                     RoomAuthor::Session { execution } => {
                         crate::i18n::session::origin_room_session_mention(
                             language,
@@ -272,6 +275,7 @@ impl MessageOrigin {
                     | RoomAuthor::GuestAgent { membership_id, .. } => {
                         crate::interaction::entity_id(membership_id)?
                     }
+                    RoomAuthor::Scheduled => {}
                 }
                 if let Some(message) = reply_to {
                     crate::interaction::entity_id(message)?;

@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} 件対応待ち",
   "Mute reminder": "通知を一時停止",
   "Unmute reminder": "通知を再開",
-  "Mark as done": "完了にする"
+  "Mark as done": "完了にする",
+  "Scheduled": "予約済み"
 }

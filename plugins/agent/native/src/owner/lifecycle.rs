@@ -399,8 +399,28 @@ impl Owner {
             self.retire_caller_completions(&input.session_id).await?;
         }
         let writer = guard.data_writer().clone();
+        let is_room = matches!(input.action, SessionAction::Archive | SessionAction::Remove)
+            && self
+                .rooms()?
+                .exists(&input.session_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        let room_schedule = if is_room {
+            Some((
+                input.session_id.clone(),
+                match input.action {
+                    SessionAction::Archive => scheduler::RoomScheduleLifecycle::Archived,
+                    SessionAction::Remove => scheduler::RoomScheduleLifecycle::Removed,
+                    SessionAction::Restore => unreachable!("filtered above"),
+                },
+            ))
+        } else {
+            None
+        };
         let statement = SessionLifecycle {
             mark_read: matches!(input.action, SessionAction::Archive) && work.is_some(),
+            room_schedule,
+            runtime: tokio::runtime::Handle::current(),
             work,
             owner: self.clone(),
             guard,
@@ -757,6 +777,8 @@ enum LifecycleWork {
 
 struct SessionLifecycle {
     mark_read: bool,
+    room_schedule: Option<(String, scheduler::RoomScheduleLifecycle)>,
+    runtime: tokio::runtime::Handle,
     work: Option<LifecycleWork>,
     guard: SessionQuiescenceGuard,
     additional_guards: Vec<SessionQuiescenceGuard>,
@@ -828,6 +850,8 @@ impl Statement for SessionLifecycle {
         String,
         Option<tokio::runtime::Handle>,
         Vec<maka_agent_state::room::guest::RemovedGuestBinding>,
+        Option<(String, scheduler::RoomScheduleLifecycle)>,
+        tokio::runtime::Handle,
     );
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
@@ -920,13 +944,28 @@ impl Statement for SessionLifecycle {
                 self.guard.session().to_owned(),
                 self.cleanup.clone(),
                 guest_bindings,
+                self.room_schedule.clone(),
+                self.runtime.clone(),
             ),
             changed,
             notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
-    fn committed((owner, session, cleanup, guest_bindings): Self::Value) {
+    fn committed((owner, session, cleanup, guest_bindings, room_schedule, runtime): Self::Value) {
         owner.baka.session_changed(&session);
+        if let Some((room_id, lifecycle)) = room_schedule
+            && !owner.stop.is_cancelled()
+        {
+            let task_owner = owner.clone();
+            runtime.spawn(async move {
+                if let Err(error) = task_owner
+                    .sync_room_schedules_after_lifecycle(&room_id, lifecycle)
+                    .await
+                {
+                    tracing::warn!(%room_id, %error, "failed to sync Room schedules after lifecycle change");
+                }
+            });
+        }
         if let Some(runtime) = cleanup {
             owner.sync_removed_guest_bindings(session.clone(), guest_bindings, &runtime);
             owner.finish_removed_session(session, &runtime);

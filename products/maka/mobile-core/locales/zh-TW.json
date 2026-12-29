@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} 待處理",
   "Mute reminder": "暫不提醒",
   "Unmute reminder": "恢復提醒",
-  "Mark as done": "標記為已完成"
+  "Mark as done": "標記為已完成",
+  "Scheduled": "定時訊息"
 }

@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} en attente",
   "Mute reminder": "Masquer le rappel",
   "Unmute reminder": "Rétablir le rappel",
-  "Mark as done": "Marquer comme terminée"
+  "Mark as done": "Marquer comme terminée",
+  "Scheduled": "Planifié"
 }

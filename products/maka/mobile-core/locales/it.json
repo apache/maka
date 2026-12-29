@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} da gestire",
   "Mute reminder": "Silenzia promemoria",
   "Unmute reminder": "Riattiva promemoria",
-  "Mark as done": "Segna come completata"
+  "Mark as done": "Segna come completata",
+  "Scheduled": "Pianificato"
 }

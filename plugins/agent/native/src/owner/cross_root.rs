@@ -984,6 +984,7 @@ impl Owner {
                     | RoomAuthor::GuestAgent { .. } => {
                         return Err("cross_root_invalid_room_author".into());
                     }
+                    RoomAuthor::Scheduled => RoomAuthor::Scheduled,
                 };
                 if self
                     .rooms()?

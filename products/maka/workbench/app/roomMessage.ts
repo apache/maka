@@ -71,6 +71,8 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
       return author.execution.sessionId;
     case 'remote':
       return roomSessionId(author.sessionId, author.rootId);
+    case 'scheduled':
+      return null;
   }
 }
 
@@ -176,6 +178,8 @@ function roomAuthorKey(message: AgentRoomMessage): string {
       return `session:${author.execution.sessionId}`;
     case 'remote':
       return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+    case 'scheduled':
+      return 'scheduled';
   }
 }
 

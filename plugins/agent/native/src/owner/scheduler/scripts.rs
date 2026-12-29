@@ -67,6 +67,29 @@ impl Owner {
         .await
     }
 
+    pub(super) async fn check_room_scheduled_script(
+        self: &Arc<Self>,
+        room_id: &str,
+        source: String,
+        prev_state: Option<&str>,
+    ) -> Result<ScriptOutcome, String> {
+        if !self.owns(room_id) || !self.rooms()?.exists(room_id).await.map_err(reason)? {
+            return Err("scheduler_room_unavailable".into());
+        }
+        let session = self.session(room_id).await?;
+        if session.archived {
+            return Err("scheduler_authorization_changed".into());
+        }
+        self.run_script_check(
+            room_id,
+            session.configuration,
+            &Sandbox::Disabled,
+            source,
+            prev_state,
+        )
+        .await
+    }
+
     pub(super) async fn check_discovery_script(
         self: &Arc<Self>,
         approval: &super::super::notifications::BackgroundApproval,

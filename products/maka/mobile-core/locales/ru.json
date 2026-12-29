@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} требует участия",
   "Mute reminder": "Отключить напоминание",
   "Unmute reminder": "Включить напоминание",
-  "Mark as done": "Отметить как выполненную"
+  "Mark as done": "Отметить как выполненную",
+  "Scheduled": "Запланировано"
 }

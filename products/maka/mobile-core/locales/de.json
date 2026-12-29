@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} offen",
   "Mute reminder": "Hinweis stummschalten",
   "Unmute reminder": "Hinweis wieder aktivieren",
-  "Mark as done": "Als erledigt markieren"
+  "Mark as done": "Als erledigt markieren",
+  "Scheduled": "Geplant"
 }

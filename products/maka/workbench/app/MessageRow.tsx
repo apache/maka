@@ -482,7 +482,9 @@ export function MessageRow({
                       )
                     : rawOrigin.author.kind === 'remote'
                       ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                      : sessionTitle(rawOrigin.author.execution.sessionId, senders);
+                      : rawOrigin.author.kind === 'scheduled'
+                        ? tr('Scheduled')
+                        : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
                 sender,

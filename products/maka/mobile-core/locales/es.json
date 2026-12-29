@@ -1227,5 +1227,6 @@
   "{title} · {count} needs you": "{title} · {count} requiere atención",
   "Mute reminder": "Silenciar aviso",
   "Unmute reminder": "Reactivar aviso",
-  "Mark as done": "Marcar como hecha"
+  "Mark as done": "Marcar como hecha",
+  "Scheduled": "Programado"
 }

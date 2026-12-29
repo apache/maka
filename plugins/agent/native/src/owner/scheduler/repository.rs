@@ -88,6 +88,7 @@ impl ReadyIndex {
         }
     }
 }
+#[derive(Clone)]
 pub(in crate::owner) struct Saved {
     pub revision: u64,
     pub plan: Plan,
@@ -721,8 +722,8 @@ impl ScheduleMutation {
             };
             let is_discovery = matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
             let is_finished = matches!(saved.plan.task.status, Status::Completed | Status::Expired);
-            let matches_session = session_id
-                .is_none_or(|target| saved.plan.task.effect.target().session_id == target);
+            let matches_session =
+                session_id.is_none_or(|target| saved.plan.task.effect.session_id() == Some(target));
             if !is_discovery && is_finished && saved.plan.pending.is_none() && matches_session {
                 ready.update(id, Some(&saved.plan), None);
                 deleted.push((id.clone(), saved.revision));
@@ -879,14 +880,29 @@ impl Statement for ScheduleMutation {
 }
 impl Saved {
     pub fn summary(&self) -> ScheduledSummary {
-        let target = self.plan.task.effect.target();
+        let room = self.plan.task.effect.is_room_message();
+        let session_id = self
+            .plan
+            .task
+            .effect
+            .session_id()
+            .expect("scheduled effect has a session or room id")
+            .to_owned();
+        let workspace_path = self
+            .plan
+            .task
+            .effect
+            .target()
+            .map(|target| target.workspace.path.clone())
+            .unwrap_or_default();
         ScheduledSummary {
             id: self.plan.task.id.clone(),
             revision: self.plan.edit_revision,
             title: self.plan.task.title.clone(),
-            session_id: target.session_id.clone(),
+            session_id,
+            room,
             session_title: None,
-            workspace_path: target.workspace.path.clone(),
+            workspace_path,
             schedule: ScheduleSummary::from(&self.plan.task.schedule),
             timezone: self.plan.timezone.clone(),
             starts_new_session: matches!(self.plan.task.effect, ScheduledEffect::AgentRun { .. }),

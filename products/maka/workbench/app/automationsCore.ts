@@ -479,6 +479,7 @@ export function countAutomations(
   let clearableFinished = 0;
   let all = 0;
   for (const task of tasks) {
+    if (task.room) continue;
     if (sessionId && task.sessionId !== sessionId) continue;
     all++;
     if (isFinishedStatus(task.status)) {
@@ -497,6 +498,7 @@ export function filterAutomations(
 ): AgentScheduledSummary[] {
   const needle = filter.query.trim().toLowerCase();
   return tasks.filter((task) => {
+    if (task.room) return false;
     if (filter.sessionId && task.sessionId !== filter.sessionId) return false;
     if (filter.tab === 'active' && isFinishedStatus(task.status)) return false;
     if (filter.tab === 'finished' && !isFinishedStatus(task.status)) return false;
@@ -646,7 +648,8 @@ export function createEditorDraft(
   return {
     title: task?.title ?? '',
     intentBody: task?.intent.body ?? '',
-    sessionId: effect?.target.sessionId ?? defaultSessionId,
+    sessionId:
+      effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId ?? defaultSessionId,
     deliveryMode,
     busyBehavior,
     triggerKind,

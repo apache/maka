@@ -3011,8 +3011,11 @@ export function Automations(props: AutomationsProps) {
         if (alive) pending.set(false);
       }
     }
+    const effect = loaded?.task.effect;
     const defaultSession =
-      loaded?.task.effect.target.sessionId ?? props.sessionFilter() ?? props.selected();
+      (effect?.kind === 'room_message' ? effect.roomId : effect?.target.sessionId) ??
+      props.sessionFilter() ??
+      props.selected();
     await ensureSessionLoaded(defaultSession);
     if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);

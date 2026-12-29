@@ -763,6 +763,8 @@ export function roomAuthorName(
       return joined ? name('human') : roomRootLabel([], author.rootId);
     case 'human':
       return joined ? name('human') : tr('You');
+    case 'scheduled':
+      return tr('Scheduled');
     default:
       return name(roomAuthorMember(message, joined)!);
   }
