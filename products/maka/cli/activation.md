@@ -102,9 +102,10 @@ A shallow or partial clone, linked worktree, submodule, nested repository in the
 selected tree, unresolved merge, in-progress rebase or unsupported index entry
 prevents publication. Symbolic branch and tag refs, replacement refs and active
 bisection are also unsupported. Git capture rejects a repository containing
-`.git/info/attributes` (`git_checkpoint_attributes_unsupported`). Losing local
-conversion rules can turn clean files into unstaged changes. A tracked
-`.gitattributes` file remains part of the workspace.
+`.git/info/attributes` or a `core.attributesFile` setting in `.git/config`
+(`git_checkpoint_attributes_unsupported`). Losing local conversion rules can
+turn clean files into unstaged changes. Capture does not follow the configured
+path. A tracked `.gitattributes` file remains part of the workspace.
 
 The sanitized config keeps supported repository-local values of `core.filemode`,
 `core.autocrlf` and `core.eol`, defaulting to `true`, `false` and `native`.

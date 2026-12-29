@@ -224,6 +224,7 @@ fn safe_config(dir: &Path, config: File, cancel: &CancellationToken) -> Result<S
             ));
         }
         match key {
+            "core.attributesfile" => return Err(StoreError::CheckpointGitAttributesUnsupported),
             "core.filemode" => filemode = value,
             "core.autocrlf" => autocrlf = value,
             "core.eol" => eol = value,

@@ -96,7 +96,9 @@ pub enum StoreError {
     CheckpointGitNotRequested,
     #[error("checkpoint has no Git workspace")]
     CheckpointGitMissing,
-    #[error("unsupported checkpoint Git override: .git/info/attributes")]
+    #[error(
+        "unsupported local Git attributes override (.git/info/attributes or core.attributesFile)"
+    )]
     CheckpointGitAttributesUnsupported,
     #[error("invalid event transition: {0}")]
     InvalidTransition(String),

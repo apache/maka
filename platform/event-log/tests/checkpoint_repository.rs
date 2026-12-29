@@ -1296,9 +1296,9 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
     fs::create_dir_all(attributes.parent().unwrap()).unwrap();
     fs::write(&attributes, "proof text eol=crlf\n").unwrap();
     fs::write(source.join("proof"), b"file\r\n").unwrap();
-    git(&["diff", "--quiet"]);
-    git(&["diff", "--cached", "--quiet"]);
-    {
+    let assert_clean_but_unsupported = async || {
+        git(&["diff", "--quiet"]);
+        git(&["diff", "--cached", "--quiet"]);
         let fence = store.fence_workspace(&workspace).await.unwrap();
         let error = history
             .publish_fenced(publish(), material(), &fence)
@@ -1317,8 +1317,19 @@ async fn git_capture_rejects_unsupported_state_and_requires_the_whole_pack() {
                 .unwrap()
                 .is_none()
         );
-    }
-    fs::remove_file(attributes).unwrap();
+    };
+    assert_clean_but_unsupported().await;
+
+    let configured = base.path().join("external-attributes");
+    fs::rename(attributes, &configured).unwrap();
+    git(&[
+        "config",
+        "--local",
+        "core.attributesFile",
+        configured.to_str().unwrap(),
+    ]);
+    assert_clean_but_unsupported().await;
+    git(&["config", "--local", "--unset", "core.attributesFile"]);
     fs::write(source.join("proof"), "file\n").unwrap();
     for marker in [
         ".git/MERGE_HEAD",
