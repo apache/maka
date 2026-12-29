@@ -98,23 +98,6 @@ async fn cut(history: &SessionHistory, through: Option<u64>) -> Result<HistoryCu
     .map_err(|e| e.to_string())
 }
 
-async fn observation_tree(
-    history: &SessionHistory,
-    cut: &HistoryCut,
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
-    let tree = maka_agent_state::session_history::source_tree::SourceTree::live_with_stop(
-        history,
-        cut,
-        Some(stop),
-    )
-    .await;
-    if stop.is_cancelled() {
-        return Err("agent_observation_cancelled".into());
-    }
-    tree.map_err(|error| error.to_string())
-}
-
 fn room_position(position: wire::Position) -> Result<maka_agent_facts::room::RoomPosition, String> {
     use maka_agent_facts::room::RoomPosition;
     Ok(match position {
@@ -219,10 +202,12 @@ pub(super) async fn transcript(
     scope: &Scope,
     input: ui::HistoryTranscriptRead,
 ) -> Result<ui::HistoryTranscriptPage, String> {
-    use maka_agent_state::session_history::source_tree::SourceItem;
+    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|e| e.to_string())?;
     let item = tree
         .item(&input.position)
         .await
@@ -293,11 +278,13 @@ pub(super) async fn images(
     scope: &Scope,
     input: ui::HistoryImagesRead,
 ) -> Result<ui::HistoryImages, String> {
-    use maka_agent_state::session_history::source_tree::SourceItem;
+    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let item = tree
         .item(&input.position)
         .await
@@ -351,11 +338,16 @@ pub(super) async fn requests(
     scope: &Scope,
     input: ui::HistoryRequestsRead,
 ) -> Result<ui::HistoryRequests, String> {
-    use maka_agent_state::session_history::{ModelRequestRetry, source_tree::SourceItem};
+    use maka_agent_state::session_history::{
+        ModelRequestRetry,
+        source_tree::{SourceItem, SourceTree},
+    };
     const LIMIT: u32 = 24;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let (item, order) = tree
         .item_with_order(&input.position)
         .await
@@ -456,7 +448,9 @@ async fn window(
     baka_history: bool,
     transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
-    let tree = observation_tree(history, cut, &scope.cancellation).await?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
+        .await
+        .map_err(|error| error.to_string())?;
     tree_window_inner(
         &tree,
         Some(cut.through_sequence),
@@ -1531,17 +1525,14 @@ pub(crate) enum BoundedReadableContext {
 const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
 
 async fn open_context_tree(
-    stop: &tokio_util::sync::CancellationToken,
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
 ) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
     use maka_agent_state::session_history::source_tree::SourceTree;
-    let tree = SourceTree::live_with_stop(history, cut, Some(stop)).await;
-    if stop.is_cancelled() {
-        return Err("agent_history_cancelled".into());
-    }
-    let mut tree = tree.map_err(|error| error.to_string())?;
+    let mut tree = SourceTree::live(history, cut)
+        .await
+        .map_err(|error| error.to_string())?;
     if let Some(run) = after_run {
         tree = tree
             .after_run(run)
@@ -1682,7 +1673,7 @@ pub(crate) async fn readable_context_into(
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(stop, history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     loop {
@@ -2207,7 +2198,7 @@ async fn produce_external_history_chunks(
     tx: tokio::sync::mpsc::Sender<StreamMessage>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
-    let tree = open_context_tree(&stop, &history, &cut, after_run).await?;
+    let tree = open_context_tree(&history, &cut, after_run).await?;
     let mut tree_anchor = resume.anchor;
     let mut include_first_anchor = resume.anchor_inclusive;
     let mut skip_first_row_bytes = resume.in_row_byte_offset;
@@ -2773,7 +2764,7 @@ pub(crate) async fn readable_context_tail(
     max_bytes: usize,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<ReadableContextTail, String> {
-    let tree = open_context_tree(stop, history, cut, after_run).await?;
+    let tree = open_context_tree(history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     let mut entries = Vec::new();
@@ -3355,29 +3346,6 @@ mod readable_context_tail_tests {
             let view = self.history.view_at(&cut, run).await.unwrap();
             (run, maka_agent_state::Head::from(&view))
         }
-    }
-
-    #[tokio::test]
-    async fn cancelled_catch_up_preserves_the_reader_error() {
-        let mut fx = Fixture::open().await;
-        fx.admit_message("cancelled reader", None).await;
-        let cut = fx.history.capture().await.unwrap();
-        let stop = CancellationToken::new();
-        stop.cancel();
-        assert_eq!(
-            observation_tree(&fx.history, &cut, &stop)
-                .await
-                .err()
-                .as_deref(),
-            Some("agent_observation_cancelled")
-        );
-        assert_eq!(
-            open_context_tree(&stop, &fx.history, &cut, None)
-                .await
-                .err()
-                .as_deref(),
-            Some("agent_history_cancelled")
-        );
     }
 
     #[tokio::test]

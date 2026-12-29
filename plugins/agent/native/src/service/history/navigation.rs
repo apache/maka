@@ -27,7 +27,9 @@ pub(crate) async fn search(
 ) -> Result<ui::HistorySearchPage, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut request = SourceFind {
         after: input.after,
         query: input.query,
@@ -95,7 +97,9 @@ pub(crate) async fn landmarks(
 ) -> Result<ui::HistoryLandmarks, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let baka_turn_labels = owner
         .baka_turn_landmark_labels(&input.session_id, &scope.cancellation)
         .await?;

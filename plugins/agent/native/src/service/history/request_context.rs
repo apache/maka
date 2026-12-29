@@ -57,7 +57,10 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     artifacts::SessionScope,
-    session_history::{ProjectBase, source_tree::SourceItem},
+    session_history::{
+        ProjectBase,
+        source_tree::{SourceItem, SourceTree},
+    },
 };
 use maka_model::{ModelPreparationResources, prompt::WireFormat};
 use std::collections::BTreeMap;
@@ -75,7 +78,9 @@ pub(in crate::service) async fn read(
 ) -> Result<ui::HistoryRequestContext, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|error| error.to_string())?;
     let item = tree
         .item(&input.position)
         .await

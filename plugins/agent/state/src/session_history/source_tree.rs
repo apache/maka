@@ -257,14 +257,12 @@ impl SourceTree {
         })
     }
     pub async fn live(history: &SessionHistory, cut: &HistoryCut) -> Result<Self, StoreError> {
-        Self::live_with_stop(history, cut, None).await
-    }
-    pub async fn live_with_stop(
-        history: &SessionHistory,
-        cut: &HistoryCut,
-        stop: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<Self, StoreError> {
-        history.ensure_recall(cut, stop).await?;
+        crate::recall::ensure_session_caught_up(
+            &history.data,
+            &history.namespace.owner,
+            &history.namespace.session,
+        )
+        .await?;
         history
             .query_hot(BuildTree(HistoryDataSource::Live {
                 history: history.clone(),
