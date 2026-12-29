@@ -96,6 +96,8 @@ pub struct RoomProjection {
     pub pinned: Vec<ProjectedMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_agent: Option<SelfAgentBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
     #[serde(skip)]
     pub attachment: Option<(String, AttachmentRef)>,
 }
@@ -266,6 +268,7 @@ impl Query for Project {
             member.agent,
         )?;
         let active_roster = roster(db, &owner, room)?;
+        let include_layout = matches!(self.request, RoomRequest::State);
         let mut view = match self.request {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
@@ -331,6 +334,11 @@ impl Query for Project {
             }
             _ => unreachable!(),
         };
+        if include_layout {
+            let mut layout = super::core::layout(db, &owner, room)?;
+            super::core::strip_guest_layout(&mut layout);
+            view.layout = Some(layout);
+        }
         view.self_agent = self_agent;
         Ok(view)
     }
@@ -993,6 +1001,7 @@ impl RoomProjection {
             items: projected_items,
             pinned: projected_pinned,
             self_agent: None,
+            layout: None,
             attachment: None,
         })
     }

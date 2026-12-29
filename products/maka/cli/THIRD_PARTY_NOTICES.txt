@@ -1848,8 +1848,10 @@ log@0.4.35 (MIT OR Apache-2.0); authors declared by package: The Rust Project De
 markup5ever@0.12.1 (MIT OR Apache-2.0); authors declared by package: The html5ever Project Developers
 markup5ever@0.40.0 (MIT OR Apache-2.0); authors declared by package: The html5ever Project Developers
 markup5ever_rcdom@0.3.0 (MIT OR Apache-2.0); authors declared by package: The html5ever Project Developers
+matrixmultiply@0.3.11 (MIT/Apache-2.0); authors declared by package: bluss, R. Janis Goldschmidt
 mime@0.3.17 (MIT OR Apache-2.0); authors declared by package: Sean McArthur <sean@seanmonstar.com>
 miow@0.6.1 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
+ndarray@0.17.2 (MIT OR Apache-2.0); authors declared by package: Ulrik Sverdrup "bluss", Jim Turner
 num-bigint@0.4.8 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
 num-bigint@0.5.1 (MIT OR Apache-2.0)
 num-complex@0.4.6 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
@@ -1883,6 +1885,7 @@ pollster@0.4.0 (Apache-2.0/MIT); authors declared by package: Joshua Barretto <j
 postcard-derive@0.2.3 (MIT OR Apache-2.0); authors declared by package: Lachlan Sneff <lachlan.sneff@gmail.com>, James Munns <james@onevariable.com>
 postcard@1.1.3 (MIT OR Apache-2.0); authors declared by package: James Munns <james@onevariable.com>
 profiling@1.0.18 (MIT OR Apache-2.0); authors declared by package: Philip Degarmo <aclysma@gmail.com>
+rawpointer@0.2.1 (MIT/Apache-2.0); authors declared by package: bluss
 rayon-core@1.13.0 (MIT OR Apache-2.0)
 rayon@1.12.0 (MIT OR Apache-2.0)
 regex-automata@0.4.19 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
@@ -2084,8 +2087,10 @@ https://crates.io/api/v1/crates/log/0.4.35/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/markup5ever/0.12.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/markup5ever/0.40.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/markup5ever_rcdom/0.3.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/matrixmultiply/0.3.11/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/mime/0.3.17/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/miow/0.6.1/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ndarray/0.17.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num-bigint/0.4.8/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num-bigint/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num-complex/0.4.6/download :: LICENSE-APACHE
@@ -2118,6 +2123,7 @@ https://crates.io/api/v1/crates/polling/3.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pollster/0.4.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/postcard-derive/0.2.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/postcard/1.1.3/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/rawpointer/0.2.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rayon-core/1.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rayon/1.12.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/regex-automata/0.4.19/download :: LICENSE-APACHE
@@ -4307,6 +4313,8 @@ lru-slab@0.1.3 (MIT OR Apache-2.0 OR Zlib); authors declared by package: Benjami
 nohash-hasher@0.2.0 (Apache-2.0 OR MIT); authors declared by package: Parity Technologies <admin@parity.io>
 nsh-js@0.11.0 (Apache-2.0)
 numtoa@0.2.4 (MIT OR Apache-2.0); authors declared by package: Michael Aaron Murphy <mmstickman@gmail.com>
+ort-sys@2.0.0-rc.15 (MIT OR Apache-2.0); authors declared by package: pyke.io <contact@pyke.io>
+ort@2.0.0-rc.15 (MIT OR Apache-2.0); authors declared by package: pyke.io <contact@pyke.io>, Nicolas Bigaouette <nbigaouette@gmail.com>
 polycool@0.4.0 (MIT OR Apache-2.0)
 quickjs-jit-stdlib@0.15.3 (Apache-2.0)
 quinn-proto@0.11.19 (MIT OR Apache-2.0)
@@ -4369,6 +4377,8 @@ https://crates.io/api/v1/crates/kurbo/0.13.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/lru-slab/0.1.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/nohash-hasher/0.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/numtoa/0.2.4/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ort-sys/2.0.0-rc.15/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ort/2.0.0-rc.15/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/polycool/0.4.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/quickjs-jit-stdlib/0.15.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/quinn-proto/0.11.19/download :: LICENSE-APACHE
@@ -16903,6 +16913,7 @@ itertools@0.11.0 (MIT OR Apache-2.0); authors declared by package: bluss
 itertools@0.14.0 (MIT OR Apache-2.0); authors declared by package: bluss
 itertools@0.15.0 (MIT OR Apache-2.0); authors declared by package: bluss
 petgraph@0.8.3 (MIT OR Apache-2.0); authors declared by package: bluss, mitchmindtree
+rawpointer@0.2.1 (MIT/Apache-2.0); authors declared by package: bluss
 serde_with@3.24.0 (MIT OR Apache-2.0); authors declared by package: Jonas Bushart, Marcin Kaźmierczak
 serde_with_macros@3.24.0 (MIT OR Apache-2.0); authors declared by package: Jonas Bushart
 
@@ -16911,6 +16922,7 @@ https://crates.io/api/v1/crates/itertools/0.11.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/itertools/0.14.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/itertools/0.15.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/petgraph/0.8.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/rawpointer/0.2.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_with/3.24.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_with_macros/3.24.0/download :: LICENSE-MIT
 
@@ -24689,8 +24701,10 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 
 libloading@0.8.9 (ISC); authors declared by package: Simonas Kazlauskas <libloading@kazlauskas.me>
+libloading@0.9.1 (ISC); authors declared by package: Simonas Kazlauskas <libloading@kazlauskas.me>
 
 https://crates.io/api/v1/crates/libloading/0.8.9/download :: LICENSE
+https://crates.io/api/v1/crates/libloading/0.9.1/download :: LICENSE
 
 Copyright © 2015, Simonas Kazlauskas
 
@@ -25740,6 +25754,40 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+
+matrixmultiply@0.3.11 (MIT/Apache-2.0); authors declared by package: bluss, R. Janis Goldschmidt
+
+https://crates.io/api/v1/crates/matrixmultiply/0.3.11/download :: LICENSE-MIT
+
+Copyright (c) 2016 - 2023 Ulrik Sverdrup "bluss"
+Copyirhgt (c) 2018 R. Janis Goldschmidt
+Copyright (c) 2021 DutchGhost [constparse.rs]
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
@@ -27676,6 +27724,40 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+
+ndarray@0.17.2 (MIT OR Apache-2.0); authors declared by package: Ulrik Sverdrup "bluss", Jim Turner
+
+https://crates.io/api/v1/crates/ndarray/0.17.2/download :: LICENSE-MIT
+
+Copyright (c) 2015 - 2021 Ulrik Sverdrup "bluss",
+			  Jim Turner,
+			  and ndarray developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
@@ -31041,6 +31123,37 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
+
+================================================================================
+
+ort-sys@2.0.0-rc.15 (MIT OR Apache-2.0); authors declared by package: pyke.io <contact@pyke.io>
+ort@2.0.0-rc.15 (MIT OR Apache-2.0); authors declared by package: pyke.io <contact@pyke.io>, Nicolas Bigaouette <nbigaouette@gmail.com>
+
+https://crates.io/api/v1/crates/ort-sys/2.0.0-rc.15/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/ort/2.0.0-rc.15/download :: LICENSE-MIT
+
+MIT License
+
+Copyright (c) 2023-2026 pyke.io
+Copyright (c) 2020 Nicolas Bigaouette
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ================================================================================
 

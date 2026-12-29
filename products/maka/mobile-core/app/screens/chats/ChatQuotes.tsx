@@ -31,6 +31,7 @@ import {
   signal,
   Text,
   token,
+  untracked,
   View,
   type JSX,
   type ViewRef,
@@ -54,7 +55,7 @@ import {
   type AttachmentPreview,
   type ReplyImageSource,
 } from '../../state/attachmentPreview';
-import { collectReplyImages, type GalleryTile } from './replyGallery';
+import { collectReplyImages, replyMarkdownInput, type GalleryTile } from './replyGallery';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -332,11 +333,12 @@ export function ReplyMarkdown(
     if (source) open(source);
     else props.onLink(url);
   };
+  const markdownInput = () => replyMarkdownInput(props.body, gallery());
   return (
     <ChatMarkdown
       {...props}
-      markdown={gallery()?.groups.length ? undefined : props.body}
-      document={gallery()?.groups.length ? gallery()?.document : undefined}
+      markdown={markdownInput().markdown}
+      document={markdownInput().document}
       onLinkPress={({ url }) => link(url)}
       renderImage={
         candidate()
@@ -423,7 +425,16 @@ export function MessageBody(props: {
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const document = signal<TextViewRef>();
   const outline = signal<TextViewHeading[]>();
+  const rowKey = computed(() => props.row.key);
+  let lastRowKey = untracked(rowKey);
   effect(() => {
+    const nextKey = rowKey();
+    if (nextKey === lastRowKey) return;
+    lastRowKey = nextKey;
+    untracked(() => outline.set(undefined));
+  });
+  effect(() => {
+    if (props.row.first.role === 'user') return;
     const parsed = outline();
     const view = document();
     if (!parsed || !view || sourceId()) return;

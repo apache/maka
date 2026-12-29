@@ -91,6 +91,36 @@ impl Owner {
         Ok(state.into())
     }
 
+    pub async fn room_core(
+        self: &Arc<Self>,
+        input: RoomStateRead,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<maka_agent_facts::room::RoomCore, String> {
+        if input.session_id.starts_with("maka://root/") {
+            let binding = self.joined_room(&input.session_id, scope).await?;
+            return self
+                .network()?
+                .core(&binding.id, maka_agent_state::room::core::CoreRequest::Read)
+                .await;
+        }
+        let session = self.scoped_session(scope, &input.session_id).await?;
+        if session.archived {
+            return Err("agent_session_unavailable".into());
+        }
+        let rooms = self.rooms()?;
+        if !rooms
+            .exists(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("agent_room_message_required".into());
+        }
+        rooms
+            .core(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn room_search(
         self: &Arc<Self>,
         input: RoomSearchRead,

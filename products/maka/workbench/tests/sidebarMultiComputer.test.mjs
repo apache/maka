@@ -1251,7 +1251,6 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'surface' },
   );
-  // Multi-computer with no filter opens the unified computer + workspace picker.
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: null,
@@ -1259,9 +1258,26 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
       localRootId: localRoot.rootId,
       roots: [localRoot, connectedRemote],
     }),
-    { kind: 'multi' },
+    { kind: 'surface' },
   );
-  // Computer filter targeting a remote root routes to that root.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: connectedRemote.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: 'root-offline',
+      localRootId: localRoot.rootId,
+      roots: [localRoot, { rootId: 'root-offline', connected: false, endpoints: ['agent'] }],
+    }),
+    { kind: 'on-root', rootId: localRoot.rootId },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: connectedRemote.rootId,
@@ -1271,8 +1287,15 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'on-root', rootId: connectedRemote.rootId },
   );
-  // Computer filter back to local while currently viewing a remote root also routes to local
-  // (preventing Cmd+N from drifting onto the remote surface).
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: connectedRemote.rootId,
+      activeRootId: connectedRemote.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: localRoot.rootId,
@@ -1282,7 +1305,15 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'on-root', rootId: localRoot.rootId },
   );
-  // Web always opens the multi-target workspace picker.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: localRoot.rootId,
+      activeRootId: localRoot.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'surface' },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: null,
@@ -1291,6 +1322,16 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
       roots: [connectedRemote],
       isWeb: true,
     }),
-    { kind: 'multi' },
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
+  assert.equal(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: null,
+      localRootId: null,
+      roots: [],
+      isWeb: true,
+    }),
+    null,
   );
 });

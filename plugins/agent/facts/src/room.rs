@@ -447,6 +447,8 @@ pub struct RoomState {
     pub owner_avatar_id: Option<String>,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

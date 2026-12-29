@@ -23,13 +23,17 @@ import type {
   AgentWorkspaceSelection,
   ConfigurationLocation,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { Host } from './host';
 import type { SettingsOperations } from './settingsOperations';
 import { settingsRejection } from './settingsOperations';
 import { WorkspacePicker } from './WorkspacePicker';
 import { tr } from './locale';
 import { SettingsSegmented, SettingsSelect } from './SettingsPage';
 
-export function createConfigurationWorkspace(operations: SettingsOperations) {
+export function createConfigurationWorkspace(
+  host: Pick<Host, 'query'>,
+  operations: SettingsOperations,
+) {
   const workspace = signal<AgentWorkspace | null>(null);
   const picker = signal<number | null>(null);
   let serial = 0;
@@ -43,11 +47,6 @@ export function createConfigurationWorkspace(operations: SettingsOperations) {
     workspace,
     picker,
     busy,
-    recovered: (value: unknown) => {
-      if (!value) throw settingsRejection({ reason: 'workspace_unavailable' });
-      workspace.set(value as AgentWorkspace);
-      picker.set(null);
-    },
     global: () => {
       workspace.set(null);
     },
@@ -62,7 +61,7 @@ export function createConfigurationWorkspace(operations: SettingsOperations) {
     async choose(selection: AgentWorkspaceSelection) {
       if (selection.kind !== 'directory') return;
       await operations.run(async () => {
-        const selected = await operations.mutate('agent', 'selectWorkspace', {
+        const selected = await host.query('agent', 'selectWorkspace', {
           path: selection.path,
         });
         if (!selected) throw settingsRejection({ reason: 'workspace_unavailable' });

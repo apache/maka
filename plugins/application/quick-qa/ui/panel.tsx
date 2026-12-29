@@ -224,9 +224,10 @@ export function QuickQuestionPanel(props: {
               >
                 <MessageRow
                   item={row}
+                  ownerKey={() => row().key}
                   compactChat
                   localQuickReply
-                  sessionId={question.thread()!.id}
+                  sessionId={question.thread()?.id ?? ''}
                   through={() => 0}
                   previewImage={() => {}}
                   toolMaxHeight={() => 400}

@@ -222,242 +222,268 @@ export function SessionTree(props: {
           accessibilityLabel={tr('Child conversations')}
           style={{ width: contentWidth(), height: '100%', flex: 1, minHeight: 0 }}
         >
-          {(item) => (
-            <Each of={[item()]} key={(key) => key}>
-              {(key) => {
-                let last = tree().rowsByKey.get(key())!;
-                const currentRow = () => {
-                  const next = tree().rowsByKey.get(key());
-                  if (next) last = next;
-                  return last;
-                };
-                const initial = currentRow();
-                if (initial.kind === 'branch') {
-                  const parent = () => (currentRow() as Extract<Row, { kind: 'branch' }>).parent;
-                  const branch = () => branches().get(parent().id)!;
-                  return (
-                    <View
-                      style={{
-                        minHeight: 48,
-                        paddingLeft: initial.depth * 16 + 32,
-                        paddingRight: 8,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 8,
-                      }}
-                    >
-                      <If when={branch().loading}>
-                        <InlineSkeletonLine width={132} label={tr('Loading…')} />
-                      </If>
-                      <If when={!branch().loading && renderText(branch().error)}>
-                        <Text style={{ ...captionTextStyle, flex: 1, color: C.danger }}>
-                          {renderText(branch().error)}
-                        </Text>
-                        <Button
-                          accessibilityLabel={tr('Refresh children of {name}', {
-                            name: parent().title,
-                          })}
-                          disabled={!interactive()}
-                          onPress={inputAction(() => load(parent().id, true), null)}
-                          style={controlStyle()}
-                          focusStyle={quietFocusStyle()}
-                          disabledStyle={controlDisabledStyle}
-                        >
-                          <Text style={{ color: C.text }}>{tr('Refresh')}</Text>
-                        </Button>
-                      </If>
-                      <If when={!branch().loading && !renderText(branch().error)}>
+          {(key) => {
+            const currentRow = () => tree().rowsByKey.get(key());
+            const branchRow = () => {
+              const row = currentRow();
+              return row?.kind === 'branch' ? row : null;
+            };
+            const sessionRow = () => {
+              const row = currentRow();
+              return row?.kind === 'session' ? row : null;
+            };
+            return (
+              <View>
+                <If when={branchRow()}>
+                  {(row) => {
+                    const parent = () => row().parent;
+                    const branch = () => branches().get(parent().id);
+                    return (
+                      <View
+                        style={{
+                          minHeight: 48,
+                          paddingLeft: row().depth * 16 + 32,
+                          paddingRight: 8,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <If when={branch()?.loading}>
+                          <InlineSkeletonLine width={132} label={tr('Loading…')} />
+                        </If>
                         <If
-                          when={branch().page?.after}
-                          else={
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
-                              {tr('No child conversations.')}
-                            </Text>
+                          when={
+                            !branch()?.loading &&
+                            Boolean(branch()?.error && renderText(branch()!.error))
                           }
                         >
+                          <Text style={{ ...captionTextStyle, flex: 1, color: C.danger }}>
+                            {branch()?.error ? renderText(branch()!.error) : ''}
+                          </Text>
                           <Button
-                            accessibilityLabel={tr('Load more children of {name}', {
+                            accessibilityLabel={tr('Refresh children of {name}', {
                               name: parent().title,
                             })}
                             disabled={!interactive()}
-                            onPress={inputAction(() => load(parent().id), null)}
+                            onPress={inputAction(() => load(parent().id, true), null)}
                             style={controlStyle()}
                             focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
-                            <Text style={{ color: C.text }}>{tr('Load more')}</Text>
+                            <Text style={{ color: C.text }}>{tr('Refresh')}</Text>
                           </Button>
                         </If>
-                      </If>
-                    </View>
-                  );
-                }
-                const session = () => (currentRow() as Extract<Row, { kind: 'session' }>).session;
-                const present = () => tree().rowsByKey.has(key());
-                const showActions = (target: SessionActionTarget, action: SessionMenuAction) => {
-                  const current = session();
-                  if (!interactive() || !present() || current.id !== target.id) return;
-                  const menu: TreeActions = {
-                    session: sessionActionTarget(current),
-                    action,
-                    run: async (operation) => {
-                      busy.set(true);
-                      try {
-                        await operation();
-                        if (initial.parentId === null) {
-                          if (active()) props.close();
-                        } else {
-                          await load(initial.parentId, true);
-                          if (alive && actions() === menu) actions.set(null);
-                        }
-                      } finally {
-                        if (alive) busy.set(false);
-                      }
-                    },
-                    current: () => active() && actions() === menu,
-                    close: () => {
-                      if (actions() === menu) actions.set(null);
-                    },
-                  };
-                  actions.set(menu);
-                };
-                const menuItems = () => (
-                  <SessionMenuItems
-                    session={actionTarget(session())}
-                    select={(action) => showActions(actionTarget(session()), action)}
-                  />
-                );
-                const branch = () => branches().get(session().id);
-                const leaf = () => branch()?.page?.sessions.length === 0 && !branch()?.page?.after;
-                const caption = () => {
-                  const current = session();
-                  return [
-                    current.archived
-                      ? tr('Archived')
-                      : current.activity && current.activity !== 'idle'
-                        ? sessionStatusCaption[current.activity]
-                        : '',
-                    current.workspace?.path ?? '',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
-                };
-                return (
-                  <ContextMenu
-                    disabled={!interactive() || !present()}
-                    offset={4}
-                    margin={8}
-                    {...dropdownMotionProps()}
-                    popupStyle={floatingStyle()}
-                    trigger={
-                      <View
-                        role="treeitem"
-                        accessibilityLevel={initial.depth + 1}
-                        accessibilityLabel={session().title}
-                        accessibilityState={{
-                          expanded: leaf() ? undefined : expanded().has(session().id),
-                        }}
-                        style={{
-                          height: 48,
-                          paddingLeft: initial.depth * 16,
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                        }}
-                      >
-                        <If when={!leaf()} else={<View style={{ width: 32 }} />}>
-                          <Button
-                            accessibilityLabel={tr(
-                              expanded().has(session().id) ? 'Collapse {name}' : 'Expand {name}',
-                              { name: session().title },
-                            )}
-                            disabled={!interactive() || !present()}
-                            onPress={inputAction(toggle, session().id)}
-                            style={{
-                              ...controlStyle(),
-                              width: 32,
-                              paddingHorizontal: 0,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                            focusStyle={quietFocusStyle()}
-                            disabledStyle={controlDisabledStyle}
-                          >
-                            <Icon
-                              name={expanded().has(session().id) ? 'down' : 'right'}
-                              color={C.muted}
-                            />
-                          </Button>
-                        </If>
-                        <Button
-                          role="link"
-                          accessibilityLabel={tr('Open {name}', { name: session().title })}
-                          tooltip={textTooltip(() => session().title)}
-                          disabled={!interactive() || !present()}
-                          onPress={inputAction(open, session().id)}
-                          style={{
-                            ...controlStyle(),
-                            flex: 1,
-                            minWidth: 0,
-                            height: 48,
-                            borderRadius: radius(8),
-                            paddingHorizontal: 8,
-                            justifyContent: 'center',
-                          }}
-                          focusStyle={quietFocusStyle()}
-                          disabledStyle={controlDisabledStyle}
+                        <If
+                          when={
+                            !branch()?.loading && !(branch()?.error && renderText(branch()!.error))
+                          }
                         >
-                          <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                            {session().title}
-                          </Text>
-                          <If when={caption()}>
-                            <Text
-                              style={[
-                                { ...captionTextStyle, color: C.muted },
-                                { numberOfLines: 1 },
-                              ]}
-                            >
-                              {caption()}
-                            </Text>
-                          </If>
-                        </Button>
-                        <Menu
-                          align="end"
-                          offset={4}
-                          margin={8}
-                          {...dropdownMotionProps('bottom', 'end')}
-                          popupStyle={floatingStyle()}
-                          trigger={
+                          <If
+                            when={branch()?.page?.after}
+                            else={
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                {tr('No child conversations.')}
+                              </Text>
+                            }
+                          >
                             <Button
-                              accessibilityLabel={tr('Actions for {title}', {
-                                title: session().title,
+                              accessibilityLabel={tr('Load more children of {name}', {
+                                name: parent().title,
                               })}
-                              tooltip={textTooltip(() => tr('Conversation actions'))}
+                              disabled={!interactive()}
+                              onPress={inputAction(() => load(parent().id), null)}
+                              style={controlStyle()}
+                              focusStyle={quietFocusStyle()}
+                              disabledStyle={controlDisabledStyle}
+                            >
+                              <Text style={{ color: C.text }}>{tr('Load more')}</Text>
+                            </Button>
+                          </If>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </If>
+                <If when={sessionRow()}>
+                  {(row) => {
+                    const session = () => row().session;
+                    const present = () => tree().rowsByKey.has(key());
+                    const showActions = (
+                      target: SessionActionTarget,
+                      action: SessionMenuAction,
+                    ) => {
+                      const current = session();
+                      const parentId = row().parentId;
+                      if (!interactive() || !present() || current.id !== target.id) return;
+                      const menu: TreeActions = {
+                        session: sessionActionTarget(current),
+                        action,
+                        run: async (operation) => {
+                          busy.set(true);
+                          try {
+                            await operation();
+                            if (parentId === null) {
+                              if (active()) props.close();
+                            } else {
+                              await load(parentId, true);
+                              if (alive && actions() === menu) actions.set(null);
+                            }
+                          } finally {
+                            if (alive) busy.set(false);
+                          }
+                        },
+                        current: () => active() && actions() === menu,
+                        close: () => {
+                          if (actions() === menu) actions.set(null);
+                        },
+                      };
+                      actions.set(menu);
+                    };
+                    const menuItems = () => (
+                      <SessionMenuItems
+                        session={actionTarget(session())}
+                        select={(action) => showActions(actionTarget(session()), action)}
+                      />
+                    );
+                    const branch = () => branches().get(session().id);
+                    const leaf = () =>
+                      branch()?.page?.sessions.length === 0 && !branch()?.page?.after;
+                    const caption = () => {
+                      const current = session();
+                      return [
+                        current.archived
+                          ? tr('Archived')
+                          : current.activity && current.activity !== 'idle'
+                            ? sessionStatusCaption[current.activity]
+                            : '',
+                        current.workspace?.path ?? '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+                    };
+                    return (
+                      <ContextMenu
+                        disabled={!interactive() || !present()}
+                        offset={4}
+                        margin={8}
+                        {...dropdownMotionProps()}
+                        popupStyle={floatingStyle()}
+                        trigger={
+                          <View
+                            role="treeitem"
+                            accessibilityLevel={row().depth + 1}
+                            accessibilityLabel={session().title}
+                            accessibilityState={{
+                              expanded: leaf() ? undefined : expanded().has(session().id),
+                            }}
+                            style={{
+                              height: 48,
+                              paddingLeft: row().depth * 16,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <If when={!leaf()} else={<View style={{ width: 32 }} />}>
+                              <Button
+                                accessibilityLabel={tr(
+                                  expanded().has(session().id)
+                                    ? 'Collapse {name}'
+                                    : 'Expand {name}',
+                                  { name: session().title },
+                                )}
+                                disabled={!interactive() || !present()}
+                                onPress={inputAction(toggle, session().id)}
+                                style={{
+                                  ...controlStyle(),
+                                  width: 32,
+                                  paddingHorizontal: 0,
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                                focusStyle={quietFocusStyle()}
+                                disabledStyle={controlDisabledStyle}
+                              >
+                                <Icon
+                                  name={expanded().has(session().id) ? 'down' : 'right'}
+                                  color={C.muted}
+                                />
+                              </Button>
+                            </If>
+                            <Button
+                              role="link"
+                              accessibilityLabel={tr('Open {name}', { name: session().title })}
+                              tooltip={textTooltip(() => session().title)}
                               disabled={!interactive() || !present()}
+                              onPress={inputAction(open, session().id)}
                               style={{
                                 ...controlStyle(),
-                                width: 32,
-                                paddingHorizontal: 0,
-                                alignItems: 'center',
+                                flex: 1,
+                                minWidth: 0,
+                                height: 48,
+                                borderRadius: radius(8),
+                                paddingHorizontal: 8,
                                 justifyContent: 'center',
                               }}
                               focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
-                              <Icon name="more" color={C.muted} />
+                              <Text
+                                style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}
+                              >
+                                {session().title}
+                              </Text>
+                              <If when={caption()}>
+                                <Text
+                                  style={[
+                                    { ...captionTextStyle, color: C.muted },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {caption()}
+                                </Text>
+                              </If>
                             </Button>
-                          }
-                        >
-                          {menuItems()}
-                        </Menu>
-                      </View>
-                    }
-                  >
-                    {menuItems()}
-                  </ContextMenu>
-                );
-              }}
-            </Each>
-          )}
+                            <Menu
+                              align="end"
+                              offset={4}
+                              margin={8}
+                              {...dropdownMotionProps('bottom', 'end')}
+                              popupStyle={floatingStyle()}
+                              trigger={
+                                <Button
+                                  accessibilityLabel={tr('Actions for {title}', {
+                                    title: session().title,
+                                  })}
+                                  tooltip={textTooltip(() => tr('Conversation actions'))}
+                                  disabled={!interactive() || !present()}
+                                  style={{
+                                    ...controlStyle(),
+                                    width: 32,
+                                    paddingHorizontal: 0,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                  focusStyle={quietFocusStyle()}
+                                  disabledStyle={controlDisabledStyle}
+                                >
+                                  <Icon name="more" color={C.muted} />
+                                </Button>
+                              }
+                            >
+                              {menuItems()}
+                            </Menu>
+                          </View>
+                        }
+                      >
+                        {menuItems()}
+                      </ContextMenu>
+                    );
+                  }}
+                </If>
+              </View>
+            );
+          }}
         </List>
       </Scroll>
     </ModalDialog>

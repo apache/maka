@@ -37,6 +37,7 @@ import {
   type Signal,
 } from 'nsh';
 import { BakaPanelToggle } from './BakaPanel';
+import { qualifiedRoomSession } from './roomMessage';
 import { visualState, workbenchAvatar } from './bakaAvatarState';
 import {
   sameSession,
@@ -173,7 +174,6 @@ import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
 import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
-import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import {
   hasStashedPendingDraft,
   openPendingDraftStashScope,
@@ -207,6 +207,7 @@ import {
 import { createRootWrites, rootWrite } from './rootWrites';
 import {
   creationTarget,
+  runtimeAdmission,
   sessionKey,
   type ProjectCheckout,
   type RootInfo,
@@ -347,11 +348,6 @@ function App(
   };
   const connection = signal(false);
   const showConnect = () => connection.set(true);
-  const picker = signal<{
-    root: RootInfo;
-    targets?: readonly WorkspacePickerTarget[];
-    instance: number;
-  } | null>(null);
   const creating = signal(false);
   const writesChanged = signal(0);
   const onWritesChanged = () => writesChanged.update((version) => version + 1);
@@ -570,12 +566,19 @@ function App(
       const id = activeSettingsRootId();
       if (id) ids.add(id);
     }
+    const prior = new Map(previous?.map((entry) => [entry.rootId, entry.admission]));
     return roots().flatMap((root) => {
       const id = root.rootId;
-      if (isLocalRoot(id) || !ids.has(id)) return [];
-      if (root.connected) return [{ rootId: id, admission: root.admission ?? id }];
-      const prior = root.state === 'reconnecting' && previous?.find((entry) => entry.rootId === id);
-      return prior ? [prior] : [];
+      if (isLocalRoot(id)) return [];
+      const requested = ids.has(id);
+      const cached = !requested && prior.has(id) ? scopedUis().get(id) : undefined;
+      const admission = runtimeAdmission(
+        root,
+        requested,
+        prior.get(id),
+        Boolean(cached?.runtime.ready() && cached.runtime.updateError() === null),
+      );
+      return admission === undefined ? [] : [{ rootId: id, admission }];
     });
   });
   const besides = (root = rootId()) =>
@@ -1503,14 +1506,19 @@ function App(
     let parentKind: 'agent' | 'room' | undefined;
     if (!atParent()) {
       try {
-        parentKind =
-          root === rootId() && session()
-            ? await session()!.kind(parent)
-            : (
-                await rootClient(root).query('agent', 'observe', {
-                  sessionId: parent,
-                })
-              ).session.kind;
+        if (root === rootId() && session()) {
+          parentKind = await session()!.kind(parent);
+        } else if (qualifiedRoomSession(parent)) {
+          parentKind = 'room';
+        } else {
+          const meta = (
+            await rootClient(root).query('agent', 'sessionMetadata', {
+              sessionIds: [parent],
+            })
+          ).sessions[0];
+          if (!meta) throw new Error('agent_session_unavailable');
+          parentKind = meta.kind;
+        }
       } catch (reason) {
         if (!current()) return false;
         if (isUnavailableSession(reason)) {
@@ -1719,6 +1727,9 @@ function App(
         }
         if (openElsewhere(ref)) return false;
       }
+      if (ref !== null && changed && ref.kind === 'room') {
+        roomWorkspace()?.evictRoom?.(ref.sessionId);
+      }
       batch(() => {
         if (ref === null) {
           sides.set(sides().filter((side) => side !== pane));
@@ -1739,11 +1750,18 @@ function App(
     }
   };
   const pendingAutomations = signal<{ rootId: string; sessionId: string | null } | null>(null);
-  const pendingDraft = signal<{
-    rootId: string;
-    workspace: AgentWorkspaceSelection;
-    label?: string;
-  } | null>(null);
+  type PendingDraftRequest =
+    | {
+        kind: 'explicit';
+        rootId: string;
+        workspace: AgentWorkspaceSelection;
+        label?: string;
+      }
+    | {
+        kind: 'default';
+        rootId: string;
+      };
+  const pendingDraft = signal<PendingDraftRequest | null>(null);
   type WslDestination = 'baka' | 'automations' | 'rooms';
   const pendingWsl = signal<{ destination: WslDestination; distro: string } | null>(null);
   const activatingFor = (destination: WslDestination) => {
@@ -1803,7 +1821,10 @@ function App(
     if (!targetDraft || !owner || !currentSession) return;
     if (owner.rootId !== targetDraft.rootId) return;
     untracked(() => {
-      const apply = currentSession.openDraft?.(targetDraft.workspace, targetDraft.label);
+      const apply =
+        targetDraft.kind === 'default'
+          ? currentSession.newConversation?.({ fromDraft: false })
+          : currentSession.openDraft?.(targetDraft.workspace, targetDraft.label);
       if (!apply) {
         if (pendingDraft() === targetDraft) pendingDraft.set(null);
         return;
@@ -1823,7 +1844,7 @@ function App(
       anchor?: RecallAnchor;
 
       automations?: { rootId: string; sessionId: string | null } | null;
-      draft?: { rootId: string; workspace: AgentWorkspaceSelection; label?: string } | null;
+      draft?: PendingDraftRequest | null;
     },
   ) => {
     if (!panel.canLeave()) return false;
@@ -1970,8 +1991,17 @@ function App(
           ? 'agent'
           : targetRoot === rootId() && session()
             ? await session()!.kind(id)
-            : (await rootClient(targetRoot).query('agent', 'observe', { sessionId: id })).session
-                .kind);
+            : qualifiedRoomSession(id)
+              ? 'room'
+              : await (async () => {
+                  const meta = (
+                    await rootClient(targetRoot).query('agent', 'sessionMetadata', {
+                      sessionIds: [id],
+                    })
+                  ).sessions[0];
+                  if (!meta) throw new Error('agent_session_unavailable');
+                  return meta.kind;
+                })());
       if (
         !current() ||
         !(await switchSelection({ rootId: targetRoot, sessionId: id, kind }, current))
@@ -2278,10 +2308,7 @@ function App(
     }
     resumeRootWrites(root, navigation);
   }
-  let pickerInstance = 0;
-  const pickingFolder = signal(false);
-  const creationBlocked = () =>
-    creating() || blocked() || picker() !== null || pickingFolder() || connection();
+  const creationBlocked = () => creating() || blocked() || connection();
   const openDraftOn = (root: RootInfo, workspace: AgentWorkspaceSelection, label?: string) => {
     if (platform.idiom === 'terminal') {
       void createScoped(root, workspace);
@@ -2303,34 +2330,44 @@ function App(
       label ??
       (workspace.kind === 'directory' || workspace.kind === 'project' ? workspace.path : undefined);
     void switchSelection({ rootId: root.rootId, sessionId: null, kind: 'agent' }, current, {
-      draft: { rootId: root.rootId, workspace, label: resolvedLabel },
+      draft: {
+        kind: 'explicit',
+        rootId: root.rootId,
+        workspace,
+        label: resolvedLabel,
+      },
     });
   };
-  const openRootPicker = async (root: RootInfo) => {
-    if (!ownTitleBar || !root.hostFs) {
-      picker.set({ root, instance: ++pickerInstance });
+  const openDefaultDraftOn = (root: RootInfo) => {
+    if (platform.idiom === 'terminal') {
+      void createScoped(root, { kind: 'directory', path: '~' });
       return;
     }
-    pickingFolder.set(true);
-    let chosenPath: string | null = null;
-    try {
-      const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
-      chosenPath = await nativeShell.call('workspace.chooseFolder', folderParams, {
-        timeout: 0,
+    if (!alive || blocked()) return;
+    if (!root.connected || !root.endpoints.includes('agent') || !canWrite(root)) {
+      toast.show({
+        tone: 'danger',
+        message: renderText(tr('Could not open the conversation.')),
       });
-    } catch (reason) {
-      if (alive) reportRoots(reason);
-      return;
-    } finally {
-      if (alive) pickingFolder.set(false);
-    }
-    if (!chosenPath || !alive) return;
-    const dest = roots().find((r) => r.rootId === root.rootId);
-    if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest)) {
-      reportRoots(new UiError('Could not open the conversation.'));
       return;
     }
-    openDraftOn(dest, { kind: 'directory', path: chosenPath }, chosenPath);
+    if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
+    chooseTarget(root.rootId);
+    if (
+      workspaceSurface() === 'conversations' &&
+      !settingsOpened() &&
+      !directDraft() &&
+      activeViewOwner()?.rootId === root.rootId &&
+      session()?.newConversation
+    ) {
+      void session()!.newConversation!();
+      return;
+    }
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    void switchSelection({ rootId: root.rootId, sessionId: null, kind: 'agent' }, current, {
+      draft: { kind: 'default', rootId: root.rootId },
+    });
   };
   const newScoped = () => {
     const root = target();
@@ -2353,41 +2390,28 @@ function App(
         : { kind: 'directory', path };
       openDraftOn(root, workspace, path);
     } else {
-      void openRootPicker(root);
+      openDefaultDraftOn(root);
     }
   };
   const newConversationOn = (targetId: string, nextCheckout?: ProjectCheckout) => {
     const root = roots().find((r) => r.rootId === targetId);
-    if (!root || !root.connected || !root.endpoints.includes('agent') || creationBlocked()) return;
-    chooseTarget(root.rootId, nextCheckout);
+    if (
+      !root ||
+      !root.connected ||
+      !root.endpoints.includes('agent') ||
+      !canWrite(root) ||
+      creationBlocked()
+    )
+      return;
     if (nextCheckout) {
+      chooseTarget(root.rootId, nextCheckout);
       const workspace: AgentWorkspaceSelection = nextCheckout.projectId
         ? { kind: 'project', path: nextCheckout.path, projectId: nextCheckout.projectId }
         : { kind: 'directory', path: nextCheckout.path };
       openDraftOn(root, workspace, nextCheckout.path);
     } else {
-      void openRootPicker(root);
+      openDefaultDraftOn(root);
     }
-  };
-  const newConversationMulti = () => {
-    if (creationBlocked()) return;
-    const connected = roots().filter(
-      (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
-    );
-    if (connected.length === 0) return;
-    const preferred =
-      connected.find((r) => r.rootId === rootId()) ??
-      connected.find((r) => r.kind === 'local') ??
-      connected[0]!;
-    const targets: WorkspacePickerTarget[] = connected.map((r) => ({
-      rootId: r.rootId,
-      name: r.name,
-      kind: r.kind,
-      hostFs: r.hostFs,
-      wslDistro: r.wslDistro,
-      query: rootClient(r.rootId).query,
-    }));
-    picker.set({ root: preferred, targets, instance: ++pickerInstance });
   };
   const fleetNew = () => {
     if (workspaceSurface() !== 'conversations' || settingsOpened()) return false;
@@ -2398,12 +2422,8 @@ function App(
       roots: roots(),
       isWeb: platform.os === 'web',
     });
-    if (route.kind === 'on-root') {
+    if (route?.kind === 'on-root') {
       newConversationOn(route.rootId);
-      return true;
-    }
-    if (route.kind === 'multi') {
-      newConversationMulti();
       return true;
     }
     return false;
@@ -2572,8 +2592,16 @@ function App(
       });
       return page.sessions;
     },
-    async observeSession(rootId, sessionId) {
-      return (await rootClient(rootId).query('agent', 'observe', { sessionId })).session;
+    async sessionMetadata(rootId, sessionIds) {
+      if (sessionIds.length === 0) return [];
+      const sessions = [];
+      for (let i = 0; i < sessionIds.length; i += 128) {
+        const page = await rootClient(rootId).query('agent', 'sessionMetadata', {
+          sessionIds: sessionIds.slice(i, i + 128),
+        });
+        sessions.push(...page.sessions);
+      }
+      return sessions;
     },
     async openAgent(targetRootId, sessionId) {
       const found = roots().find((root) => root.rootId === targetRootId);
@@ -2620,6 +2648,7 @@ function App(
       settingsWslGen++;
       batch(() => {
         settingsActivatingWsl.set(null);
+        pendingDraft.set(null);
         pendingWsl.set(null);
         settingsRootId.set(resolvedTarget);
         settingsModel.set(model);
@@ -3126,8 +3155,10 @@ function App(
     if (!panel.canLeave()) return;
     panel.dismiss();
     const open = sides();
-    if (open.length < room) sides.set([...open, createSide(ref)]);
-    else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
+    if (open.length < room) {
+      if (ref.kind === 'room') roomWorkspace()?.evictRoom?.(ref.sessionId);
+      sides.set([...open, createSide(ref)]);
+    } else void openSide(open[Math.max(room - 1, preferredSide())]!, ref);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
@@ -3333,10 +3364,6 @@ function App(
     newConversationOn: (targetId, nextCheckout) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
       newConversationOn(targetId, nextCheckout);
-    },
-    newConversationMulti: () => {
-      if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
-      newConversationMulti();
     },
     activateWsl: (distro) => {
       void selectWslEnvironment(distro);
@@ -3637,7 +3664,9 @@ function App(
         collapse={shell.hideSidebar}
         selectSession={async () => false}
         create={async () => {}}
-        newConversation={() => newConversationMulti()}
+        newConversation={() => {
+          fleetNew();
+        }}
         settings={() => fleet.openRemoteSettings()}
         search={searchConversations}
         changeSession={async () => {}}
@@ -4020,6 +4049,12 @@ function App(
                           openSession: (id) => void openSession(id),
                           openSettings: (model, page) => shell.openSettings(model, page),
                           openRoom: (id) => void openSessionOn(root, id, { kind: 'room' }),
+                          besideRoomIds: () =>
+                            sides()
+                              .filter(
+                                (pane) => pane.ref.rootId === root && pane.ref.kind === 'room',
+                              )
+                              .map((pane) => pane.ref.sessionId),
                           get openRoomBeside() {
                             if (blocked()) return undefined;
                             if (workspaceSurface() === 'rooms') return activeRooms()?.openBeside;
@@ -4379,45 +4414,6 @@ function App(
           resolveHost={resolveHost}
           open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
-        <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
-          {(choice) => {
-            const { root, targets, instance } = choice();
-            return (
-              <WorkspacePicker
-                instance={instance}
-                target={{
-                  name: root.name,
-                  hostFs: root.hostFs,
-                  wslDistro: root.wslDistro,
-                  query: rootClient(root.rootId).query,
-                }}
-                targets={targets}
-                initialRootId={root.rootId}
-                current={() => picker()?.instance === instance && !blocked()}
-                close={(id) => {
-                  if (picker()?.instance !== id) return false;
-                  picker.set(null);
-                  return true;
-                }}
-                validateTarget={(chosenRootId) => {
-                  const dest = roots().find((r) => r.rootId === chosenRootId);
-                  if (!dest || !dest.connected || !canWrite(dest)) {
-                    return tr('Unavailable');
-                  }
-                  return null;
-                }}
-                create={(workspace, label, chosenRootId) => {
-                  const dest = chosenRootId ? roots().find((r) => r.rootId === chosenRootId) : root;
-                  if (!dest) {
-                    reportRoots(new UiError('Could not open the conversation.'));
-                    return;
-                  }
-                  openDraftOn(dest, workspace, label);
-                }}
-              />
-            );
-          }}
-        </Each>
       </HostProvider>
       <Toaster />
       <HoldDictationOverlay />

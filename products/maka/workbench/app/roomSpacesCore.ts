@@ -121,23 +121,6 @@ export function planRoomMessageReveal(
   return 'escape-to-chat';
 }
 
-/**
- * Determines whether jumping to `targetY` actually moves away from the tail of
- * the room timeline. Short rooms (content <= viewport) and jumps near the bottom
- * keep `atEnd` true so the Latest button does not stay stuck visible.
- */
-export function shouldClearRoomAtEndForJump(input: {
-  readonly targetY: number;
-  readonly contentHeight: number;
-  readonly viewportHeight: number;
-  readonly padding?: number;
-  readonly threshold: number;
-}): boolean {
-  const totalHeight = input.contentHeight + 2 * Math.max(0, input.padding ?? 0);
-  if (input.viewportHeight <= 0 || totalHeight <= input.viewportHeight) return false;
-  return input.targetY < totalHeight - input.viewportHeight - input.threshold;
-}
-
 export function allocateSpaceInstanceId(
   existing: readonly RoomSpaceBinding[],
   baseId: string,

@@ -803,6 +803,7 @@ export function useRoomSpaceLayout(options: {
   generation: () => number | undefined;
   active: () => boolean;
   enabled?: () => boolean;
+  roomState?: () => { layout?: RoomLayout | null } | null | undefined;
   guest: boolean;
 }) {
   const rpc = settingsRpc(options.rootId, options.generation, options.generation);
@@ -821,13 +822,12 @@ export function useRoomSpaceLayout(options: {
     guest: options.guest,
     generation: options.generation,
     isEnabled,
+    readState: options.roomState ? () => untracked(options.roomState!) : undefined,
     readCore: async () => {
-      const res: RoomManageResult = await rpc.mutate('agent', 'roomManage', {
+      const core = await rpc.query('agent', 'roomCore', {
         sessionId: options.sessionId,
-        action: { kind: 'read_core' },
       });
-      if (res.kind !== 'core') throw new Error(tr('Source unavailable'));
-      return res.core.layout;
+      return core.layout;
     },
     readInstalled: async () => {
       const res = await rpc.query('deploymentManager', 'roomSpaces', {});
@@ -855,12 +855,12 @@ export function useRoomSpaceLayout(options: {
     onUpdateError: (message) => showToast(message),
   });
   cleanup(controller.dispose);
-  const { loadLayout, refreshInstalled, updateLayout } = controller;
+  const { loadLayout, refreshInstalled, syncInitialLayout, updateLayout } = controller;
 
   effect(() => {
     const gen = options.generation();
     if (!isEnabled() || !options.active() || lifecycle() !== 'active' || gen === undefined) return;
-    void loadLayout();
+    syncInitialLayout();
     if (!options.guest) void refreshInstalled();
   });
 

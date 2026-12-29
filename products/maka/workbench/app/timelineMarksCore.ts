@@ -416,22 +416,3 @@ export function resolveRoomVisit(input: {
   if (!target) return { kind: 'none' };
   return input.mayPlace ? { kind: 'place', readSeq, target: target.id } : { kind: 'line', readSeq };
 }
-
-/**
- * Where to open a room whose first unread row starts at `rowY`. `null` waits for layout: the
- * viewport is unmeasured, or the content height predates the row. `end` when the row already
- * shows at the end; the threshold matches the room's own at-end test.
- */
-export function roomOpenTarget(input: {
-  rowY: number;
-  contentHeight: number;
-  viewportHeight: number;
-  padding: number;
-  atEndThreshold: number;
-}): { kind: 'line'; y: number } | { kind: 'end' } | null {
-  const { rowY, contentHeight, viewportHeight, padding } = input;
-  if (viewportHeight <= 0 || contentHeight <= rowY) return null;
-  const y = Math.max(0, rowY - 80);
-  const maxY = Math.max(0, contentHeight + 2 * padding - viewportHeight);
-  return y < maxY - input.atEndThreshold ? { kind: 'line', y } : { kind: 'end' };
-}
