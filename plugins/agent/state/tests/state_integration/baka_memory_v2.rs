@@ -646,7 +646,7 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
 
     let (ru, _) = writer
         .write(CreateMemory {
-            content: "Проект использует Кириллицу для логов".into(),
+            content: "Проект использует Кириллицу для логов e\u{301}cole".into(),
             pinned: false,
             source: MemorySource::User,
             source_session_id: None,
@@ -676,7 +676,14 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
     assert_eq!(zh_hits.entries[0].id, zh.id);
 
     // Non-ASCII case-insensitive search (SQLite lower() is ASCII-only, so FTS5 handles it).
-    for q in ["кириллицу", "КИРИЛЛИЦУ"] {
+    for q in [
+        "кириллицу",
+        "КИРИЛЛИЦУ",
+        "кирил",
+        "КИРИЛ",
+        "éco",
+        "E\u{301}CO",
+    ] {
         let ru_hits = writer
             .query(ListMemories {
                 filter: MemoryFilter::All,
@@ -694,6 +701,19 @@ async fn fts5_supports_cjk_partial_bigrams_and_unicode_case_folding() {
             "query '{q}' must hit Cyrillic record"
         );
         assert_eq!(ru_hits.entries[0].id, ru.id);
+        let recall = writer
+            .query(SearchRecallFacts {
+                terms: vec![q.into()],
+                since: None,
+                until: None,
+                now_ms: now + 100,
+                after: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(recall.facts.len(), 1, "recall {q}");
+        assert_eq!(recall.facts[0].id, ru.id);
     }
 }
 
