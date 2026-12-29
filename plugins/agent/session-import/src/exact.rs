@@ -20,6 +20,7 @@
 //! Foreign-source evidence is streamed to an authorized publisher, never admitted as execution.
 pub(crate) mod content;
 pub(crate) mod lines;
+pub(crate) mod rows;
 use crate::{Error, Fingerprint};
 use futures_util::future::BoxFuture;
 use maka_agent_facts::{

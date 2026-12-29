@@ -257,6 +257,32 @@ pub(crate) async fn tool_result(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Interrupted {
+    NotStarted,
+    Unknown,
+}
+
+impl Interrupted {
+    pub fn tool_return(self, call_id: String, name: String) -> ExactPart {
+        let text = match self {
+            Self::NotStarted => {
+                "TOOL_NOT_STARTED: The session was interrupted before the tool started."
+            }
+            Self::Unknown => {
+                "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded."
+            }
+        };
+        ExactPart::ToolReturn {
+            call_id,
+            name,
+            output: ToolOutput::Text(text.into()),
+            is_error: true,
+            projection: vec![ExactContent::Text(text.into())],
+        }
+    }
+}
+
 pub(crate) fn source_id(value: Option<&Value>) -> Result<Option<&str>, Error> {
     match value {
         None | Some(Value::Null) => Ok(None),
