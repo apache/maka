@@ -65,6 +65,7 @@ import {
   connectSavedHost,
   hostStatusKind,
   hostStatusText,
+  manualHostConnection,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -107,6 +108,8 @@ import {
   isKnownHostBakaSession,
   openHostBaka,
   markHostBakaRead,
+  markSessionRead,
+  watchUnreadChats,
   readRoom,
   previewGeneration,
   readPreview,
@@ -153,6 +156,8 @@ import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPr
 import {
   adjacentChatKey,
   bakaReadTarget,
+  canMarkUnreadRows,
+  unreadTargets,
   selectableChats,
   type Selection,
 } from './chatListSelection';
@@ -186,6 +191,7 @@ function ChatTabs(props: {
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
+  canPage: boolean;
   onNextPage: () => void;
 }) {
   const insets = safeAreaInsets();
@@ -274,9 +280,7 @@ function ChatTabs(props: {
                   selected={active()}
                   class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
                   accessibilityActions={
-                    active() && canLoadMoreSessions()
-                      ? [{ name: 'nextPage', label: tr('Load more') }]
-                      : []
+                    active() && props.canPage ? [{ name: 'nextPage', label: tr('Load more') }] : []
                   }
                   onAccessibilityAction={({ actionName }) => {
                     if (actionName === 'nextPage' && active()) props.onNextPage();
@@ -1381,7 +1385,11 @@ export function ChatListScreen(props: {
   let viewport: StrokeViewport | undefined;
   let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
-  const projects = createChatProjects();
+  const unreadView = () =>
+    platform.os === 'ios' && category() === 'unread' && !showingArchivedSessions();
+  const inbox = watchUnreadChats(() => unreadView() && props.active());
+  const projects = createChatProjects(inbox.rows);
+  const canPage = () => !unreadView() && canLoadMoreSessions();
   const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
@@ -1405,7 +1413,7 @@ export function ChatListScreen(props: {
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
-  const pager = catalogPager(pagingScope, canLoadMoreSessions, loadMoreSessions);
+  const pager = catalogPager(pagingScope, canPage, loadMoreSessions);
   let selectionEpoch = 0;
   effect(() => {
     listScope();
@@ -1456,24 +1464,27 @@ export function ChatListScreen(props: {
       ).flat(),
   );
   const filtered = computed(() => {
-    const rows = filteredSessions((item) => {
+    const rows = filteredSessions(inbox.rows(), (item) => {
       const group = projects.projectFor(item.session);
       return group && projects.title(group);
     });
     if (showingArchivedSessions()) return rows;
-    if (sessionSearchQuery().trim())
-      return includeRoomAgents(rows, matches.state() === 'ready' ? matches()! : []);
-    return includeRoomAgents(
-      rows,
-      scopedHosts().flatMap(({ rootId, hostName }) =>
-        waitingRoomAgents(rootId).map((session) => ({
-          rootId,
-          hostName,
-          session,
-          key: rootId + '::' + session.id,
-        })),
-      ),
-    );
+    const agents = sessionSearchQuery().trim()
+      ? matches.state() === 'ready'
+        ? matches()!
+        : []
+      : scopedHosts().flatMap(({ rootId, hostName }) =>
+          waitingRoomAgents(rootId).map((session) => ({
+            rootId,
+            hostName,
+            session,
+            key: rootId + '::' + session.id,
+          })),
+        );
+    const combined = includeRoomAgents(rows, agents);
+    return unreadView()
+      ? combined.filter(({ rootId, session }) => !isKnownHostBakaSession(rootId, session.id))
+      : combined;
   });
   const sections = computed(() => {
     const result: Record<ReturnType<typeof chatSection>, ScopedSession[]> = {
@@ -1627,12 +1638,47 @@ export function ChatListScreen(props: {
     !renamingItem() &&
     !selection.editing() &&
     !selection.busy();
+  const marking = signal(false);
+  const unreadGenerations = () =>
+    new Map(connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]));
+  const canMarkAllRead = () =>
+    inbox.ready() && canMarkUnreadRows(visibleRows(), unreadGenerations());
+  const markAllRead = async () => {
+    if (marking() || !unreadView() || !canMarkAllRead()) return;
+    const targets = unreadTargets(visibleRows(), unreadGenerations());
+    marking.set(true);
+    inbox.pause();
+    let failed = false;
+    try {
+      await Promise.all(
+        [...targets].map(async ([rootId, { generation, messages }]) => {
+          for (const { sessionId, messageId } of messages) {
+            if (activeHostInfo(rootId)?.generation !== generation) {
+              failed = true;
+              break;
+            }
+            try {
+              await markSessionRead(rootId, generation, sessionId, messageId);
+            } catch (cause) {
+              failed = true;
+              console.warn('Could not mark chat as read', cause);
+            }
+          }
+        }),
+      );
+      if (failed) showToast(tr('Could not mark conversations as read.'));
+    } finally {
+      inbox.resume();
+      marking.set(false);
+    }
+  };
   const nextPage = () => {
+    if (!canPage()) return;
     selection.dismiss();
     void loadMoreSessions();
   };
   effect(() => {
-    if (!shortcutsEnabled() || !canLoadMoreSessions()) return;
+    if (!shortcutsEnabled() || !canPage()) return;
     return keymap.bind('mod+pagedown', nextPage, { when: 'notEditing' });
   });
   if (iPad) {
@@ -1771,6 +1817,7 @@ export function ChatListScreen(props: {
   };
   const compactEmpty = () => searchAvailable() && keyboardFrame().height > 0;
   const emptyAction = () => {
+    if (unreadView() && !sessionSearchQuery().trim() && !projects.selected()) return;
     if (hasFilters()) return { title: tr('Clear'), run: clearFilters };
     if (showingArchivedSessions())
       return { title: tr('Show active chats'), run: () => setShowingArchivedSessions(false) };
@@ -1778,18 +1825,23 @@ export function ChatListScreen(props: {
   };
 
   const initialLoading = () => {
+    if (unreadView()) return false;
     const load = scopedSessionLoad();
     return !load.failed && !load.hasItems && (load.loading || listStatus() === 'connecting');
   };
   const refreshingEmptyList = () =>
-    !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
+    !unreadView() &&
+    !scopedSessionLoad().hasItems &&
+    scopedSessionLoad().refreshing &&
+    !initialLoading();
 
   const pullRefreshing = signal(false);
   const pullKeepEmpty = signal(false);
   const serverEmpty = () => (scopedHosts().length === 0 ? directoryStatus() : undefined);
   const showEmpty = () =>
     !hasAnySessions() &&
-    (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
+    (!unreadView() || inbox.ready() || scopedHosts().length === 0) &&
+    (unreadView() || !scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
     (canCompose() || scopedHosts().length === 0) &&
     (pullKeepEmpty() || (!initialLoading() && !refreshingEmptyList()));
 
@@ -1808,6 +1860,7 @@ export function ChatListScreen(props: {
     const token = ++pullToken;
     pullKeepEmpty.set(showEmpty());
     pullRefreshing.set(true);
+    if (unreadView()) inbox.retry();
     void refreshAllSessions('retry', selectedScopeRootId()).finally(() => {
       if (token === pullToken) resetPull();
     });
@@ -2203,6 +2256,7 @@ export function ChatListScreen(props: {
               onHeight={tabsHeight.set}
               selected={category()}
               counts={sections().counts}
+              canPage={canPage()}
               onNextPage={nextPage}
               onSelect={(next) => {
                 selection.dismiss();
@@ -2444,14 +2498,47 @@ export function ChatListScreen(props: {
 
           <HostListNotices
             hosts={scopedHosts()}
-            sync={hostSessionSync}
+            sync={unreadView() ? inbox.sync : hostSessionSync}
             syncErrorTitle={tr('Could not sync chats')}
-            onRetry={retryHostSessions}
+            onRetry={unreadView() ? inbox.retry : retryHostSessions}
             showSyncProgress={
-              !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
+              !pullRefreshing() &&
+              (unreadView() || scopedSessionLoad().hasItems || scopedHosts().length > 1)
             }
           />
 
+          <If
+            when={
+              unreadView() && (hasAnySessions() || canCompose() || listStatus() === 'connecting')
+            }
+          >
+            <Each
+              of={scopedHosts().filter(
+                ({ rootId }) => !activeHostInfo(rootId) && !manualHostConnection(rootId),
+              )}
+              key={(host) => host.rootId}
+            >
+              {(host) => (
+                <BannerNotice
+                  title={host().hostName}
+                  detail={hostStatusText(host().rootId)}
+                  actionLabel={tr('Connect')}
+                  onAction={() => void connectSavedHost(host().rootId)}
+                />
+              )}
+            </Each>
+          </If>
+          <If when={unreadView() && !selection.editingLayout() && sections().counts.unread > 0}>
+            <View style={{ alignItems: 'flex-end', paddingHorizontal: spacing.pageX }}>
+              <ActionButton
+                title={tr('Mark all as read')}
+                variant="quiet"
+                minHeight={44}
+                disabled={marking() || !canMarkAllRead()}
+                onPress={() => void markAllRead()}
+              />
+            </View>
+          </If>
           <SessionSection
             highlighted={highlighted}
             selection={selection}
@@ -2604,16 +2691,21 @@ export function ChatListScreen(props: {
                 compact={compactEmpty()}
                 icon="chat"
                 title={
-                  hasFilters()
-                    ? scopedCatalogComplete()
-                      ? tr('No matching chats')
-                      : tr('No matches yet')
-                    : tr('No conversations yet')
+                  unreadView() &&
+                  !sessionSearchQuery().trim() &&
+                  !projects.selected() &&
+                  inbox.ready()
+                    ? tr('No unread chats')
+                    : hasFilters()
+                      ? unreadView() || scopedCatalogComplete()
+                        ? tr('No matching chats')
+                        : tr('No matches yet')
+                      : tr('No conversations yet')
                 }
                 actionTitle={emptyAction()?.title}
                 onAction={emptyAction()?.run}
               />
-              <If when={hasFilters() && canLoadMoreSessions() && !loadingMoreSessions()}>
+              <If when={hasFilters() && canPage() && !loadingMoreSessions()}>
                 <ActionButton variant="quiet" title={tr('Load more')} onPress={nextPage} />
               </If>
             </View>
@@ -2673,6 +2765,7 @@ export function ChatListScreen(props: {
           </Each>
           <If
             when={
+              !unreadView() &&
               loadingMoreSessions() &&
               !initialLoading() &&
               !refreshingEmptyList() &&

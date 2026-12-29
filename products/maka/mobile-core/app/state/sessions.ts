@@ -75,7 +75,12 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
-import { agentLookupInput, type RemovalChoice } from './sessionCatalogCore';
+import {
+  agentLookupInput,
+  catalogWatchGate,
+  mergeUnreadRows,
+  type RemovalChoice,
+} from './sessionCatalogCore';
 import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
 import { roomComputer, type RoomComputer } from './roomInvite';
 import { relatedSessionsModel } from './relatedSessions';
@@ -542,6 +547,122 @@ export const catalogSessions = computed(() => {
   );
 });
 
+type UnreadPage = { generation: number } & (
+  | { kind: 'syncing'; items?: ScopedSession[] }
+  | { kind: 'failed'; error: string; items?: ScopedSession[] }
+  | { kind: 'idle'; items: ScopedSession[] }
+);
+
+export function watchUnreadChats(enabled: () => boolean) {
+  const pages = signal(new Map<string, UnreadPage>());
+  const reload = signal(0);
+  const batches = new Map<string, { pause: () => void; resume: () => void }>();
+  let batchActive = false;
+  const roots = computed(
+    () =>
+      enabled()
+        ? scopedHosts().flatMap(({ rootId, hostName }) => {
+            const host = activeHostInfo(rootId);
+            return host && hasAgentEndpoint(host)
+              ? [{ rootId, hostName, generation: host.generation }]
+              : [];
+          })
+        : [],
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+  effect(() => {
+    reload();
+    const targets = roots();
+    pages.set(
+      new Map(targets.map(({ rootId, generation }) => [rootId, { generation, kind: 'syncing' }])),
+    );
+    for (const { rootId, hostName, generation } of targets) {
+      let request = 0;
+      const publish = (page: UnreadPage) => pages.update((prev) => new Map(prev).set(rootId, page));
+      const retained = () => {
+        const page = pages().get(rootId);
+        return page?.generation === generation ? page.items : undefined;
+      };
+      const fail = (cause: unknown) => {
+        request++;
+        gate.reset();
+        publish({ generation, kind: 'failed', error: errorMessage(cause), items: retained() });
+      };
+      const gate = catalogWatchGate((page: AgentSessionPage) => {
+        if (activeHostInfo(rootId)?.generation !== generation) return;
+        const id = ++request;
+        if (page.after != null) publish({ generation, kind: 'syncing', items: retained() });
+        const current = () => id === request && activeHostInfo(rootId)?.generation === generation;
+        void readCatalog(rootId, 'active_or_unread', current, { kind: 'head', page }).then(
+          (catalog) => {
+            if (!catalog || !current()) return;
+            gate.complete(catalog.revision);
+            const { items } = sessionSnapshot(rootId, hostName, generation, catalog);
+            publish({ generation, kind: 'idle', items });
+          },
+          (cause) => {
+            if (current()) fail(cause);
+          },
+        );
+      });
+      if (batchActive) gate.pause();
+      batches.set(rootId, gate);
+      const stop = watchHost<AgentSessionPage>(
+        rootId,
+        generation,
+        'unread:' + ++subSeq,
+        'catalog',
+        catalogInput('active_or_unread'),
+        (page) => {
+          if (activeHostInfo(rootId)?.generation === generation) gate.receive(page);
+        },
+        fail,
+      );
+      onWatchAvailability(stop.setAvailable);
+      cleanup(() => {
+        request++;
+        batches.delete(rootId);
+        stop();
+      });
+    }
+  });
+  const rows = computed(() => {
+    const base = catalogSessions();
+    if (!enabled()) return base;
+    const loaded = new Map<string, ScopedSession[]>();
+    for (const [rootId, page] of pages()) {
+      if (page.items && activeHostInfo(rootId)?.generation === page.generation)
+        loaded.set(
+          rootId,
+          page.items.filter(
+            (item) => item.session.hasUnread && !isKnownHostBakaSession(rootId, item.session.id),
+          ),
+        );
+    }
+    return mergeUnreadRows(base, loaded).sort(compareSessionHeads);
+  });
+  return {
+    rows,
+    sync: (rootId: string) => pages().get(rootId) ?? { kind: 'idle' as const },
+    ready: () =>
+      scopedHosts().length > 0 &&
+      roots().length === scopedHosts().length &&
+      roots().every(({ rootId, generation }) => {
+        const page = pages().get(rootId);
+        return page?.kind === 'idle' && page.generation === generation;
+      }),
+    retry: () => reload.update((n) => n + 1),
+    pause: () => {
+      batchActive = true;
+      for (const batch of batches.values()) batch.pause();
+    },
+    resume: () => {
+      batchActive = false;
+      for (const batch of batches.values()) batch.resume();
+    },
+  };
+}
+
 export const runningChats = computed(() => {
   if (showArchived()) return [];
   return connectedHosts()
@@ -618,10 +739,13 @@ export function roomInviteCandidates(rootId: () => string | undefined) {
   return { query, agents, error: page.error };
 }
 
-export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
+export function filteredSessions(
+  rows: ScopedSession[],
+  projectName: (item: ScopedSession) => string | undefined,
+) {
   const q = searchQuery().trim().toLowerCase();
-  if (!q) return catalogSessions();
-  return catalogSessions().filter((item) => {
+  if (!q) return rows;
+  return rows.filter((item) => {
     const hay = [
       item.session.title,
       item.session.workspace?.path ?? '',

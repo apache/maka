@@ -24,6 +24,8 @@ import {
   adjacentChatKey,
   beginBatch,
   bakaReadTarget,
+  canMarkUnreadRows,
+  unreadTargets,
   planBatch,
   reconcile,
   selectableChats,
@@ -37,7 +39,9 @@ import {
   agentLookupInput,
   chatTabMembership,
   catalogInput,
+  catalogWatchGate,
   includeRoomAgents,
+  mergeUnreadRows,
   roomRemovalPlan,
 } from '../app/state/sessionCatalogCore.ts';
 
@@ -117,6 +121,7 @@ test('search and Pending can surface a room agent without duplicating an already
   const waiting = row('b', 'agent', { activity: 'waiting' });
   const roots = [room, promoted];
   assert.equal(catalogInput('all').rootsOnly, true);
+  assert.equal(catalogInput('active_or_unread').rootsOnly, true);
   assert.equal(catalogInput('needs_you').rootsOnly, false);
   assert.equal(agentLookupInput('Agent').rootsOnly, false);
   assert.equal(agentLookupInput('Agent').titleQuery, 'Agent');
@@ -425,4 +430,81 @@ test('Baka marks only unread cursors, including an outbox outside the loaded cat
     through: 7,
     messageId: 'tail',
   });
+});
+
+test('unread windows replace stale tails and include off-page chats without losing offline rows', () => {
+  const item = (rootId: string, id: string, tail: string, hasUnread = true) => ({
+    key: rootId + '::' + id,
+    rootId,
+    session: { id, tailMessageId: tail, hasUnread, archived: false },
+  });
+  const old = item('a', 'old', '1');
+  const offline = item('b', 'shared', '2');
+  const prior = item('a', 'shared', '3', false);
+  const current = item('a', 'shared', '4');
+  const older = item('a', 'older', '5');
+  const rows = mergeUnreadRows([old, offline, prior], new Map([['a', [current, older]]]));
+  assert.deepEqual(rows, [offline, current, older]);
+  assert.deepEqual(mergeUnreadRows(rows, new Map([['a', []]])), [offline]);
+  const targets = unreadTargets(rows, new Map([['a', 7]]));
+  current.session.tailMessageId = 'new arrival';
+  assert.deepEqual(
+    [...targets],
+    [
+      [
+        'a',
+        {
+          generation: 7,
+          messages: [
+            { sessionId: 'shared', messageId: '4' },
+            { sessionId: 'older', messageId: '5' },
+          ],
+        },
+      ],
+    ],
+  );
+});
+
+test('mark all keeps same-named chats separate across computers and skips missing tails', () => {
+  const item = (rootId: string, tailMessageId: string | null) => ({
+    rootId,
+    session: { id: 'same', tailMessageId, hasUnread: true, archived: false },
+  });
+  const targets = unreadTargets([item('a', 'first'), item('b', 'second'), item('a', null)], hosts);
+  assert.deepEqual(
+    [...targets],
+    [
+      ['a', { generation: 1, messages: [{ sessionId: 'same', messageId: 'first' }] }],
+      ['b', { generation: 2, messages: [{ sessionId: 'same', messageId: 'second' }] }],
+    ],
+  );
+});
+
+test('unread watch coalesces a batch and deduplicates each revision', () => {
+  const reads: string[] = [];
+  const gate = catalogWatchGate((page: { revision: string }) => reads.push(page.revision));
+  gate.receive({ revision: 'one' });
+  gate.receive({ revision: 'one' });
+  gate.pause();
+  gate.receive({ revision: 'two' });
+  gate.receive({ revision: 'two' });
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one']);
+  gate.resume();
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one', 'three']);
+  gate.reset();
+  gate.receive({ revision: 'three' });
+  assert.deepEqual(reads, ['one', 'three', 'three']);
+});
+
+test('visible offline or cursorless unread rows disable the whole batch', () => {
+  const row = (rootId: string, tailMessageId: string | null, hasUnread = true) => ({
+    rootId,
+    session: { tailMessageId, hasUnread },
+  });
+  const online = row('a', 'tail');
+  assert.equal(canMarkUnreadRows([online, row('offline', 'tail')], hosts), false);
+  assert.equal(canMarkUnreadRows([online, row('a', null)], hosts), false);
+  assert.equal(canMarkUnreadRows([online, row('offline', null, false)], hosts), true);
 });

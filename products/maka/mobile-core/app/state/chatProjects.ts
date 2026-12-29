@@ -32,7 +32,7 @@ import {
 import { hasAgentEndpoint, hostQuery, type ServiceMethods } from '../bridge';
 import { activeHostInfo, hostById, savedHosts, scopedHosts, selectedScopeRootId } from './hostPool';
 import { hapticSelection } from './preferences';
-import { catalogSessions, listHostProjects, showingArchivedSessions } from './sessions';
+import { type ScopedSession, listHostProjects, showingArchivedSessions } from './sessions';
 
 type Revisions = ServiceMethods['agent']['gitRevisions']['output'];
 
@@ -170,7 +170,7 @@ export type ProjectDisclosure = {
   limited: boolean;
 };
 
-export function createChatProjects() {
+export function createChatProjects(catalogSessions: () => ScopedSession[]) {
   const open = signal(false);
   const selection = signal<'grouped' | ProjectChoice | null>(null);
   const collapsed = signal(new Map<string, ScopedCatalogRow | null>());

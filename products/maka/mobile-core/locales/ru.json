@@ -722,6 +722,8 @@
   "Start over": "Начать заново",
   "Starting over…": "Перезапуск…",
   "This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.": "Будет открыт новый Baka. Текущий Baka и его дочерние диалоги будут архивированы. Его список задач и запланированные задачи не перенесутся.",
+  "Mark all as read": "Отметить все как прочитанные",
+  "No unread chats": "Нет непрочитанных чатов",
   "Mark as read": "Отметить как прочитанное",
   "Could not mark conversations as read.": "Не удалось отметить беседы как прочитанные.",
   "Unread": "Непрочитанные",
