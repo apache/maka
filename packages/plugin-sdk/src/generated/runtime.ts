@@ -10143,6 +10143,8 @@ export interface AgentRoomMember {
   ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
+  backendLabel?: string | null;
+  sharedRooms?: AgentRoomSharedRoom[];
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -10150,6 +10152,10 @@ export interface AgentRoomMember {
   unavailable?: boolean;
   addedAt?: number | null;
   avatarId?: string | null;
+}
+export interface AgentRoomSharedRoom {
+  sessionId: string;
+  title: string;
 }
 export interface AgentHistorySearch {
   sessionId: string;

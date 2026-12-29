@@ -91,6 +91,11 @@ pub trait SelectionTexts {
     /// Text `i`'s content (attachments are U+FFFC).
     fn content(&self, i: usize) -> &str;
 
+    /// System-detected data at a long press, in UTF-16 units of that text.
+    fn detected_data(&self, _pos: TextPosition) -> Option<Range<u32>> {
+        None
+    }
+
     /// The UTF-16 range `range` of text `i` as a copy gives it. By default
     /// its content's characters without attachments' placeholders; a
     /// backend that has the texts' runs gives
@@ -938,7 +943,19 @@ impl SelectionModel {
             self.focus = Some(pos);
             self.anchor_unit = None;
         } else {
-            let unit = unit_at(texts, pos, granularity);
+            let mut unit = unit_at(texts, pos, granularity);
+            // Never split a token (notably a URL or path) to select data inside it.
+            if granularity == Unit::Token
+                && unit.0.text == unit.1.text
+                && let Some(range) = texts.detected_data(pos)
+                && range.start <= unit.0.offset
+                && range.end >= unit.1.offset
+            {
+                unit = (
+                    TextPosition::new(pos.text, range.start),
+                    TextPosition::new(pos.text, range.end),
+                );
+            }
             self.anchor = Some(unit.0);
             self.focus = Some(unit.1);
             self.anchor_unit = Some(unit);

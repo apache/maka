@@ -168,7 +168,9 @@ impl Library {
                             content: page.content,
                             offset: page.offset,
                             returned_lines: page.returned_lines,
-                            total_lines: page.total_lines,
+                            total_lines: page
+                                .total_lines
+                                .unwrap_or(page.offset + page.returned_lines),
                             partial_line: page.partial_line,
                             next,
                             receipt: loaded.receipt(SkillInvocationMode::ModelTool, &input.name),

@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "Эти настройки были изменены в другом месте. Перезагрузите перед повторным сохранением.",
   "Could not load or save prompt templates.": "Не удалось загрузить или сохранить шаблоны промптов.",
   "Pinned · Send": "Закреплено · Отправка",
-  "Pinned · Insert": "Закреплено · Вставка"
+  "Pinned · Insert": "Закреплено · Вставка",
+  "New from role": "Новый из роли",
+  "Shared context": "Общий контекст",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Также в # комнате} few {Также в # комнатах} many {Также в # комнатах} other {Также в # комнате}}"
 }

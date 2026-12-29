@@ -164,5 +164,8 @@
   "Pin memory": "置頂記憶",
   "Pin to Baka bar": "固定到 Baka 狀態欄",
   "/{name} is reserved by a built-in command.": "/{name} 已被內置命令保留。",
-  "Delete /{name}? This cannot be undone.": "確定刪除 /{name}？此操作無法還原。"
+  "Delete /{name}? This cannot be undone.": "確定刪除 /{name}？此操作無法還原。",
+  "New from role": "從角色新建",
+  "Shared context": "共享內容",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {同時在 # 個房間} other {同時在 # 個房間}}"
 }

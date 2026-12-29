@@ -112,12 +112,16 @@ export function RoomInfoSheet(props: {
     return [
       ...roles().map((role) => ({
         id: 'role:' + role.slug,
-        label: role.name + ' · ' + tr('Role'),
+        label: role.name + ' · ' + tr('New from role'),
         icon: 'person.badge.plus',
       })),
       ...hostSessions(rootId)
         .filter(({ session: s }) => s.kind === 'agent' && !s.archived && !ids.has(s.id))
-        .map(({ session: s }) => ({ id: 'session:' + s.id, label: s.title, icon: 'bubble.left' })),
+        .map(({ session: s }) => ({
+          id: 'session:' + s.id,
+          label: s.title + ' · ' + tr('Shared context'),
+          icon: 'bubble.left',
+        })),
     ];
   });
   const report = (cause: unknown) =>
@@ -491,7 +495,16 @@ export function RoomInfoSheet(props: {
                           />
                         }
                         title={label()}
-                        subtitle={[activity(member()), member().roleName]
+                        subtitle={[
+                          activity(member()),
+                          (member().sharedRooms?.length ?? 0) > 0
+                            ? tr('{count, plural, one {Also in # room} other {Also in # rooms}}', {
+                                count: member().sharedRooms!.length,
+                              })
+                            : null,
+                          member().roleName,
+                          member().backendLabel,
+                        ]
                           .filter(Boolean)
                           .join(' · ')}
                         divider

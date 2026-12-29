@@ -54,6 +54,7 @@ pub(super) struct ProtocolSession {
     command_basis: String,
     resource: Descriptor,
     snapshot: Option<SnapshotProof>,
+    deferred_history_read: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl ProtocolSession {
     pub async fn load(
@@ -91,6 +92,7 @@ impl ProtocolSession {
             command_basis,
             resource: owner.descriptor(),
             snapshot: owner.snapshot().cloned(),
+            deferred_history_read: None,
         })
     }
     #[cfg(test)]
@@ -116,6 +118,7 @@ impl ProtocolSession {
             command_basis: "test-basis".into(),
             resource: Descriptor { resource_ref: dir },
             snapshot: None,
+            deferred_history_read: None,
         }
     }
     pub fn observation(&self) -> runtime::Observation {
@@ -127,9 +130,34 @@ impl ProtocolSession {
     pub fn run_id(&self) -> RunId {
         self.run
     }
+    pub fn defer_delivery_until_read(&mut self, fully_read: Arc<std::sync::atomic::AtomicBool>) {
+        self.deferred_history_read = Some(fully_read);
+    }
     pub async fn bind_task(&mut self, task: NativeTask) -> Result<(), Error> {
         self.bind_task_record(task).await?;
-        self.confirm_delivery().await
+        if self.deferred_history_read.is_some() {
+            // History was delivered only as a task-scoped resource URI; persist
+            // `native_session` so resume stays on the same thread, but defer
+            // advancing `last_delivered_run` until the resource is read to EOF
+            // and the turn completes.
+            self.persist_session().await
+        } else {
+            self.confirm_delivery().await
+        }
+    }
+    pub async fn persist_session(&mut self) -> Result<(), Error> {
+        self.revision = Some(self.save(&self.session).await?);
+        Ok(())
+    }
+    pub async fn confirm_deferred_delivery_if_read(&mut self) -> Result<(), Error> {
+        if self
+            .deferred_history_read
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.confirm_delivery().await?;
+        }
+        Ok(())
     }
     pub async fn bind_task_record(&mut self, task: NativeTask) -> Result<(), Error> {
         self.observation

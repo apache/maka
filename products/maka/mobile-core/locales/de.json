@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "Diese Einstellungen wurden anderweitig geändert. Vor erneutem Speichern neu laden.",
   "Could not load or save prompt templates.": "Prompt-Vorlagen konnten nicht geladen oder gespeichert werden.",
   "Pinned · Send": "Angeheftet · Senden",
-  "Pinned · Insert": "Angeheftet · Einfügen"
+  "Pinned · Insert": "Angeheftet · Einfügen",
+  "New from role": "Neu aus Rolle",
+  "Shared context": "Gemeinsamer Kontext",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Auch in # Raum} other {Auch in # Räumen}}"
 }

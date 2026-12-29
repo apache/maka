@@ -20846,6 +20846,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -20877,6 +20886,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -33535,6 +33557,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -33566,6 +33597,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -53815,6 +53859,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -53846,6 +53899,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',
@@ -67468,6 +67534,15 @@ export const contracts: {
                   roleSlug: {
                     type: ['string', 'null'],
                   },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  sharedRooms: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentRoomSharedRoom',
+                    },
+                  },
                   workspacePath: {
                     type: 'string',
                   },
@@ -67499,6 +67574,19 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
+              },
+              AgentRoomSharedRoom: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'title'],
               },
               AgentRoomParticipantActivity: {
                 type: 'string',

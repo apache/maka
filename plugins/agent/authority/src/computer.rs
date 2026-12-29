@@ -96,6 +96,13 @@ pub trait NativeCallAccess: Access {
         before: Option<&'a str>,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>>;
+    fn read_external_history<'a>(
+        &'a self,
+        task_id: &'a str,
+        request: &'a maka_agent_facts::read::ReadRequest,
+        budget: usize,
+        context: &'a Context,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::read::ReadPage, ToolError>>;
 }
 
 /// Read-only policy for an already owned audio output. It cannot admit input

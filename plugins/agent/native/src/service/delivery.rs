@@ -556,35 +556,108 @@ pub(super) async fn watch(
 async fn watch_room(
     owner: &Owner,
     rooms: &maka_agent_state::room::RoomStore,
-    mut changes: maka_event_log::SessionSubscription,
+    changes: maka_event_log::SessionSubscription,
     input: Watch,
     context: &Context,
 ) -> Result<serde_json::Value, String> {
+    let session_id = input.session_id.clone();
+    watch_room_loop(
+        &owner.store,
+        rooms,
+        changes,
+        input,
+        &context.scope().cancellation,
+        move || {
+            let session_id = session_id.clone();
+            async move { history::authorize(owner, context.scope(), &session_id).await }
+        },
+        move |through, revision| async move {
+            context
+                .emit(encode(DeliveryPage::Room { through, revision })?)
+                .await
+        },
+        || async {},
+    )
+    .await
+}
+
+/// Cross-room Room watcher. Direct members and peer (shared) rooms keep separate persistent
+/// subscription maps so a member committing while the roster is installed can never be missed:
+/// direct receivers are acknowledged BEFORE `watch_shared_rooms`, peer receivers only after.
+async fn watch_room_loop<FA, FAF, FE, FEF, FR, FRF>(
+    store: &maka_event_log::RootStore,
+    rooms: &maka_agent_state::room::RoomStore,
+    mut changes: maka_event_log::SessionSubscription,
+    input: Watch,
+    cancellation: &tokio_util::sync::CancellationToken,
+    authorize: FA,
+    emit: FE,
+    after_shared_rooms: FR,
+) -> Result<serde_json::Value, String>
+where
+    FA: Fn() -> FAF,
+    FAF: std::future::Future<Output = Result<(), String>>,
+    FE: Fn(u64, u64) -> FEF,
+    FEF: std::future::Future<Output = Result<(), String>>,
+    FR: Fn() -> FRF,
+    FRF: std::future::Future<Output = ()>,
+{
     use futures_util::{StreamExt, stream::FuturesUnordered};
+    use std::collections::BTreeMap;
 
     let mut delivered: Option<(u64, u64)> = None;
     let mut roster_changed = true;
-    let mut members = Vec::new();
+    let mut direct_subs: BTreeMap<String, maka_event_log::SessionSubscription> = BTreeMap::new();
+    let mut peer_subs: BTreeMap<String, maka_event_log::SessionSubscription> = BTreeMap::new();
     loop {
         if roster_changed {
             changes.borrow_and_update();
         }
-        history::authorize(owner, context.scope(), &input.session_id).await?;
+        authorize().await?;
         if roster_changed {
-            members = rooms
+            let members = rooms
                 .watch_members(&input.session_id)
                 .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .map(|id| owner.store.subscribe_session(&id))
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
+            direct_subs.retain(|id, _| members.iter().any(|member| member == id));
+            for member in members {
+                if !direct_subs.contains_key(&member) {
+                    direct_subs.insert(
+                        member.clone(),
+                        store
+                            .subscribe_session(&member)
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+            }
             roster_changed = false;
         }
-        // A new member can commit while the roster is being installed. Read the
-        // watermark only after every member's receiver is in place.
-        for member in &mut members {
-            member.borrow_and_update();
+        // A member can commit while the shared-room query runs; acknowledge direct receivers
+        // first so any such commit re-dirties them and re-wakes this loop.
+        for sub in direct_subs.values_mut() {
+            sub.borrow_and_update();
+        }
+        let shared = rooms
+            .watch_shared_rooms(&input.session_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|id| *id != input.session_id && !direct_subs.contains_key(id))
+            .collect::<Vec<_>>();
+        after_shared_rooms().await;
+        peer_subs.retain(|id, _| shared.iter().any(|room| room == id));
+        for room in shared {
+            if !peer_subs.contains_key(&room) {
+                peer_subs.insert(
+                    room.clone(),
+                    store
+                        .subscribe_session(&room)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+        }
+        for sub in peer_subs.values_mut() {
+            sub.borrow_and_update();
         }
         let watermark = rooms
             .watch_watermark(&input.session_id)
@@ -595,19 +668,18 @@ async fn watch_room(
             return Err("agent_cursor_invalid".into());
         }
         if delivered != Some(watermark) {
-            history::authorize(owner, context.scope(), &input.session_id).await?;
-            context
-                .emit(encode(DeliveryPage::Room { through, revision })?)
-                .await?;
+            authorize().await?;
+            emit(through, revision).await?;
             delivered = Some(watermark);
         }
-        let mut member_changes: FuturesUnordered<_> = members
-            .iter_mut()
+        let mut member_changes: FuturesUnordered<_> = direct_subs
+            .values_mut()
+            .chain(peer_subs.values_mut())
             .map(maka_event_log::SessionSubscription::changed)
             .collect();
         tokio::select! {
             biased;
-            _ = context.scope().cancellation.cancelled() => return Err("agent_observation_cancelled".into()),
+            _ = cancellation.cancelled() => return Err("agent_observation_cancelled".into()),
             changed = changes.changed() => {
                 changed.map_err(|_| "agent_observation_closed")?;
                 roster_changed = true;
@@ -785,5 +857,161 @@ mod tests {
             proj(23, cancel, true, false),
             DeliveryFact::StopRequested
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_room_loop_catches_membership_committed_mid_shared_room_query() {
+        use maka_agent_facts::durable::RunOwner;
+        use maka_event_log::{
+            RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let root_owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(RootStore::open(root_owner, &catalog).await.unwrap());
+        let data = root.data_writer().unwrap();
+        let run_owner: RunOwner = serde_json::from_value(serde_json::json!({
+            "deployment": uuid::Uuid::new_v4(),
+            "namespace": [uuid::Uuid::new_v4()]
+        }))
+        .unwrap();
+        let rooms = maka_agent_state::room::RoomStore::new(data.clone(), run_owner);
+        let session =
+            |title: &str| serde_json::json!({"title": title, "labels": [], "pinned": false});
+        root.create_session("room_a", "fp-room_a", &session("A"), 10)
+            .await
+            .unwrap();
+        root.create_session("room_b", "fp-room_b", &session("B"), 11)
+            .await
+            .unwrap();
+        root.create_session("agent_x", "fp-agent_x", &session("X"), 12)
+            .await
+            .unwrap();
+        data.write(rooms.create_statement("room_a".into()))
+            .await
+            .unwrap();
+        data.write(rooms.create_statement("room_b".into()))
+            .await
+            .unwrap();
+        data.write(rooms.add_members_statement(
+            "room_a".into(),
+            vec!["agent_x".into()],
+            UnixMillis(20),
+        ))
+        .await
+        .unwrap();
+
+        let changes = root.subscribe_session("room_a").unwrap();
+        let cancellation = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let notified = Arc::new(tokio::sync::Notify::new());
+
+        // 1st call commits agent_x into Room B after watch_shared_rooms(A) returned empty;
+        // 2nd call proves the dirtied direct receiver re-woke the loop and re-queried.
+        let after = {
+            let calls = calls.clone();
+            let notified = notified.clone();
+            let rooms = rooms.clone();
+            let data = data.clone();
+            move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let rooms = rooms.clone();
+                let data = data.clone();
+                let notified = notified.clone();
+                async move {
+                    if call == 1 {
+                        data.write(rooms.add_members_statement(
+                            "room_b".into(),
+                            vec!["agent_x".into()],
+                            UnixMillis(30),
+                        ))
+                        .await
+                        .unwrap();
+                    } else {
+                        notified.notify_one();
+                    }
+                }
+            }
+        };
+        let emit = move |through: u64, revision: u64| {
+            let tx = tx.clone();
+            async move {
+                tx.send((through, revision)).ok();
+                Ok::<(), String>(())
+            }
+        };
+        let authorize = || async { Ok::<(), String>(()) };
+
+        let root_for_task = root.clone();
+        let rooms_for_task = rooms.clone();
+        let cancel_for_task = cancellation.clone();
+        let task = tokio::spawn(async move {
+            watch_room_loop(
+                &root_for_task,
+                &rooms_for_task,
+                changes,
+                Watch {
+                    session_id: "room_a".into(),
+                    after: 0,
+                },
+                &cancel_for_task,
+                authorize,
+                emit,
+                after,
+            )
+            .await
+        });
+
+        // The first page already reflects Room B: the hook committed the membership before the
+        // watermark read in the same iteration.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first room page")
+            .expect("emitter alive");
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified.notified())
+            .await
+            .expect("second after_shared_rooms hook");
+
+        // Renaming Room B notifies only Room B's subscription, a peer receiver.
+        let room_b = root
+            .get_session::<serde_json::Value>("room_b")
+            .await
+            .unwrap()
+            .unwrap();
+        root.update_session_metadata::<serde_json::Value, _>("room_b", room_b.revision, |cfg| {
+            cfg["title"] = serde_json::json!("Renamed B");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second room page after peer rename")
+            .expect("emitter alive");
+        assert_ne!(
+            first.1, second.1,
+            "peer rename must change the Room A revision"
+        );
+
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("task exits on cancellation")
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "agent_observation_cancelled");
     }
 }

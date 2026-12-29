@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "Estas configurações foram alteradas em outro lugar. Recarregue antes de salvar novamente.",
   "Could not load or save prompt templates.": "Não foi possível carregar ou salvar os modelos de prompt.",
   "Pinned · Send": "Fixado · Enviar",
-  "Pinned · Insert": "Fixado · Inserir"
+  "Pinned · Insert": "Fixado · Inserir",
+  "New from role": "Novo do papel",
+  "Shared context": "Contexto compartilhado",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Também em # sala} other {Também em # salas}}"
 }

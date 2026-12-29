@@ -1204,5 +1204,8 @@
   "These settings changed elsewhere. Reload before saving again.": "These settings changed elsewhere. Reload before saving again.",
   "Could not load or save prompt templates.": "Could not load or save prompt templates.",
   "Pinned · Send": "Pinned · Send",
-  "Pinned · Insert": "Pinned · Insert"
+  "Pinned · Insert": "Pinned · Insert",
+  "New from role": "New from role",
+  "Shared context": "Shared context",
+  "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Also in # room} other {Also in # rooms}}"
 }
