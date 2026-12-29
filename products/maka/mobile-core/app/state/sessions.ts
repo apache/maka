@@ -346,14 +346,16 @@ async function requestHostBaka(
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
   rememberHostBakaSession(rootId, result.sessionId);
-  const observed = await hostQuery<{ session: AgentSession }>(
-    'agent',
-    'observe',
-    { sessionId: result.sessionId },
-    rootId,
-    generation,
-  );
-  await refreshHostSessions(rootId, hostName, 'mutation');
+  const [observed] = await Promise.all([
+    hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId: result.sessionId },
+      rootId,
+      generation,
+    ),
+    refreshHostSessions(rootId, hostName, 'mutation'),
+  ]);
   // A failed refresh must not send Home back to the pre-open head. Keep newer watch events.
   const heads = untracked(bakasByHost);
   if (
