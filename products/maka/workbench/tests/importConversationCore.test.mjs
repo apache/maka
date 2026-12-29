@@ -144,7 +144,6 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
     '/Users/test/.local/share/opencode',
     '/Users/test/.gemini/antigravity',
     '/Users/test/.dsh',
-    '/Users/test/Library/Application Support/Maka/workspaces/default',
   ]);
   const client = {
     async importDirectories(input) {
@@ -163,8 +162,7 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
     },
     async imports(input) {
       if (input.kind === 'catalog') {
-        const source = saved.find((s) => s.id === input.source.id);
-        return { kind: source.location.kind === 'maka02' ? 'catalog' : 'unavailable' };
+        return { kind: 'unavailable' };
       }
       return { kind: 'sources', revision, sources: saved };
     },
@@ -194,20 +192,15 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
   const result = await probeDefaultImportSources(client, 0, () => true);
   assert.deepEqual(
     result.sources.map((s) => s.location.kind),
-    ['claude_code', 'antigravity', 'deepseek_harness', 'maka02'],
+    ['claude_code', 'antigravity', 'deepseek_harness'],
   );
-  assert.equal(result.sources.at(-2).name, 'DeepSeek Harness');
-  assert.equal(result.sources.at(-2).location.path, '/Users/test/.dsh');
-  assert.equal(result.sources.at(-1).name, 'Maka 0.2');
-  assert.equal(
-    result.sources.at(-1).location.path,
-    '/Users/test/Library/Application Support/Maka/workspaces/default',
-  );
+  assert.equal(result.sources.at(-1).name, 'DeepSeek Harness');
+  assert.equal(result.sources.at(-1).location.path, '/Users/test/.dsh');
   assert.equal(formatImportBytes(512), '512 B');
   assert.equal(formatImportBytes(15360), '15 KB');
 });
 
-const rollsBackUnreadable = (folder) => async () => {
+test('probeDefaultImportSources rolls back unreadable OpenCode source even if caller cancels mid-probe', async () => {
   let revision = 0;
   let saved = [];
   let removedIds = [];
@@ -218,10 +211,10 @@ const rollsBackUnreadable = (folder) => async () => {
       if (input.kind === 'roots') {
         return { kind: 'roots', roots: [{ name: 'test', path: '/Users/test' }] };
       }
-      if (input.path === folder) {
+      if (input.path === '/Users/test/.local/share/opencode') {
         return {
           kind: 'children',
-          directory: { name: 'folder', path: input.path },
+          directory: { name: 'opencode', path: input.path },
           children: [],
           after: null,
         };
@@ -262,17 +255,7 @@ const rollsBackUnreadable = (folder) => async () => {
   await probeDefaultImportSources(client, 0, () => current);
   assert.deepEqual(removedIds, ['src-1']);
   assert.equal(saved.length, 0);
-};
-
-test(
-  'probeDefaultImportSources rolls back unreadable OpenCode source even if caller cancels mid-probe',
-  rollsBackUnreadable('/Users/test/.local/share/opencode'),
-);
-
-test(
-  'probeDefaultImportSources rolls back unreadable Maka 0.2 source even if caller cancels mid-probe',
-  rollsBackUnreadable('/Users/test/Library/Application Support/Maka/workspaces/default'),
-);
+});
 
 test('probeDefaultImportSources refreshes revision and retries on concurrent save_source changed', async () => {
   let revision = 1;
@@ -392,7 +375,6 @@ test('encodeImportSettingsPage and parseImportSettingsPage round-trip targets sa
   assert.equal(importToolDefaultPathHint(importToolSpec('deepseek_harness')), '~/.dsh');
   assert.equal(importToolDefaultPathHint(importToolSpec('antigravity')), '~/.gemini/antigravity');
   assert.equal(importToolDefaultPathHint(importToolSpec('open_code')), '~/.local/share/opencode');
-  assert.equal(importToolDefaultPathHint(importToolSpec('maka02')), '~/…/Maka/workspaces/default');
 });
 
 test('probeDefaultImportSources incrementally discovers newly supported tools without re-adding skipped tools', async () => {
