@@ -316,7 +316,10 @@ impl Owner {
             }
             read(&selected, &observed_for_read, &private_root, cancel).map_err(|error| {
                 let cause = git_failure(&error);
-                if cause != "agent_git_cancelled" {
+                if matches!(cause, "agent_git_unsupported" | "agent_git_unavailable") {
+                    tracing::debug!(stage = "git_read", cause, session_id = %session,
+                        io_kind = ?error.kind(), os_code = error.raw_os_error(), "Workspace Git query failed");
+                } else if cause != "agent_git_cancelled" {
                     tracing::warn!(stage = "git_read", cause, session_id = %session,
                         io_kind = ?error.kind(), os_code = error.raw_os_error(), "Workspace Git query failed");
                 }
