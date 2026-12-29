@@ -56,10 +56,16 @@ import {
   type RoleSummary,
 } from '../../state/settings/roles';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
+import {
+  partitionRolesByScope,
+  type RoleScopePartition,
+} from '../../../../workbench/app/roleSettingsCore';
+import { hapticSelection } from '../../state/preferences';
 import { readSkills } from '../../state/settings/skills';
-import { BannerNotice, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import { BannerNotice, Button, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { type } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import {
   confirmSettingAction,
   SettingChoice,
@@ -183,8 +189,9 @@ export function RolesSettingsScreen(
     cleanup(stop);
   });
 
-  const projectRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'project');
-  const personalRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'user');
+  const partitioned = () => partitionRolesByScope(snapshot()?.roles ?? []);
+  const projectDisabledOpen = signal(false);
+  const personalDisabledOpen = signal(false);
 
   const renderRoleRow = (role: () => RoleSummary, index: () => number, total: () => number) => {
     const badge = () => roleStatusBadge(role());
@@ -213,6 +220,74 @@ export function RolesSettingsScreen(
     );
   };
 
+  const renderScopeGroups = (
+    scopeTitle: string,
+    part: () => RoleScopePartition<RoleSummary>,
+    disabledOpen: typeof projectDisabledOpen,
+  ) => {
+    const enabledHeader = () => `${scopeTitle} · ${tr('Enabled')} (${part().enabled.length})`;
+    const disabledHeader = () => `${scopeTitle} · ${tr('Disabled')} (${part().disabled.length})`;
+    return (
+      <>
+        <If when={part().enabled.length > 0}>
+          <InsetGroup header={enabledHeader()}>
+            <Each of={part().enabled} key={(role) => `${role.location}:${role.slug}`}>
+              {(role, index) => renderRoleRow(role, index, () => part().enabled.length)}
+            </Each>
+          </InsetGroup>
+        </If>
+        <If when={part().disabled.length > 0}>
+          <View style={{ marginBottom: spacing.sectionGap }}>
+            <Button
+              accessibilityLabel={disabledHeader()}
+              accessibilityState={{ expanded: disabledOpen() }}
+              onPress={() => {
+                hapticSelection();
+                disabledOpen.set(!disabledOpen());
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                minHeight: 44,
+                paddingHorizontal: spacing.pageX + 16,
+                marginBottom: disabledOpen() ? 2 : 0,
+              }}
+            >
+              <Text
+                style={{
+                  ...type.footnote,
+                  flex: 1,
+                  minWidth: 0,
+                  fontWeight: '500',
+                  color: token('muted-foreground'),
+                }}
+              >
+                {disabledHeader()}
+              </Text>
+              <DisclosureSymbol expanded={disabledOpen()} />
+            </Button>
+            <If when={disabledOpen()}>
+              <View
+                style={{
+                  marginHorizontal: spacing.pageX,
+                  borderRadius: spacing.groupRadius,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('surface'),
+                  overflow: 'hidden',
+                }}
+              >
+                <Each of={part().disabled} key={(role) => `${role.location}:${role.slug}`}>
+                  {(role, index) => renderRoleRow(role, index, () => part().disabled.length)}
+                </Each>
+              </View>
+            </If>
+          </View>
+        </If>
+      </>
+    );
+  };
+
   return (
     <SettingsForm
       active={props.active}
@@ -236,21 +311,8 @@ export function RolesSettingsScreen(
         />
       </InsetGroup>
 
-      <If when={projectRoles().length > 0}>
-        <InsetGroup header={tr('Project roles')}>
-          <Each of={projectRoles()} key={(role) => `${role.location}:${role.slug}`}>
-            {(role, index) => renderRoleRow(role, index, () => projectRoles().length)}
-          </Each>
-        </InsetGroup>
-      </If>
-
-      <If when={personalRoles().length > 0}>
-        <InsetGroup header={tr('Personal roles')}>
-          <Each of={personalRoles()} key={(role) => `${role.location}:${role.slug}`}>
-            {(role, index) => renderRoleRow(role, index, () => personalRoles().length)}
-          </Each>
-        </InsetGroup>
-      </If>
+      {renderScopeGroups(tr('Project roles'), () => partitioned().project, projectDisabledOpen)}
+      {renderScopeGroups(tr('Personal roles'), () => partitioned().user, personalDisabledOpen)}
 
       <InsetGroup>
         <GroupRow

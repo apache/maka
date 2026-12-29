@@ -98,6 +98,7 @@ import {
 } from './ui';
 
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
+import { visibleRoomRoles } from './roleSettingsCore';
 
 function roleUnavailableReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
@@ -1211,12 +1212,12 @@ export function RoomMembersModal(props: {
       for (;;) {
         const snapshot = await stream.next();
         if (!alive || snapshot === null) break;
-        roles.set(snapshot.roles.filter((role) => !role.overridden));
+        roles.set(visibleRoomRoles(snapshot.roles));
       }
     } catch {
       try {
         const result = await props.host.query('agent', 'roles', { sessionId: props.sessionId });
-        if (alive) roles.set(result.roles.filter((role) => !role.overridden));
+        if (alive) roles.set(visibleRoomRoles(result.roles));
       } catch {
         // Ignore if role discovery fails.
       }
