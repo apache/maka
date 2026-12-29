@@ -148,11 +148,25 @@ fn is_valid_q8_gguf(gguf_path: &Path, expected_source_sha256: Option<&str>) -> b
     {
         return false;
     }
-    if let Some(expected_sha) = expected_source_sha256
-        && let Some(gguf_file::Value::String(actual_sha)) = ct.metadata.get(GGUF_META_SOURCE_SHA256)
-        && actual_sha != expected_sha
-    {
+    let arch_ok = matches!(
+        ct.metadata.get(GGUF_META_ARCH),
+        Some(gguf_file::Value::String(arch)) if arch == "qwen3_asr"
+    );
+    let preset_ok = matches!(
+        ct.metadata.get(GGUF_META_PRESET),
+        Some(gguf_file::Value::String(preset)) if preset == "q8_0"
+    );
+    if !arch_ok || !preset_ok {
         return false;
+    }
+    if let Some(expected_sha) = expected_source_sha256 {
+        let sha_ok = matches!(
+            ct.metadata.get(GGUF_META_SOURCE_SHA256),
+            Some(gguf_file::Value::String(actual_sha)) if actual_sha == expected_sha
+        );
+        if !sha_ok {
+            return false;
+        }
     }
     true
 }
@@ -174,21 +188,25 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
             ))
         })?;
     }
+    let _ = super::cleanup_stale_qwen3_gguf_temps(out_gguf);
 
-    let weights = candle_core::safetensors::load(src_safetensors, &Device::Cpu)
+    let mut weights = candle_core::safetensors::load(src_safetensors, &Device::Cpu)
         .map_err(|err| map_candle_err("load safetensors for Q8_0 quantization", err))?;
     let mut keys: Vec<String> = weights.keys().cloned().collect();
     keys.sort();
 
     let mut qtensors: Vec<(String, QTensor)> = Vec::with_capacity(keys.len());
-    for key in &keys {
+    for key in keys {
         if cancel.is_cancelled() {
             return Err(VoiceError::SessionCancelled);
         }
+        let Some(tensor) = weights.remove(&key) else {
+            continue;
+        };
         if key == "thinker.lm_head.weight" {
+            drop(tensor);
             continue;
         }
-        let tensor = &weights[key];
         let dtype = if key == "thinker.model.embed_tokens.weight"
             || (key.starts_with("thinker.model.layers.")
                 && tensor.rank() == 2
@@ -200,10 +218,12 @@ pub(crate) fn quantize_safetensors_to_q8_gguf(
         } else {
             GgmlDType::F32
         };
-        let qt = QTensor::quantize(tensor, dtype)
+        let qt = QTensor::quantize(&tensor, dtype)
             .map_err(|err| map_candle_err(&format!("quantize tensor '{key}'"), err))?;
-        qtensors.push((key.clone(), qt));
+        drop(tensor);
+        qtensors.push((key, qt));
     }
+    drop(weights);
 
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -1780,6 +1800,107 @@ impl Qwen3MetalModel {
                 segments.push(text);
             }
         }
-        Ok(segments.join(" ").trim().to_owned())
+        Ok(super::join_transcript_segments(&segments))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_gguf(
+        path: &Path,
+        include_embed_tensor: bool,
+        arch: Option<&str>,
+        preset: Option<&str>,
+        source_sha: Option<&str>,
+    ) {
+        let tensor = Tensor::zeros((1, 32), DType::F32, &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&tensor, GgmlDType::Q8_0).unwrap();
+        let tensor_name = if include_embed_tensor {
+            "thinker.model.embed_tokens.weight"
+        } else {
+            "other.weight"
+        };
+        let arch_val = arch.map(|s| gguf_file::Value::String(s.to_owned()));
+        let preset_val = preset.map(|s| gguf_file::Value::String(s.to_owned()));
+        let sha_val = source_sha.map(|s| gguf_file::Value::String(s.to_owned()));
+        let mut meta: Vec<(&str, &gguf_file::Value)> = Vec::new();
+        if let Some(ref v) = arch_val {
+            meta.push((GGUF_META_ARCH, v));
+        }
+        if let Some(ref v) = preset_val {
+            meta.push((GGUF_META_PRESET, v));
+        }
+        if let Some(ref v) = sha_val {
+            meta.push((GGUF_META_SOURCE_SHA256, v));
+        }
+        let mut writer = BufWriter::new(File::create(path).unwrap());
+        gguf_file::write(&mut writer, &meta, &[(tensor_name, &qt)]).unwrap();
+    }
+
+    #[test]
+    fn is_valid_q8_gguf_fails_closed_on_missing_or_mismatched_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid.gguf");
+        write_test_gguf(
+            &valid,
+            true,
+            Some("qwen3_asr"),
+            Some("q8_0"),
+            Some("abc123"),
+        );
+        assert!(is_valid_q8_gguf(&valid, Some("abc123")));
+        assert!(is_valid_q8_gguf(&valid, None));
+        assert!(!is_valid_q8_gguf(&valid, Some("different")));
+
+        // Missing source_sha256 must fail closed when an expected SHA is supplied.
+        let missing_sha = dir.path().join("missing_sha.gguf");
+        write_test_gguf(&missing_sha, true, Some("qwen3_asr"), Some("q8_0"), None);
+        assert!(
+            !is_valid_q8_gguf(&missing_sha, Some("abc123")),
+            "GGUF lacking source_sha256 must fail closed when expected_source_sha256 is Some"
+        );
+        assert!(is_valid_q8_gguf(&missing_sha, None));
+
+        // Missing or mismatched architecture must fail closed.
+        let missing_arch = dir.path().join("missing_arch.gguf");
+        write_test_gguf(&missing_arch, true, None, Some("q8_0"), Some("abc123"));
+        assert!(!is_valid_q8_gguf(&missing_arch, Some("abc123")));
+        assert!(!is_valid_q8_gguf(&missing_arch, None));
+
+        let wrong_arch = dir.path().join("wrong_arch.gguf");
+        write_test_gguf(
+            &wrong_arch,
+            true,
+            Some("llama"),
+            Some("q8_0"),
+            Some("abc123"),
+        );
+        assert!(!is_valid_q8_gguf(&wrong_arch, Some("abc123")));
+        assert!(!is_valid_q8_gguf(&wrong_arch, None));
+
+        // Missing or mismatched quantization preset must fail closed.
+        let wrong_preset = dir.path().join("wrong_preset.gguf");
+        write_test_gguf(
+            &wrong_preset,
+            true,
+            Some("qwen3_asr"),
+            Some("q4_0"),
+            Some("abc123"),
+        );
+        assert!(!is_valid_q8_gguf(&wrong_preset, Some("abc123")));
+        assert!(!is_valid_q8_gguf(&wrong_preset, None));
+
+        // Missing embed_tokens tensor must fail closed.
+        let missing_embed = dir.path().join("missing_embed.gguf");
+        write_test_gguf(
+            &missing_embed,
+            false,
+            Some("qwen3_asr"),
+            Some("q8_0"),
+            Some("abc123"),
+        );
+        assert!(!is_valid_q8_gguf(&missing_embed, Some("abc123")));
     }
 }

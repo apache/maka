@@ -285,6 +285,17 @@ impl AssetPlatform {
         }
     }
 
+    /// Human-readable target label used in error messages.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "macOS arm64 (Apple Silicon)",
+            Self::MacosX64 => "macOS x64",
+            Self::LinuxX64 => "Linux x64",
+            Self::LinuxArm64 => "Linux arm64",
+            Self::WindowsX64 => "Windows x64",
+        }
+    }
+
     /// Canonical dynamic library filename for ONNX Runtime on this platform.
     pub const fn onnxruntime_dylib_filename(self) -> &'static str {
         match self {
@@ -695,6 +706,10 @@ pub enum AssetError {
         license: String,
     },
     UnknownAsset(String),
+    UnsupportedPlatform {
+        asset_id: String,
+        required: AssetPlatform,
+    },
     UnsafePath(String),
     UntrustedUrl(String),
     AlreadyInProgress(String),
@@ -721,6 +736,7 @@ impl AssetError {
             Self::InvalidSpec(_) => "voice_asset_invalid_spec",
             Self::DisallowedLicense { .. } => "voice_asset_disallowed_license",
             Self::UnknownAsset(_) => "voice_asset_unknown",
+            Self::UnsupportedPlatform { .. } => "voice_asset_unsupported_platform",
             Self::UnsafePath(_) => "voice_asset_unsafe_path",
             Self::UntrustedUrl(_) => "voice_asset_untrusted_url",
             Self::AlreadyInProgress(_) => "voice_asset_in_progress",
@@ -747,6 +763,11 @@ impl fmt::Display for AssetError {
                 "Voice asset '{asset_id}' declares disallowed license '{license}'"
             ),
             Self::UnknownAsset(id) => write!(f, "Unknown voice asset '{id}'"),
+            Self::UnsupportedPlatform { asset_id, required } => write!(
+                f,
+                "Voice asset '{asset_id}' is not supported on this platform (requires {})",
+                required.label()
+            ),
             Self::AlreadyInProgress(id) => {
                 write!(f, "Voice asset '{id}' is already being installed")
             }
@@ -1526,6 +1547,14 @@ impl VoiceAssetManager {
         let spec = self.spec(asset_id)?.clone();
         // Re-validate core manifest invariants (URL trust boundary is also enforced by AssetSource).
         spec.validate_with_loopback_allowed()?;
+        if let Some(required) = spec.platform
+            && AssetPlatform::current() != Some(required)
+        {
+            return Err(AssetError::UnsupportedPlatform {
+                asset_id: spec.id.clone(),
+                required,
+            });
+        }
 
         if cancel.is_cancelled() {
             return Err(AssetError::Cancelled);
@@ -1903,7 +1932,7 @@ impl VoiceAssetManager {
                 });
             }
         }
-        let staging_bytes = if self.root_dir.exists() {
+        let mut staging_bytes = if self.root_dir.exists() {
             let staging_dir = self.root_dir.join(STAGING_DIR_NAME);
             ensure_no_symlink_dir(&staging_dir)?;
             if staging_dir.exists() {
@@ -1914,6 +1943,42 @@ impl VoiceAssetManager {
         } else {
             0
         };
+        if self.root_dir.exists()
+            && let Ok(canonical_root) = fs::canonicalize(&self.root_dir)
+            && let Ok(gguf_path) = ensure_descendant_without_symlinks(
+                &canonical_root,
+                QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH,
+                false,
+            )
+        {
+            if let Ok(meta) = fs::symlink_metadata(&gguf_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                installed_bytes = installed_bytes.saturating_add(meta.len());
+            }
+            if let Some(parent) = gguf_path.parent()
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                let tmp_prefix = format!(
+                    ".{}.tmp.",
+                    gguf_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("qwen3-asr-0.6b-q8_0.gguf")
+                );
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(&tmp_prefix)
+                        && let Ok(meta) = fs::symlink_metadata(entry.path())
+                        && !meta.file_type().is_symlink()
+                        && meta.is_file()
+                    {
+                        staging_bytes = staging_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
         Ok(VoiceAssetsDiskUsage {
             root_dir: self.root_dir.clone(),
             total_bytes: installed_bytes.saturating_add(staging_bytes),
@@ -3748,5 +3813,77 @@ mod tests {
         assert!(validate_redirect_target(&origin, "https", &hop1, false, &allowed).is_ok());
         let hop2 = Url::parse("https://evil.com/steal").unwrap();
         assert!(validate_redirect_target(&origin, "https", &hop2, false, &allowed).is_err());
+    }
+
+    #[tokio::test]
+    async fn install_rejects_unsupported_platform_without_network_request() {
+        struct PanicIfCalledSource;
+
+        impl AssetSource for PanicIfCalledSource {
+            fn fetch<'a>(
+                &'a self,
+                _spec: &'a VoiceAssetSpec,
+                _writer: StagingWriter,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<StagingWriter, AssetError>> {
+                panic!("AssetSource::fetch must not be called for an unsupported platform");
+            }
+        }
+
+        let unsupported_platform = match AssetPlatform::current() {
+            Some(AssetPlatform::MacosArm64) => AssetPlatform::WindowsX64,
+            _ => AssetPlatform::MacosArm64,
+        };
+        let payload = b"platform-gated-payload";
+        let mut spec = test_spec(
+            "platform-only-model",
+            "asr/platform-only.bin",
+            "https://example.com/platform-only.bin".into(),
+            payload,
+        );
+        spec.platform = Some(unsupported_platform);
+        let catalog = VoiceAssetCatalog::from_specs_allowing_loopback([spec]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manager = VoiceAssetManager::new(
+            root.path().to_path_buf(),
+            catalog,
+            Arc::new(PanicIfCalledSource),
+        );
+
+        let err = manager
+            .install("platform-only-model", CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AssetError::UnsupportedPlatform {
+                asset_id: "platform-only-model".into(),
+                required: unsupported_platform,
+            }
+        );
+        assert_eq!(err.code(), "voice_asset_unsupported_platform");
+        assert!(err.to_string().contains("not supported on this platform"));
+    }
+
+    #[test]
+    fn disk_usage_includes_qwen3_derived_gguf_and_stale_tmp_files() {
+        let root = tempfile::tempdir().unwrap();
+        let gguf_path = root.path().join(QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        let parent = gguf_path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        fs::write(&gguf_path, vec![0u8; 4096]).unwrap();
+        let stale_tmp = parent.join(".qwen3-asr-0.6b-q8_0.gguf.tmp.deadbeef");
+        fs::write(&stale_tmp, vec![1u8; 512]).unwrap();
+
+        let catalog = VoiceAssetCatalog::builtin();
+        let manager = VoiceAssetManager::with_http(
+            root.path().to_path_buf(),
+            maka_network::Policy::default(),
+        );
+        let _ = catalog;
+        let usage = manager.disk_usage().unwrap();
+        assert_eq!(usage.installed_bytes, 4096);
+        assert_eq!(usage.staging_bytes, 512);
+        assert_eq!(usage.total_bytes, 4608);
     }
 }

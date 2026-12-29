@@ -22,16 +22,16 @@
 
 use super::TranscriptionError;
 use super::assets::{
-    AssetError, AssetInstallStatus, AssetSource, DownloadProgress, ONNX_RUNTIME_ASSET_ID,
-    QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
-    SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetManager,
-    WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir,
-    new_shared_in_flight,
+    AssetError, AssetInstallStatus, AssetPlatform, AssetSource, DownloadProgress,
+    ONNX_RUNTIME_ASSET_ID, QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_Q8_MODEL_ID,
+    QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID, SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind,
+    VoiceAssetManager, WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID,
+    default_voice_assets_dir, new_shared_in_flight,
 };
 use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
 };
-use super::qwen3_asr::{Qwen3AsrEngine, qwen3_derived_gguf_path};
+use super::qwen3_asr::{Qwen3AsrEngine, cleanup_stale_qwen3_gguf_temps, qwen3_derived_gguf_path};
 use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime_from_status};
 use super::streaming::VoiceError;
 use crate::contract::{
@@ -169,31 +169,51 @@ impl VoiceAssetsCoordinator {
         Ok(manager.with_shared_in_flight(self.in_flight.clone()))
     }
 
-    fn expand_target_ids(&self, target_id: &str) -> Result<Vec<String>, String> {
+    fn expand_target_ids(
+        &self,
+        target_id: &str,
+        require_supported_platform: bool,
+    ) -> Result<Vec<String>, String> {
         let trimmed = target_id.trim();
         if trimmed.is_empty() {
             return Err("Asset identifier is required".into());
         }
-        if trimmed == WHISPER_BASE_INT8_MODEL_ID {
-            return Ok(WHISPER_BASE_INT8_ASSET_IDS
+        let ids = if trimmed == WHISPER_BASE_INT8_MODEL_ID {
+            WHISPER_BASE_INT8_ASSET_IDS
                 .iter()
                 .map(|id| (*id).to_owned())
-                .collect());
-        }
-        if trimmed == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+                .collect()
+        } else if trimmed == QWEN3_ASR_0_6B_Q8_MODEL_ID {
             let ids: Vec<String> = QWEN3_ASR_0_6B_ASSET_IDS
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect();
             if ids.iter().all(|id| self.catalog.get(id).is_some()) {
-                return Ok(ids);
+                ids
+            } else {
+                return Err(format!("Unknown voice asset '{trimmed}'"));
             }
+        } else if self.catalog.get(trimmed).is_some() {
+            vec![trimmed.to_owned()]
+        } else {
             return Err(format!("Unknown voice asset '{trimmed}'"));
+        };
+
+        if require_supported_platform {
+            let current = AssetPlatform::current();
+            for id in &ids {
+                if let Some(spec) = self.catalog.get(id)
+                    && let Some(required) = spec.platform
+                    && current != Some(required)
+                {
+                    return Err(format!(
+                        "Voice asset '{id}' is not supported on this platform (requires {})",
+                        required.label()
+                    ));
+                }
+            }
         }
-        if self.catalog.get(trimmed).is_some() {
-            return Ok(vec![trimmed.to_owned()]);
-        }
-        Err(format!("Unknown voice asset '{trimmed}'"))
+        Ok(ids)
     }
 
     fn invalidate_engine_cache(&self) {
@@ -476,7 +496,7 @@ impl VoiceAssetsCoordinator {
         network_policy: maka_network::Policy,
         external_cancel: CancellationToken,
     ) -> Result<VoiceAssetActionResult, String> {
-        let asset_ids = self.expand_target_ids(target_id)?;
+        let asset_ids = self.expand_target_ids(target_id, true)?;
         let manager = self.build_manager(network_policy)?;
         let download_cancel = CancellationToken::new();
 
@@ -640,7 +660,7 @@ impl VoiceAssetsCoordinator {
 
     /// Remove a single installed asset or bundle and return reclaimed disk space.
     pub async fn remove(&self, target_id: &str) -> Result<VoiceAssetActionResult, String> {
-        let asset_ids = self.expand_target_ids(target_id)?;
+        let asset_ids = self.expand_target_ids(target_id, false)?;
         {
             let mut guard = self
                 .active_ops
@@ -683,10 +703,14 @@ impl VoiceAssetsCoordinator {
             if remove_qwen3_gguf {
                 let gguf_path = qwen3_derived_gguf_path(&manager);
                 if let Ok(meta) = std::fs::symlink_metadata(&gguf_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
                     && std::fs::remove_file(&gguf_path).is_ok()
                 {
                     total_freed = total_freed.saturating_add(meta.len());
                 }
+                let tmp_freed = cleanup_stale_qwen3_gguf_temps(&gguf_path);
+                total_freed = total_freed.saturating_add(tmp_freed);
             }
             let _ = manager.cleanup_staging();
             Ok(total_freed)
@@ -770,7 +794,9 @@ impl VoiceAssetsCoordinator {
                     .cached_qwen3_engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(existing) = guard.as_ref() {
+                if let Some(existing) = guard.as_ref()
+                    && existing.is_healthy()
+                {
                     existing.clone()
                 } else {
                     let created = Arc::new(Qwen3AsrEngine::from_asset_manager(manager));
@@ -778,7 +804,20 @@ impl VoiceAssetsCoordinator {
                     created
                 }
             };
-            engine.transcribe_wav(wav, language_hint, cancel).await
+            let res = engine.transcribe_wav(wav, language_hint, cancel).await;
+            if res.is_err() && !engine.is_healthy() {
+                let mut guard = self
+                    .cached_qwen3_engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &engine))
+                {
+                    *guard = None;
+                }
+            }
+            res
         } else {
             let engine = {
                 let mut guard = self
@@ -1322,5 +1361,109 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn install_rejects_unsupported_platform_asset_before_fetching() {
+        let root = tempfile::tempdir().unwrap();
+        let unsupported_platform = match AssetPlatform::current() {
+            Some(AssetPlatform::MacosArm64) => AssetPlatform::WindowsX64,
+            _ => AssetPlatform::MacosArm64,
+        };
+        let payload = b"platform-gated-service-payload".to_vec();
+        let mut spec = test_spec("platform-only-asr", "asr/platform-only/model.bin", &payload);
+        spec.license = "Apache-2.0".into();
+        spec.platform = Some(unsupported_platform);
+        let catalog = VoiceAssetCatalog::from_specs([spec]).unwrap();
+        let mut payloads = HashMap::new();
+        payloads.insert("platform-only-asr".to_owned(), payload);
+        let source = Arc::new(ScriptedAssetSource::new(payloads));
+        let coordinator =
+            VoiceAssetsCoordinator::with_root_and_source(root.path(), catalog, source.clone());
+
+        let err = coordinator
+            .install(
+                "platform-only-asr",
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("not supported on this platform"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            source.fetch_counts.lock().unwrap().is_empty(),
+            "unsupported platform install must not hit AssetSource::fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_qwen3_bundle_cleans_derived_gguf_and_stale_tmp_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut payloads = HashMap::new();
+        let mut specs = Vec::new();
+        for (id, rel, content) in [
+            (
+                crate::dictation::assets::QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_CONFIG_RELATIVE_PATH,
+                b"{}".as_slice(),
+            ),
+            (
+                crate::dictation::assets::QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_VOCAB_RELATIVE_PATH,
+                b"{}".as_slice(),
+            ),
+            (
+                crate::dictation::assets::QWEN3_ASR_0_6B_MERGES_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_MERGES_RELATIVE_PATH,
+                b"m".as_slice(),
+            ),
+            (
+                QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+                crate::dictation::assets::QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH,
+                b"weights-bytes".as_slice(),
+            ),
+        ] {
+            let bytes = content.to_vec();
+            let mut spec = test_spec(id, rel, &bytes);
+            spec.license = "Apache-2.0".into();
+            spec.platform = AssetPlatform::current();
+            specs.push(spec);
+            payloads.insert(id.to_owned(), bytes);
+        }
+        let catalog = VoiceAssetCatalog::from_specs_allowing_loopback(specs).unwrap();
+        let source = Arc::new(ScriptedAssetSource::new(payloads));
+        let coordinator =
+            VoiceAssetsCoordinator::with_root_and_source(root.path(), catalog, source);
+
+        coordinator
+            .install(
+                QWEN3_ASR_0_6B_Q8_MODEL_ID,
+                maka_network::Policy::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let gguf_path = root
+            .path()
+            .join(crate::dictation::assets::QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH);
+        let stale_tmp = gguf_path
+            .parent()
+            .unwrap()
+            .join(".qwen3-asr-0.6b-q8_0.gguf.tmp.orphan");
+        fs::write(&gguf_path, vec![0u8; 2048]).unwrap();
+        fs::write(&stale_tmp, vec![1u8; 256]).unwrap();
+
+        let removed = coordinator
+            .remove(QWEN3_ASR_0_6B_Q8_MODEL_ID)
+            .await
+            .unwrap();
+        assert_eq!(removed.status, "removed");
+        assert!(!gguf_path.exists());
+        assert!(!stale_tmp.exists());
+        assert_eq!(removed.freed_bytes, 2 + 2 + 1 + 13 + 2048 + 256);
     }
 }

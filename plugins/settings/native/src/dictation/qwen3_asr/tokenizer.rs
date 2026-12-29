@@ -28,12 +28,18 @@ use std::fs;
 use std::path::Path;
 
 pub(crate) const ENDOFTEXT_TOKEN_ID: u32 = 151_643;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const IM_START_TOKEN_ID: u32 = 151_644;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const IM_END_TOKEN_ID: u32 = 151_645;
 pub(crate) const ASR_TEXT_SEP_TOKEN_ID: u32 = 151_704;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const TOK_SYSTEM: u32 = 8_948;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const TOK_NEWLINE: u32 = 198;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const TOK_USER: u32 = 872;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const TOK_ASSISTANT: u32 = 77_091;
 
 /// First special/added token ID in Qwen3-ASR's vocabulary (`vocab.json` covers `0..151643`).
