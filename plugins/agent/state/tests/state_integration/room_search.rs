@@ -75,7 +75,7 @@ async fn room_search_paginates_older_matches_for_fts_and_short_queries() {
     for seq in 1u64..=80 {
         let is_hit = seq == 5 || seq >= 56;
         let text = if is_hit {
-            format!("msg {seq} needle ox payload")
+            format!("msg {seq} needle ox ΝΑ payload")
         } else {
             format!("msg {seq} unrelated chatter")
         };
@@ -105,8 +105,8 @@ async fn room_search_paginates_older_matches_for_fts_and_short_queries() {
             .unwrap();
     }
 
-    // Verify both FTS (>= 3 chars) and short-query (< 3 chars) pagination.
-    for query in ["needle", "ox"] {
+    // Verify FTS (>= 3 chars), ASCII short-query, and non-ASCII case-folded short-query pagination.
+    for query in ["needle", "ox", "να"] {
         let page1 = rooms
             .search(session_id, query.to_owned(), 25, None)
             .await
