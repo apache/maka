@@ -649,6 +649,7 @@ export function ReplyActions(props: {
   enabled: boolean;
   menuEnabled?: boolean;
   senderInset?: number;
+  bottomMenu?: boolean;
   children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
@@ -705,102 +706,96 @@ export function ReplyActions(props: {
     else if (id === 'select-multiple') props.onSelectMessages?.();
   };
   const voiceOver = messageActions(items, select);
-  return (
-    <>
-      <If
-        when={props.menuEnabled ?? props.enabled}
-        else={
-          <View
-            style={{
-              minHeight: spacing.rowMinHeight,
-              paddingLeft: props.senderInset,
-              justifyContent: 'center',
-            }}
-          >
+  const menuEnabled = () => props.menuEnabled ?? props.enabled;
+  const sender = () => (
+    <View
+      accessible
+      accessibilityActions={menuEnabled() ? voiceOver.actions() : undefined}
+      onAccessibilityAction={menuEnabled() ? voiceOver.perform : undefined}
+      style={{
+        minHeight: spacing.rowMinHeight,
+        paddingLeft: props.senderInset,
+        justifyContent: 'center',
+      }}
+    >
+      <Text style={{ ...type.caption, color: token('muted-foreground') }}>{props.sender}</Text>
+    </View>
+  );
+  const toolbar = () => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start' }}>
+      <If when={props.enabled}>
+        <Button
+          accessibilityLabel={tr('Copy reply')}
+          style={replyActionStyle}
+          onPress={copyReply}
+          accessibilityActions={props.bottomMenu ? voiceOver.actions() : undefined}
+          onAccessibilityAction={props.bottomMenu ? voiceOver.perform : undefined}
+        >
+          <Icon name="copy" color={token('muted-foreground')} size={18} />
+        </Button>
+        <If when={props.share}>
+          {(share) => (
+            <Button
+              accessibilityLabel={tr('Share or export full reply…')}
+              style={replyActionStyle}
+              onPress={() => void share().onSelect()}
+            >
+              <Icon name="share" color={token('muted-foreground')} size={18} />
+            </Button>
+          )}
+        </If>
+      </If>
+      <MenuButton
+        accessibilityLabel={tr('More')}
+        style={replyActionStyle}
+        activeStyle={{ backgroundColor: token('row-pressed') }}
+        items={props.enabled ? more() : items()}
+        onSelect={select}
+      >
+        <Icon name="more" color={token('muted-foreground')} size={20} />
+      </MenuButton>
+    </View>
+  );
+  // Keep UIKit's long press and drag off selectable text. Limit the hit area to the controls.
+  const menu = (trigger: JSX.Element) => (
+    <View ref={props.drag} style={{ alignSelf: props.bottomMenu ? 'flex-start' : 'stretch' }}>
+      <ContextMenu
+        trigger={trigger}
+        preview={
+          <View style={{ width: 276, padding: 16, gap: 6, backgroundColor: token('surface') }}>
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
               {props.sender}
             </Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {(props.bottomMenu
+                ? (sources().at(-1) ?? props.bodies.at(-1))
+                : props.bodies.at(-1)
+              )?.text.slice(0, 256)}
+            </Text>
           </View>
         }
-      >
-        {/* Keep UIKit's context recognizer off the selectable text. */}
-        <View ref={props.drag}>
-          <ContextMenu
-            trigger={
-              <View
-                accessible
-                accessibilityActions={voiceOver.actions()}
-                onAccessibilityAction={voiceOver.perform}
-                style={{
-                  minHeight: spacing.rowMinHeight,
-                  justifyContent: 'center',
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-              </View>
-            }
-            preview={
-              <View
-                style={{
-                  width: 276,
-                  padding: 16,
-                  gap: 6,
-                  backgroundColor: token('surface'),
-                }}
-              >
-                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                  {props.sender}
-                </Text>
-                <Text
-                  style={{
-                    ...type.body,
-                    color: token('foreground'),
-                    numberOfLines: 4,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {props.bodies.at(-1)?.text.slice(0, 256)}
-                </Text>
-              </View>
-            }
-            items={items()}
-            onSelect={select}
-          />
-        </View>
+        items={items()}
+        onSelect={select}
+      />
+    </View>
+  );
+  return (
+    <>
+      <If when={!props.bottomMenu}>
+        <If when={menuEnabled()} else={sender()}>
+          {menu(sender())}
+        </If>
       </If>
       {props.children}
-      <If when={props.enabled}>
-        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <Button
-            accessibilityLabel={tr('Copy reply')}
-            style={replyActionStyle}
-            onPress={copyReply}
-          >
-            <Icon name="copy" color={token('muted-foreground')} size={18} />
-          </Button>
-          <If when={props.share}>
-            {(share) => (
-              <Button
-                accessibilityLabel={tr('Share or export full reply…')}
-                style={replyActionStyle}
-                onPress={() => void share().onSelect()}
-              >
-                <Icon name="share" color={token('muted-foreground')} size={18} />
-              </Button>
-            )}
-          </If>
-          <MenuButton
-            accessibilityLabel={tr('More')}
-            style={replyActionStyle}
-            activeStyle={{ backgroundColor: token('row-pressed') }}
-            items={more()}
-            onSelect={select}
-          >
-            <Icon name="more" color={token('muted-foreground')} size={20} />
-          </MenuButton>
-        </View>
+      <If when={props.bottomMenu && menuEnabled()} else={<If when={props.enabled}>{toolbar()}</If>}>
+        {menu(toolbar())}
       </If>
     </>
   );

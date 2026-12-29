@@ -2941,6 +2941,7 @@ export function ChatScreen(
     onSelectMessages?: () => void;
   }) => {
     let row: ViewRef;
+    const compactReply = () => platform.os === 'ios' && !ctrl.isRoom() && !isBaka();
     const publishOutline = (value: ReplyOutline) => {
       const target = { ...value, row };
       outline.set(target);
@@ -2967,10 +2968,16 @@ export function ChatScreen(
           <View
             ref={(node) => (row = node)}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
-            style={{ width: '100%', gap: 4 }}
+            style={{
+              width: '100%',
+              gap: 4,
+              paddingLeft:
+                compactReply() && selection.active() && !editingLayout() ? spacing.rowMinHeight : 0,
+            }}
           >
             <ReplyActions
               sender={assistantName()}
+              bottomMenu={compactReply()}
               senderInset={selection.active() && !editingLayout() ? spacing.rowMinHeight : 0}
               menuEnabled={canShowSenderMenu({
                 selecting: selection.active(),
