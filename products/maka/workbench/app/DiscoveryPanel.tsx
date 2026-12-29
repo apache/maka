@@ -88,7 +88,7 @@ import { type BackendIdentity, nativeModelSelection } from './modelSelection';
 import { CARD_GAP } from './sideCardLayout';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
-import { readSettingsModels, settingsModelKey } from './settings';
+import { readSettingsModels } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
   Button,
@@ -145,10 +145,18 @@ const formDivider = () => ({
 });
 const formLabel = () => ({ ...bodyTextStyle, color: C.text, flexShrink: 1 });
 
+type DiscoveryModelDisplay = Pick<
+  SettingsModelChoice,
+  'selection' | 'providerId' | 'label' | 'connectionName'
+>;
+
+const discoveryModelKey = (model: ModelSelection) =>
+  JSON.stringify([model.hostRootId ?? null, model.connectionId, model.modelId]);
+
 function DiscoveryModelField(props: {
   host: Host;
   model: ModelSelection | null;
-  verified: SettingsModelChoice | null;
+  verified: DiscoveryModelDisplay | null;
   nativeFallbackNotice?: boolean;
   disabled: boolean;
   change(choice: SettingsModelChoice): void;
@@ -175,11 +183,11 @@ function DiscoveryModelField(props: {
   };
   void load();
   const byKey = computed(
-    () => new Map(choices().map((choice) => [settingsModelKey(choice.selection), choice])),
+    () => new Map(choices().map((choice) => [discoveryModelKey(choice.selection), choice])),
   );
-  const key = () => (props.model ? settingsModelKey(props.model) : null);
+  const key = () => (props.model ? discoveryModelKey(props.model) : null);
   const current = () =>
-    props.verified && settingsModelKey(props.verified.selection) === key()
+    props.verified && discoveryModelKey(props.verified.selection) === key()
       ? props.verified
       : byKey().get(key() ?? '');
   return (
@@ -193,7 +201,7 @@ function DiscoveryModelField(props: {
         choicePreview={(value) => <BrandIcon id={byKey().get(value)?.providerId ?? ''} size={16} />}
         value={key()}
         choices={choices().map((choice) => ({
-          value: settingsModelKey(choice.selection),
+          value: discoveryModelKey(choice.selection),
           title: choice.label,
           group: choice.connectionName,
         }))}
@@ -298,7 +306,7 @@ export function DiscoveryDialog(
   const toolPreview = signal<DiscoveryToolPreview | null>(null);
   const formModel = signal<Pick<DiscoveryApproval, 'model' | 'thinkingLevel'> | null>(null);
   const formTarget = signal<DiscoveryApproval['target'] | null>(null);
-  const formChoice = signal<SettingsModelChoice | null>(null);
+  const formChoice = signal<DiscoveryModelDisplay | null>(null);
   const usingNativeFallback = signal(false);
   const intervalError = () =>
     discoveryIntervalError(Number(minutes()), editingPlan()?.task.schedule);
@@ -361,14 +369,22 @@ export function DiscoveryDialog(
   };
   const modelLabel = signal('');
   let displayedModel = '';
+  const resolveModel = async (selection: ModelSelection): Promise<DiscoveryModelDisplay | null> => {
+    const result = await props.host.query('agent', 'model', {
+      backend: { kind: 'model', ...selection },
+    });
+    if (result.kind !== 'ready') return null;
+    const { label, providerId, sourceName } = result.choice;
+    return { selection, label, providerId, connectionName: sourceName };
+  };
   const describeModel = async (model: ModelSelection) => {
     const key = JSON.stringify(model);
     if (displayedModel === key) return;
     displayedModel = key;
     modelLabel.set(model.modelId);
-    const resolved = await props.host.query('settings', 'resolveModel', model);
-    if (alive && displayedModel === key && resolved.kind === 'ready')
-      modelLabel.set(`${resolved.choice.label} · ${resolved.choice.connectionName}`);
+    const resolved = await resolveModel(model);
+    if (alive && displayedModel === key && resolved)
+      modelLabel.set(`${resolved.label} · ${resolved.connectionName}`);
   };
   let alive = true,
     generation = 0,
@@ -424,15 +440,15 @@ export function DiscoveryDialog(
       model: chosen.model,
       thinkingLevel: chosen.thinkingLevel ?? null,
     };
-    const resolved = await props.host.query('settings', 'resolveModel', picked.model);
+    const resolved = await resolveModel(picked.model);
     if (alive && ticket === formGeneration) {
-      formChoice.set(resolved.kind === 'ready' ? resolved.choice : null);
+      formChoice.set(resolved);
       if (!formModel()) {
         initialDraft.model = picked;
         if (nonNative) formModel.set(picked);
       }
     }
-    if (resolved.kind !== 'ready')
+    if (!resolved)
       throw new UiError('Model unavailable: {model}. Choose another model.', {
         model: picked.model.modelId,
       });
