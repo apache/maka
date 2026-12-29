@@ -902,6 +902,7 @@ fn project_with_encoding(
             };
             match edit {
                 QueueEdit::Enqueue { request, placement } => {
+                    use maka_agent_facts::message::MessageOrigin;
                     let source = validate_request_with_encoding(c, session, request, encoded)?;
                     if matches!(placement, Placement::Steering { .. })
                         && !is_interactive(request, &source)
@@ -931,7 +932,6 @@ fn project_with_encoding(
                     if let Placement::Completion { caller } = placement {
                         let (original, _, stopped, _) =
                             run_head_with_encoding(c, *caller, encoded)?;
-                        use maka_agent_facts::message::MessageOrigin;
                         let valid_source = match &source.message.origin {
                             Some(MessageOrigin::SessionCompletion { .. }) => true,
                             Some(MessageOrigin::Session { execution, .. }) => {
@@ -961,6 +961,22 @@ fn project_with_encoding(
                         }
                     }
                     c.execute("INSERT INTO agent_queue_items(session,request,message,owner,position,lane,target_run,state,entry_json,enqueued_at,interrupted_run) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)",params![session,request.id.0,request.message_id,serde_json::to_string(&request.spec.owner)?,position,lane,target,serde_json::to_string(&entry)?,at.0,resume_after_interrupt.map(|run| run.to_string())])?;
+                    if check {
+                        use crate::session_catalog::promote_to_conversations;
+                        match &source.message.origin {
+                            None if !source.from_channel && is_interactive(request, &source) => {
+                                promote_to_conversations(c, session, None)?;
+                            }
+                            Some(MessageOrigin::Room {
+                                root_id: Some(root),
+                                session_id: room,
+                                ..
+                            }) => {
+                                promote_to_conversations(c, session, Some((root, room)))?;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 QueueEdit::Update { request } => {
                     let mut old = pending(c, session, &request.id)?;

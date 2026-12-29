@@ -108,6 +108,8 @@ pub struct RoomInvitePreview {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentJoinRoom")]
 pub struct JoinRoom {
+    #[serde(default)]
+    pub new_agent: bool,
     #[schemars(length(min = 1))]
     pub uri: String,
     #[schemars(length(min = 1))]
@@ -116,6 +118,16 @@ pub struct JoinRoom {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_display_name: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentLeaveRoom")]
+pub struct LeaveRoom {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[serde(default)]
+    pub archive_agent: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -142,6 +154,9 @@ pub struct JoinedRooms {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentJoinedRoomSummary")]
 pub struct JoinedRoomSummary {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_archive_agent: bool,
+    pub activity: maka_agent_facts::room::RoomParticipantActivity,
     pub session_id: String,
     pub membership_id: String,
     pub title: String,

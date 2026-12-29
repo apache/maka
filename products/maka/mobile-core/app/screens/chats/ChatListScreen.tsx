@@ -36,6 +36,7 @@ import {
   platform,
   untracked,
   reduceMotion,
+  resource,
   type Bounds,
   type JSX,
   type ScrollRef,
@@ -78,6 +79,7 @@ import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
   deleteSession,
+  manageRoom,
   chatSection,
   setCatalogBrowsing,
   refreshAllSessions,
@@ -93,6 +95,7 @@ import {
   showingArchivedSessions,
   togglePinSession,
   filteredSessions,
+  findRoomAgents,
   scopedBakas,
   scopedJoinedRooms,
   type JoinedRoom,
@@ -132,7 +135,15 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { interactionBadge, interactionTitle } from '../../approval';
-import { allInboxItems, hostInboxSync, type InboxItem } from '../../state/inbox';
+import { allInboxItems, waitingRoomAgents, hostInboxSync, type InboxItem } from '../../state/inbox';
+import {
+  chatTabMembership,
+  includeRoomAgents,
+  roomRemovalPlan,
+  type RemovalChoice,
+} from '../../state/sessionCatalogCore';
+import { SettingSwitch } from '../settings/SettingsForm';
+import { ChatSheet } from './ChatSheet';
 import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
@@ -325,18 +336,6 @@ function ChatTabs(props: {
       </Scroll>
     </View>
   );
-}
-
-async function confirmDelete(title: string, computer: string) {
-  const { action } = await AlertDialog.show({
-    title: tr('Delete conversation?'),
-    description: tr('“{title}” on {computer} will be permanently deleted.', { title, computer }),
-    actions: [
-      { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-      { id: 'delete', label: tr('Delete'), role: 'destructive' },
-    ],
-  });
-  return action === 'delete';
 }
 
 const iPad = platform.os === 'ios' && platform.idiom === 'pad';
@@ -591,7 +590,9 @@ function SessionRow(props: {
     savedHosts().length > 1 &&
     (selectedScopeRootId() === null || selection.editing() || showingArchivedSessions());
   const attribution = () =>
-    [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
+    [s().homeRoomTitle, showComputer() ? props.item.hostName : '', workspaceName()]
+      .filter(Boolean)
+      .join(' · ');
 
   const members = signal<RoomMember[]>([]);
   const memberSummary = () =>
@@ -1427,12 +1428,54 @@ export function ChatListScreen(props: {
     !projects.open() &&
     !joiningRoom() &&
     !confirmingDelete();
-  const filtered = computed(() =>
-    filteredSessions((item) => {
+  const matches = resource(
+    () => {
+      const query = sessionSearchQuery().trim();
+      if (!query || showingArchivedSessions()) return;
+      return {
+        query,
+        hosts: scopedHosts().filter(({ rootId }) => hasAgentEndpoint(activeHostInfo(rootId))),
+      };
+    },
+    async ({ query, hosts }) =>
+      (
+        await Promise.all(
+          hosts.map(async ({ rootId, hostName }) => {
+            const sessions = await findRoomAgents(
+              rootId,
+              query,
+              activeHostInfo(rootId)!.generation,
+            );
+            return sessions.map((session) => ({
+              rootId,
+              hostName,
+              session,
+              key: rootId + '::' + session.id,
+            }));
+          }),
+        )
+      ).flat(),
+  );
+  const filtered = computed(() => {
+    const rows = filteredSessions((item) => {
       const group = projects.projectFor(item.session);
       return group && projects.title(group);
-    }),
-  );
+    });
+    if (showingArchivedSessions()) return rows;
+    if (sessionSearchQuery().trim())
+      return includeRoomAgents(rows, matches.state() === 'ready' ? matches()! : []);
+    return includeRoomAgents(
+      rows,
+      scopedHosts().flatMap(({ rootId, hostName }) =>
+        waitingRoomAgents(rootId).map((session) => ({
+          rootId,
+          hostName,
+          session,
+          key: rootId + '::' + session.id,
+        })),
+      ),
+    );
+  });
   const sections = computed(() => {
     const result: Record<ReturnType<typeof chatSection>, ScopedSession[]> = {
       attention: [],
@@ -1444,20 +1487,16 @@ export function ChatListScreen(props: {
     const grouped = projects.grouped();
     const byProject = new Map<string, { group: LogicalProjectGroup; items: ScopedSession[] }>();
     const selected = category();
+    const searching = !!sessionSearchQuery().trim();
     const counts = { attention: 0, unread: 0 };
     for (const item of filtered()) {
       const group = grouped || project ? projects.projectFor(item.session) : undefined;
       if (project && group?.key !== project.key) continue;
+      const tabs = chatTabMembership(item.session, searching);
+      if (tabs.attention) counts.attention++;
+      if (tabs.unread) counts.unread++;
+      if (!tabs[selected]) continue;
       const section = chatSection(item);
-      if (section === 'attention') counts.attention++;
-      if (item.session.hasUnread) counts.unread++;
-      if (
-        selected !== 'all' &&
-        selected !== section &&
-        selected !== item.session.kind &&
-        !(selected === 'unread' && item.session.hasUnread)
-      )
-        continue;
       if (group && grouped && section === 'recent') {
         const bucket = byProject.get(group.key);
         if (bucket) bucket.items.push(item);
@@ -1492,11 +1531,69 @@ export function ChatListScreen(props: {
     );
     return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
   };
+  const removal = signal<{
+    title: string;
+    description: string;
+    count: number;
+    resolve: (keep?: boolean) => void;
+  }>();
+  const settleRemoval = (keep?: boolean) => {
+    removal()?.resolve(keep);
+    removal.set(undefined);
+  };
+  cleanup(() => settleRemoval());
+  const confirmDelete = async (
+    title: string,
+    description: string,
+    items: {
+      key: string;
+      rootId: string;
+      generation: number;
+      session: { kind: string; id: string };
+    }[],
+  ): Promise<RemovalChoice> => {
+    const rooms = items.filter(({ session }) => session.kind === 'room');
+    try {
+      const previews = await Promise.all(
+        rooms.map(async ({ key, rootId, generation, session }) => {
+          const result = await manageRoom(rootId, generation, session.id, {
+            kind: 'preview_removal',
+          });
+          if (result.kind !== 'removal_preview') throw new Error(tr('Refresh and try again.'));
+          return { key, ...result };
+        }),
+      );
+      if (!props.active()) return;
+      const { count, people, confirm } = roomRemovalPlan(previews);
+      if (people)
+        description +=
+          '\n' + tr('Others collaborating in this room ({count})', { count: formatCount(people) });
+      if (count) {
+        const keep = await new Promise<boolean | undefined>((resolve) =>
+          removal.set({ title, description, count, resolve }),
+        );
+        return keep === undefined ? undefined : confirm(keep);
+      }
+      const { action } = await AlertDialog.show({
+        title,
+        description,
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'delete', label: tr('Delete'), role: 'destructive' },
+        ],
+      });
+      return action === 'delete' ? confirm(false) : undefined;
+    } catch (cause) {
+      showToast(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
+  };
   const batch = createChatSelection(
     props.selectedChats,
     choices,
     props.active,
     () => selectionEpoch,
+    confirmDelete,
   );
   const begin = (keys?: string[]) => {
     if (batch.begin(keys)) selectionEpoch++;
@@ -1723,11 +1820,15 @@ export function ChatListScreen(props: {
     openAddComputerFlow();
   };
   const onDelete = (item: ScopedSession) => {
-    void deleteSession(item, async (title, computer) => {
+    void deleteSession(item, async (title, computer, generation) => {
       catalogSearch?.command('detach');
       confirmingDelete.set(true);
       try {
-        return await confirmDelete(title, computer);
+        return await confirmDelete(
+          tr('Delete conversation?'),
+          tr('“{title}” on {computer} will be permanently deleted.', { title, computer }),
+          [{ ...item, generation }],
+        );
       } finally {
         confirmingDelete.set(false);
       }
@@ -2095,6 +2196,9 @@ export function ChatListScreen(props: {
               />
             </If>
 
+            <If when={matches.error()}>
+              <BannerNotice tone="destructive" title={String(matches.error())} />
+            </If>
             <ChatTabs
               scroll={catalogOffset}
               onHeight={tabsHeight.set}
@@ -2410,7 +2514,14 @@ export function ChatListScreen(props: {
                 {(room, i) => (
                   <GroupRow
                     title={room().title}
-                    subtitle={[room().hostName, scopedHosts().length > 1 && room().guestHostName]
+                    trailing={
+                      room().activity === 'waiting' ? <StatusDot kind="waiting" /> : undefined
+                    }
+                    subtitle={[
+                      room().activity === 'waiting' && tr('Waiting for your response'),
+                      room().hostName,
+                      scopedHosts().length > 1 && room().guestHostName,
+                    ]
                       .filter(Boolean)
                       .join(' · ')}
                     chevron
@@ -2584,6 +2695,49 @@ export function ChatListScreen(props: {
             bottom={selectionBarBottom()}
             onHeight={barHeight.set}
           />
+        </If>
+        <If when={removal()}>
+          {(request) => {
+            const keep = signal(false);
+            return (
+              <ChatSheet
+                ownHeader
+                title={request().title}
+                scrollId="room-removal"
+                onClose={() => settleRemoval()}
+              >
+                <SheetHeader
+                  title={request().title}
+                  action={tr('Cancel')}
+                  onPress={() => settleRemoval()}
+                />
+                <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 16, gap: 8 }}>
+                  <Text style={{ ...type.body, color: token('foreground') }}>
+                    {request().description}
+                  </Text>
+                  <If when={!keep()}>
+                    <Text style={{ ...type.body, color: token('destructive') }}>
+                      {tr('Room agents that will also be deleted ({count})', {
+                        count: formatCount(request().count),
+                      })}
+                    </Text>
+                  </If>
+                </View>
+                <InsetGroup elevated>
+                  <SettingSwitch
+                    title={tr('Keep room agents in Conversations')}
+                    checked={keep()}
+                    change={keep.set}
+                  />
+                </InsetGroup>
+                <ActionButton
+                  title={tr('Delete')}
+                  variant="destructiveFilled"
+                  onPress={() => settleRemoval(keep())}
+                />
+              </ChatSheet>
+            );
+          }}
         </If>
         {/* Rename Conversation Sheet */}
         <Sheet

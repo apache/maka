@@ -1977,6 +1977,7 @@
   "New role from current settings": "현재 설정으로 새 역할 만들기",
   "New room": "새 룸",
   "New tab": "새 탭",
+  "New tab…": "새 탭…",
   "New template": "새 템플릿",
   "New terminal": "새 터미널",
   "Newer messages": "최신 메시지",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "기록된 턴",
   "Recorded write": "기록된 쓰기",
   "Recording": "녹음 중",
+  "Live transcript": "실시간 받아쓰기",
   "Recording answer…": "답변 기록 중…",
   "Recording finished": "녹음 완료",
   "Recover original": "원본 복구",
@@ -5312,6 +5314,7 @@
   "Your call": "결정 대기",
   "Accept all": "모두 승인",
   "Open task board": "작업 보드 열기",
+  "Close task board": "작업 보드 닫기",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "{section} 작업 모두 승인",
   "Could not accept {failed} of {total} tasks: {reason}": "{total}개 중 {failed}개 작업을 승인하지 못했습니다: {reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "오른쪽 패널 전환",
   "Appearance…": "모양…",
   "Start over…": "처음부터 다시 시작…",
-  "Live transcript": "실시간 받아쓰기"
+  "This agent will run with full access.": "이 에이전트는 전체 접근 권한으로 실행됩니다.",
+  "Move to Conversations": "대화로 이동",
+  "Moved “{title}” to Conversations": "‘{title}’을(를) 대화로 이동했습니다",
+  "Also archive this agent": "이 에이전트도 보관",
+  "Keep room agents in Conversations": "방 전용 에이전트를 대화에 유지",
+  "Room agents that will also be deleted ({count})": "방 전용 에이전트 {count}개도 삭제됩니다.",
+  "Others collaborating in this room ({count})": "이 방에서 다른 사용자 {count}명이 협업 중입니다.",
+  "Deleting rooms keeps agents outside this selection.": "방을 삭제해도 선택하지 않은 에이전트는 유지됩니다."
 }

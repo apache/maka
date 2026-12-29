@@ -67,6 +67,9 @@ pub struct CheckpointPublish {
         with = "maka_plugin_core::wire_schema::RequiredNullable<CheckpointWorkspaceConsistency>"
     )]
     pub workspace_consistency: Option<CheckpointWorkspaceConsistency>,
+    /// Explicitly include repository history and staged content in the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_git: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -353,6 +356,8 @@ pub struct CheckpointArtifactChunk {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCheckpointRestore")]
 pub struct SessionCheckpointRestore {
+    #[serde(default)]
+    pub include_git: bool,
     pub checkpoint: HistoryCheckpointRead,
     /// Absolute parent path. The Host captures and validates its directory identity.
     #[schemars(length(min = 1))]
@@ -396,6 +401,9 @@ pub struct SessionCheckpointRestoreReceipt {
 pub struct CheckpointPrepare {
     pub session_id: String,
     pub parent: String,
+    /// Permit materializing the repository history and index at this destination.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_git: bool,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

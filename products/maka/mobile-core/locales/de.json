@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} offen",
   "Mute reminder": "Hinweis stummschalten",
   "Unmute reminder": "Hinweis wieder aktivieren",
-  "Mark as done": "Als erledigt markieren"
+  "Mark as done": "Als erledigt markieren",
+  "This agent will run with full access.": "Dieser Agent wird mit Vollzugriff ausgeführt.",
+  "Move to Conversations": "In Unterhaltungen verschieben",
+  "Moved “{title}” to Conversations": "„{title}“ in Unterhaltungen verschoben",
+  "Also archive this agent": "Diesen Agenten ebenfalls archivieren",
+  "Keep room agents in Conversations": "Raumagenten in Unterhaltungen behalten",
+  "Room agents that will also be deleted ({count})": "Ebenfalls gelöschte Raumagenten ({count})",
+  "Others collaborating in this room ({count})": "Weitere Personen, die in diesem Raum zusammenarbeiten ({count})",
+  "Create a new agent": "Neuen Agenten erstellen",
+  "Undo": "Rückgängig",
+  "Back to {name}": "Zurück zu {name}",
+  "Archived “{title}”": "„{title}“ archiviert",
+  "Search chats": "Unterhaltungen suchen"
 }

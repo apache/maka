@@ -79,6 +79,8 @@ struct Request {
     tools: Vec<String>,
     /// This reference adapter cannot freeze unrelated editors or processes.
     accept_external_writers_risk: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_git: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

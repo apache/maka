@@ -1237,6 +1237,8 @@ struct CapsuleManifest {
     #[serde(default)]
     forwarded_draft: Option<Value>,
     room_id: String,
+    #[serde(default)]
+    room_agent_id: Option<String>,
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
@@ -4634,6 +4636,18 @@ async fn produce_capsule(
         )
         .await;
         assert_eq!(group_assigned["kind"], "session_updated", "{group_assigned}");
+        let agent = call(&client, "agent", "create", json!({
+            "title": "Compat room agent", "labels": [],
+            "homeRoom": {"kind":"local","roomSessionId":room_id},
+            "workspace": {"kind":"session","sessionId":primary_session_id}
+        }), Attachments::new()).await;
+        assert_eq!(agent["kind"], "created", "{agent}");
+        let room_agent_id = agent["session"]["id"].as_str().unwrap().to_owned();
+        let added = call(&client, "agent", "roomManage", json!({
+            "sessionId": room_id,
+            "action": {"kind":"add_members","memberSessionIds":[room_agent_id]}
+        }), Attachments::new()).await;
+        assert_eq!(added["kind"], "members_added", "{added}");
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let forwarded_image: String = Connection::open_with_flags(
@@ -4734,6 +4748,7 @@ async fn produce_capsule(
             forwarded_transcript: Some(forwarded_transcript),
             forwarded_draft: Some(forwarded_draft),
             room_id,
+            room_agent_id: Some(room_agent_id),
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
             room_space_wake: room_guest_wake_run_id.is_some(),
@@ -5522,6 +5537,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && prefs["imageGenerationChoices"].is_array(),
             "assistantPreferences missing imageGeneration policy after upgrade: {prefs}"
         );
+
+        if let Some(id) = &manifest.room_agent_id {
+            let observed = call(&client, "agent", "observe", json!({"sessionId":id}), Attachments::new()).await;
+            assert_eq!(observed["session"]["homeRoom"], json!({"kind":"local","roomSessionId":manifest.room_id}));
+            assert_eq!(observed["session"]["permissions"]["access"], "danger_full_access");
+            let page = call(&client, "agent", "list", json!({
+                "kind":"agent","filter":"all","rootsOnly":true,"position":{"kind":"start"}
+            }), Attachments::new()).await;
+            let roots = page["sessions"].as_array().unwrap();
+            assert!(roots.iter().any(|s| s["id"] == manifest.primary_session_id));
+            assert!(!roots.iter().any(|s| s["id"] == *id));
+        }
 
         // Sessions & full history deserialization.
         for session_id in [
@@ -8273,6 +8300,16 @@ async fn seed_baka_host(bin: &Path, dirs: &EnvDirs, mock_url: &str) -> (Host, Cl
     (seed_host, client, connection_id)
 }
 
+fn revert_room_agent_migration(db: &Connection) {
+    db.execute_batch(
+        "DROP INDEX agent_session_home_room;
+         DROP INDEX agent_joined_room_actors_session;
+         ALTER TABLE agent_room_members DROP COLUMN archived_with_room;
+         DELETE FROM _sqlx_migrations WHERE version=119;",
+    )
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
     let bin = maka_binary();
@@ -8530,6 +8567,7 @@ async fn upgrade_baka_reported_workers_before_and_after_first_projection() {
                 Connection::open(dirs.root.join("configuration-rust.sqlite")).unwrap()
                     .execute_batch("DROP TABLE baka_appearance; DELETE FROM _sqlx_migrations WHERE version=21;").unwrap();
             }
+            revert_room_agent_migration(&db);
             db.execute(
                 "DELETE FROM _sqlx_migrations WHERE version IN (117,118)",
                 [],
@@ -9209,6 +9247,7 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         )
         .unwrap();
 
+        revert_room_agent_migration(&conn);
         // Replay both data upgrades over the legacy outbox.
         conn.execute(
             "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118)",

@@ -174,13 +174,44 @@ function compositeOver(rgbaHex, background) {
   return `#${blend(0)}${blend(2)}${blend(4)}`;
 }
 
-test('Baka labels keep AA contrast over bright images and dark code', () => {
-  for (const dark of [false, true]) {
-    const { text, tint, labelBackground } = bakaCapsuleColors(dark);
-    for (const content of ['#ffffff', '#000000', '#ffef62', '#1b1f28']) {
-      const label = compositeOver(labelBackground, compositeOver(tint, content));
-      const ratio = contrast(compositeOver(text, label), label);
-      assert.ok(ratio >= 4.5, `${text} over ${content} has contrast ${ratio}`);
+test('Baka capsule single-layer glass tint stays readable across all preset looks', () => {
+  for (const id of lookIds) {
+    const look = presetLooks[id];
+    for (const mode of ['light', 'dark']) {
+      const dark = mode === 'dark';
+      const tokens = lookTokens(look.cssVars[mode], look);
+      const colors = bakaCapsuleColors(dark);
+      assert.equal('labelBackground' in colors, false, 'no inner label pill background');
+      const states = [
+        ['rest', colors.tint],
+        ['hover', colors.hoverTint],
+        ['active', colors.activeTint],
+      ];
+      for (const [state, tint] of states) {
+        for (const [layer, underlying] of [
+          ['background', tokens.background],
+          ['surface', tokens.surface],
+          ['blurredText', compositeOver(`${tokens.text}80`, tokens.background)],
+        ]) {
+          const glass = compositeOver(tint, underlying);
+          const ratio = contrast(compositeOver(colors.text, glass), glass);
+          assert.ok(
+            ratio >= 4.5,
+            `${id} ${mode} ${state} over ${layer} (${underlying}) has contrast ${ratio.toFixed(2)}`,
+          );
+        }
+        for (const [layer, underlying] of [
+          ['text', tokens.text],
+          ['extreme', dark ? '#ffffff' : '#000000'],
+        ]) {
+          const overWorst = compositeOver(tint, underlying);
+          const ratio = contrast(compositeOver(colors.text, overWorst), overWorst);
+          assert.ok(
+            ratio >= 4.5,
+            `${id} ${mode} ${state} over ${layer} (${underlying}) has contrast ${ratio.toFixed(2)}`,
+          );
+        }
+      }
     }
   }
 });

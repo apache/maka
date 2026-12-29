@@ -1977,6 +1977,7 @@
   "New role from current settings": "从当前配置新建角色",
   "New room": "新建房间",
   "New tab": "新标签页",
+  "New tab…": "新建标签页…",
   "New template": "新建模板",
   "New terminal": "新建终端",
   "Newer messages": "更新的消息",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "已记录的轮次",
   "Recorded write": "已记录的写入",
   "Recording": "录音中",
+  "Live transcript": "实时听写预览",
   "Recording answer…": "正在记录答案…",
   "Recording finished": "录音已结束",
   "Recover original": "恢复原操作",
@@ -5312,6 +5314,7 @@
   "Your call": "等你决定",
   "Accept all": "全部验收",
   "Open task board": "打开任务板",
+  "Close task board": "关闭任务板",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "全部验收「{section}」任务",
   "Could not accept {failed} of {total} tasks: {reason}": "有 {failed}/{total} 个任务验收失败：{reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "切换右侧面板",
   "Appearance…": "外观…",
   "Start over…": "重新开始…",
-  "Live transcript": "实时听写预览"
+  "This agent will run with full access.": "此 Agent 将以完全访问权限运行。",
+  "Move to Conversations": "移到对话",
+  "Moved “{title}” to Conversations": "已将“{title}”移到对话",
+  "Also archive this agent": "同时归档此 Agent",
+  "Keep room agents in Conversations": "将房间专属 Agent 保留到对话",
+  "Room agents that will also be deleted ({count})": "还会删除 {count} 个房间专属 Agent。",
+  "Others collaborating in this room ({count})": "房间里还有 {count} 人正在协作。",
+  "Deleting rooms keeps agents outside this selection.": "删除房间时将保留未选中的 Agent。"
 }

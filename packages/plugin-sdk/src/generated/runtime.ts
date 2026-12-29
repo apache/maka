@@ -2903,6 +2903,15 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type AgentHomeRoomRef =
+  | {
+      kind: 'local';
+      roomSessionId: string;
+    }
+  | {
+      kind: 'joined';
+      membershipId: string;
+    };
 export type AgentWorkMode = 'delegated' | 'direct';
 export type SpaceId = string;
 export type PackageRef2 = string;
@@ -4022,7 +4031,7 @@ export type AgentMetadataResult =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentSessionAction = 'archive' | 'restore' | 'remove';
+export type AgentSessionAction = 'archive' | 'restore' | 'remove' | 'remove_keep_members';
 export type AgentSessionChanged =
   | {
       kind: 'changed';
@@ -8465,6 +8474,8 @@ export interface AgentList {
   titleQuery?: string;
 }
 export interface AgentCreate {
+  homeRoom?: AgentHomeRoomRef | null;
+  guestAgent?: boolean;
   hostCapabilities?: HostCapabilities;
   /**
    * Immutable memory privacy boundary; descendants inherit it.
@@ -8627,6 +8638,8 @@ export interface AgentScheduledSummary {
   title: string;
   sessionId: string;
   sessionTitle?: string | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   workspacePath: string;
   schedule: AgentScheduleSummary;
   timezone: string;
@@ -8759,6 +8772,9 @@ export interface RecallFact {
   updatedAt: number;
 }
 export interface AgentSession {
+  homeRoom?: AgentHomeRoomRef | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   hostCapabilities?: HostCapabilities;
   hostCapabilityCeiling?: HostCapabilities | null;
   incognito?: boolean;
@@ -9033,6 +9049,7 @@ export interface AgentDirectory {
 }
 export interface AgentMetadata {
   hostCapabilities?: HostCapabilities | null;
+  moveToConversations?: boolean;
   /**
    * Omission preserves the conversation's position in the catalog.
    */
@@ -9058,6 +9075,7 @@ export interface AgentSelectBackend {
   backend: AgentBackendPreference;
 }
 export interface AgentChangeSession {
+  confirmedMemberIds?: string[];
   sessionId: string;
   expectedRevision: number;
   action: AgentSessionAction;

@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} 件対応待ち",
   "Mute reminder": "通知を一時停止",
   "Unmute reminder": "通知を再開",
-  "Mark as done": "完了にする"
+  "Mark as done": "完了にする",
+  "This agent will run with full access.": "このエージェントはフルアクセス権限で実行されます。",
+  "Move to Conversations": "会話に移動",
+  "Moved “{title}” to Conversations": "「{title}」を会話に移動しました",
+  "Also archive this agent": "このエージェントもアーカイブ",
+  "Keep room agents in Conversations": "ルーム専用エージェントを会話に残す",
+  "Room agents that will also be deleted ({count})": "ルーム専用エージェントも {count} 件削除されます。",
+  "Others collaborating in this room ({count})": "このルームでは他に {count} 人が共同作業中です。",
+  "Create a new agent": "新しいエージェントを作成",
+  "Undo": "取り消す",
+  "Back to {name}": "{name} に戻る",
+  "Archived “{title}”": "「{title}」をアーカイブしました",
+  "Search chats": "会話を検索"
 }

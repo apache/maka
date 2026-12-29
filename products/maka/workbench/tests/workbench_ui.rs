@@ -28,6 +28,8 @@ mod baka_root_quick_terminal;
 mod baka_workbench;
 #[path = "workbench_ui/channel_settings_hub.rs"]
 mod channel_settings_hub;
+#[path = "workbench_ui/compact_stage_image_preview.rs"]
+mod compact_stage_image_preview;
 #[path = "workbench_ui/composer_paste.rs"]
 mod composer_paste;
 #[path = "workbench_ui/composer_selection.rs"]
@@ -60,6 +62,8 @@ mod memory_tool_cards;
 mod model_share_ui;
 #[path = "workbench_ui/notes_plugin_bundle_load.rs"]
 mod notes_plugin_bundle_load;
+#[path = "workbench_ui/panel_toggle_symmetry.rs"]
+mod panel_toggle_symmetry;
 #[path = "workbench_ui/pdf_viewer.rs"]
 mod pdf_viewer;
 #[path = "workbench_ui/permission_settings_copy_path.rs"]

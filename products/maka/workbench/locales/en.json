@@ -1977,6 +1977,7 @@
   "New role from current settings": "New role from current settings",
   "New room": "New room",
   "New tab": "New tab",
+  "New tab…": "New tab…",
   "New template": "New template",
   "New terminal": "New terminal",
   "Newer messages": "Newer messages",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "Recorded turn",
   "Recorded write": "Recorded write",
   "Recording": "Recording",
+  "Live transcript": "Live transcript",
   "Recording answer…": "Recording answer…",
   "Recording finished": "Recording finished",
   "Recover original": "Recover original",
@@ -5312,6 +5314,7 @@
   "Your call": "Your call",
   "Accept all": "Accept all",
   "Open task board": "Open task board",
+  "Close task board": "Close task board",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Accept all {section} tasks",
   "Could not accept {failed} of {total} tasks: {reason}": "Could not accept {failed} of {total} tasks: {reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "Toggle right panel",
   "Appearance…": "Appearance…",
   "Start over…": "Start over…",
-  "Live transcript": "Live transcript"
+  "This agent will run with full access.": "This agent will run with full access.",
+  "Move to Conversations": "Move to Conversations",
+  "Moved “{title}” to Conversations": "Moved “{title}” to Conversations",
+  "Also archive this agent": "Also archive this agent",
+  "Keep room agents in Conversations": "Keep room agents in Conversations",
+  "Room agents that will also be deleted ({count})": "Room agents that will also be deleted ({count})",
+  "Others collaborating in this room ({count})": "Others collaborating in this room ({count})",
+  "Deleting rooms keeps agents outside this selection.": "Deleting rooms keeps agents outside this selection."
 }

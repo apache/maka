@@ -1977,6 +1977,7 @@
   "New role from current settings": "Nuovo ruolo dalle impostazioni correnti",
   "New room": "Nuova stanza",
   "New tab": "Nuova scheda",
+  "New tab…": "Nuova scheda…",
   "New template": "Nuovo modello",
   "New terminal": "Nuovo terminale",
   "Newer messages": "Messaggi più recenti",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "Turno registrato",
   "Recorded write": "Scrittura registrata",
   "Recording": "Registrazione",
+  "Live transcript": "Trascrizione in tempo reale",
   "Recording answer…": "Registrazione risposta…",
   "Recording finished": "Registrazione terminata",
   "Recover original": "Recupera originale",
@@ -5312,6 +5314,7 @@
   "Your call": "Decidi tu",
   "Accept all": "Accetta tutto",
   "Open task board": "Apri bacheca attività",
+  "Close task board": "Chiudi bacheca attività",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Accetta tutte le attività in {section}",
   "Could not accept {failed} of {total} tasks: {reason}": "Impossibile accettare {failed} attività su {total}: {reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "Mostra o nascondi pannello destro",
   "Appearance…": "Aspetto…",
   "Start over…": "Ricomincia…",
-  "Live transcript": "Trascrizione in tempo reale"
+  "This agent will run with full access.": "Questo agente verrà eseguito con accesso completo.",
+  "Move to Conversations": "Sposta in Conversazioni",
+  "Moved “{title}” to Conversations": "«{title}» spostato in Conversazioni",
+  "Also archive this agent": "Archivia anche questo agente",
+  "Keep room agents in Conversations": "Mantieni gli agenti della stanza in Conversazioni",
+  "Room agents that will also be deleted ({count})": "Agenti della stanza che verranno eliminati insieme alla stanza ({count})",
+  "Others collaborating in this room ({count})": "Altre persone che collaborano in questa stanza ({count})",
+  "Deleting rooms keeps agents outside this selection.": "Eliminando le stanze, gli agenti non selezionati verranno conservati."
 }

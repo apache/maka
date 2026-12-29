@@ -111,6 +111,28 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
     let workspace = directory.join("activation-workspace");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("proof.txt"), "saved workspace").unwrap();
+    for args in [
+        &["init", "--template=", "-b", "capsule"][..],
+        &["add", "proof.txt"],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=compat@example.org",
+            "commit",
+            "-m",
+            "before upgrade",
+        ],
+    ] {
+        let result = std::process::Command::new("git")
+            .current_dir(&workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
     let mut run = build_command(bin, dirs);
     run.args(["activation", "run", "--state-root"])
         .arg(directory.join("activation-state"))
@@ -120,7 +142,7 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
         .arg(config)
         .arg("--repository")
         .arg(directory.join("activation-repository"));
-    let output = invoke(run,&json!({"schemaVersion":1,"activationId":Uuid::new_v4(),"agentId":Uuid::new_v4(),"start":{"kind":"new"},"stimulus":{"kind":"message","text":"Save compatibility state"},"timeoutMillis":30_000,"tokenBudget":10_000,"permissions":{"access":"danger_full_access","requestPermissions":false},"ceiling":{"sandbox":{"kind":"disabled"},"tools":["Read"]},"tools":["Read"],"acceptExternalWritersRisk":true})).await;
+    let output = invoke(run,&json!({"schemaVersion":1,"activationId":Uuid::new_v4(),"agentId":Uuid::new_v4(),"start":{"kind":"new"},"stimulus":{"kind":"message","text":"Save compatibility state"},"timeoutMillis":30_000,"tokenBudget":10_000,"permissions":{"access":"danger_full_access","requestPermissions":false},"ceiling":{"sandbox":{"kind":"disabled"},"tools":["Read"]},"tools":["Read"],"acceptExternalWritersRisk":true,"includeGit":true})).await;
     let query = output
         .iter()
         .find(|e| e["type"] == "publication_prepared")
@@ -213,4 +235,19 @@ pub async fn verify(bin: &Path, directory: &Path, dirs: &EnvDirs, saved: &Capsul
     )
     .await;
     assert_eq!(json!(loaded), record["request"]["tools"]);
+    if request["includeGit"] == true {
+        let project = std::fs::read_dir(workspace)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let log = std::process::Command::new("git")
+            .current_dir(project)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert!(log.status.success(), "{log:?}");
+        assert_eq!(log.stdout, b"before upgrade\n");
+    }
 }

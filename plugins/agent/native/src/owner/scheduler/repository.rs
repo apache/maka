@@ -886,6 +886,8 @@ impl Saved {
             title: self.plan.task.title.clone(),
             session_id: target.session_id.clone(),
             session_title: None,
+            home_room_title: None,
+            home_room_session_id: None,
             workspace_path: target.workspace.path.clone(),
             schedule: ScheduleSummary::from(&self.plan.task.schedule),
             timezone: self.plan.timezone.clone(),

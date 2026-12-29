@@ -52,6 +52,111 @@ async fn wait_for_condition(label: &str, mut check: impl AsyncFnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn room_agents_stay_hidden_until_direct_message_pin_or_explicit_move() {
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { reply("ok") }).await;
+    let fx = Boundary::open_with(
+        mock,
+        false,
+        "read_only",
+        Some(crate::owner::SandboxMode::ReadOnly),
+    )
+    .await;
+    let room = fx
+        .mutate(
+            "create",
+            json!({
+                "kind": "room", "title": "Team", "labels": [],
+                "workspace": {"kind": "directory", "path": fx.ws_path}
+            }),
+        )
+        .await;
+    let room_id = room["session"]["id"].as_str().unwrap();
+    let home = json!({"kind": "local", "roomSessionId": room_id});
+    let create = async |title: &str, mut input: Value| {
+        input["title"] = json!(title);
+        input["labels"] = json!([]);
+        input["backend"] = fx.backend();
+        input["workspace"] = json!({"kind": "session", "sessionId": room_id});
+        let created = fx.mutate("create", input).await;
+        assert_eq!(created["kind"], "created", "{created}");
+        created["session"].clone()
+    };
+    let existing = create("Existing", json!({})).await;
+    assert_eq!(existing["permissions"]["access"], "read_only");
+    let dm = create("Direct", json!({"homeRoom": home})).await;
+    let pin = create("Pin", json!({"homeRoom": home})).await;
+    let moved = create("Move", json!({"homeRoom": home})).await;
+    assert_eq!(dm["permissions"]["access"], "danger_full_access");
+    assert!(dm["parentSessionId"].is_null());
+    let joined = fx
+        .mutate(
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": {"kind": "add_members", "memberSessionIds": [
+                    existing["id"], dm["id"], pin["id"], moved["id"]
+                ]}
+            }),
+        )
+        .await;
+    assert_eq!(joined["added"].as_array().unwrap().len(), 4, "{joined}");
+    let posted = fx
+        .mutate(
+            "send",
+            json!({"sessionId": room_id, "message": "Room task", "mentions": [dm["id"]]}),
+        )
+        .await;
+    let delivery = &posted["deliveries"][0];
+    assert_eq!(delivery["kind"], "accepted", "{posted}");
+    let dm_id = dm["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), fx.wait_done(dm_id, delivery))
+        .await
+        .expect("room task completed");
+    let update = async |session: &Value, mut fields: Value| {
+        fields["sessionId"] = session["id"].clone();
+        fields["expectedRevision"] = session["revision"].clone();
+        fields["labels"] = json!(["team"]);
+        fields["title"] = session["title"].clone();
+        let result = fx.mutate("metadata", fields).await;
+        assert_eq!(result["kind"], "committed", "{result}");
+        result["session"].clone()
+    };
+    let unpinned = update(&pin, json!({"pinned": false})).await;
+    assert_eq!(unpinned["labels"], json!(["team"]));
+    assert_eq!(unpinned["homeRoom"], home);
+    let roots = async || {
+        fx.query(
+            "list",
+            json!({"kind": "agent", "filter": "all", "rootsOnly": true, "position": {"kind": "start"}}),
+        )
+        .await
+    };
+    let before = roots().await;
+    assert_eq!(before["sessions"].as_array().unwrap().len(), 1, "{before}");
+    assert_eq!(before["sessions"][0]["id"], existing["id"]);
+
+    let pinned = update(&unpinned, json!({"pinned": true})).await;
+    let unpinned = update(&pinned, json!({"pinned": false})).await;
+    assert!(unpinned.get("homeRoom").is_none());
+    let promoted = update(&moved, json!({"moveToConversations": true})).await;
+    assert!(promoted.get("homeRoom").is_none());
+    assert!(!promoted["pinned"].as_bool().unwrap());
+    let sent = fx.send(dm_id, json!("Private question")).await;
+    let after = roots().await;
+    let sessions = after["sessions"].as_array().unwrap();
+    for agent in [&existing, &dm, &pin, &moved] {
+        let session = sessions.iter().find(|s| s["id"] == agent["id"]).unwrap();
+        assert!(session.get("homeRoom").is_none(), "{session}");
+    }
+    let guest = create("Guest", json!({"guestAgent": true})).await;
+    assert_eq!(guest["permissions"]["access"], "danger_full_access");
+    tokio::time::timeout(Duration::from_secs(15), fx.wait_done(dm_id, &sent))
+        .await
+        .expect("private message completed");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
 async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_retract_or_reenable()
 {
     let held_calls = Arc::new(AtomicUsize::new(0));

@@ -22,6 +22,8 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreOperation {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_git: bool,
     pub operation: Uuid,
     pub fingerprint: String,
     pub revision: Revision,

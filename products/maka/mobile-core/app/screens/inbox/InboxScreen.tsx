@@ -363,7 +363,7 @@ export function InboxScreen(props: {
                     <View>
                       <GroupRow
                         title={item().sessionTitle}
-                        subtitle={[item().hostName, item().workspaceName]
+                        subtitle={[item().homeRoomTitle, item().hostName, item().workspaceName]
                           .filter(Boolean)
                           .join(' · ')}
                         accessibilityLabel={tr('Open Conversation') + ' · ' + item().sessionTitle}

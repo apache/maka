@@ -22,6 +22,8 @@ import type {
   AgentRecallPassage,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { sessionKey } from './scopedRoots.ts';
+import type { RecallAnchor } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { hiddenInConversations } from './sessionNesting.ts';
 import type { BrowserProject } from './browsing';
 import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
@@ -263,7 +265,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
         (row.session.activity === 'waiting' || Boolean(row.session.hasUnread))
       );
     }
-    return !row.session.archived;
+    return !row.session.archived && !hiddenInConversations(row.session);
   });
 
   for (const row of filteredRemoteRows) {
@@ -797,7 +799,8 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
           (localRootId === null || row.ref.rootId !== localRootId) &&
           (computerFilter === null || row.ref.rootId === computerFilter) &&
           !row.session.pinned &&
-          !row.session.archived,
+          !row.session.archived &&
+          !hiddenInConversations(row.session),
       )
       .map((row) => remoteRowKey(row.ref));
 
@@ -1023,12 +1026,22 @@ export type RecallResult =
   | { kind: 'title'; session: AgentSession }
   | { kind: 'passage'; passage: AgentRecallPassage };
 
-export function recallDestination(rootId: string, result: RecallResult) {
+export function recallDestination(
+  rootId: string,
+  result: RecallResult,
+): {
+  ref: ScopedSessionRef;
+  homeRoomSessionId?: string;
+  anchor?: RecallAnchor;
+} {
   const session = result.kind === 'title' ? result.session : result.passage.session;
   const ref: ScopedSessionRef = { rootId, sessionId: session.id, kind: session.kind };
-  if (result.kind === 'title') return { ref };
+  const target = session.homeRoomSessionId
+    ? { ref, homeRoomSessionId: session.homeRoomSessionId }
+    : { ref };
+  if (result.kind === 'title') return target;
   const { anchorMessageId, anchorPosition, through } = result.passage;
-  return { ref, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
+  return { ...target, anchor: { messageId: anchorMessageId, position: anchorPosition, through } };
 }
 
 export function resolveMultiComputerTargetRoot(input: ComputerTarget): string | null {

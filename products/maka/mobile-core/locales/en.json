@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} needs you",
   "Mute reminder": "Mute reminder",
   "Unmute reminder": "Unmute reminder",
-  "Mark as done": "Mark as done"
+  "Mark as done": "Mark as done",
+  "This agent will run with full access.": "This agent will run with full access.",
+  "Move to Conversations": "Move to Conversations",
+  "Moved “{title}” to Conversations": "Moved “{title}” to Conversations",
+  "Also archive this agent": "Also archive this agent",
+  "Keep room agents in Conversations": "Keep room agents in Conversations",
+  "Room agents that will also be deleted ({count})": "Room agents that will also be deleted ({count})",
+  "Others collaborating in this room ({count})": "Others collaborating in this room ({count})",
+  "Create a new agent": "Create a new agent",
+  "Undo": "Undo",
+  "Back to {name}": "Back to {name}",
+  "Archived “{title}”": "Archived “{title}”",
+  "Search chats": "Search chats"
 }

@@ -372,6 +372,98 @@ async fn work_facts_admission_survives_lost_receipt_and_crash() {
 }
 
 #[tokio::test]
+async fn joined_agent_stays_hidden_only_for_wakes_from_its_own_root_and_room() {
+    use maka_agent_facts::room::RoomAuthor;
+    use maka_agent_state::room::guest::{BeginJoin, Change as GuestChange, Home, Update};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let data = root.data_writer().unwrap();
+    let owner: RunOwner =
+        serde_json::from_value(json!({"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]}))
+            .unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    for (id, home_room, other_root, other_room) in [
+        ("s_one", "team", "other", "team"),
+        ("s_two", "project", "home", "other"),
+    ] {
+        root.create_session(id, id, &json!({"title":id}), 1000)
+            .await
+            .unwrap();
+        let join = data
+            .write(BeginJoin {
+                home: Home {
+                    peer_id: "peer".into(),
+                    root_id: "home".into(),
+                },
+                invite_id: id.into(),
+                room_id: home_room.into(),
+                room_title: "Team".into(),
+                home_name: "Home".into(),
+                mode: "collaborate".into(),
+                routes_json: "{}".into(),
+                local_session_id: Some(id.into()),
+                human_display_name: "Alice".into(),
+                at: 1001,
+            })
+            .await
+            .unwrap();
+        data.write(Update {
+            membership_id: format!("seat_{id}"),
+            change: GuestChange::Activate {
+                new_agent: true,
+                join_id: join.join_id,
+                routes_json: None,
+            },
+            at: 1002,
+        })
+        .await
+        .unwrap();
+        let wake = async |root: &str, room: &str| {
+            let message_id = Uuid::new_v4().to_string();
+            let (spec, input) = material(
+                &owner,
+                id,
+                Trigger::Message {
+                    message_id: message_id.clone(),
+                },
+            );
+            let origin = MessageOrigin::Room {
+                root_id: Some(root.into()),
+                session_id: room.into(),
+                message_id: message_id.clone(),
+                author: RoomAuthor::RemoteHuman {
+                    root_id: root.into(),
+                },
+                reply_to: None,
+                mentions: vec![],
+                hop_count: Some(1),
+            };
+            enqueue(
+                &store,
+                spec,
+                input,
+                &message_id,
+                (Some(origin), Placement::Followup),
+            )
+            .await;
+            catalog.record(id).await.unwrap().unwrap()
+        };
+        let own = wake("home", home_room).await;
+        assert_eq!(
+            own.home_room.unwrap().session_id,
+            format!("maka://root/home/session/{home_room}")
+        );
+        let reused = wake(other_root, other_room).await;
+        assert!(
+            reused.metadata.configuration.get("homeRoom").is_none(),
+            "{id}"
+        );
+        assert!(reused.metadata.revision > own.metadata.revision);
+    }
+}
+
+#[tokio::test]
 async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() {
     let temp = tempfile::tempdir().unwrap();
     let (root, store) = open_store(temp.path()).await;

@@ -300,6 +300,28 @@ async fn activation_continues_after_tools_without_source_roots_or_repeating_work
         );
         assert_eq!(events(&output)[0]["publication"]["head"], expected);
     }
+    let mut git_request = input.clone();
+    git_request["activationId"] = json!(Uuid::new_v4());
+    git_request["includeGit"] = json!(true);
+    let parent = env.base_dir().join("git-required");
+    std::fs::create_dir(&parent).unwrap();
+    let rejected = run(
+        command(
+            &env,
+            &env.base_dir().join("git-required-state"),
+            &parent,
+            &config,
+            &repository,
+        ),
+        &git_request,
+    )
+    .await;
+    assert_eq!(
+        terminal(&rejected),
+        json!({"status":"fatal_failure","reason":"checkpoint_does_not_include_git"})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
     input["tools"] = json!(["MissingTool"]);
     input["ceiling"]["tools"] = input["tools"].clone();
     let workspace = env.base_dir().join("missing-tool-parent");
@@ -1178,4 +1200,252 @@ async fn activation_publication_replay_never_certifies_an_unconfirmed_environmen
     )
     .await;
     assert_eq!(terminal(&stopped), result);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let result = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "user.name=Source",
+            "-c",
+            "user.email=source@example.org",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_reports_local_git_attributes_as_a_permanent_rejection() {
+    let mock = start_mock_ai(|_, _| {
+        TurnPlan::new()
+            .push_text("ready")
+            .with_usage(Usage::new(100, 20))
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let source = env.base_dir().join("project");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--template=", "-b", "main"]);
+    std::fs::write(source.join("proof"), "tracked").unwrap();
+    git(&source, &["add", "proof"]);
+    git(&source, &["commit", "-m", "base"]);
+    std::fs::create_dir_all(source.join(".git/info")).unwrap();
+    std::fs::write(source.join(".git/info/attributes"), "proof text").unwrap();
+    let mut input = request();
+    input["includeGit"] = json!(true);
+    let output = run(
+        command(
+            &env,
+            &env.base_dir().join("state"),
+            &source,
+            &config,
+            &env.base_dir().join("repository"),
+        ),
+        &input,
+    )
+    .await;
+    assert_eq!(
+        terminal(&output),
+        json!({"status":"fatal_failure","reason":"git_checkpoint_attributes_unsupported"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_preserves_git_staging_and_republishes_a_local_commit() {
+    use std::fs;
+    let calls = AtomicUsize::new(0);
+    let mock = start_mock_ai(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            let command = concat!(
+                "set -e; git status --porcelain=v1 -uall >.git/status; ",
+                "git diff --binary >.git/working; git diff --cached --binary >.git/staged; ",
+                "git -c user.name=Target -c user.email=target@example.org commit -m continued",
+            );
+            let code = format!(
+                "text(await tools.Shell({{command:{command:?},login:false,title:'Commit staged changes'}}));"
+            );
+            return TurnPlan::new()
+                .push_tool_call("git-commit", "exec", json!({"code":code,"yield_time_ms":15000}))
+                .finish(FinishReason::ToolCalls);
+        }
+        TurnPlan::new()
+            .push_text("ready")
+            .with_usage(Usage::new(100, 20))
+            .finish(FinishReason::Stop)
+    })
+    .await;
+    let mut env = TestEnv::new();
+    let config = env.init_root("config", &mock.base_url(), "danger-full-access");
+    let repository = env.base_dir().join("repository");
+    let source = env.base_dir().join("project-0");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--template=", "-b", "main"]);
+    git(&source, &["config", "core.filemode", "false"]);
+    git(&source, &["config", "core.autocrlf", "true"]);
+    fs::write(source.join("clean-crlf"), b"unchanged\r\n").unwrap();
+    git(&source, &["add", "clean-crlf"]);
+    let file = "lib.rs";
+    fs::write(source.join(file), "fn original() {}\n").unwrap();
+    fs::write(source.join("deleted"), "remove me").unwrap();
+    fs::write(source.join("renamed"), "move me").unwrap();
+    fs::write(source.join("ignored"), "tracked despite ignore rules").unwrap();
+    fs::write(source.join(".gitignore"), "ignored\n").unwrap();
+    git(
+        &source,
+        &[
+            "add",
+            "-f",
+            file,
+            "deleted",
+            "renamed",
+            "ignored",
+            ".gitignore",
+        ],
+    );
+    git(&source, &["commit", "-m", "base"]);
+    git(&source, &["checkout", "-b", "topic/local"]);
+    git(&source, &["commit", "--allow-empty", "-m", "unpushed"]);
+    git(&source, &["tag", "saved"]);
+    git(
+        &source,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://user:fixture-password@example.org/team/project.git?token=fixture",
+        ],
+    );
+    git(
+        &source,
+        &[
+            "config",
+            "remote.team/origin.url",
+            "git@example.org:relative/project.git",
+        ],
+    );
+    git(&source, &["config", "user.signingkey", "private-identity"]);
+    fs::create_dir_all(source.join(".git/hooks")).unwrap();
+    fs::write(source.join(".git/hooks/pre-commit"), "exit 1").unwrap();
+    fs::write(source.join(file), "fn staged() {}\n").unwrap();
+    git(&source, &["add", file]);
+    git(&source, &["mv", "renamed", "moved"]);
+    fs::write(source.join(file), "fn working() {}\n").unwrap();
+    fs::remove_file(source.join("deleted")).unwrap();
+    fs::write(source.join("notes.txt"), "untouched").unwrap();
+    let saved = git(&source, &["rev-parse", "HEAD"]);
+    let changes = [
+        (
+            "status",
+            git(&source, &["status", "--porcelain=v1", "-uall"]),
+        ),
+        ("staged", git(&source, &["diff", "--cached", "--binary"])),
+        ("working", git(&source, &["diff", "--binary"])),
+    ];
+    let mut input = request();
+    input["includeGit"] = json!(true);
+    input["tools"] = json!(["Shell"]);
+    input["ceiling"]["tools"] = input["tools"].clone();
+    let mut next = String::new();
+    for n in 0..3 {
+        let state = env.base_dir().join(format!("state-{n}"));
+        let parent = env.base_dir().join(format!("project-{n}"));
+        fs::create_dir_all(&parent).unwrap();
+        let output = run(command(&env, &state, &parent, &config, &repository), &input).await;
+        let outcome = terminal(&output);
+        assert_eq!(
+            outcome["status"],
+            "completed",
+            "worker {n}: {outcome} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let identity = events(&output)
+            .into_iter()
+            .find(|e| e["type"] == "session_ready")
+            .unwrap()["binding"]["identity"]
+            .clone();
+        input["activationId"] = json!(Uuid::new_v4());
+        input["start"] = json!({"kind":"resume","identity":identity,"revision":outcome["checkpoint"]["revision"]});
+        if n > 0 {
+            let path = fs::read_dir(&parent)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            if n == 1 {
+                for (name, expected) in &changes {
+                    assert_eq!(
+                        &fs::read_to_string(path.join(".git").join(name)).unwrap(),
+                        expected
+                    );
+                }
+                next = git(&path, &["rev-parse", "HEAD"]);
+                assert_ne!(next, saved);
+            }
+            assert_eq!(git(&path, &["rev-parse", "HEAD"]), next);
+            assert_eq!(git(&path, &["rev-parse", "HEAD^"]), saved);
+            assert_eq!(git(&path, &["rev-parse", "saved"]), saved);
+            assert_eq!(git(&path, &["branch", "--show-current"]), "topic/local\n");
+            assert_eq!(
+                git(&path, &["show", &format!("HEAD:{file}")]),
+                "fn staged() {}\n"
+            );
+            assert_eq!(git(&path, &["diff", "--binary"]), changes[2].1);
+            assert_eq!(git(&path, &["log", "-1", "--format=%an"]), "Target\n");
+            assert_eq!(
+                fs::read_to_string(path.join("notes.txt")).unwrap(),
+                "untouched"
+            );
+            assert_eq!(
+                git(&path, &["config", "--local", "core.filemode"]),
+                "false\n"
+            );
+            assert_eq!(
+                git(&path, &["config", "--local", "core.autocrlf"]),
+                "true\n"
+            );
+            assert!(!path.join(".git/hooks/pre-commit").exists());
+            let settings = fs::read_to_string(path.join(".git/config")).unwrap();
+            assert!(settings.contains("https://example.org/team/project.git"));
+            assert_eq!(
+                git(&path, &["remote", "get-url", "team/origin"]),
+                "git@example.org:relative/project.git\n"
+            );
+            assert!(!settings.contains("fixture") && !settings.contains("private-identity"));
+        }
+        fs::remove_dir_all(state).unwrap();
+        fs::remove_dir_all(parent).unwrap();
+    }
+    input.as_object_mut().unwrap().remove("includeGit");
+    let parent = env.base_dir().join("omitted");
+    fs::create_dir(&parent).unwrap();
+    let output = run(
+        command(
+            &env,
+            &env.base_dir().join("state-omitted"),
+            &parent,
+            &config,
+            &repository,
+        ),
+        &input,
+    )
+    .await;
+    assert!(fs::read_dir(&parent).unwrap().next().is_none());
+    assert_eq!(
+        terminal(&output)["reason"],
+        "git_checkpoint_requires_include_git"
+    );
+    assert!(
+        !events(&output)
+            .iter()
+            .any(|event| event["type"] == "session_ready")
+    );
 }

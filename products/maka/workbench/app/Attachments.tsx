@@ -686,6 +686,7 @@ export function DraftAttachments(props: {
                           box={thumbBox()}
                           source={{ kind: 'attachment-image', read }}
                           uri={owner.imageUri(read)}
+                          title={original.name}
                           label={tr('Open attachment {name}', { name: original.name })}
                           tooltip={`${original.name}\n${size(original.bytes)}`}
                           preview={props.preview}
@@ -880,6 +881,7 @@ export function HistoryAttachments(props: {
                   compact
                   source={{ kind: 'attachment-image', read }}
                   uri={host.assetUri(immutableAsset('attachment-image', read))}
+                  title={original.name}
                   label={tr('Open attachment {name}', { name: original.name })}
                   tooltip={`${original.name}\n${size(original.bytes)}`}
                   preview={props.preview}
@@ -970,6 +972,7 @@ export function ArtifactAttachments(props: {
                   box={thumbBox()}
                   source={{ kind: 'attachment-image', read }}
                   uri={host.assetUri(immutableAsset('attachment-image', read))}
+                  title={original.name}
                   label={tr('Open attachment {name}', { name: original.name })}
                   tooltip={`${original.name}\n${size(original.bytes)} · ${original.kind}`}
                   preview={(img) => props.preview?.(img)}

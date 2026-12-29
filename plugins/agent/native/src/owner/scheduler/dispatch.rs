@@ -850,6 +850,7 @@ impl Owner {
                     &StoredSessionConfiguration {
                         incognito: self.session(source_session).await?.configuration.incognito,
                         parent_session_id: Some(source_session.clone()),
+                        home_room: None,
                         backend: None,
                         compaction_prompt: None,
                         system_prompt: None,

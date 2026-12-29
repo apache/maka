@@ -1977,6 +1977,7 @@
   "New role from current settings": "Novo papel a partir das configurações atuais",
   "New room": "Nova sala",
   "New tab": "Nova aba",
+  "New tab…": "Nova aba…",
   "New template": "Novo modelo",
   "New terminal": "Novo terminal",
   "Newer messages": "Mensagens mais recentes",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "Turno registrado",
   "Recorded write": "Gravação registrada",
   "Recording": "Gravando",
+  "Live transcript": "Transcrição ao vivo",
   "Recording answer…": "Registrando resposta…",
   "Recording finished": "Gravação concluída",
   "Recover original": "Recuperar original",
@@ -5312,6 +5314,7 @@
   "Your call": "Sua vez",
   "Accept all": "Aceitar tudo",
   "Open task board": "Abrir quadro de tarefas",
+  "Close task board": "Fechar quadro de tarefas",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Aceitar todas as tarefas em {section}",
   "Could not accept {failed} of {total} tasks: {reason}": "Não foi possível aceitar {failed} de {total} tarefas: {reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "Alternar painel direito",
   "Appearance…": "Aparência…",
   "Start over…": "Recomeçar…",
-  "Live transcript": "Transcrição ao vivo"
+  "This agent will run with full access.": "Este agente será executado com acesso total.",
+  "Move to Conversations": "Mover para Conversas",
+  "Moved “{title}” to Conversations": "“{title}” foi movido para Conversas",
+  "Also archive this agent": "Arquivar também este agente",
+  "Keep room agents in Conversations": "Manter os agentes da sala em Conversas",
+  "Room agents that will also be deleted ({count})": "Agentes da sala que também serão excluídos ({count})",
+  "Others collaborating in this room ({count})": "Outras pessoas colaborando nesta sala ({count})",
+  "Deleting rooms keeps agents outside this selection.": "Ao excluir salas, os agentes não selecionados serão mantidos."
 }

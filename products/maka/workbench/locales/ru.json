@@ -1977,6 +1977,7 @@
   "New role from current settings": "Новая роль из текущих настроек",
   "New room": "Новая комната",
   "New tab": "Новая вкладка",
+  "New tab…": "Новая вкладка…",
   "New template": "Новый шаблон",
   "New terminal": "Новый терминал",
   "Newer messages": "Более новые сообщения",
@@ -2576,6 +2577,7 @@
   "Recorded turn": "Записанный ход",
   "Recorded write": "Записанное изменение",
   "Recording": "Запись",
+  "Live transcript": "Транскрипция в реальном времени",
   "Recording answer…": "Запись ответа…",
   "Recording finished": "Запись завершена",
   "Recover original": "Восстановить исходное",
@@ -5312,6 +5314,7 @@
   "Your call": "Вам решать",
   "Accept all": "Принять все",
   "Open task board": "Открыть доску задач",
+  "Close task board": "Закрыть доску задач",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Принять все задачи в разделе «{section}»",
   "Could not accept {failed} of {total} tasks: {reason}": "Не удалось принять {failed} из {total} задач: {reason}",
@@ -5320,5 +5323,12 @@
   "Toggle right panel": "Показать или скрыть правую панель",
   "Appearance…": "Внешний вид…",
   "Start over…": "Начать заново…",
-  "Live transcript": "Транскрипция в реальном времени"
+  "This agent will run with full access.": "Этот агент будет работать с полным доступом.",
+  "Move to Conversations": "Переместить в диалоги",
+  "Moved “{title}” to Conversations": "«{title}» перемещено в диалоги",
+  "Also archive this agent": "Также архивировать этого агента",
+  "Keep room agents in Conversations": "Оставить агентов комнаты в диалогах",
+  "Room agents that will also be deleted ({count})": "Агенты комнаты, которые также будут удалены ({count})",
+  "Others collaborating in this room ({count})": "Другие участники, работающие в комнате ({count})",
+  "Deleting rooms keeps agents outside this selection.": "При удалении комнат невыбранные агенты сохранятся."
 }

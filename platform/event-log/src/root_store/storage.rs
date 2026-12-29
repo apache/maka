@@ -1846,7 +1846,11 @@ fn expand_manifest_strict(
                 ws.inventory.digest
             )
         })?;
-        let entries = read_inventory(BufReader::new(inv_file)).map_err(|err| {
+        let entries = read_inventory(
+            BufReader::new(inv_file),
+            crate::checkpoints::workspace::InventoryUse::Verify,
+        )
+        .map_err(|err| {
             format!(
                 "failed to parse live checkpoint inventory {}: {err}",
                 ws.inventory.digest

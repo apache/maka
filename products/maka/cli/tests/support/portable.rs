@@ -124,6 +124,7 @@ pub(super) async fn advance_during_export(
             &root,
             &source,
             revision,
+            false,
             PausedSink {
                 started: Some(started),
                 resume: paused,

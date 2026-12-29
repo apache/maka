@@ -169,6 +169,7 @@ impl Owner {
                     .map_err(|e| e.to_string())?
                     .ok_or("agent_session_unavailable")?;
                 let input = ChangeSession {
+                    confirmed_member_ids: Vec::new(),
                     session_id: target.session.clone(),
                     expected_revision: record.metadata.revision,
                     action: SessionAction::Archive,

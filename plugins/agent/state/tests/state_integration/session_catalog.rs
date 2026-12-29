@@ -810,6 +810,293 @@ async fn establish_pending_interactions(
 }
 
 #[tokio::test]
+async fn room_home_hides_only_bound_unpinned_agents_and_surfaces_pending_questions() {
+    use maka_agent_facts::room::RoomParticipantActivity;
+    use maka_agent_state::{
+        room::RoomStore,
+        session_catalog::{ActivityFilter, HomeRoom},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let conversations = Filter {
+        room: Some(false),
+        ..root_filter()
+    };
+    create_session(&root, "s_room", "Team", 100, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+    create_session(&root, "s_existing", "Existing", 110, None).await;
+    for (id, pinned) in [("s_created", false), ("s_pinned", true)] {
+        let cfg = json!({
+            "title": id, "pinned": pinned,
+            "homeRoom": {"kind":"local", "roomSessionId":"s_room"}
+        });
+        root.create_session(id, id, &cfg, 120).await.unwrap();
+    }
+    assert_eq!(
+        profile_ids(&catalog, conversations.clone()).await,
+        ["s_pinned", "s_created", "s_existing"]
+    );
+    data.write(rooms.add_members_statement(
+        "s_room".into(),
+        vec!["s_created".into(), "s_existing".into(), "s_pinned".into()],
+        UnixMillis(130),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, conversations.clone()).await,
+        ["s_pinned", "s_existing"]
+    );
+    let search = CatalogScope::Owned {
+        id_prefix: "s_".into(),
+        selection: maka_event_log::sessions::CatalogSelection::All,
+        title_query: "created".into(),
+    };
+    let found = catalog
+        .page(search, None, Position::Start, conversations.clone(), 1)
+        .await
+        .unwrap();
+    assert_eq!(found.sessions[0].metadata.id, "s_created");
+    let expected = Some(HomeRoom {
+        session_id: "s_room".into(),
+        title: "Team".into(),
+    });
+    assert_eq!(found.sessions[0].home_room, expected);
+    let metadata = catalog
+        .metadata_batch(vec!["s_created".into()])
+        .await
+        .unwrap();
+    assert_eq!(metadata[0].home_room, expected);
+
+    establish_pending_interactions(&store, &owner, "s_created", &["question"], 200).await;
+    let page = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            conversations.clone(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.pending_session_count, 1);
+    assert_eq!(page.sessions.len(), 2);
+    let needs = Filter {
+        activity: ActivityFilter::NeedsYou,
+        ..conversations.clone()
+    };
+    assert_only_needs_you(&catalog, needs, "s_created").await;
+    let room = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(room.room_activity, RoomParticipantActivity::Waiting);
+    root.set_session_archived::<serde_json::Value>("s_room", true, 300)
+        .await
+        .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, conversations).await,
+        ["s_pinned", "s_created", "s_existing"]
+    );
+    assert_eq!(
+        catalog
+            .record("s_created")
+            .await
+            .unwrap()
+            .unwrap()
+            .home_room,
+        None
+    );
+}
+
+#[tokio::test]
+async fn joined_home_tracks_activity_and_revocation_restores_the_local_conversation() {
+    use maka_agent_facts::room::RoomParticipantActivity;
+    use maka_agent_state::{
+        room::guest::{ActiveRooms, BeginJoin, Change as GuestChange, Home, Update},
+        session_catalog::{ActivityFilter, HomeRoom},
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    create_session(&root, "s_existing", "Existing", 100, None).await;
+    create_session(&root, "s_guest", "Guest", 110, None).await;
+    let join = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer".into(),
+                root_id: "remote".into(),
+            },
+            invite_id: "invite".into(),
+            room_id: "team".into(),
+            room_title: "Team".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: "{}".into(),
+            local_session_id: Some("s_guest".into()),
+            human_display_name: "Alice".into(),
+            at: 120,
+        })
+        .await
+        .unwrap();
+    let update = |change, at| Update {
+        membership_id: "seat".into(),
+        change,
+        at,
+    };
+    data.write(update(
+        GuestChange::Activate {
+            new_agent: true,
+            join_id: join.join_id,
+            routes_json: None,
+        },
+        130,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(profile_ids(&catalog, root_filter()).await, ["s_existing"]);
+    let guest = catalog.record("s_guest").await.unwrap().unwrap();
+    assert_eq!(
+        guest.metadata.configuration["homeRoom"],
+        json!({"kind":"joined","membershipId":"seat"})
+    );
+    assert_eq!(
+        guest.home_room,
+        Some(HomeRoom {
+            session_id: "maka://root/remote/session/team".into(),
+            title: "Team".into(),
+        })
+    );
+    let active = || ActiveRooms {
+        owner: owner.clone(),
+        local_session: None,
+    };
+    assert!(data.query(active()).await.unwrap()[0].can_archive_agent);
+    let second = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "peer".into(),
+                root_id: "remote".into(),
+            },
+            invite_id: "invite2".into(),
+            room_id: "second".into(),
+            room_title: "Other".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: "{}".into(),
+            local_session_id: Some("s_guest".into()),
+            human_display_name: "Alice".into(),
+            at: 131,
+        })
+        .await
+        .unwrap();
+    data.write(Update {
+        membership_id: "second-seat".into(),
+        change: GuestChange::Activate {
+            new_agent: false,
+            join_id: second.join_id,
+            routes_json: None,
+        },
+        at: 132,
+    })
+    .await
+    .unwrap();
+    let shared = data.query(active()).await.unwrap();
+    assert_eq!(shared.len(), 2);
+    assert!(shared.iter().all(|room| !room.can_archive_agent));
+    data.write(Update {
+        membership_id: "second-seat".into(),
+        change: GuestChange::Revoke,
+        at: 133,
+    })
+    .await
+    .unwrap();
+    assert!(data.query(active()).await.unwrap()[0].can_archive_agent);
+    let run = admit_user_message(&store, &owner, "s_guest", "first", 140).await;
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Working
+    );
+    data.write(update(
+        GuestChange::LocalSession(Some("s_existing".into())),
+        142,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        ["s_guest", "s_existing"]
+    );
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Idle
+    );
+    data.write(update(GuestChange::Attach("s_guest".into()), 145))
+        .await
+        .unwrap();
+    assert_eq!(profile_ids(&catalog, root_filter()).await, ["s_existing"]);
+    let claim = store.claim(run).await.unwrap();
+    let head = maka_agent_state::Head::from(&store.frontier(run).await.unwrap());
+    let failed = Fact::RunTerminated {
+        terminal: Terminal::Failed,
+        diagnostic: Some("failed".into()),
+    };
+    store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(failed, UnixMillis(150))],
+            vec![],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Waiting
+    );
+    let needs = Filter {
+        activity: ActivityFilter::NeedsYou,
+        ..root_filter()
+    };
+    assert_only_needs_you(&catalog, needs.clone(), "s_guest").await;
+    let next = admit_user_message(&store, &owner, "s_guest", "second", 160).await;
+    terminate_run(&store, next, 170).await;
+    assert_eq!(
+        data.query(active()).await.unwrap()[0].activity,
+        RoomParticipantActivity::Idle
+    );
+    assert!(profile_ids(&catalog, needs).await.is_empty());
+
+    let before = catalog
+        .structure_revision(CatalogScope::Profile, root_filter())
+        .await
+        .unwrap();
+    let changes = store.subscribe().unwrap();
+    data.write(update(GuestChange::Revoke, 200)).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert_ne!(
+        before,
+        catalog
+            .structure_revision(CatalogScope::Profile, root_filter())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        ["s_guest", "s_existing"]
+    );
+    let restored = catalog.record("s_guest").await.unwrap().unwrap();
+    assert_eq!(restored.home_room, None);
+    assert_eq!(restored.status.latest.unwrap().run, next);
+}
+
+#[tokio::test]
 async fn pending_session_count_dedups_and_respects_prefix_archive_and_child_sessions() {
     let dir = tempdir().unwrap();
     let (root, store, owner) = open_test_root(dir.path()).await;
@@ -3697,6 +3984,7 @@ async fn guest_agent_binding_switch_cancels_pending_wakes_tags_target_and_reject
     data.write(GuestUpdate {
         membership_id: "m_guest_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         },
@@ -3782,6 +4070,7 @@ async fn unsettled_wake_sessions_skips_queue_when_empty_and_uses_covering_index(
     data.write(GuestUpdate {
         membership_id: "m_unsettled".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join.join_id,
             routes_json: None,
         },
@@ -3922,6 +4211,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_leave_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join1.join_id,
             routes_json: None,
         },
@@ -3992,6 +4282,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_other_room".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: join2.join_id,
             routes_json: None,
         },
@@ -4038,6 +4329,7 @@ async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoi
     data.write(GuestUpdate {
         membership_id: "m_rejoin_1".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: rejoin_shared_key.join_id,
             routes_json: None,
         },
@@ -4297,6 +4589,7 @@ async fn detach_removed_local_session_cleans_default_and_attached_guest_seats() 
     data.write(GuestUpdate {
         membership_id: "m_def".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: j1.join_id.clone(),
             routes_json: None,
         },
@@ -4326,6 +4619,7 @@ async fn detach_removed_local_session_cleans_default_and_attached_guest_seats() 
     data.write(GuestUpdate {
         membership_id: "m_att".into(),
         change: GuestChange::Activate {
+            new_agent: false,
             join_id: j2.join_id.clone(),
             routes_json: None,
         },

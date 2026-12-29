@@ -529,6 +529,15 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
+export type AgentCreateInput_AgentHomeRoomRef =
+  | {
+      kind: 'local';
+      roomSessionId: string;
+    }
+  | {
+      kind: 'joined';
+      membershipId: string;
+    };
 export type AgentCreateInput_AgentSessionKind = 'agent' | 'room';
 export type AgentCreateInput_AgentWorkMode = 'delegated' | 'direct';
 export type AgentCreateInput_SpaceId = string;
@@ -1211,6 +1220,7 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'missing'
   | 'effective'
   | 'pendingHost';
+export type AgentJoinedRoomsOutput_AgentRoomParticipantActivity = 'idle' | 'working' | 'waiting';
 export type AgentJoinedRoomsOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
 export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
@@ -2278,6 +2288,9 @@ export type AgentRoomInvitesOutput_AgentRoomInviteMode = 'collaborate' | 'chat_o
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'read_core';
+    }
+  | {
+      kind: 'preview_removal';
     }
   | {
       kind: 'set_layout';
@@ -3403,6 +3416,11 @@ export type AgentSessionManageOutput_AgentContinuationRejection =
   | 'safety_check_failed';
 export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
+      kind: 'removal_preview';
+      exclusiveSessionIds: string[];
+      externalHumanCount: number;
+    }
+  | {
       kind: 'core';
       core: AgentSessionManageOutput_RoomCore;
     }
@@ -3421,6 +3439,8 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
       kind: 'members_removed';
       removed: string[];
+      archived: string[];
+      promoted: string[];
     }
   | {
       kind: 'reaction_updated';
@@ -5641,6 +5661,8 @@ export interface ServiceMethods {
     create: {
       mode: 'mutation';
       input: {
+        homeRoom?: AgentCreateInput_AgentHomeRoomRef | null;
+        guestAgent?: boolean;
         hostCapabilities?: AgentCreateInput_HostCapabilities;
         /**
          * Immutable memory privacy boundary; descendants inherit it.
@@ -6296,6 +6318,7 @@ export interface ServiceMethods {
     joinRoom: {
       mode: 'mutation';
       input: {
+        newAgent?: boolean;
         uri: string;
         name: string;
         sessionId?: string | null;
@@ -6317,6 +6340,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         sessionId: string;
+        archiveAgent?: boolean;
       };
       output: boolean;
     };
@@ -6682,6 +6706,10 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         parent: string;
+        /**
+         * Permit materializing the repository history and index at this destination.
+         */
+        includeGit?: boolean;
       };
       output: {
         operation: string;
@@ -6823,6 +6851,10 @@ export interface ServiceMethods {
          * Workspace consistency guarantee; other applications are never fenced.
          */
         workspaceConsistency: AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency | null;
+        /**
+         * Explicitly include repository history and staged content in the workspace.
+         */
+        includeGit?: boolean;
       };
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
@@ -7159,6 +7191,7 @@ export interface ServiceMethods {
        * unchanged local Session. It never starts a model/tool call or rewinds history.
        */
       input: {
+        includeGit?: boolean;
         checkpoint: AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead;
         /**
          * Absolute parent path. The Host captures and validates its directory identity.
@@ -7225,6 +7258,11 @@ export interface ServiceMethods {
       };
       output:
         | {
+            kind: 'removal_preview';
+            exclusiveSessionIds: string[];
+            externalHumanCount: number;
+          }
+        | {
             kind: 'core';
             core: AgentRoomManageOutput_RoomCore;
           }
@@ -7243,6 +7281,8 @@ export interface ServiceMethods {
         | {
             kind: 'members_removed';
             removed: string[];
+            archived: string[];
+            promoted: string[];
           }
         | {
             kind: 'reaction_updated';
@@ -10485,6 +10525,10 @@ export interface AgentCheckpointReceiptInput_AgentCheckpointPublish {
    * Workspace consistency guarantee; other applications are never fenced.
    */
   workspaceConsistency: AgentCheckpointReceiptInput_AgentCheckpointWorkspaceConsistency | null;
+  /**
+   * Explicitly include repository history and staged content in the workspace.
+   */
+  includeGit?: boolean;
 }
 export interface AgentCheckpointReceiptOutput_OperationObservation {
   reference: AgentCheckpointReceiptOutput_RecoveryRef;
@@ -11433,6 +11477,8 @@ export interface AgentHostPermissionsOutput_HostGrantState {
   state: AgentHostPermissionsOutput_HostPermissionState;
 }
 export interface AgentJoinedRoomsOutput_AgentJoinedRoomSummary {
+  canArchiveAgent?: boolean;
+  activity: AgentJoinedRoomsOutput_AgentRoomParticipantActivity;
   sessionId: string;
   membershipId: string;
   title: string;
@@ -12359,6 +12405,7 @@ export interface AgentSessionCheckpointRestoreReceiptInput_RecoveryContract {
  * unchanged local Session. It never starts a model/tool call or rewinds history.
  */
 export interface AgentSessionCheckpointRestoreReceiptInput_AgentSessionCheckpointRestore {
+  includeGit?: boolean;
   checkpoint: AgentSessionCheckpointRestoreReceiptInput_AgentHistoryCheckpointRead;
   /**
    * Absolute parent path. The Host captures and validates its directory identity.

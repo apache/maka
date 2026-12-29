@@ -29,6 +29,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import { settingsRejection, type SettingsOperations } from './settingsOperations';
 import { roomResult } from './roomMessage';
+import type { RoomRemoval } from './RoomRemovalDialog';
 import { toast } from './toastStore';
 
 export type StorageOverview = Output<'settings', 'storageOverview'>;
@@ -58,7 +59,10 @@ export interface SelectedPluginStorage {
 export type StorageConfirmRequest =
   | {
       kind: 'delete_sessions';
-      items: Pick<StorageSessionItem, 'sessionId' | 'revision' | 'title' | 'reclaimableBytes'>[];
+      items: Pick<
+        StorageSessionItem,
+        'sessionId' | 'revision' | 'title' | 'kind' | 'reclaimableBytes'
+      >[];
     }
   | {
       kind: 'delete_archived';
@@ -675,7 +679,7 @@ export function createStorageSettings(
     });
   };
 
-  const executeConfirm = () => {
+  const executeConfirm = (removal?: RoomRemoval) => {
     const req = confirm();
     if (!req || cleaning() || operations.busy()) return;
     void (async () => {
@@ -692,7 +696,7 @@ export function createStorageSettings(
                   await host.control('changeSession', {
                     sessionId: item.sessionId,
                     expectedRevision: item.revision,
-                    action: 'remove',
+                    ...(removal ?? { action: 'remove' }),
                   })
                 ).reply,
               );

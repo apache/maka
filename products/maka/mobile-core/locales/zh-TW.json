@@ -1227,5 +1227,17 @@
   "{title} · {count} needs you": "{title} · {count} 待處理",
   "Mute reminder": "暫不提醒",
   "Unmute reminder": "恢復提醒",
-  "Mark as done": "標記為已完成"
+  "Mark as done": "標記為已完成",
+  "This agent will run with full access.": "此 Agent 將以完整存取權限執行。",
+  "Move to Conversations": "移到對話",
+  "Moved “{title}” to Conversations": "已將「{title}」移到對話",
+  "Also archive this agent": "同時封存此 Agent",
+  "Keep room agents in Conversations": "將房間專屬 Agent 保留在對話中",
+  "Room agents that will also be deleted ({count})": "還會刪除 {count} 個房間專屬 Agent。",
+  "Others collaborating in this room ({count})": "房間裡還有 {count} 人正在協作。",
+  "Create a new agent": "建立新 Agent",
+  "Undo": "復原",
+  "Back to {name}": "返回 {name}",
+  "Archived “{title}”": "已封存「{title}」",
+  "Search chats": "搜尋對話"
 }
