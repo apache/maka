@@ -61,5 +61,11 @@ struct MakaShortcuts: AppShortcutsProvider {
             shortTitle: "Chats",
             systemImageName: "bubble.left.and.bubble.right"
         )
+        AppShortcut(
+            intent: AskBakaIntent(),
+            phrases: ["Ask Baka in \(.applicationName)"],
+            shortTitle: "Ask Baka",
+            systemImageName: "sparkles"
+        )
     }
 }

@@ -32,6 +32,7 @@ import {
   appInfo,
   archiveIpa,
   decodeIconPng,
+  extractShortcuts,
   extractSigningLeaf,
   signSimulatorApp,
   stageApp,
@@ -397,7 +398,7 @@ test('stages localized privacy prompts, shortcut titles and Siri phrases', {
         ]),
       );
     const english = strings('en', 'AppShortcuts');
-    assert.equal(Object.keys(english).length, 2);
+    assert.equal(Object.keys(english).length, 3);
     for (const tag of ['zh-Hans', 'zh-Hant', 'zh-HK']) {
       const phrases = strings(tag, 'AppShortcuts');
       for (const key of Object.keys(english)) {
@@ -410,8 +411,19 @@ test('stages localized privacy prompts, shortcut titles and Siri phrases', {
         assert.notEqual(shortcuts[title], title);
       }
       const titles = strings(tag, 'Localizable');
-      assert.notEqual(titles['New Chat'], 'New Chat');
-      assert.notEqual(titles.Chats, 'Chats');
+      for (const key of [
+        'New Chat',
+        'Chats',
+        'Ask Baka',
+        'Question',
+        'Session',
+        'Maka Session',
+        'What would you like to ask Baka?',
+        'Leave empty to reuse your resident Baka session.',
+      ]) {
+        assert.ok(titles[key], `${tag}: missing ${key}`);
+        assert.notEqual(titles[key], key, `${tag}: ${key} fell back to English`);
+      }
     }
     const localizedDescription = (tag, field) =>
       execFileSync(
@@ -434,6 +446,90 @@ test('stages localized privacy prompts, shortcut titles and Siri phrases', {
       }
       assert.notEqual(localizedDescription('zh-HK', field), localizedDescription('zh-Hant', field));
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractShortcuts validates AskBakaIntent, MakaSessionEntity, and MakaSessionQuery metadata', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-extract-shortcuts-'));
+  try {
+    const outDir = join(dir, 'out');
+    const appDir = join(dir, 'Maka.app');
+    await mkdir(outDir, { recursive: true });
+    await mkdir(appDir, { recursive: true });
+
+    const srcDir = join(new URL('../..', import.meta.url).pathname, 'products/maka/ios-shell/src');
+    const sources = [
+      join(srcDir, 'MakaShortcuts.swift'),
+      join(srcDir, 'intents/MakaAppIntents.swift'),
+    ];
+    const header = join(outDir, 'MakaShortcuts.h');
+    await writeFile(
+      header,
+      [
+        '#include <stdbool.h>',
+        '#include <stdint.h>',
+        'void maka_open_chats(bool compose);',
+        'typedef void (*MakaIntentCallback)(void * _Nullable context, const char * _Nonnull json_utf8);',
+        'void maka_intents_ask_baka(const char * _Nonnull request_json_utf8, uint32_t fast_timeout_ms, void * _Nullable context, MakaIntentCallback _Nonnull callback);',
+        'void maka_intents_list_sessions(const char * _Nullable query_utf8, void * _Nullable context, MakaIntentCallback _Nonnull callback);',
+        'void maka_intents_resolve_sessions(const char * _Nonnull ids_json_utf8, void * _Nullable context, MakaIntentCallback _Nonnull callback);',
+      ].join('\n') + '\n',
+    );
+    const protocols = join(outDir, 'protocols.json');
+    const object = join(outDir, 'MakaShortcuts.o');
+    const values = join(outDir, 'MakaShortcuts.swiftconstvalues');
+    await writeFile(
+      protocols,
+      JSON.stringify([
+        'AppIntent',
+        'AppEntity',
+        'EntityQuery',
+        'EntityStringQuery',
+        'AppShortcutsProvider',
+      ]),
+    );
+    execFileSync('xcrun', [
+      '--sdk',
+      'iphonesimulator',
+      'swiftc',
+      '-target',
+      'arm64-apple-ios15.0-simulator',
+      '-module-name',
+      'Maka',
+      '-parse-as-library',
+      '-whole-module-optimization',
+      '-c',
+      '-import-objc-header',
+      header,
+      ...sources,
+      '-o',
+      object,
+      '-Xfrontend',
+      '-const-gather-protocols-file',
+      '-Xfrontend',
+      protocols,
+      '-emit-const-values-path',
+      values,
+    ]);
+    await writeFile(join(outDir, 'shortcuts.sources'), sources.join('\n') + '\n');
+    await writeFile(join(outDir, 'shortcuts.values'), values + '\n');
+
+    await extractShortcuts(appDir, outDir, {
+      platform: 'iPhoneSimulator',
+      simulator: true,
+    });
+    const metadata = JSON.parse(
+      await readFile(join(appDir, 'Metadata.appintents', 'extract.actionsdata'), 'utf8'),
+    );
+    assert.ok(metadata.actions.NewChatIntent?.isDiscoverable);
+    assert.ok(metadata.actions.OpenChatsIntent?.isDiscoverable);
+    assert.ok(metadata.actions.AskBakaIntent?.isDiscoverable);
+    assert.ok(metadata.entities.MakaSessionEntity);
+    assert.ok(metadata.queries.MakaSessionQuery);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -67,6 +67,7 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
             }
             nsh_platform_ios::set_ui_sets(crate::ui_sets(Some(&bridge)));
             super::super::preview::install(&bridge);
+            super::super::intents::register(bridge.bridge().clone());
             HOST.with(|slot| assert!(slot.set(bridge).is_ok()));
             1
         });

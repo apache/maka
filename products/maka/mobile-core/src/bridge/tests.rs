@@ -2063,3 +2063,144 @@ async fn ios_enroll_server_accepts_private_relay_profile_upgrades_grant_and_clea
     .await
     .expect("iOS private relay enrollServer test timed out");
 }
+
+#[tokio::test]
+async fn ensure_intent_connected_timeout_does_not_abort_in_flight_admission_or_refresh() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let mut empty_directory = roster(bridge, &root, &peer, false);
+    empty_directory["hosts"] = json!([]);
+    let populated_directory = roster(bridge, &root, &peer, true);
+
+    // Enroll server with an empty directory, then verify P2: empty ready directory
+    // reports has_configured_hosts == false.
+    let enrolled = directory_fixture(
+        bridge,
+        &listener,
+        "ios.enrollServer",
+        json!({"serverUrl": origin, "inviteToken": "intent-test", "deviceName": "Phone"}),
+        200,
+        &empty_directory,
+    )
+    .await;
+    let generation = enrolled["server"]["generation"].as_u64().unwrap();
+    let synced_empty = directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation": generation}),
+        200,
+        &empty_directory,
+    )
+    .await;
+    assert_eq!(synced_empty["server"]["sync"], "ready");
+    assert!(
+        !bridge.intent_hosts_snapshot().await.has_configured_hosts,
+        "ready server directory with zero hosts must not claim configured hosts"
+    );
+
+    // Simulate cold-start Pending directory sync, then call ensure_intent_connected with a
+    // short deadline while the server directory response is stalled.
+    bridge.state.lock().await.server.as_mut().unwrap().sync = DirectorySync::Loading;
+    assert!(
+        bridge.intent_hosts_snapshot().await.has_configured_hosts,
+        "pending server sync retains configured-host status until directory resolves"
+    );
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let dir_body = serde_json::to_string(&populated_directory).unwrap();
+    let server_task = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut socket = BufReader::new(socket);
+            let mut lines = (&mut socket).lines();
+            let Some(request) = lines.next_line().await.ok().flatten() else {
+                continue;
+            };
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            if request.starts_with("GET /api/v1/directory ") {
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dir_body}",
+                    dir_body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.flush().await;
+            } else if request.starts_with("GET /api/v1/health ") {
+                let health = r#"{"ok":true,"relayUrls":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health}",
+                    health.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    bridge
+        .ensure_intent_connected(None, started + Duration::from_millis(80))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "ensure_intent_connected must return promptly at its deadline"
+    );
+
+    // Release the stalled directory response AFTER ensure_intent_connected returned.
+    // Because refresh_directory was spawned onto Bridge::tasks (not a dropped local JoinSet),
+    // it must still complete, install the directory host, attempt dial, and settle its admission.
+    let _ = release_tx.send(());
+
+    // Wait for the detached refresh + dial to settle; admission must not remain stuck in Connecting.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let settled = {
+            let state = bridge.state.lock().await;
+            let directory_ready = state.directory_host(&root).is_some();
+            let not_connecting =
+                !matches!(state.admissions.get(&root), Some(Admission::Connecting(..)));
+            directory_ready && not_connecting
+        };
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settle_deadline,
+            "detached refresh_directory/admission never settled after ensure_intent_connected timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let snap = bridge.intent_hosts_snapshot().await;
+    assert!(snap.has_configured_hosts);
+    assert!(snap.hosts.iter().any(|h| h.root_id == root));
+
+    // P2: denied server must report has_configured_hosts == false.
+    bridge.state.lock().await.server.as_mut().unwrap().sync = DirectorySync::AccessDenied;
+    assert!(
+        !bridge.intent_hosts_snapshot().await.has_configured_hosts,
+        "denied server must not claim configured hosts"
+    );
+
+    server_task.abort();
+    attached.close().await.unwrap();
+}

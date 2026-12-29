@@ -24,6 +24,7 @@ mod bridge;
 #[cfg(target_os = "ios")]
 mod catalog_search;
 mod identity;
+pub mod intents;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;

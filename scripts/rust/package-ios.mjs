@@ -49,6 +49,43 @@ const shortcutPhrases = {
     'zh-CN': '查看 ${applicationName} 的对话列表',
     'zh-TW': '顯示 ${applicationName} 的對話列表',
   },
+  AskBakaIntent: {
+    en: 'Ask Baka in ${applicationName}',
+    'zh-CN': '在 ${applicationName} 问 Baka',
+    'zh-TW': '在 ${applicationName} 問 Baka',
+  },
+};
+const shortcutStrings = {
+  'Ask Baka': {
+    en: 'Ask Baka',
+    'zh-CN': '问 Baka',
+    'zh-TW': '問 Baka',
+  },
+  Question: {
+    en: 'Question',
+    'zh-CN': '问题',
+    'zh-TW': '問題',
+  },
+  Session: {
+    en: 'Session',
+    'zh-CN': '对话',
+    'zh-TW': '對話',
+  },
+  'Maka Session': {
+    en: 'Maka Session',
+    'zh-CN': 'Maka 对话',
+    'zh-TW': 'Maka 對話',
+  },
+  'What would you like to ask Baka?': {
+    en: 'What would you like to ask Baka?',
+    'zh-CN': '你想问 Baka 什么？',
+    'zh-TW': '你想問 Baka 什麼？',
+  },
+  'Leave empty to reuse your resident Baka session.': {
+    en: 'Leave empty to reuse your resident Baka session.',
+    'zh-CN': '留空以继续使用常驻 Baka 对话。',
+    'zh-TW': '留空以繼續使用常駐 Baka 對話。',
+  },
 };
 const launchScreen = { UIColorName: 'LaunchBackground', UIImageName: 'LaunchMark' };
 const quickActions = [
@@ -502,10 +539,10 @@ export async function stageLocalizations(app) {
     const directory = join(app, `${appleLocalization}.lproj`);
     await mkdir(directory);
     await writeFile(join(directory, 'InfoPlist.strings'), plist(descriptions));
-    await writeFile(
-      join(directory, 'Localizable.strings'),
-      plist({ 'New Chat': translate('New Chat'), Chats: translate('Chats') }),
-    );
+    const titles = { 'New Chat': translate('New Chat'), Chats: translate('Chats') };
+    for (const [key, translations] of Object.entries(shortcutStrings))
+      titles[key] = translations[overlay ?? tag] ?? translations.en;
+    await writeFile(join(directory, 'Localizable.strings'), plist(titles));
     const phrases = {};
     for (const phrase of Object.values(shortcutPhrases)) {
       const translation = phrase[overlay ?? tag];
@@ -545,12 +582,16 @@ export async function extractShortcuts(app, outDir, { platform, simulator }) {
     '--force',
   ]);
   const metadata = join(app, 'Metadata.appintents', 'extract.actionsdata');
-  const { actions, autoShortcuts } = JSON.parse(await readFile(metadata, 'utf8'));
+  const { actions, autoShortcuts, entities, queries } = JSON.parse(
+    await readFile(metadata, 'utf8'),
+  );
   for (const [id, phrase] of Object.entries(shortcutPhrases)) {
     const shortcut = autoShortcuts.find((s) => s.actionIdentifier === id);
     if (!actions[id]?.isDiscoverable || !shortcut?.phraseTemplates.some((p) => p.key === phrase.en))
       throw new Error(`Missing discoverable App Shortcut: ${id}`);
   }
+  if (!entities?.MakaSessionEntity || !queries?.MakaSessionQuery)
+    throw new Error('Missing MakaSessionEntity or MakaSessionQuery in App Intents metadata');
 }
 
 async function compileLaunchScreen(app, platform) {

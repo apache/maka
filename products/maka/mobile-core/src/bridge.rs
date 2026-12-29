@@ -2513,6 +2513,306 @@ impl Bridge {
     pub async fn check_active_generation(&self, root: &str, generation: u64) -> Result<(), String> {
         self.check_active(root, generation).await
     }
+
+    pub async fn intent_hosts_snapshot(&self) -> IntentHostsSnapshot {
+        let state = self.state.lock().await;
+        let has_profile = state
+            .profiles
+            .values()
+            .any(|host| !state.revoked(host.root_id()));
+        let has_connection = state.connections.keys().any(|root| !state.revoked(root));
+        let has_server = state
+            .server
+            .as_ref()
+            .is_some_and(|server| match &server.sync {
+                DirectorySync::AccessDenied | DirectorySync::DeviceDenied(..) => false,
+                DirectorySync::Ready(directory) | DirectorySync::Unavailable(Some(directory)) => {
+                    directory
+                        .hosts
+                        .iter()
+                        .any(|host| !state.revoked(host.root_id.as_str()))
+                }
+                DirectorySync::Loading | DirectorySync::Unavailable(None) => true,
+            });
+        let has_configured_hosts = has_profile || has_server || has_connection;
+
+        let mut seen = BTreeSet::new();
+        let mut hosts = Vec::new();
+        let mut push_host = |root: &str, host_name: String, paused: bool| {
+            if !seen.insert(root.to_owned()) {
+                return;
+            }
+            let active = state.connections.get(root);
+            let has_agent = active.is_some_and(|conn| {
+                conn.info["endpoints"]
+                    .as_array()
+                    .is_some_and(|endpoints| endpoints.iter().any(|ep| ep == "agent"))
+            });
+            hosts.push(IntentHostInfo {
+                root_id: root.to_owned(),
+                host_name,
+                connected: active.is_some(),
+                has_agent,
+                generation: active.map(|conn| conn.id),
+                paused,
+            });
+        };
+
+        if let Some(directory) = state.directory() {
+            for host in &directory.hosts {
+                let root = host.root_id.as_str();
+                if state.revoked(root) {
+                    continue;
+                }
+                let paused = state.reconnect_paused(root, host.peer_id.as_str());
+                push_host(root, host.display_name.clone(), paused);
+            }
+        }
+
+        for profile in state.profiles.values() {
+            let root = profile.root_id();
+            if state.revoked(root) {
+                continue;
+            }
+            let paused = state.reconnect_paused(root, profile.host_peer_id());
+            push_host(root, profile.host_name().to_owned(), paused);
+        }
+
+        for root in state.connections.keys() {
+            if state.revoked(root) {
+                continue;
+            }
+            let name = state
+                .directory_host(root)
+                .map(|host| host.display_name.clone())
+                .or_else(|| state.profiles.get(root).map(|p| p.host_name().to_owned()))
+                .unwrap_or_else(|| "WebSocket".to_owned());
+            push_host(root, name, false);
+        }
+
+        IntentHostsSnapshot {
+            has_configured_hosts,
+            hosts,
+        }
+    }
+
+    pub async fn ensure_intent_connected(
+        self: &Arc<Self>,
+        target_root: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) {
+        if self.shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+
+        let (server_generation, profile_roots) = {
+            let state = self.state.lock().await;
+            if let Some(root) = target_root
+                && (state.connections.contains_key(root) || state.revoked(root))
+            {
+                return;
+            }
+
+            let server_generation = state.server.as_ref().and_then(|server| {
+                if server.sync.denied() {
+                    return None;
+                }
+                let needs_refresh = match target_root {
+                    Some(root) => match state.directory() {
+                        None => true,
+                        Some(_) => state.directory_host(root).is_some_and(|host| {
+                            !state.reconnect_paused(root, host.peer_id.as_str())
+                        }),
+                    },
+                    None => match state.directory() {
+                        None => true,
+                        Some(directory) => directory.hosts.iter().any(|host| {
+                            let root = host.root_id.as_str();
+                            host.online
+                                && !state.revoked(root)
+                                && !state.reconnect_paused(root, host.peer_id.as_str())
+                                && !state.connections.contains_key(root)
+                        }),
+                    },
+                };
+                needs_refresh.then_some(server.generation)
+            });
+
+            let profile_roots: Vec<RootId> = state
+                .profiles
+                .values()
+                .filter(|profile| {
+                    let root = profile.root_id();
+                    if let Some(target) = target_root
+                        && root != target
+                    {
+                        return false;
+                    }
+                    !state.revoked(root)
+                        && state.directory_host(root).is_none()
+                        && !state.reconnect_paused(root, profile.host_peer_id())
+                        && !state.connections.contains_key(root)
+                        && matches!(
+                            state.admissions.get(root),
+                            None | Some(Admission::Error {
+                                can_retry: true,
+                                ..
+                            })
+                        )
+                })
+                .filter_map(|profile| profile.root_id().parse().ok())
+                .collect();
+
+            (server_generation, profile_roots)
+        };
+
+        struct PendingGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        // Spawn onto Bridge::tasks rather than a local JoinSet so timing out an
+        // App Intent caller never aborts an in-flight connect()/refresh_directory()
+        // and leaves state.admissions stuck in Admission::Connecting.
+        let total = usize::from(server_generation.is_some()) + profile_roots.len();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(total));
+
+        if let Some(generation) = server_generation {
+            let bridge = self.clone();
+            let guard = PendingGuard(pending.clone());
+            self.tasks.spawn_on(
+                async move {
+                    let _guard = guard;
+                    if let Err(err) = bridge.refresh_directory(generation, None).await {
+                        log::warn!("iOS AppIntent server directory refresh failed: {err}");
+                    }
+                },
+                &self.runtime,
+            );
+        }
+        for root_id in profile_roots {
+            let bridge = self.clone();
+            let guard = PendingGuard(pending.clone());
+            self.tasks.spawn_on(
+                async move {
+                    let _guard = guard;
+                    let request = ConnectHost {
+                        root_id,
+                        automatic: true,
+                        relay_url: None,
+                        relay_token: None,
+                    };
+                    if let Err(err) = bridge.connect(request).await {
+                        log::warn!("iOS AppIntent on-demand connect failed: {err}");
+                    }
+                },
+                &self.runtime,
+            );
+        }
+
+        let wait_ready = async {
+            loop {
+                if self.shutdown.is_cancelled() {
+                    break;
+                }
+                let done = {
+                    let state = self.state.lock().await;
+                    let still_launching = pending.load(Ordering::Acquire) > 0;
+                    match target_root {
+                        Some(root) => {
+                            state.connections.contains_key(root)
+                                || (!still_launching
+                                    && !matches!(
+                                        state.admissions.get(root),
+                                        Some(Admission::Connecting(..))
+                                    ))
+                        }
+                        None => {
+                            !still_launching
+                                && !state.admissions.iter().any(|(root, admission)| {
+                                    !state.connections.contains_key(root)
+                                        && matches!(admission, Admission::Connecting(..))
+                                })
+                        }
+                    }
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+
+        let _ = tokio::time::timeout_at(deadline, wait_ready).await;
+    }
+
+    pub async fn intent_mutate(
+        self: &Arc<Self>,
+        root_id: &str,
+        generation: u64,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, IntentMutationError> {
+        let op_id = uuid::Uuid::new_v4();
+        let payload = json!({
+            "rootId": root_id,
+            "generation": generation,
+            "endpoint": endpoint,
+            "method": method,
+            "input": input,
+            "operationId": op_id,
+        });
+        match tokio::time::timeout_at(deadline, self.mutate(payload, None)).await {
+            Ok(Ok(mut wrapped)) => Ok(wrapped
+                .as_object_mut()
+                .and_then(|obj| obj.remove("value"))
+                .unwrap_or(Value::Null)),
+            Ok(Err(MutationFailure::NotSubmitted(msg))) => {
+                Err(IntentMutationError::NotSubmitted(msg))
+            }
+            Ok(Err(MutationFailure::Rejected(msg))) => Err(IntentMutationError::Rejected(msg)),
+            Ok(Err(MutationFailure::Unconfirmed(msg))) => {
+                Err(IntentMutationError::Unconfirmed(msg))
+            }
+            Err(_) => Err(IntentMutationError::Unconfirmed(
+                "intent mutation confirmation timed out".to_owned(),
+            )),
+        }
+    }
+
+    pub fn remote_calls_for_root(
+        &self,
+        root_id: &RootId,
+    ) -> Result<RemoteCallHandle, RemoteClientError> {
+        self.fleet.remote_calls(root_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentHostInfo {
+    pub root_id: String,
+    pub host_name: String,
+    pub connected: bool,
+    pub has_agent: bool,
+    pub generation: Option<u64>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentHostsSnapshot {
+    pub has_configured_hosts: bool,
+    pub hosts: Vec<IntentHostInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentMutationError {
+    NotSubmitted(String),
+    Rejected(String),
+    Unconfirmed(String),
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
