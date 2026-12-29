@@ -3119,7 +3119,8 @@ export function Automations(props: AutomationsProps) {
   const handleSave = async (change: AgentScheduleChange) => {
     const result = await runChange(change);
     if (!result || result.kind !== 'committed') return false;
-    clearAutomationDraft();
+    const current = editor();
+    if (current) clearMatchingAutomationDraft(current);
     editor.set(null);
     editorDraft.set(null);
     selectedId.set(result.taskId);
