@@ -921,7 +921,7 @@ pub(in crate::owner) fn room_lifecycle_sync(
         } else {
             ReadyIndex::default()
         };
-    let mut ids = index.ids.clone();
+    let mut remaining = Vec::with_capacity(index.ids.len());
     let mut mutations = Vec::new();
     let mut deltas = Vec::new();
     for id in &index.ids {
@@ -930,15 +930,18 @@ pub(in crate::owner) fn room_lifecycle_sync(
                 .storage
                 .read_in_transaction(connection, &task_key(id), writer)?
         else {
+            remaining.push(id.clone());
             continue;
         };
         let Some(saved) = decode_saved(record, id)? else {
+            remaining.push(id.clone());
             continue;
         };
         if !matches!(
             &saved.plan.task.effect,
             ScheduledEffect::RoomMessage { room_id: target, .. } if target == room_id
         ) {
+            remaining.push(id.clone());
             continue;
         }
         let next = match lifecycle {
@@ -948,12 +951,15 @@ pub(in crate::owner) fn room_lifecycle_sync(
                 paused.pause_source = Some(PauseSource::Archived);
                 Some(paused)
             }
-            super::RoomScheduleLifecycle::Archived => continue,
+            super::RoomScheduleLifecycle::Archived => {
+                remaining.push(id.clone());
+                continue;
+            }
         };
-        ready.update(id, Some(&saved.plan), next.as_ref());
-        if next.is_none() {
-            ids.retain(|remaining| remaining != id);
+        if next.is_some() {
+            remaining.push(id.clone());
         }
+        ready.update(id, Some(&saved.plan), next.as_ref());
         deltas.push(CountDelta {
             old: PlanCountContribution::of(Some(&saved.plan)),
             new: PlanCountContribution::of(next.as_ref()),
@@ -978,7 +984,7 @@ pub(in crate::owner) fn room_lifecycle_sync(
         Mutation {
             key: "index".into(),
             expected_revision: index_revision,
-            data: value(&Index { ids }).map_err(StoreError::InvalidTransition)?,
+            data: value(&Index { ids: remaining }).map_err(StoreError::InvalidTransition)?,
         },
     );
     mutations.push(Mutation {

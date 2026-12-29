@@ -349,16 +349,6 @@ impl Owner {
             }
             None
         };
-        // Scheduler dispatch holds the gate while awaiting session ordering, so take it before session locks.
-        let mut schedule_gate = if record.is_room
-            && matches!(
-                input.action,
-                SessionAction::Archive | SessionAction::Remove | SessionAction::RemoveKeepMembers
-            ) {
-            Some(Arc::new(self.scheduler.gate.clone().lock_owned().await))
-        } else {
-            None
-        };
         if matches!(input.action, SessionAction::Archive) {
             self.baka.load().await.map_err(|error| error.to_string())?;
         }
@@ -376,6 +366,16 @@ impl Owner {
             self.baka.load().await.map_err(|error| error.to_string())?;
             cascade_descendants = self.baka.is(&input.session_id);
         }
+        // Scheduler ticks lock producer -> scheduler -> session ordering.
+        let mut schedule_gate = if record.is_room
+            && matches!(
+                input.action,
+                SessionAction::Archive | SessionAction::Remove | SessionAction::RemoveKeepMembers
+            ) {
+            Some(Arc::new(self.scheduler.gate.clone().lock_owned().await))
+        } else {
+            None
+        };
         let (descendants, ordered) = loop {
             if self.stop.is_cancelled() {
                 return Ok(session_rejected(Rejection::Closed));

@@ -755,6 +755,21 @@ impl Owner {
         };
         let blocked =
             |reason: &str| settlement(fire, Outcome::Blocked, reason, Some(room_id.clone()), None);
+        let message_id = format!("m_{}", hex::encode(Sha256::digest(fire.id.as_bytes())));
+        if self
+            .rooms()?
+            .has_message(&room_id, &message_id)
+            .await
+            .map_err(reason)?
+        {
+            return Ok(Some(settlement(
+                fire,
+                Outcome::Ok,
+                "Message already posted",
+                Some(room_id),
+                None,
+            )));
+        }
         if !active {
             return Ok(Some(blocked("Automation stopped")));
         }
@@ -790,22 +805,6 @@ impl Owner {
             if super::validate_room_schedule_mention(&room_id, mention).is_err() {
                 return Ok(Some(blocked("scheduler_room_mention_invalid")));
             }
-        }
-        let message_id = format!("m_{}", hex::encode(Sha256::digest(fire.id.as_bytes())));
-        if self
-            .rooms()?
-            .get(&room_id, &message_id)
-            .await
-            .map_err(reason)?
-            .is_some()
-        {
-            return Ok(Some(settlement(
-                fire,
-                Outcome::Ok,
-                "Message already posted",
-                Some(room_id),
-                None,
-            )));
         }
         let send = Send {
             session_id: room_id.clone(),
@@ -1231,6 +1230,7 @@ fn permanent_room_post_error(error: &str) -> bool {
             | "agent_message_invalid"
             | "agent_room_delivery_invalid"
             | "agent_room_scheduled_commit_missing"
+            | "Chat is not mounted in this Room"
             | "scheduler_room_unavailable"
             | "scheduler_room_mention_invalid"
             | "scheduler_authorization_changed"

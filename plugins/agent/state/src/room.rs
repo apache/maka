@@ -294,6 +294,16 @@ impl RoomStore {
             .await
     }
 
+    pub async fn has_message(&self, session: &str, message_id: &str) -> Result<bool, StoreError> {
+        self.data
+            .query(HasMessage {
+                owner: self.owner.clone(),
+                session: session.to_owned(),
+                message_id: message_id.to_owned(),
+            })
+            .await
+    }
+
     pub async fn capture(&self, session: &str) -> Result<u64, StoreError> {
         self.data
             .query(Capture(self.owner.clone(), session.to_owned()))
@@ -1297,6 +1307,21 @@ struct Get {
     owner: RunOwner,
     session: String,
     message_id: String,
+}
+
+struct HasMessage {
+    owner: RunOwner,
+    session: String,
+    message_id: String,
+}
+
+impl Query for HasMessage {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        Ok(message_sequence(c, &owner, &self.session, &self.message_id)?.is_some())
+    }
 }
 
 struct Capture(RunOwner, String);

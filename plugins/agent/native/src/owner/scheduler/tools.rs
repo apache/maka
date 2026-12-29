@@ -3256,4 +3256,137 @@ mod tests {
         .expect("mentioned Room member should be woken");
         fx.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn room_schedule_recovery_reconciles_already_posted_message_before_expiry() {
+        use maka_agent_facts::durable::UnixMillis;
+        use maka_agent_facts::room::RoomAuthor;
+        use maka_agent_state::room::Post;
+        use maka_host_runtime::storage::Storage;
+        use maka_plugin_core::scope::Scope;
+        use maka_plugin_core::storage::{Data, Mutation, Namespace, Store as _};
+        use sha2::{Digest, Sha256};
+
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("unexpected") }).await;
+        let mut fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let room = create_test_room(&fx, "Recovery Room").await;
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": room_schedule_input(
+                        &room,
+                        "Already posted before crash",
+                        json!({"kind": "once", "runAt": now_ms() + 3_600_000}),
+                        Vec::new()
+                    )
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        let prefix = fx.owner.prefix.clone();
+        let run_owner = fx.owner.run_owner();
+        let seed_task_id = task_id.clone();
+        let recovered = fx
+            .reactivate_scheduled_with_seed(async move |state, root, _, _| {
+                let storage = Storage::new(
+                    root.clone(),
+                    prefix,
+                    Namespace::new("maka.agent.scheduler", Scope::Profile).unwrap(),
+                );
+                let record = storage
+                    .read(format!("task:{seed_task_id}"))
+                    .await
+                    .unwrap()
+                    .expect("persisted schedule");
+                let mut plan: Plan =
+                    serde_json::from_value(record.data.value().cloned().unwrap()).unwrap();
+                plan.task.next_fire_at = Some(now_ms() - 1_000);
+                let fire_id = plan
+                    .claim(now_ms() - 500)
+                    .unwrap()
+                    .expect("pending fire")
+                    .id
+                    .clone();
+                plan.task.expires_at = Some(now_ms() - 1_000);
+                storage
+                    .batch(vec![Mutation {
+                        key: format!("task:{seed_task_id}"),
+                        expected_revision: Some(record.revision),
+                        data: Data::Present(serde_json::to_value(&plan).unwrap()),
+                    }])
+                    .await
+                    .unwrap();
+                let ready_record = storage.read("ready".into()).await.unwrap();
+                let ready_revision = ready_record.as_ref().map(|record| record.revision);
+                let mut ready = ready_record
+                    .and_then(|record| record.data.value().cloned())
+                    .unwrap_or(json!({"pending": [], "due": {}}));
+                if let Some(due) = ready.get_mut("due").and_then(Value::as_object_mut) {
+                    for ids in due.values_mut() {
+                        if let Some(ids) = ids.as_array_mut() {
+                            ids.retain(|id| id != &seed_task_id);
+                        }
+                    }
+                    due.retain(|_, ids| ids.as_array().is_some_and(|ids| !ids.is_empty()));
+                }
+                ready["pending"]
+                    .as_array_mut()
+                    .expect("ready pending")
+                    .push(json!(seed_task_id));
+                storage
+                    .batch(vec![Mutation {
+                        key: "ready".into(),
+                        expected_revision: ready_revision,
+                        data: Data::Present(ready),
+                    }])
+                    .await
+                    .unwrap();
+                let message_id = format!("m_{}", hex::encode(Sha256::digest(fire_id.as_bytes())));
+                root.data_writer()
+                    .unwrap()
+                    .write(state.rooms(run_owner).post_statement(Post {
+                        session: room,
+                        id: message_id,
+                        at: UnixMillis(now_ms()),
+                        author: RoomAuthor::Scheduled,
+                        content: "Already posted before crash".into(),
+                        reply_to: None,
+                        mentions: Vec::new(),
+                        deliveries: Vec::new(),
+                        published_evidence: Vec::new(),
+                    }))
+                    .await
+                    .unwrap();
+                fire_id
+            })
+            .await;
+        assert!(!recovered.is_empty());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let detail = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                if detail["detail"]["task"]["runs"][0]["outcome"].is_string() {
+                    break detail;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map(|detail| {
+            assert_eq!(
+                detail["detail"]["task"]["runs"][0]["outcome"], "ok",
+                "{detail}"
+            );
+            assert_eq!(
+                detail["detail"]["task"]["runs"][0]["message"], "Message already posted",
+                "{detail}"
+            );
+        })
+        .expect("recovery should settle the already posted Room message");
+        fx.shutdown().await;
+    }
 }
