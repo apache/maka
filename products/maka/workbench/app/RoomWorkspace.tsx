@@ -257,6 +257,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
           const remote = qualifiedRoomSession(id);
           if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
           if (
+            participants().get(id)?.title ||
             resolvingRemote.has(id) ||
             !directory
               ?.roots()
@@ -2063,7 +2064,8 @@ export function RoomTimeline(props: {
     void loadRoomLayout();
     if (guest) return;
     props.rememberParticipants?.(state.members);
-    void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
+    const remote = state.members.filter((member) => member.rootId);
+    if (remote.length) void props.resolveNames(remote.map(roomMemberId));
   };
 
   const refreshState = async (): Promise<boolean> => {
@@ -2295,24 +2297,31 @@ export function RoomTimeline(props: {
     const loaded = messages();
     const first = loaded[0];
     const last = loaded.at(-1);
-    await loadState();
-    if (!alive) return false;
-    if (!first || !last) return true;
+    if (!first || !last) {
+      await loadState();
+      return alive;
+    }
+    const [initial] = await Promise.all([
+      read({ kind: 'message', messageId: first.id }),
+      loadState(),
+    ]);
     const stopSeq = upToSequence ?? last.sequence;
     const updated = new Map<string, AgentRoomMessage>();
-    const maxPages = Math.ceil(loaded.length / 48) + 2;
-    let position: HistoryPosition = { kind: 'message', messageId: first.id };
-    for (let i = 0; i < maxPages && alive; i++) {
-      const page = await read(position);
-      if (!alive) return false;
+    let page = initial;
+    let previous = 0;
+    while (alive) {
+      const pageLast = page.items.at(-1);
+      if (!pageLast || pageLast.sequence <= previous)
+        throw new Error('Room metadata history did not advance.');
       if (page.participants?.length) {
         rememberHistoricalParticipants(page.participants);
         if (!guest) props.rememberParticipants?.(page.participants);
       }
       for (const item of page.items) updated.set(item.id, item);
-      const pageLast = page.items.at(-1);
-      if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
-      position = { kind: 'after_message', messageId: pageLast.id };
+      if (pageLast.sequence >= stopSeq) break;
+      if (!page.after) throw new Error('Room metadata history ended before the loaded window.');
+      previous = pageLast.sequence;
+      page = await read({ kind: 'after_message', messageId: page.after });
     }
     if (!alive) return false;
     if (updated.size > 0) {
