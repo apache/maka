@@ -49,7 +49,10 @@ import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPre
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
 import type { RecallAnchor } from '../../../../products/maka/workbench/app/RecallSearch';
-import { SessionInspector } from '../../../../products/maka/workbench/app/SessionInspector';
+import {
+  SessionInspector,
+  type InspectorTab,
+} from '../../../../products/maka/workbench/app/SessionInspector';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import {
   clampDockedWidth,
@@ -713,6 +716,8 @@ type ConversationProps = {
   foreground(): boolean;
   browser(): BrowserHeader;
   files?(): void;
+  toggleFiles?(): void;
+  filesOpen?(): boolean;
   changes?(): void;
   stage?(): { open: boolean; toggle(): void } | undefined;
   activeStageContext?(): StageActiveContext | null;
@@ -8750,6 +8755,7 @@ export function Conversation(props: ConversationProps) {
     });
   };
 
+  const inspectorTab = signal<InspectorTab>('assets');
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -8757,9 +8763,22 @@ export function Conversation(props: ConversationProps) {
     const item = displayEntry(key);
     return (item?.kind === 'row' || item?.kind === 'sources') && item.sources ? item.sources : [];
   };
+  const isAnswerSourcesOpen = (key: string) => {
+    if (!inspectorOpen() || inspectorTab() !== 'assets') return false;
+    const selectedKey = selectedSourceKey();
+    if (selectedKey !== null) return selectedKey === key;
+    const item = displayEntry(key);
+    if (item?.kind !== 'row' && item?.kind !== 'sources') return false;
+    return Boolean(item.sources?.length) && item.sources === latestAnswerSources();
+  };
   const openAnswerSources = (key: string) => {
     const item = displayEntry(key);
     if (item?.kind !== 'row' && item?.kind !== 'sources') return;
+    if (isAnswerSourcesOpen(key)) {
+      selectedSourceKey.set(null);
+      setInspectorOpen(false);
+      return;
+    }
     selectedSourceKey.set(item.sources === latestAnswerSources() ? null : key);
     assetsFocusTick.set(assetsFocusTick() + 1);
     setInspectorOpen(true);
@@ -9108,6 +9127,7 @@ export function Conversation(props: ConversationProps) {
       openFiles={isBakaHeader() ? undefined : props.files}
       openLaunchpad={isBakaHeader() ? undefined : props.openLaunchpad}
       openPullRequest={isBakaHeader() ? undefined : props.openPullRequest}
+      onTabChange={(tab) => inspectorTab.set(tab)}
     />
   );
   const ownHandle: ConversationHandle = {
@@ -10155,6 +10175,7 @@ export function Conversation(props: ConversationProps) {
                   <IconButton
                     label={label}
                     icon="globe"
+                    selected={isAnswerSourcesOpen(initial.key)}
                     onPress={() => openAnswerSources(initial.key)}
                   />
                 </View>
@@ -10794,6 +10815,7 @@ export function Conversation(props: ConversationProps) {
                 const item = entry();
                 return item.kind === 'row' && Boolean(item.sources?.length);
               }}
+              sourcesOpen={() => isAnswerSourcesOpen(initial.key)}
               openSources={() => openAnswerSources(initial.key)}
               citations={() => {
                 const current = entry();
@@ -11222,6 +11244,8 @@ export function Conversation(props: ConversationProps) {
         commands={props.commands}
         browser={props.browser()}
         files={headerWorkspace().files}
+        toggleFiles={headerWorkspace().files ? props.toggleFiles : undefined}
+        filesOpen={Boolean(headerWorkspace().files && props.filesOpen?.())}
         role={appliedRole()}
         filesOpener={headerWorkspace().filesOpener}
         inspector={

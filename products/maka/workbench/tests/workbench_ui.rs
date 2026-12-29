@@ -60,6 +60,8 @@ mod memory_tool_cards;
 mod model_share_ui;
 #[path = "workbench_ui/notes_plugin_bundle_load.rs"]
 mod notes_plugin_bundle_load;
+#[path = "workbench_ui/panel_toggle_symmetry.rs"]
+mod panel_toggle_symmetry;
 #[path = "workbench_ui/pdf_viewer.rs"]
 mod pdf_viewer;
 #[path = "workbench_ui/permission_settings_copy_path.rs"]

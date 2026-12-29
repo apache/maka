@@ -680,6 +680,9 @@ export function createSidebarWorkSection(
     animateDisclosure();
     work.toggleSidebarTasks();
   };
+  const boardOpen = () =>
+    work.active() && work.isBakaSelected() && work.panel.current() === 'tasks';
+  const boardLabel = () => (boardOpen() ? tr('Close task board') : tr('Open task board'));
   const toggleBucket = (bucket: WorkBucket) => {
     animateDisclosure();
     work.toggleSidebarBucket(bucket);
@@ -733,8 +736,10 @@ export function createSidebarWorkSection(
           </Button>
           <Button
             pressScale="icon"
-            accessibilityLabel={tr('Open task board')}
-            tooltip={textTooltip(() => tr('Open task board'))}
+            accessibilityLabel={boardLabel()}
+            tooltip={textTooltip(boardLabel)}
+            selected={boardOpen()}
+            expanded={boardOpen()}
             onPress={work.openBoard}
             style={{
               width: isTouchIdiom() ? headerHeight() : 26,
@@ -743,10 +748,20 @@ export function createSidebarWorkSection(
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
+              backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
             }}
+            hoverStyle={
+              boardOpen() ? { backgroundColor: stateLayer('selected') } : quietHoverStyle()
+            }
+            activeStyle={quietActiveStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="inspector" size={14} color={C.muted} />
+            <Icon
+              name="inspector"
+              size={14}
+              color={boardOpen() ? C.accentText : C.muted}
+              filled={boardOpen()}
+            />
           </Button>
         </View>
         <If when={expanded() && model().rows.length > 0}>

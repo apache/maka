@@ -522,6 +522,10 @@ function Fixture() {
       });
     },
     openBoard() {
+      if (work.active() && work.isBakaSelected() && panel.current() === 'tasks') {
+        panel.close();
+        return;
+      }
       if (!work.isBakaSelected()) select(work.sessionId());
       panel.select('tasks');
     },

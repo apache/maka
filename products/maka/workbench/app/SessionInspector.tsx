@@ -91,7 +91,7 @@ import {
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
 
-type InspectorTab = 'assets' | 'workspace';
+export type InspectorTab = 'assets' | 'workspace';
 
 const ASSET_PAGE_SIZE = 100;
 const OPEN_TABS_PREVIEW_LIMIT = 6;
@@ -144,6 +144,7 @@ export function SessionInspector(props: {
   openFiles?(): void;
   openLaunchpad?(): void;
   openPullRequest?(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
+  onTabChange?(tab: InspectorTab): void;
 }) {
   const host = useHost();
   const attachmentKind = inspectorAttachmentKinds(props.links, (ref) =>
@@ -200,6 +201,10 @@ export function SessionInspector(props: {
     scrollY.set(0);
     bodyScroll?.scrollTo({ y: 0, animated: false });
   };
+
+  effect(() => {
+    props.onTabChange?.(activeTab());
+  });
 
   effect(() => {
     const tick = props.assetsFocusTick?.() ?? 0;

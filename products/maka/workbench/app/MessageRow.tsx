@@ -231,6 +231,7 @@ export function MessageRow({
   citations,
   bindToc,
   hasSources,
+  sourcesOpen,
   openSources,
   highlighted,
   repeats,
@@ -283,6 +284,7 @@ export function MessageRow({
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
   hasSources?(): boolean;
+  sourcesOpen?(): boolean;
   openSources?(): void;
   highlighted?: () => boolean;
   /** How many identical failures this row stands for. */
@@ -1014,6 +1016,7 @@ export function MessageRow({
                                           compact
                                           label={tr('Sources')}
                                           icon="globe"
+                                          selected={Boolean(sourcesOpen?.())}
                                           onPress={() => openSources?.()}
                                         />
                                       </If>
@@ -1041,6 +1044,7 @@ export function MessageRow({
                                     compact
                                     label={tr('Sources')}
                                     icon="globe"
+                                    selected={Boolean(sourcesOpen?.())}
                                     onPress={() => openSources?.()}
                                   />
                                 </If>

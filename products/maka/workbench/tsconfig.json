@@ -60,6 +60,7 @@
     "../../../products/maka/workbench/tests/fixtures/memory-tool-cards.tsx",
     "../../../products/maka/workbench/tests/fixtures/composer-todo-bar.tsx",
     "../../../products/maka/workbench/tests/fixtures/baka-root-quick-terminal.tsx",
+    "../../../products/maka/workbench/tests/fixtures/panel-toggle-symmetry.tsx",
     "../../../products/maka/terminal-shell/tests/real_host/permission_preview.tsx",
     "../../../plugins/agent/conversations/ui/index.tsx",
     "../../../plugins/agent/composer/ui/index.tsx",

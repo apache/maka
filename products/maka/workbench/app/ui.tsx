@@ -2316,6 +2316,8 @@ export function Header(props: {
   commands(): void;
   browser: BrowserHeader;
   files?(): void;
+  toggleFiles?(): void;
+  filesOpen?: boolean;
   filesOpener?(node: ViewRef): void;
   changes?(): void;
   role?: { name: string; open(): void };
@@ -2497,10 +2499,11 @@ export function Header(props: {
         <Button
           accessibilityLabel={tr('Browse workspace files')}
           tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
+          selected={Boolean(props.filesOpen)}
           ref={(node) => {
             if (!props.stage || props.browser.close) props.filesOpener?.(node);
           }}
-          onPress={props.files}
+          onPress={props.toggleFiles ?? props.files}
           style={{
             ...headerControlStyle(),
             ...(desktop
@@ -2509,10 +2512,12 @@ export function Header(props: {
                   height: 24,
                   paddingHorizontal: 7,
                   borderRadius: radius(8),
-                  backgroundColor: 'transparent',
+                  backgroundColor: props.filesOpen ? stateLayer('selected') : 'transparent',
                   borderWidth: 0,
                 }
-              : {}),
+              : props.filesOpen
+                ? { backgroundColor: stateLayer('selected') }
+                : {}),
             flexDirection: 'row',
             alignItems: 'center',
             gap: desktop ? 5 : 8,
@@ -2522,18 +2527,24 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={
-            desktop ? { backgroundColor: stateLayer('hover') } : { backgroundColor: C.surface }
+            desktop
+              ? { backgroundColor: props.filesOpen ? stateLayer('selected') : stateLayer('hover') }
+              : { backgroundColor: C.surface }
           }
           activeStyle={desktop ? { backgroundColor: stateLayer('press') } : quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
-          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
+          <Icon
+            name="folder"
+            color={props.filesOpen ? C.text : desktop ? C.muted : C.secondary}
+            size={desktop ? 13 : 16}
+          />
           <Text
             style={[
               {
                 fontSize: desktop ? fontSizes.small : fontSizes.secondary,
                 lineHeight: 16,
-                color: C.secondary,
+                color: props.filesOpen ? C.text : C.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },

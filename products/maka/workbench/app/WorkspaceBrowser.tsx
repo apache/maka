@@ -1641,6 +1641,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     appearance().displayName
       ? `${bakaName()} · ${tr('{count} waiting on you', { count: pendingCount() })}`
       : tr('Baka tasks needing attention', { count: pendingCount() });
+  const boardOpen = () =>
+    Boolean(work && work.active() && work.isBakaSelected() && work.panel.current() === 'tasks');
+  const pendingTooltip = () =>
+    work ? (boardOpen() ? tr('Close task board') : tr('Open task board')) : pendingLabel();
   const unpinHovered = () => isDropTargetHovered('drop:conversations');
   const sidebarSectionGap = 8;
   const listContentStyle = () =>
@@ -2009,6 +2013,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <If when={pendingCount() > 0}>
               <Button
                 accessibilityLabel={pendingLabel()}
+                tooltip={textTooltip(pendingTooltip)}
+                selected={boardOpen()}
+                expanded={boardOpen()}
                 disabled={props.switching()}
                 onPress={work ? work.openBoard : inputAction(openBakaNav, props.selected())}
                 style={{
@@ -2016,8 +2023,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   paddingHorizontal: 8,
                   justifyContent: 'center',
                   borderRadius: radius(CONTROL_RADIUS),
+                  backgroundColor: boardOpen() ? stateLayer('selected') : 'transparent',
                 }}
                 surface="subtle"
+                hoverStyle={{
+                  backgroundColor: boardOpen() ? stateLayer('selected') : stateLayer('quiet'),
+                }}
+                activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <View

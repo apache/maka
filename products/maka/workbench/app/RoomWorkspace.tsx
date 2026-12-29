@@ -324,6 +324,7 @@ export function createRoomWorkspace(options: {
   inspecting?(): string | null;
   closeNavigation(): void;
   openAgent(id: string): void;
+  toggleAgent?(id: string): void;
   openRoom(id: string): void;
   openBeside?(id: string): void;
   openLink(sessionId: string, target: string, restoreFocus: () => boolean): Promise<void>;
@@ -1257,6 +1258,7 @@ export function createRoomWorkspace(options: {
                 rememberParticipants={rememberParticipants}
                 searchSessions={searchSessions}
                 openAgent={options.openAgent}
+                toggleAgent={options.toggleAgent}
                 openLink={(target, restoreFocus) => options.openLink(id, target, restoreFocus)}
                 openAttachment={guest ? undefined : options.openAttachment}
                 attach={(handle) => {
@@ -1612,6 +1614,7 @@ export function RoomTimeline(props: {
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
   searchSessions(query: string): Promise<AgentSession[]>;
   openAgent(id: string): void;
+  toggleAgent?(id: string): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
@@ -1624,10 +1627,27 @@ export function RoomTimeline(props: {
     own: own(message),
   });
 
-  const openAgent = (id: string) => {
-    if (guest && id === `guest_agent_${guest.membershipId}`) {
+  const guestOwnMemberId = guest ? `guest_agent_${guest.membershipId}` : null;
+  const resolveLocalMemberSession = (id: string): string | null => {
+    if (guest) return id === guestOwnMemberId ? (props.guestLocalSessionId?.() ?? null) : null;
+    if (guestMember(id) || qualifiedRoomSession(id)) return null;
+    return id;
+  };
+  const inspectedMemberId = (): string | null => {
+    const current = props.inspecting?.() ?? null;
+    if (!current) return null;
+    if (guest) {
       const local = props.guestLocalSessionId?.();
-      if (local) return props.openAgent(local);
+      return local && current === local ? guestOwnMemberId : null;
+    }
+    return current;
+  };
+  const activateAgent = (id: string, toggle: boolean) => {
+    const local = resolveLocalMemberSession(id);
+    if (local) {
+      if (toggle && props.toggleAgent) props.toggleAgent(local);
+      else props.openAgent(local);
+      return;
     }
     if (guest || guestMember(id)) {
       if (membersById().has(id)) composer?.mention(id);
@@ -1635,8 +1655,9 @@ export function RoomTimeline(props: {
     }
     const remote = qualifiedRoomSession(id);
     if (remote) void props.directory?.openAgent(remote.rootId, remote.sessionId);
-    else props.openAgent(id);
   };
+  const openAgent = (id: string) => activateAgent(id, false);
+  const toggleAgent = (id: string) => activateAgent(id, true);
   const openLink = async (target: string, restoreFocus: () => boolean) => {
     const sessionId = qualifiedRoomSession(target) ? target : sessionIdFromLink(target);
     if (sessionId) openAgent(sessionId);
@@ -2889,6 +2910,7 @@ export function RoomTimeline(props: {
                 Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
               }
               inspectorOpen={showInspector}
+              connectionOpen={() => showInspector() && inspectorTab() === 'connection'}
               onToggleInspector={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => setInspectorOpen(!inspectorOpen())
@@ -2897,6 +2919,10 @@ export function RoomTimeline(props: {
               onOpenConnection={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => {
+                      if (showInspector() && inspectorTab() === 'connection') {
+                        setInspectorOpen(false);
+                        return;
+                      }
                       inspectorTab.set('connection');
                       setInspectorOpen(true);
                     }
@@ -2906,14 +2932,14 @@ export function RoomTimeline(props: {
               host={props.host}
               members={members}
               pinned={pinnedMessages}
-              inspecting={() => props.inspecting?.() ?? null}
+              inspecting={inspectedMemberId}
               name={name}
               spaceLabel={activeSpaceTitle}
               spacePluginActive={pluginSpaceActive}
               returnToSpaceLabel={() => (escapedFromPlugin() ? primarySpaceTitle() : null)}
               onReturnToSpace={() => localEscapedToChat.set(false)}
               onOpenSpaces={openSpaces}
-              onOpenAgent={openAgent}
+              onOpenAgent={toggleAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
               onUnpin={(id) => togglePin(id, false)}
@@ -3219,7 +3245,7 @@ export function RoomTimeline(props: {
                         isSavingEdit={savingEdit}
                         editDraft={editDraft}
                         setEditDraft={(v) => editDraft.set(v)}
-                        inspecting={() => props.inspecting?.() ?? null}
+                        inspecting={inspectedMemberId}
                         repliedMessage={() =>
                           message().replyTo ? map().get(message().replyTo!) : undefined
                         }
@@ -3524,9 +3550,9 @@ export function RoomTimeline(props: {
                 sessionId={props.sessionId}
                 members={members}
                 pinned={pinnedMessages}
-                inspecting={() => props.inspecting?.() ?? null}
+                inspecting={inspectedMemberId}
                 name={name}
-                onOpenAgent={openAgent}
+                onOpenAgent={toggleAgent}
                 onOpenMembers={() => membersOpen.set(true)}
                 onJump={(id) => void focusMessage(id)}
                 onUnpin={(id) => togglePin(id, false)}

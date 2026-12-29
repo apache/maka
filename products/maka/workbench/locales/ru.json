@@ -5312,6 +5312,7 @@
   "Your call": "Вам решать",
   "Accept all": "Принять все",
   "Open task board": "Открыть доску задач",
+  "Close task board": "Закрыть доску задач",
   "{label} ({count})": "{label} ({count})",
   "Accept all {section} tasks": "Принять все задачи в разделе «{section}»",
   "Could not accept {failed} of {total} tasks: {reason}": "Не удалось принять {failed} из {total} задач: {reason}",
