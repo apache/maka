@@ -308,6 +308,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
           continue;
         }
         if (
+          participants().get(id)?.title ||
           resolvingRemote.has(id) ||
           !directory
             ?.roots()
@@ -2481,8 +2482,11 @@ export function RoomTimeline(props: {
     }
   };
 
-  const loadState = async (options?: { reloadLayout?: boolean }): Promise<void> => {
-    const state = await props.host.query('agent', 'roomState', { sessionId: props.sessionId });
+  const readState = () => props.host.query('agent', 'roomState', { sessionId: props.sessionId });
+  const publishState = (
+    state: Output<'agent', 'roomState'>,
+    options?: { reloadLayout?: boolean },
+  ) => {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
@@ -2495,17 +2499,12 @@ export function RoomTimeline(props: {
     if (!state.layout && (options?.reloadLayout ?? true)) void loadRoomLayout();
     if (guest) return;
     props.rememberParticipants?.(state.members);
-    void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
+    const remote = state.members.filter((member) => member.rootId);
+    if (remote.length) void props.resolveNames(remote.map(roomMemberId));
   };
 
-  const refreshState = async (): Promise<boolean> => {
-    try {
-      await loadState();
-      return alive;
-    } catch {
-      return false;
-    }
-  };
+  const loadState = async (options?: { reloadLayout?: boolean }) =>
+    publishState(await readState(), options);
 
   const loadedSequence = () => messages().at(-1)?.sequence ?? 0;
 
@@ -2731,27 +2730,35 @@ export function RoomTimeline(props: {
     const loaded = messages();
     const first = loaded[0];
     const last = loaded.at(-1);
-    await loadState();
+    if (!first || !last) {
+      await loadState();
+      return alive && !shouldStop?.();
+    }
+    const [initial, state] = await Promise.all([
+      read({ kind: 'message', messageId: first.id }),
+      readState(),
+    ]);
     if (!alive || shouldStop?.()) return false;
-    if (!first || !last) return true;
+    publishState(state);
     const stopSeq = upToSequence ?? last.sequence;
     const updated = new Map<string, AgentRoomMessage>();
-    const maxPages = Math.ceil(loaded.length / 48) + 2;
-    let position: HistoryPosition = { kind: 'message', messageId: first.id };
-    for (let i = 0; i < maxPages && alive; i++) {
-      if (shouldStop?.()) return false;
-      const page = await read(position);
-      if (!alive || shouldStop?.()) return false;
+    let page = initial;
+    let previous = 0;
+    for (;;) {
+      const pageLast = page.items.at(-1);
+      if (!pageLast || pageLast.sequence <= previous)
+        throw new Error('Room metadata history did not advance.');
       if (page.participants?.length) {
         rememberHistoricalParticipants(page.participants);
         if (!guest) props.rememberParticipants?.(page.participants);
       }
       for (const item of page.items) updated.set(item.id, item);
-      const pageLast = page.items.at(-1);
-      if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
-      position = { kind: 'after_message', messageId: pageLast.id };
+      if (pageLast.sequence >= stopSeq) break;
+      if (!page.after) throw new Error('Room metadata history ended before the loaded window.');
+      previous = pageLast.sequence;
+      page = await read({ kind: 'after_message', messageId: page.after });
+      if (!alive || shouldStop?.()) return false;
     }
-    if (!alive || shouldStop?.()) return false;
     if (updated.size > 0) {
       messages.set(messages().map((item) => updated.get(item.id) ?? item));
     }
@@ -2813,9 +2820,9 @@ export function RoomTimeline(props: {
       await runTimeline(async () => {
         atEnd.set(true);
         publish(await read({ kind: 'tail' }), 'replace');
-        await refreshState();
+        if (alive) list?.scrollToEnd({ animated: !reduceMotion() });
+        await loadState();
       });
-      if (alive) list?.scrollToEnd({ animated: !reduceMotion() });
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     }
@@ -3215,11 +3222,15 @@ export function RoomTimeline(props: {
         };
         const loadInitialState = () => {
           roomStateStartedAfterWatchFirst = watchFirstArrived;
-          return loadState();
+          return readState();
         };
 
         // Knowing the visit's read position before the first layout keeps the tail from flashing.
-        const [page] = await Promise.all([loadInitialPage(), loadInitialState(), boundaryReady]);
+        const [page, state] = await Promise.all([
+          loadInitialPage(),
+          loadInitialState(),
+          boundaryReady,
+        ]);
         if (!alive) return;
         watchSettledBeforeInitialPublish = watchFirstArrived;
         if (!usedPrefetchedTail && page.after === null && cacheGeneration !== undefined) {
@@ -3237,6 +3248,7 @@ export function RoomTimeline(props: {
             // Reused in-flight hover prefetch may predate recent messages; paint immediately like
             // SWR preview, but defer initialLoaded and unread settlement until watch catches up.
             batch(() => {
+              publishState(state);
               publish(page, 'replace', false, { advanceWatchThrough: false });
               error.set('');
               streamBroken.set(false);
@@ -3247,6 +3259,7 @@ export function RoomTimeline(props: {
           initialSettledOnFirstPublish = true;
           if (!pendingRestore) initialScrollDone = true;
           batch(() => {
+            publishState(state);
             publish(page, 'replace');
             error.set('');
             streamBroken.set(false);
@@ -3441,7 +3454,6 @@ export function RoomTimeline(props: {
   const togglePin = (messageId: string, pinned: boolean) => {
     const target = messages().find((m) => m.id === messageId);
     if (!target || target.deletedAt) return;
-    messages.set(messages().map((m) => (m.id === messageId ? { ...m, pinned } : m)));
     void props.host
       .control('roomManage', {
         sessionId: props.sessionId,
@@ -3450,13 +3462,12 @@ export function RoomTimeline(props: {
       .then(({ reply }) => {
         roomResult(reply);
         props.historyCache?.invalidate(props.sessionId);
-        return refreshState();
+        if (!alive) return;
+        messages.set(messages().map((m) => (m === target ? { ...m, pinned } : m)));
+        return runTimeline(loadState);
       })
       .catch((reason) => {
-        if (alive) {
-          error.set(reasonText(reason));
-          void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
-        }
+        if (alive) error.set(reasonText(reason));
       });
   };
 
@@ -3480,7 +3491,7 @@ export function RoomTimeline(props: {
       editDraft.set('');
       // Re-read inside the serial queue instead of patching from the RPC snapshot so a late
       // edit receipt can never overwrite a newer concurrent retraction or edit.
-      void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
+      await runTimeline(() => refreshVisibleMetadata());
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -3515,7 +3526,7 @@ export function RoomTimeline(props: {
         ).reply,
       );
       editingTopic.set(false);
-      void refreshState();
+      await runTimeline(loadState);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     }
