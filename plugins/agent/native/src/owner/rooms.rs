@@ -146,20 +146,27 @@ impl Owner {
     pub async fn room_manage(
         self: &Arc<Self>,
         input: RoomManage,
-        _operation: &maka_plugin_core::operation::RecoveryRef,
+        operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<RoomManageResult>, String> {
-        self.room_manage_mapped(input, scope, |result| result).await
+        self.room_manage_mapped(input, operation, scope, |result| result)
+            .await
     }
 
     pub(super) async fn room_manage_mapped<T: serde::Serialize + std::marker::Send + 'static>(
         self: &Arc<Self>,
         input: RoomManage,
+        operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
         if input.session_id.starts_with("maka://root/") {
             return self.manage_joined(input, scope, map).await;
+        }
+        if matches!(input.action, RoomManageAction::StopMessage { .. })
+            && scope.identity.agent().is_some()
+        {
+            return Err("Only humans can stop Room message tasks".into());
         }
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived && !matches!(input.action, RoomManageAction::PreviewRemoval) {
@@ -455,6 +462,41 @@ impl Owner {
                                 message: Box::new(message.into()),
                             })
                         }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::StopMessage {
+                message_id,
+                member_session_id,
+            } => {
+                if let Some(member) = &member_session_id
+                    && member.trim().is_empty()
+                {
+                    return Err("Member session ID must not be empty".into());
+                }
+                let control_seed =
+                    serde_json::to_vec(operation).expect("admitted operation reference");
+                let statement = room.stop_message_statement(
+                    input.session_id,
+                    message_id,
+                    member_session_id,
+                    control_seed,
+                    at,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |res: maka_agent_state::room::StoppedRoomMessage| {
+                                map(RoomManageResult::MessageStopped {
+                                    message: Box::new(res.message.into()),
+                                    retracted: res.retracted,
+                                    stopped: res.stopped,
+                                    skipped_shared: res.skipped_shared,
+                                })
+                            },
+                        ))
                     })
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
@@ -2088,5 +2130,154 @@ fn home_avatar_target(
         RoomAvatarTarget::GuestHuman { .. } | RoomAvatarTarget::GuestAgent { .. } => {
             Err("Room owners cannot modify guest avatars".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settings_test_support::{Boundary, Script, mock_ai};
+    use maka_agent_api::contract::{RoomManage, RoomManageAction};
+    use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_capabilities::call::{Identity, Issuer};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    fn recovery_ref() -> maka_plugin_core::operation::RecoveryRef {
+        maka_plugin_core::operation::RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "domain".into(),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+            export: "agent".into(),
+            method: "roomManage".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: "fp".into(),
+            contract: maka_plugin_core::operation::RecoveryContract::for_method(
+                &crate::contract(),
+                "roomManage",
+            )
+            .unwrap(),
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        }
+    }
+
+    struct InsertJoinedRoom(String, String, String, String, String);
+    impl maka_event_log::writeback::Statement for InsertJoinedRoom {
+        type Value = ();
+        type Output = ();
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<()>, maka_event_log::StoreError> {
+            c.execute(
+                "INSERT INTO agent_joined_remote_rooms
+                    (membership_id, join_id, invite_id, home_root_id, home_peer_id, room_id,
+                     room_title, home_name, mode, routes_json,
+                     human_display_name, state, last_read_through, draft_json, joined_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'remote_room', 'Remote', 'peer', 'collaborate', '{}',
+                         'Human', 'active', 0, NULL, 1, 1)",
+                rusqlite::params![self.0, self.1, self.2, self.3, self.4],
+            )?;
+            Ok(maka_event_log::writeback::Prepared {
+                value: (),
+                notification: Default::default(),
+                changed: true,
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_identity_cannot_stop_room_message_tasks() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+        let fx = Boundary::open(mock, false).await;
+        let scope = Issuer::default()
+            .issue(
+                Identity::Agent {
+                    execution: ExecutionIdentity {
+                        session_id: "s_agent".into(),
+                        turn_id: Uuid::new_v4().to_string(),
+                        run_id: RunId::new(),
+                    },
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let result = fx
+            .owner
+            .room_manage(
+                RoomManage {
+                    session_id: "s_room".into(),
+                    action: RoomManageAction::StopMessage {
+                        message_id: "m-stop".into(),
+                        member_session_id: None,
+                    },
+                },
+                &recovery_ref(),
+                &scope,
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("agent identity must not stop Room message tasks"),
+        };
+        assert_eq!(error, "Only humans can stop Room message tasks");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_message_is_rejected_in_joined_rooms() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+        let fx = Boundary::open(mock, false).await;
+        let home_root = Uuid::new_v4().to_string();
+        let peer = Uuid::new_v4().to_string();
+        let membership = Uuid::new_v4().to_string();
+        let join = Uuid::new_v4().to_string();
+        fx.owner
+            .store
+            .data_writer()
+            .unwrap()
+            .write(InsertJoinedRoom(
+                membership,
+                join,
+                Uuid::new_v4().to_string(),
+                home_root.clone(),
+                peer,
+            ))
+            .await
+            .unwrap();
+        let scope = Issuer::default()
+            .issue(Identity::Native, CancellationToken::new())
+            .unwrap();
+        let result = fx
+            .owner
+            .room_manage(
+                RoomManage {
+                    session_id: format!("maka://root/{home_root}/session/remote_room"),
+                    action: RoomManageAction::StopMessage {
+                        message_id: "m-stop".into(),
+                        member_session_id: None,
+                    },
+                },
+                &recovery_ref(),
+                &scope,
+            )
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("joined Rooms reject StopMessage"),
+        };
+        assert!(
+            error.contains("joined Room"),
+            "unexpected rejection: {error}"
+        );
+        fx.shutdown().await;
     }
 }

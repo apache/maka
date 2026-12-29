@@ -2068,6 +2068,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::ReadCore,
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2079,6 +2080,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::DetachGuestAgent { local_session_id },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2090,6 +2092,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::SetTopic { topic },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2114,9 +2117,12 @@ impl Owner {
                         "room_members requires at least one session ID in add or remove".into(),
                     );
                 };
-                self.room_manage_mapped(RoomManage { session_id, action }, scope, |result| {
-                    SessionManageOutput::RoomUpdated { result }
-                })
+                self.room_manage_mapped(
+                    RoomManage { session_id, action },
+                    operation,
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
                 .await
                 .map_err(humanize_agent_error)
             }
@@ -2134,6 +2140,7 @@ impl Owner {
                             add,
                         },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2145,9 +2152,12 @@ impl Owner {
                 } else {
                     RoomManageAction::Unpin { message_id }
                 };
-                self.room_manage_mapped(RoomManage { session_id, action }, scope, |result| {
-                    SessionManageOutput::RoomUpdated { result }
-                })
+                self.room_manage_mapped(
+                    RoomManage { session_id, action },
+                    operation,
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
                 .await
                 .map_err(humanize_agent_error)
             }
@@ -2157,6 +2167,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::EditMessage { message_id, text },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )
@@ -2168,6 +2179,7 @@ impl Owner {
                         session_id,
                         action: RoomManageAction::DeleteMessage { message_id },
                     },
+                    operation,
                     scope,
                     |result| SessionManageOutput::RoomUpdated { result },
                 )

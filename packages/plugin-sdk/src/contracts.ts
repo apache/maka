@@ -21714,6 +21714,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -21730,6 +21733,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -21752,6 +21761,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -34610,6 +34625,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -34626,6 +34644,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -34648,6 +34672,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -53052,6 +53082,24 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stop_message',
+                      },
+                      messageId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      memberSessionId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'messageId'],
+                  },
                 ],
               },
               RoomLayout: {
@@ -53461,6 +53509,38 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'membershipId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'message_stopped',
+                  },
+                  message: {
+                    $ref: '#/$defs/AgentRoomMessage',
+                  },
+                  retracted: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  stopped: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skippedShared: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'message', 'retracted', 'stopped', 'skippedShared'],
               },
             ],
             $defs: {
@@ -53996,6 +54076,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -54012,6 +54095,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -54034,6 +54123,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -55074,6 +55169,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -55090,6 +55188,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -55112,6 +55216,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -56149,6 +56259,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -56165,6 +56278,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -56187,6 +56306,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -66626,6 +66751,38 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'message_stopped',
+                      },
+                      message: {
+                        $ref: '#/$defs/AgentRoomMessage',
+                      },
+                      retracted: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      stopped: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      skippedShared: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message', 'retracted', 'stopped', 'skippedShared'],
+                  },
                 ],
               },
               RoomCore: {
@@ -67156,6 +67313,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -67172,6 +67332,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -67194,6 +67360,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -70064,6 +70236,9 @@ export const contracts: {
                       messageId: {
                         type: 'string',
                       },
+                      stoppable: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'messageId'],
@@ -70080,6 +70255,12 @@ export const contracts: {
                       },
                       messageId: {
                         type: 'string',
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,
@@ -70102,6 +70283,12 @@ export const contracts: {
                         type: 'integer',
                         format: 'uint32',
                         minimum: 0,
+                      },
+                      stoppable: {
+                        type: 'boolean',
+                      },
+                      stopping: {
+                        type: 'boolean',
                       },
                     },
                     additionalProperties: false,

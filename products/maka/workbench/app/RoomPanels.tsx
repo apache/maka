@@ -74,6 +74,8 @@ import {
   roomRootLabel,
   roomSessionId,
   roomResult,
+  roomStoppableDeliveries,
+  roomStoppingDeliveries,
 } from './roomMessage';
 import { useBreathingStyle } from './roomMotion';
 import {
@@ -932,15 +934,16 @@ function RoomSearchPopoverBody(props: {
 }
 
 /**
- * Actionable-only delivery alerts on a Room message.
- * Replies and reactions already speak for themselves on the timeline; working/queued
- * belong to member presence. Only waiting / failed / rejected require human attention.
+ * Delivery alerts on a Room message: waiting / failed / non-self rejected need attention,
+ * stopped confirms an applied stop, and a stop pill appears while local deliveries are stoppable.
  */
 export function RoomDeliveryStrip(props: {
   states: readonly AgentRoomDeliveryState[];
   name(id: string): string;
   align?: 'left' | 'right';
   onOpenAgent(id: string): void;
+  onStop?: () => void;
+  stopping?: boolean;
 }) {
   const actionable = () =>
     props.states.filter(
@@ -949,9 +952,21 @@ export function RoomDeliveryStrip(props: {
         s.kind === 'failed' ||
         (s.kind === 'rejected' && s.reason !== 'agent_room_self_mention'),
     );
+  const stopped = () => props.states.filter((s) => s.kind === 'stopped');
+  const stoppable = () => (props.onStop ? roomStoppableDeliveries(props.states) : []);
+  const stoppingDeliveries = () => roomStoppingDeliveries(props.states);
+  const stopTargets = () =>
+    [...new Set(stoppable().map((s) => props.name(s.sessionId)))].join(', ');
 
   return (
-    <If when={actionable().length > 0}>
+    <If
+      when={
+        actionable().length > 0 ||
+        stopped().length > 0 ||
+        stoppable().length > 0 ||
+        stoppingDeliveries().length > 0
+      }
+    >
       <View
         style={{
           flexDirection: 'row',
@@ -1012,6 +1027,90 @@ export function RoomDeliveryStrip(props: {
             );
           }}
         </Each>
+        <Each of={stopped()} key={(s) => s.sessionId + ':stopped'}>
+          {(st) => (
+            <Button
+              accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopped')}
+              onPress={() => props.onOpenAgent(st().sessionId)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius(PILL),
+                backgroundColor: C.muted + '14',
+              }}
+              hoverStyle={{ backgroundColor: C.muted + '22' }}
+              activeStyle={{ backgroundColor: C.muted + '30' }}
+              focusStyle={quietFocusStyle()}
+            >
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: C.muted,
+                }}
+              />
+              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                {'@' + props.name(st().sessionId) + ' · ' + tr('Stopped')}
+              </Text>
+            </Button>
+          )}
+        </Each>
+        <Each of={stoppingDeliveries()} key={(s) => s.sessionId + ':stopping'}>
+          {(st) => (
+            <Button
+              accessibilityLabel={props.name(st().sessionId) + ': ' + tr('Stopping…')}
+              onPress={() => props.onOpenAgent(st().sessionId)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius(PILL),
+                backgroundColor: C.muted + '14',
+              }}
+              hoverStyle={{ backgroundColor: C.muted + '22' }}
+              activeStyle={{ backgroundColor: C.muted + '30' }}
+              focusStyle={quietFocusStyle()}
+            >
+              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
+              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
+                {'@' + props.name(st().sessionId) + ' · ' + tr('Stopping…')}
+              </Text>
+            </Button>
+          )}
+        </Each>
+        <If when={stoppable().length > 0}>
+          <Button
+            accessibilityLabel={props.stopping ? tr('Stopping…') : tr('Stop')}
+            disabled={props.stopping}
+            tooltip={textTooltip(() => stopTargets())}
+            onPress={() => props.onStop?.()}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: radius(PILL),
+              backgroundColor: props.stopping ? C.muted + '14' : C.danger + '12',
+            }}
+            hoverStyle={{ backgroundColor: props.stopping ? C.muted + '22' : C.danger + '20' }}
+            activeStyle={{ backgroundColor: props.stopping ? C.muted + '30' : C.danger + '2e' }}
+            focusStyle={quietFocusStyle()}
+          >
+            <If when={props.stopping} else={<Icon name="stop" size={10} color={C.danger} />}>
+              <LoadingIndicator size={10} color={C.muted} label={tr('Stopping…')} />
+            </If>
+            <Text style={{ fontSize: fontSizes.small, color: props.stopping ? C.muted : C.danger }}>
+              {props.stopping ? tr('Stopping…') : tr('Stop')}
+            </Text>
+          </Button>
+        </If>
       </View>
     </If>
   );
