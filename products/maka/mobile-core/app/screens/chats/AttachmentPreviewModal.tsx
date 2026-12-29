@@ -37,7 +37,7 @@ import {
   token,
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
-import { Dialog } from 'nsh/base';
+import { Dialog, Toolbar } from 'nsh/base';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo, memoryIssue } from '../../state/attachments';
@@ -259,6 +259,7 @@ function PreviewBody(
   const gallery = () => props.preview.state()?.request.gallery;
   const zoomed = props.zoomed;
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
+  const imageToolbar = () => platform.os === 'ios' && (image() || !!gallery());
   const video = () => isVideo(info()?.mimeType ?? '');
   const drag = createAnimatedValue(0);
   const dismissPanEnabled = () => !zoomed() && (props.nativeZoom() === false || reduceMotion());
@@ -313,6 +314,37 @@ function PreviewBody(
     const state = props.preview.state();
     return state?.kind === 'file' ? state : null;
   };
+  const buttons = (compact: boolean) => (
+    <>
+      <If when={image() && document() && props.markup}>
+        <PreviewAction
+          compact={compact}
+          icon="compose"
+          label={tr('Mark up a copy')}
+          disabled={sharing()}
+          onPress={inputAction(quickLook, url()!)}
+        />
+      </If>
+      <If when={props.draftAction}>
+        {(draft) => (
+          <PreviewAction
+            compact={compact}
+            icon="plus"
+            label={(!compact && draft().issue) || tr('Add to draft for editing')}
+            disabled={sharing() || !!draft().issue}
+            onPress={inputAction(addToDraft, url())}
+          />
+        )}
+      </If>
+      <PreviewAction
+        compact={compact}
+        icon="share"
+        label={shareLabel()}
+        disabled={sharing() || !url()}
+        onPress={inputAction(share, url())}
+      />
+    </>
+  );
   const content = () => (
     <If when={fileDetails()} else={media()}>
       {(file) => (
@@ -563,12 +595,12 @@ function PreviewBody(
       >
         <View
           style={{
-            ...previewGlass(),
+            ...(imageToolbar() ? {} : previewGlass()),
             flex: 1,
             minWidth: 0,
             minHeight: spacing.rowMinHeight,
             justifyContent: 'center',
-            paddingHorizontal: 14,
+            paddingHorizontal: imageToolbar() ? 4 : 14,
             paddingVertical: 4,
           }}
         >
@@ -666,30 +698,26 @@ function PreviewBody(
               {markupIssue()}
             </Text>
           </If>
-          <If when={image() && document() && props.markup}>
-            <PreviewAction
-              icon="compose"
-              label={tr('Mark up a copy')}
-              disabled={sharing()}
-              onPress={inputAction(quickLook, url()!)}
-            />
+          <If when={imageToolbar()} else={buttons(false)}>
+            <If when={props.draftAction?.issue}>
+              {(issue) => (
+                <Text
+                  style={{
+                    ...type.footnote,
+                    color: token('image-viewer-muted'),
+                    textAlign: 'center',
+                  }}
+                >
+                  {issue()}
+                </Text>
+              )}
+            </If>
+            <Toolbar
+              style={{ ...previewGlass(), alignItems: 'center', paddingHorizontal: 4, gap: 8 }}
+            >
+              {buttons(true)}
+            </Toolbar>
           </If>
-          <If when={props.draftAction}>
-            {(draft) => (
-              <PreviewAction
-                icon="plus"
-                label={draft().issue ?? tr('Add to draft for editing')}
-                disabled={sharing() || !!draft().issue}
-                onPress={inputAction(addToDraft, url())}
-              />
-            )}
-          </If>
-          <PreviewAction
-            icon="share"
-            label={shareLabel()}
-            disabled={sharing() || !url()}
-            onPress={inputAction(share, url())}
-          />
         </View>
       </If>
     </View>
@@ -697,11 +725,22 @@ function PreviewBody(
 }
 
 function PreviewAction(props: {
+  compact?: boolean;
   label: string;
   icon: 'plus' | 'share' | 'compose';
   disabled: boolean;
   onPress: () => void;
 }) {
+  if (props.compact) {
+    return (
+      <PreviewButton
+        name={props.icon === 'plus' ? 'chatPlus' : props.icon === 'compose' ? 'markup' : 'share'}
+        label={props.label}
+        disabled={props.disabled}
+        onPress={props.onPress}
+      />
+    );
+  }
   return (
     <Button
       disabled={props.disabled}
@@ -760,16 +799,25 @@ function Movie(props: { url: string; name: string }) {
   );
 }
 
-function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress: () => void }) {
+function PreviewButton(props: {
+  name: 'close' | 'trash' | 'chatPlus' | 'markup' | 'share';
+  label: string;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const standalone = props.name === 'close' || props.name === 'trash';
   return (
     <Button
+      disabled={props.disabled}
       accessibilityLabel={props.label}
       onPress={props.onPress}
       activeStyle={
-        useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
+        standalone && useLiquidGlass()
+          ? undefined
+          : { backgroundColor: token('image-viewer-pressed') }
       }
       style={{
-        ...previewGlass(true),
+        ...(standalone ? previewGlass(true) : { borderRadius: spacing.pillRadius }),
         width: spacing.rowMinHeight,
         height: spacing.rowMinHeight,
         alignItems: 'center',
@@ -778,7 +826,7 @@ function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress:
     >
       <Icon
         name={props.name}
-        size={19}
+        size={standalone ? 19 : 23}
         color={token(
           props.name === 'trash' ? 'image-viewer-destructive' : 'image-viewer-foreground',
         )}
