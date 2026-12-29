@@ -2184,9 +2184,7 @@ pub(crate) async fn source(
 ) -> Result<ui::HistorySourcePage, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
     let mut cache = Cache::default();
     let mut selected = match input.source {
         ui::HistorySourceReference::Row { position } => {
@@ -2358,9 +2356,7 @@ pub(crate) async fn prompt(
 ) -> Result<Option<ui::HistoryPrompt>, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
-        .await
-        .map_err(|error| error.to_string())?;
+    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
     let selected = selected(
         &tree,
         &input.position,

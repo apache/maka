@@ -18,13 +18,13 @@
  */
 
 use super::{
-    Owner, Scope, check_cancelled, cut, data, encoded_bytes, imported, open, projection, source,
-    stream, wire,
+    Owner, Scope, check_cancelled, cut, data, encoded_bytes, imported, observation_tree, open,
+    projection, source, stream, wire,
 };
 use crate::contract::{SessionReadInput, SessionSourceNext, SessionSourcePage, SessionSourceRole};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use maka_agent_facts::read::{MAX_PAGE_CHARS, json_char_utf16_len};
-use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+use maka_agent_state::session_history::source_tree::SourceItem;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -86,10 +86,7 @@ pub(crate) async fn session_source(
     let input = SourceCursor::resolve(input)?;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live_with_stop(&history, &cut, Some(&scope.cancellation))
-        .await
-        .map_err(|error| error.to_string())?;
-    check_cancelled(scope)?;
+    let tree = observation_tree(&history, &cut, &scope.cancellation).await?;
     let (item, order) = tree
         .item_with_order(&input.position)
         .await
