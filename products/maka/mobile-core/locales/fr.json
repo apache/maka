@@ -1122,7 +1122,7 @@
   "Connect with custom relay": "Se connecter via le relais personnalisé",
   "This device has no camera. Paste a Maka Server invitation link instead.": "Cet appareil n'a pas d'appareil photo. Collez plutôt un lien d'invitation Maka Server.",
   "This device has no camera. Paste a link copied from Settings → Remote Access on your computer instead.": "Cet appareil n'a pas d'appareil photo. Collez plutôt un lien copié depuis Réglages → Accès à distance sur votre ordinateur.",
-  "Message {name}\u2026": "Message à {name}…",
+  "Message {name}…": "Message à {name}…",
   "What can I help you with?": "Comment puis-je vous aider ?",
   "Activity": "Activité",
   "Running tool": "Exécution de l’outil",
@@ -1210,7 +1210,6 @@
   "{count, plural, one {Also in # room} other {Also in # rooms}}": "{count, plural, one {Aussi dans # salon} other {Aussi dans # salons}}",
   "Needs you": "Action requise",
   "In progress": "En cours",
-  "To review": "À vérifier",
   "Work bucket: Done": "Terminé",
   "Manual": "Manuel",
   "Take over": "Prendre la main",
@@ -1222,12 +1221,10 @@
   "Switch conversation": "Changer de conversation",
   "{count} needs you": "{count} en attente",
   "{count} in progress": "{count} en cours",
-  "{count} to review": "{count} à vérifier",
   "{count} chats": "{count} discussions",
   "{title} · {count} needs you": "{title} · {count} en attente",
   "Mute reminder": "Masquer le rappel",
   "Unmute reminder": "Rétablir le rappel",
-  "Mark as done": "Marquer comme terminée",
   "This agent will run with full access.": "Cet agent s’exécutera avec un accès complet.",
   "Move to Conversations": "Déplacer vers Conversations",
   "Moved “{title}” to Conversations": "« {title} » a été déplacé vers Conversations",
@@ -1239,5 +1236,6 @@
   "Undo": "Annuler",
   "Back to {name}": "Retour à {name}",
   "Archived “{title}”": "« {title} » a été archivé",
-  "Search chats": "Rechercher des conversations"
+  "Search chats": "Rechercher des conversations",
+  "Group tasks": "Regrouper les tâches"
 }

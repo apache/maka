@@ -159,7 +159,6 @@ import {
 import {
   canAdoptSession,
   enabledAccessibilityActions,
-  isWorkActionDisabled,
   showManualBadge,
 } from '../../state/bakaWorkItems';
 import { bakaWorkActionMenuItems, performBakaWorkAction } from './BakaWorkSheet';
@@ -717,7 +716,7 @@ function SessionRow(props: {
     } else if (workMenu().lookup.has(id)) {
       const match = workMatch();
       const action = workMenu().lookup.get(id)!;
-      if (!match || workActionBusy() || isWorkActionDisabled(action)) return;
+      if (!match || workActionBusy()) return;
       workActionBusy.set(true);
       void performBakaWorkAction(
         match.managerRootId,

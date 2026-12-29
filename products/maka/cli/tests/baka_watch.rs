@@ -1952,12 +1952,15 @@ async fn baka_reset_archives_descendants_atomically_and_keeps_list_clean() {
         let obs = call(
             &client,
             "agent",
-            "sessionRead",
+            "observe",
             json!({ "sessionId": id }),
             Attachments::new(),
         )
         .await;
         assert_eq!(obs["session"]["archived"], true, "{obs}");
+        if id == &worker_b_busy {
+            assert_eq!(obs["session"]["hasUnread"], false, "{obs}");
+        }
     }
 
     let plain_obs = call(
@@ -4510,12 +4513,18 @@ async fn baka_wakes_for_a_pending_worker_question_and_answers_it() {
             ..Default::default()
         })
         .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
-            let last_user = request
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == NormalizedRole::User)
-                .map_or("", |message| message.text.as_str());
+            let last_user =
+                request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message.role == NormalizedRole::User
+                            && !message.text.lines().next().is_some_and(|line| {
+                                line.ends_with(r#"{"kind":"work_facts_delta"}]"#)
+                            })
+                    })
+                    .map_or("", |message| message.text.as_str());
 
             if last_user.contains(&format!("delegate-{mock_nonce}")) {
                 let created = request.messages.last().and_then(|message| {

@@ -217,12 +217,8 @@ export type AgentBakaOutboxOutput_AttachmentKind =
   | 'code'
   | 'other';
 export type AgentBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
-export type AgentBakaWorkItemsOutput_AgentWorkBucket =
-  | 'needs_you'
-  | 'in_progress'
-  | 'to_review'
-  | 'accepted';
-export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked' | 'accepted';
+export type AgentBakaWorkItemsOutput_AgentWorkBucket = 'needs_you' | 'in_progress' | 'done';
+export type AgentBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked';
 /**
  * Selection cardinality for an inline Baka decision prompt.
  */
@@ -717,6 +713,11 @@ export type AgentDeliverRootOperationInput_Action =
       binding: AgentDeliverRootOperationInput_WorkBinding;
     }
   | {
+      kind: 'check_work_archive';
+      workerSessionId: string;
+      archiveId: string;
+    }
+  | {
       kind: 'work_update';
       update: AgentDeliverRootOperationInput_WorkUpdate;
     }
@@ -823,6 +824,7 @@ export type AgentDeliverRootOperationInput_WorkBinding =
   | {
       kind: 'archive';
       bindingId: string;
+      run: AgentDeliverRootOperationInput_RunId;
     };
 export type AgentDeliverRootOperationInput_RunId = string;
 export type AgentDeliverRootOperationInput_Terminal = 'completed' | 'failed' | 'cancelled';
@@ -4234,15 +4236,8 @@ export type AgentWatchBakaOutboxOutput_AttachmentKind =
   | 'code'
   | 'other';
 export type AgentWatchBakaWorkItemsOutput_AgentWorkMode = 'delegated' | 'direct';
-export type AgentWatchBakaWorkItemsOutput_AgentWorkBucket =
-  | 'needs_you'
-  | 'in_progress'
-  | 'to_review'
-  | 'accepted';
-export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride =
-  | 'proposed'
-  | 'blocked'
-  | 'accepted';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkBucket = 'needs_you' | 'in_progress' | 'done';
+export type AgentWatchBakaWorkItemsOutput_AgentWorkItemOverride = 'proposed' | 'blocked';
 /**
  * Selection cardinality for an inline Baka decision prompt.
  */
@@ -5415,10 +5410,6 @@ export interface ServiceMethods {
             kind: 'set_mode';
             id: string;
             mode: Runtime.AgentWorkMode;
-          }
-        | {
-            kind: 'accept';
-            id: string;
           }
         | {
             kind: 'mute_needs_you';

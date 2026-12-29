@@ -101,7 +101,7 @@ function task(id: string, title: string, bucket: WorkItem['bucket']): WorkItem {
     title,
     bucket,
     mode: 'delegated',
-    statusOverride: bucket === 'accepted' ? 'accepted' : null,
+    statusOverride: null,
     updatedAt,
     mutedNeedsYou: false,
     openChoices: [],
@@ -111,7 +111,7 @@ function task(id: string, title: string, bucket: WorkItem['bucket']): WorkItem {
         sessionId: `session-${id}`,
         title: `Record for ${title}`,
         adopted: false,
-        archived: bucket === 'accepted',
+        archived: bucket === 'done',
         working: bucket === 'in_progress',
         waiting: bucket === 'needs_you',
         failed: false,
@@ -151,9 +151,9 @@ function Fixture() {
     working: true,
   });
   let items = [
-    task('notes', 'Release notes', 'to_review'),
+    task('notes', 'Release notes', 'in_progress'),
     deploy,
-    task('docs', 'Publish docs', 'accepted'),
+    task('docs', 'Publish docs', 'done'),
     task('build', 'Build package', 'in_progress'),
   ];
   const bakaWorkers = items.flatMap(({ members }) =>
@@ -200,10 +200,13 @@ function Fixture() {
     selfActivity.set(status === 'working' ? 'working' : 'idle');
     unread.set(status === 'unread');
   });
+  nshHost.on('task-title', (title: unknown) => {
+    items = items.map((item) => (item.id === 'build' ? { ...item, title: String(title) } : item));
+    notify({ sessionId: 'baka-root', items });
+  });
   nshHost.on('many-tasks', () => {
     const extra: WorkItem[] = [];
     for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
-    for (let i = 1; i <= 6; i++) extra.push(task(`rev-${i}`, `Review task ${i}`, 'to_review'));
     for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
     items = [...items, ...extra];
     notify({ sessionId: 'baka-root', items });
@@ -233,7 +236,7 @@ function Fixture() {
         endpoints: ['agent'],
       },
     ]);
-    const remote = task('remote', 'Check build', 'to_review');
+    const remote = task('remote', 'Check build', 'in_progress');
     remote.members[0] = {
       ...remote.members[0]!,
       rootId: 'remote',
@@ -242,18 +245,8 @@ function Fixture() {
     items = [...items.filter((item) => item.id !== remote.id), remote];
     notify({ sessionId: 'baka-root', items });
   });
-  let failAcceptId: string | null = null;
-  let holdAcceptWatch = false;
-  let acceptCalls = 0;
-  nshHost.on('accept-fail', (id: unknown) => {
-    failAcceptId = typeof id === 'string' ? id : null;
-  });
-  nshHost.on('accept-hold', (hold: unknown) => {
-    holdAcceptWatch = hold === true;
-    if (!holdAcceptWatch) notify({ sessionId: 'baka-root', items });
-  });
-  nshHost.on('accept-all-to-done', () => {
-    items = items.map((item) => ({ ...item, bucket: 'accepted', statusOverride: 'accepted' }));
+  nshHost.on('work-finished', () => {
+    items = items.map((item) => ({ ...item, bucket: 'done', statusOverride: null }));
     notify({ sessionId: 'baka-root', items });
   });
   const remoteHost = {
@@ -412,24 +405,12 @@ function Fixture() {
         input.rootId === 'local' &&
         input.sessionId === 's-main'
       ) {
-        const adopted = task('adopted', 'Main task', 'to_review');
+        const adopted = task('adopted', 'Main task', 'in_progress');
         adopted.members[0]!.sessionId = input.sessionId;
         adopted.members[0]!.adopted = true;
         items = [...items, adopted];
       } else if (input.kind === 'set_mode') {
         items = items.map((item) => (item.id === input.id ? { ...item, mode: input.mode } : item));
-      } else if (input.kind === 'accept') {
-        if (failAcceptId && input.id === failAcceptId) {
-          throw new UiError('The computer is unavailable.');
-        }
-        acceptCalls++;
-        items = items.map((item) =>
-          item.id === input.id ? { ...item, bucket: 'accepted', statusOverride: 'accepted' } : item,
-        );
-        action.set(`accept-calls:${acceptCalls}`);
-        if (holdAcceptWatch) {
-          return reply({ id: input.id });
-        }
       } else throw new Error('Unexpected work change ' + JSON.stringify(input));
       notify({ sessionId: 'baka-root', items });
       return reply({ id: 'sessionId' in input ? input.sessionId : input.id });

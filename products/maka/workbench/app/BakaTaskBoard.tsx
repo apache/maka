@@ -27,9 +27,7 @@ import {
   canHandOff,
   groupWorkItems,
   sameSession,
-  selectAcceptTargets,
   SIDEBAR_WORK_BUCKETS,
-  visibleBucketItems,
   type WorkBucket,
   type WorkBucketGroups,
   type WorkListModel,
@@ -52,7 +50,6 @@ import {
   DisclosureChevron,
   floatingStyle,
   fontSizes,
-  fontWeights,
   isTouchIdiom,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -73,9 +70,8 @@ import { ContextMenu } from './Workbench';
 
 const sections = {
   needs_you: { label: () => tr('Needs you') },
-  to_review: { label: () => tr('To review') },
   in_progress: { label: () => tr('In progress') },
-  accepted: { label: () => tr('Done') },
+  done: { label: () => tr('Done') },
 } satisfies Record<WorkBucket, { label(): string }>;
 
 const boardRowHeight = 36;
@@ -117,9 +113,7 @@ function bucketHeaderKind(bucket: WorkBucket): SidebarStatusKind {
       return 'working';
     case 'needs_you':
       return 'waiting';
-    case 'to_review':
-      return 'to_review';
-    case 'accepted':
+    case 'done':
       return 'muted';
   }
 }
@@ -169,7 +163,9 @@ function TaskRow(props: {
   visible?: () => boolean;
 }) {
   const { work, item } = props;
+  const titleLines = props.compact ? 1 : 2;
   const clipped = signal(false);
+  const computerClipped = signal(false);
   const selected = computed(
     () =>
       work.active() &&
@@ -202,30 +198,18 @@ function TaskRow(props: {
   const hasActiveMember = computed(() => item().members.some((member) => !member.archived));
   const membersAvailable = computed(() => canHandOff(item(), work.online));
   const handoff = () => work.enabled() && membersAvailable();
-  const canAccept = () => item().bucket === 'to_review' && work.enabled();
   const canMute = () => item().bucket === 'needs_you' && work.enabled();
-  const canManage = () =>
-    canAccept() || canMute() || hasActiveMember() || membersAvailable() || handoff();
+  const canManage = () => canMute() || hasActiveMember() || membersAvailable() || handoff();
   const failed = () => item().members.some((member) => member.failed);
   const status = () => sections[item().bucket];
   const preview = computed(() => workItemPreview(item()));
   const distinctPreview = () => distinctWorkItemPreview(item().title, preview());
   const boardPreview = () => (!props.compact && !computers() ? distinctPreview() : undefined);
   const statusKind = (): SidebarStatusKind => {
-    if (item().bucket === 'accepted') return 'done';
+    if (item().bucket === 'done') return 'done';
     if (failed()) return 'failed';
-    if (item().bucket === 'in_progress') return 'working';
-    if (item().bucket === 'needs_you') return 'waiting';
-    return 'to_review';
+    return bucketHeaderKind(item().bucket);
   };
-  const rowHeight = () =>
-    props.compact
-      ? computers()
-        ? sidebarRowHeight() + compactSubtitleExtra
-        : sidebarRowHeight()
-      : computers() || distinctPreview()
-        ? boardSubtitleRowHeight
-        : boardRowHeight;
 
   return (
     <ContextMenu
@@ -244,7 +228,7 @@ function TaskRow(props: {
             workItemTooltip({
               title: item().title,
               rowTitle: rowTitle(),
-              clipped: clipped(),
+              clipped: clipped() || (Boolean(computers()) && computerClipped()),
               hasComputers: Boolean(computers()),
               preview: preview(),
             }),
@@ -259,7 +243,9 @@ function TaskRow(props: {
           style={{
             ...rowStyle(),
             paddingStart: props.compact ? 14 : 8,
-            height: rowHeight(),
+            ...(props.compact
+              ? { height: sidebarItemHeight(work, item()) }
+              : { minHeight: boardRowHeight, paddingVertical: 6 }),
             ...(selected()
               ? props.compact
                 ? sidebarSelectedRowStyle()
@@ -279,18 +265,22 @@ function TaskRow(props: {
             <Text
               onTextLayout={({ lines }) =>
                 clipped.set(
-                  lines.length > 1 ||
-                    (lines.length === 1 && lines[0].text.trimEnd() !== item().title.trimEnd()),
+                  lines.length > titleLines ||
+                    lines
+                      .map((line) => line.text)
+                      .join('')
+                      .replace(/\s/g, '') !== item().title.replace(/\s/g, ''),
                 )
               }
               style={{
                 ...sidebarLabelStyle,
-                ...singleLineText,
+                numberOfLines: titleLines,
+                textOverflow: 'ellipsis',
                 color: !canOpen()
                   ? C.muted
                   : failed()
                     ? C.danger
-                    : item().bucket === 'accepted'
+                    : item().bucket === 'done'
                       ? C.secondary
                       : C.text,
               }}
@@ -299,6 +289,11 @@ function TaskRow(props: {
             </Text>
             <If when={!!computers() || !!boardPreview()}>
               <Text
+                onTextLayout={({ lines }) =>
+                  computerClipped.set(
+                    lines.length > 1 || lines[0]?.text.trimEnd() !== computers().trimEnd(),
+                  )
+                }
                 style={{
                   ...singleLineText,
                   lineHeight: 14,
@@ -346,9 +341,6 @@ function TaskRow(props: {
       <If when={(beside() !== null || handoff()) && canManage()}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
-      <If when={canAccept()}>
-        <Action icon="check" label={tr('Mark as done')} select={() => work.accept(item())} />
-      </If>
       <If when={hasActiveMember()}>
         <Action
           icon="conversation"
@@ -380,19 +372,10 @@ function GroupHeader(props: {
   visible?: () => boolean;
   surface: 'chrome' | 'card';
   toggle(): void;
-  onAcceptAll?: () => void;
-  acceptingAll?: boolean;
 }) {
-  const rowHovered = signal(false);
-  const actionHovered = signal(false);
-  const actionFocused = signal(false);
   const rowHeight = () => (props.compact ? sidebarRowHeight() : boardHeaderHeight);
   const chevronSize = () => (props.compact ? 11 : 12);
   const headerLabel = () => tr('{label} ({count})', { label: props.label, count: props.count });
-  const acceptAllLabel = () => tr('Accept all {section} tasks', { section: props.label });
-  const hoverFill = () => (props.surface === 'chrome' ? stateLayer('quiet') : stateLayer('hover'));
-  const actionActive = () => actionHovered() || actionFocused();
-
   return (
     <View
       style={{
@@ -401,126 +384,59 @@ function GroupHeader(props: {
         justifyContent: 'center',
       }}
     >
-      <View
-        onMouseEnter={() => rowHovered.set(true)}
-        onMouseLeave={() => {
-          rowHovered.set(false);
-          actionHovered.set(false);
-        }}
+      <Button
+        accessibilityLabel={headerLabel()}
+        expanded={props.open}
+        onPress={props.toggle}
+        surface={props.surface === 'chrome' ? 'subtle' : 'quiet'}
+        focusStyle={quietFocusStyle()}
         style={{
+          flex: 1,
+          minWidth: 0,
+          height: rowHeight(),
           flexDirection: 'row',
           alignItems: 'center',
-          height: rowHeight(),
+          paddingStart: props.compact ? 14 : 8,
+          paddingEnd: 6,
+          gap: 6,
           borderRadius: radius(CONTROL_RADIUS),
-          backgroundColor: rowHovered() && !actionHovered() ? hoverFill() : 'transparent',
         }}
       >
-        <Button
-          accessibilityLabel={headerLabel()}
-          expanded={props.open}
-          onPress={props.toggle}
-          surface="bare"
-          focusStyle={quietFocusStyle()}
+        <View accessibilityElementsHidden style={{ width: 12, alignItems: 'center' }}>
+          <If
+            when={reduceMotion()}
+            else={<DisclosureChevron open={props.open} size={chevronSize()} color={C.muted} />}
+          >
+            <Icon name={props.open ? 'down' : 'right'} size={chevronSize()} color={C.muted} />
+          </If>
+        </View>
+        <SidebarStatusDot
+          testID={`${props.compact ? 'sidebar' : 'board'}-bucket-status-${props.bucket}`}
+          kind={() => bucketHeaderKind(props.bucket)}
+          pulse={() => props.bucket === 'in_progress' && !props.open && props.count > 0}
+          visible={props.visible}
+        />
+        <Text
+          role="header"
           style={{
+            ...sectionHeaderTextStyle(),
+            ...singleLineText,
             flex: 1,
             minWidth: 0,
-            height: rowHeight(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            paddingStart: props.compact ? 14 : 8,
-            paddingEnd: 6,
-            gap: 6,
-            borderRadius: radius(CONTROL_RADIUS),
           }}
         >
-          <View accessibilityElementsHidden style={{ width: 12, alignItems: 'center' }}>
-            <If
-              when={reduceMotion()}
-              else={<DisclosureChevron open={props.open} size={chevronSize()} color={C.muted} />}
-            >
-              <Icon name={props.open ? 'down' : 'right'} size={chevronSize()} color={C.muted} />
-            </If>
-          </View>
-          <SidebarStatusDot
-            testID={`${props.compact ? 'sidebar' : 'board'}-bucket-status-${props.bucket}`}
-            kind={() => bucketHeaderKind(props.bucket)}
-            pulse={() => props.bucket === 'in_progress' && !props.open && props.count > 0}
-            visible={props.visible}
-          />
-          <Text
-            role="header"
-            style={{
-              ...sectionHeaderTextStyle(),
-              ...singleLineText,
-              flex: 1,
-              minWidth: 0,
-            }}
-          >
-            {props.label}
-          </Text>
-        </Button>
-        <If when={Boolean(props.onAcceptAll)}>
-          <View
-            onMouseEnter={() => actionHovered.set(true)}
-            onMouseLeave={() => actionHovered.set(false)}
-            onFocusIn={() => actionFocused.set(true)}
-            onFocusOut={() => actionFocused.set(false)}
-            style={{ flexShrink: 0 }}
-          >
-            <Button
-              accessibilityLabel={acceptAllLabel()}
-              tooltip={textTooltip(acceptAllLabel)}
-              busy={props.acceptingAll}
-              disabled={props.acceptingAll}
-              onPress={props.onAcceptAll}
-              surface={props.surface === 'chrome' ? 'subtle' : 'quiet'}
-              focusStyle={quietFocusStyle()}
-              style={{
-                height: 22,
-                paddingHorizontal: 6,
-                borderRadius: radius(6),
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Text
-                style={{
-                  ...singleLineText,
-                  fontSize: fontSizes.small,
-                  lineHeight: 16,
-                  fontWeight: fontWeights.medium,
-                  color: actionActive() ? C.text : C.muted,
-                }}
-              >
-                {tr('Accept all')}
-              </Text>
-            </Button>
-          </View>
-        </If>
-        <View
-          accessibilityElementsHidden
-          onPress={props.toggle}
+          {props.label}
+        </Text>
+        <Text
           style={{
-            minWidth: 22,
-            height: rowHeight(),
-            paddingStart: 4,
-            paddingEnd: 8,
-            alignItems: 'flex-end',
-            justifyContent: 'center',
-            flexShrink: 0,
+            fontSize: fontSizes.small,
+            fontVariant: ['tabular-nums'],
+            color: C.muted,
           }}
         >
-          <Text
-            style={{
-              fontSize: fontSizes.small,
-              fontVariant: ['tabular-nums'],
-              color: C.muted,
-            }}
-          >
-            {String(props.count)}
-          </Text>
-        </View>
-      </View>
+          {String(props.count)}
+        </Text>
+      </Button>
     </View>
   );
 }
@@ -528,10 +444,8 @@ function GroupHeader(props: {
 function WorkBucketList(props: {
   work: BakaWorkbench;
   model(): WorkListModel;
-  reviewTargets(): readonly WorkItem[];
   collapsed(): ReadonlySet<WorkBucket>;
   toggleBucket(bucket: WorkBucket): void;
-  onAcceptAll(): void;
   compact?: boolean;
   visible?: () => boolean;
   surface: 'chrome' | 'card';
@@ -539,13 +453,6 @@ function WorkBucketList(props: {
   contentStyle?: Record<string, unknown>;
   scrollbarInset?: { left?: number; right?: number };
 }) {
-  const acceptingAll = computed(() => {
-    if (props.work.acceptingReview()) return true;
-    const targets = props.reviewTargets();
-    if (targets.length === 0) return false;
-    return selectAcceptTargets(targets, props.work.pendingAcceptedVersions()).length === 0;
-  });
-
   return (
     <List
       each={props.model().rows}
@@ -569,11 +476,6 @@ function WorkBucketList(props: {
                 return current.kind === 'header' ? current.count : 0;
               };
               const open = () => !props.collapsed().has(bucket);
-              const canAcceptAll = () =>
-                bucket === 'to_review' &&
-                count() > 0 &&
-                props.reviewTargets().length > 0 &&
-                props.work.enabled();
               return (
                 <GroupHeader
                   bucket={bucket}
@@ -584,8 +486,6 @@ function WorkBucketList(props: {
                   visible={props.visible}
                   surface={props.surface}
                   toggle={() => props.toggleBucket(bucket)}
-                  onAcceptAll={canAcceptAll() ? props.onAcceptAll : undefined}
-                  acceptingAll={acceptingAll()}
                 />
               );
             }
@@ -627,7 +527,6 @@ export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => bool
   const model = computed(() =>
     buildWorkListModel(groups(), BOARD_WORK_BUCKETS, work.boardCollapsedBuckets()),
   );
-  const reviewTargets = computed(() => visibleBucketItems(groups(), 'to_review'));
   return (
     <If
       when={model().rows.length > 0}
@@ -642,10 +541,8 @@ export function BakaTaskBoard(props: { work: BakaWorkbench; visible?: () => bool
       <WorkBucketList
         work={work}
         model={model}
-        reviewTargets={reviewTargets}
         collapsed={work.boardCollapsedBuckets}
         toggleBucket={toggleBucket}
-        onAcceptAll={() => void work.acceptAllReview(reviewTargets())}
         visible={props.visible}
         surface="card"
         style={{ flex: 1, minHeight: 0 }}
@@ -660,18 +557,16 @@ export function createSidebarWorkSection(
   hovered: () => boolean,
   sidebarVisible: () => boolean = () => true,
 ) {
-  let releasedEpoch = 0;
-  const releaseEpoch = signal(0);
-  const groups = computed<WorkBucketGroups>((previous) => {
-    const epoch = releaseEpoch();
-    const keepHeld = hovered() && epoch === releasedEpoch;
-    releasedEpoch = epoch;
-    return groupWorkItems(work.items(), keepHeld ? previous : undefined);
-  });
+  const groups = computed(
+    (previous?: WorkBucketGroups & { collapsed: ReadonlySet<WorkBucket> }) => {
+      const collapsed = work.sidebarCollapsedBuckets();
+      const held = hovered() && previous?.collapsed === collapsed ? previous : undefined;
+      return { ...groupWorkItems(work.items(), held), collapsed };
+    },
+  );
   const model = computed(() =>
     buildWorkListModel(groups(), SIDEBAR_WORK_BUCKETS, work.sidebarCollapsedBuckets()),
   );
-  const reviewTargets = computed(() => visibleBucketItems(groups(), 'to_review'));
   const visible = () => model().rows.length > 0;
   const expanded = () => !work.sidebarTasksCollapsed();
   const headerHeight = () => sidebarRowHeight();
@@ -686,12 +581,6 @@ export function createSidebarWorkSection(
   const toggleBucket = (bucket: WorkBucket) => {
     animateDisclosure();
     work.toggleSidebarBucket(bucket);
-  };
-  const acceptAll = () => {
-    const targets = reviewTargets();
-    void work.acceptAllReview(targets).then(() => {
-      releaseEpoch.update((n) => n + 1);
-    });
   };
   const render = (options: {
     contentHeight(): number;
@@ -772,10 +661,8 @@ export function createSidebarWorkSection(
             <WorkBucketList
               work={work}
               model={model}
-              reviewTargets={reviewTargets}
               collapsed={work.sidebarCollapsedBuckets}
               toggleBucket={toggleBucket}
-              onAcceptAll={acceptAll}
               compact
               visible={() => sidebarVisible() && expanded()}
               surface="chrome"

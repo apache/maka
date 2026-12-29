@@ -728,22 +728,17 @@ impl Owner {
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = [
-            baka::SEND_USER,
-            baka::DISMISS_CHOICE,
-            baka::SLEEP,
-            image_generation::NAME,
-            video_view::NAME,
-        ]
-        .into_iter()
-        .chain(discovery::VISIBLE_TOOLS.iter().copied())
-        .chain(
-            goal::tools::NAMES
-                .iter()
-                .copied()
-                .filter(|_| settings.goals),
-        )
-        .collect();
+        let always_visible: Vec<_> = baka::TOOLS
+            .into_iter()
+            .chain([image_generation::NAME, video_view::NAME])
+            .chain(discovery::VISIBLE_TOOLS.iter().copied())
+            .chain(
+                goal::tools::NAMES
+                    .iter()
+                    .copied()
+                    .filter(|_| settings.goals),
+            )
+            .collect();
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {
@@ -1392,14 +1387,10 @@ impl Owner {
                 ),
             };
         let mut tools = intersect_tools(input.tools, tool_ceiling);
-        // SendUser and sleep follow Baka identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
-            names.iter().any(|name| {
-                name == baka::SEND_USER
-                    || name == baka::DISMISS_CHOICE
-                    || name == baka::GROUP_WORK
-                    || name == baka::SLEEP
-            })
+            names
+                .iter()
+                .any(|name| baka::TOOLS.contains(&name.as_str()))
         }) {
             return Ok(creation::PreparedCreation::Rejected(
                 Rejection::ToolsUnavailable,
@@ -1960,10 +1951,7 @@ impl Owner {
             .definitions()
             .map(|definition| definition.name.as_str())
             .filter(|name| {
-                let baka_only = *name == baka::SEND_USER
-                    || *name == baka::DISMISS_CHOICE
-                    || *name == baka::GROUP_WORK
-                    || *name == baka::SLEEP;
+                let baka_only = baka::TOOLS.contains(name);
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
                     || (memory && (!self.settings.scheduled_tasks || !(baka || investigation)))

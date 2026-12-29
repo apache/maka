@@ -175,5 +175,6 @@
   "Keep room agents in Conversations": "在對話中保留房間專屬 Agent",
   "Room agents that will also be deleted ({count})": "亦會刪除 {count} 個房間專屬 Agent。",
   "Others collaborating in this room ({count})": "房間內仍有 {count} 人正在協作。",
-  "Create a new agent": "新增 Agent"
+  "Create a new agent": "新增 Agent",
+  "Group tasks": "整合任務"
 }

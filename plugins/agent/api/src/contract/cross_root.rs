@@ -56,7 +56,7 @@ pub struct WorkUpdate {
 pub enum WorkBinding {
     Bind,
     Unbind { binding_id: uuid::Uuid },
-    Archive { binding_id: uuid::Uuid },
+    Archive { binding_id: uuid::Uuid, run: RunId },
 }
 
 pub const ENDPOINT: &str = "agent";
@@ -115,6 +115,10 @@ pub enum Action {
         manager_session_id: String,
         worker_session_id: String,
         binding: WorkBinding,
+    },
+    CheckWorkArchive {
+        worker_session_id: String,
+        archive_id: uuid::Uuid,
     },
     WorkUpdate {
         update: Box<WorkUpdate>,
