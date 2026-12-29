@@ -181,7 +181,7 @@ type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
   children?: JSX.Element;
-  scroll: AnimatedValue;
+  scroll?: AnimatedValue;
   onHeight: (height: number) => void;
   selected: Category;
   counts: Partial<Record<Category, number>>;
@@ -192,7 +192,7 @@ function ChatTabs(props: {
   const origin = signal<number | null>(null);
   const glassOpacity = computed(() => {
     const y = origin();
-    if (y === null) return 0;
+    if (!props.scroll || y === null) return 0;
     const edge = y - insets().top;
     return props.scroll.interpolate({
       inputRange: [edge, edge + (reduceMotion() ? 1 : 12)],
@@ -205,7 +205,7 @@ function ChatTabs(props: {
   const showTab = (id: Category, animated: boolean) => {
     const bounds = frames.get(id);
     if (!bounds || !width()) return;
-    // reveal() would also move the vertical catalog to the sticky strip.
+    // reveal() would also move the vertical catalog to the strip.
     strip?.scrollTo({
       x: Math.max(0, bounds.origin.x + (bounds.size.width - width()) / 2),
       animated,
@@ -215,29 +215,31 @@ function ChatTabs(props: {
   return (
     <View
       onLayout={({ bounds }) => {
+        if (!props.scroll) return;
         origin.set(bounds.origin.y);
         props.onHeight(bounds.size.height);
       }}
       style={{
-        position: 'sticky',
-        top: insets().top,
+        ...(props.scroll && { position: 'sticky' as const, top: insets().top }),
         backgroundColor: token('grouped-bg'),
         paddingBottom: 4,
         marginBottom: 8,
       }}
     >
-      <View
-        style={{
-          ...glassSurfaceStyle(spacing.controlRadius),
-          position: 'absolute',
-          top: 0,
-          bottom: 4,
-          left: 8,
-          right: 8,
-          pointerEvents: 'none',
-          opacity: glassOpacity(),
-        }}
-      />
+      <If when={props.scroll}>
+        <View
+          style={{
+            ...glassSurfaceStyle(spacing.controlRadius),
+            position: 'absolute',
+            top: 0,
+            bottom: 4,
+            left: 8,
+            right: 8,
+            pointerEvents: 'none',
+            opacity: glassOpacity(),
+          }}
+        />
+      </If>
       {props.children}
       <Scroll
         style={{ marginHorizontal: 8, borderRadius: spacing.controlRadius, overflow: 'hidden' }}
@@ -1380,9 +1382,10 @@ export function ChatListScreen(props: {
   const renamingBusy = signal(false);
 
   const category = signal<Category>('all');
-  // NavPage can report its header inset before UIKit sends the first offset.
+  // NavPage can report its header inset before the first scroll offset.
   // Start below every sticky threshold with a value that stays finite in f32.
-  const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
+  const catalogOffset =
+    platform.os === 'ios' ? undefined : createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let viewport: StrokeViewport | undefined;
   let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
@@ -1706,12 +1709,17 @@ export function ChatListScreen(props: {
     selection.dismiss();
     begin();
   };
-  const title = () =>
-    selection.editingLayout()
-      ? tr('{count} selected', { count: formatCount(selection.count()) })
-      : showingArchivedSessions()
-        ? tr('Archived')
-        : tr('Chats');
+  const title = () => {
+    if (selection.editingLayout()) {
+      return tr('{count} selected', { count: formatCount(selection.count()) });
+    }
+    const archived = showingArchivedSessions();
+    if (platform.os === 'ios' && category() !== 'all') {
+      const label = tr(categories.find(({ id }) => id === category())!.label);
+      return archived ? tr('Archived') + ' · ' + label : label;
+    }
+    return archived ? tr('Archived') : tr('Chats');
+  };
   const scopedComputer = () => {
     return platform.os === 'ios' && savedHosts().length > 1 && selectedScopeRootId()
       ? scopedHosts()[0]?.hostName
@@ -2109,7 +2117,7 @@ export function ChatListScreen(props: {
   function CatalogContent() {
     // Only descendants of NavPage see UIKit's header, tab bar and accessory insets.
     const insets = safeAreaInsets();
-    const tabsHeight = signal(0);
+    const stickyTabsHeight = signal(0);
     let marker: ViewRef;
     let viewportHeight = 0;
     const catalogEnd = signal(0);
@@ -2137,7 +2145,9 @@ export function ChatListScreen(props: {
       setCatalogBrowsing(y > 1);
     };
 
-    const strokeInsets = computed(() => catalogInsets(insets(), tabsHeight(), bottomPadding()));
+    const strokeInsets = computed(() =>
+      catalogInsets(insets(), stickyTabsHeight(), bottomPadding()),
+    );
     effect(() => {
       strokeInsets();
       catalogEnd();
@@ -2211,7 +2221,7 @@ export function ChatListScreen(props: {
             </If>
             <ChatTabs
               scroll={catalogOffset}
-              onHeight={tabsHeight.set}
+              onHeight={stickyTabsHeight.set}
               selected={category()}
               counts={sections().counts}
               onNextPage={nextPage}
