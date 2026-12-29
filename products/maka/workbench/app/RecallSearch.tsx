@@ -675,7 +675,7 @@ export function RecallSearch(props: {
       open={open()}
       size="form"
       launcher
-      accessibilityLabel={tr('Search conversations')}
+      accessibilityLabel={within() ? tr('Search conversation history') : tr('Search conversations')}
       onCancel={close}
       onClose={() => {
         if (alive) props.close();
