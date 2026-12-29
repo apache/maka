@@ -18,6 +18,7 @@
  */
 
 //! Chats of Maka 0.1 and 0.2, the TypeScript app that came before this one.
+mod attachments;
 mod publish;
 mod runtime_events;
 mod session_messages;
@@ -27,13 +28,17 @@ mod wire;
 use crate::{
     Error, ExactSink, ExactTranscript, access::ReadSource, exact::rows::Row, transcript::source_cwd,
 };
-use maka_capabilities::filesystem::database::{Cell, Query, Read, Table};
+use maka_capabilities::filesystem::{
+    OpenFile, ReadDirectory, ReadError, Symlinks,
+    database::{Cell, Query, Read, Table},
+};
 use serde::Deserialize;
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, io::ErrorKind, path::Path};
 use turn::Record;
 use wire::decode;
 
 pub(crate) const DATABASE: &str = "runtime.sqlite";
+const OFFLOADED: &str = "context-offload.sqlite";
 const SESSION: &str = "SELECT * FROM session_metadata WHERE session_id=?1";
 /// A query must use every parameter that comes with it.
 const NO_ROWS: &str = "SELECT NULL WHERE ?1 IS NULL";
@@ -75,6 +80,8 @@ struct Chat {
     store: Store,
     rows: Table,
     extra_rows: Table,
+    artifacts: Table,
+    offloaded: Table,
 }
 
 pub(crate) async fn read_exact(
@@ -83,9 +90,10 @@ pub(crate) async fn read_exact(
     session_id: &str,
     sink: &mut dyn ExactSink,
 ) -> Result<ExactTranscript, Error> {
-    Chat::load(views, root, session_id)
+    let directory = views.directory(root.into()).await?;
+    Chat::load(views, &directory, root, session_id)
         .await?
-        .publish(session_id, sink)
+        .publish(directory, session_id, sink)
         .await
 }
 
@@ -93,6 +101,7 @@ impl Chat {
     /// The old app may be writing, so a chat and its rows come from one read.
     async fn load(
         views: &(impl ReadSource + ?Sized),
+        directory: &ReadDirectory,
         root: &str,
         session_id: &str,
     ) -> Result<Self, Error> {
@@ -103,6 +112,7 @@ impl Chat {
         let [probed, schema] = tables(
             views,
             root,
+            DATABASE,
             vec![
                 of_session(SESSION),
                 Query {
@@ -117,9 +127,10 @@ impl Chat {
             .collect::<Result<HashSet<_>, _>>()?;
         let store =
             Header::of(session_row(&probed)?)?.store(present.contains(runtime_events::OPENINGS));
-        let [session, rows, extra_rows] = tables(
+        let [session, rows, extra_rows, artifacts] = tables(
             views,
             root,
+            DATABASE,
             vec![
                 of_session(SESSION),
                 of_session(store.select),
@@ -128,11 +139,27 @@ impl Chat {
                 } else {
                     NO_ROWS
                 }),
+                of_session(attachments::ARTIFACTS),
             ],
         )
         .await?;
         let metadata = session_row(&session)?;
         let header = Header::of(metadata)?;
+        let offloaded = if exists(directory, OFFLOADED).await? {
+            let [offloaded] = tables(
+                views,
+                root,
+                OFFLOADED,
+                vec![of_session(attachments::OFFLOADED_FILES)],
+            )
+            .await?;
+            offloaded
+        } else {
+            Table {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            }
+        };
         Ok(Self {
             title: metadata
                 .optional_text("name")?
@@ -144,6 +171,8 @@ impl Chat {
             store,
             rows,
             extra_rows,
+            artifacts,
+            offloaded,
         })
     }
 }
@@ -157,10 +186,11 @@ fn session_row(session: &Table) -> Result<Row<'_>, Error> {
 async fn tables<const N: usize>(
     views: &(impl ReadSource + ?Sized),
     root: &str,
+    database: &str,
     queries: Vec<Query>,
 ) -> Result<[Table; N], Error> {
     let path = Path::new(root)
-        .join(DATABASE)
+        .join(database)
         .into_os_string()
         .into_string()
         .map_err(|_| Error::Invalid("source path is not UTF-8"))?;
@@ -169,4 +199,16 @@ async fn tables<const N: usize>(
         .await?
         .try_into()
         .map_err(|_| Error::Invalid("incomplete Maka 0.2 snapshot"))
+}
+
+async fn exists(directory: &ReadDirectory, name: &str) -> Result<bool, Error> {
+    let file = OpenFile {
+        path: name.into(),
+        symlinks: Symlinks::Reject,
+    };
+    match directory.file_info(file).await {
+        Ok(_) => Ok(true),
+        Err(ReadError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }

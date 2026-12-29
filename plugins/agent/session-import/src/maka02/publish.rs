@@ -19,25 +19,31 @@
 
 use super::{
     Chat,
-    turn::{Body, Message, Turn},
+    attachments::Attachments,
+    turn::{Body, Message, Prompt, Shown, Turn},
 };
 use crate::{
     Error, ExactContent, ExactMessage, ExactPart, ExactSink, ExactTranscript,
     exact::rows::{Evidence, Row},
 };
 use maka_agent_facts::{history_snapshot::ImportedTurnOrdinal, import::Source};
+use maka_capabilities::filesystem::ReadDirectory;
 use serde_json::Value;
 
 impl Chat {
     pub async fn publish(
         self,
+        directory: ReadDirectory,
         session_id: &str,
         sink: &mut dyn ExactSink,
     ) -> Result<ExactTranscript, Error> {
+        let attachments = Attachments::new(directory, &self.artifacts, &self.offloaded)?;
         let mut evidence = Evidence::new(sink);
         for (name, table) in [
             ("session_metadata", &self.session),
             (self.store.extra_table, &self.extra_rows),
+            ("artifact_records", &self.artifacts),
+            ("context_refs", &self.offloaded),
         ] {
             for row in Row::all(table) {
                 evidence.record(name, row, vec![]).await?;
@@ -64,7 +70,7 @@ impl Chat {
                         turn_ordinal: ImportedTurnOrdinal(ordinal),
                         timestamp: origin.at,
                         role: body.role(),
-                        parts: parts(body),
+                        parts: parts(body, &attachments).await?,
                         provider_metadata: Value::Null,
                     });
                 }
@@ -84,12 +90,9 @@ impl Chat {
     }
 }
 
-fn parts(body: Body) -> Vec<ExactPart> {
-    match body {
-        Body::Prompt(prompt) => vec![ExactPart::Input {
-            content: prompt.input,
-            media: Vec::new(),
-        }],
+async fn parts(body: Body, attachments: &Attachments) -> Result<Vec<ExactPart>, Error> {
+    Ok(match body {
+        Body::Prompt(prompt) => vec![input(*prompt, attachments).await?],
         Body::Assistant(parts) => parts
             .into_iter()
             .map(|part| ExactPart::Model { part })
@@ -98,17 +101,43 @@ fn parts(body: Body) -> Vec<ExactPart> {
             call_id,
             name,
             result,
-        } => vec![ExactPart::ToolReturn {
-            call_id,
-            name,
-            output: result.output,
-            is_error: result.is_error,
-            projection: result.shown.into_iter().map(ExactContent::Text).collect(),
-        }],
+        } => {
+            let mut projection = Vec::with_capacity(result.shown.len());
+            for shown in result.shown {
+                projection.push(match shown {
+                    Shown::Text(text) => ExactContent::Text(text),
+                    Shown::Attachment(attachment) => attachments.open(attachment).await?,
+                });
+            }
+            vec![ExactPart::ToolReturn {
+                call_id,
+                name,
+                output: result.output,
+                is_error: result.is_error,
+                projection,
+            }]
+        }
         Body::Interrupted {
             call_id,
             name,
             reason,
         } => vec![reason.tool_return(call_id, name)],
+    })
+}
+
+async fn input(prompt: Prompt, attachments: &Attachments) -> Result<ExactPart, Error> {
+    let mut content = prompt.input;
+    let mut media = Vec::new();
+    for attachment in prompt.attachments {
+        match attachments.open(attachment).await? {
+            ExactContent::Media(file) => media.push(file),
+            ExactContent::Text(name) => {
+                content.text.push_str(&format!("\n{name}"));
+                if let Some(shown) = &mut content.display_text {
+                    shown.push_str(&format!("\n{name}"));
+                }
+            }
+        }
     }
+    Ok(ExactPart::Input { content, media })
 }

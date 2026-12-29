@@ -64,12 +64,29 @@ pub(super) enum Event {
 pub(super) struct Prompt {
     pub from_user: bool,
     pub input: MessageInput,
+    pub attachments: Vec<Attachment>,
 }
 
 pub(super) struct ToolResult {
     pub output: ToolOutput,
     pub is_error: bool,
-    pub shown: Vec<String>,
+    pub shown: Vec<Shown>,
+}
+
+pub(super) enum Shown {
+    Text(String),
+    Attachment(Attachment),
+}
+
+pub(super) struct Attachment {
+    pub name: String,
+    pub mime_type: String,
+    pub file: Option<StoredFile>,
+}
+
+pub(super) enum StoredFile {
+    Artifact(String),
+    Offloaded(String),
 }
 
 pub(super) struct Turn {

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::turn::{Prompt, ToolResult};
+use super::turn::{Attachment, Prompt, Shown, StoredFile, ToolResult};
 use crate::Error;
 use maka_agent_facts::{
     input::{
@@ -30,8 +30,6 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::sync::LazyLock;
-
-const IMAGE: &str = "[image]";
 
 pub(super) fn decode<T: DeserializeOwned>(json: &str) -> Result<T, Error> {
     serde_json::from_str(json)
@@ -58,6 +56,8 @@ pub(super) struct Text {
     text: String,
     display_text: Option<String>,
     #[serde(default)]
+    attachments: Vec<AttachmentRef>,
+    #[serde(default)]
     quotes: Vec<Quote>,
     directory_references: Option<Vec<DirectoryReference>>,
     inline_references: Option<Vec<InlineReference>>,
@@ -71,6 +71,32 @@ enum Trigger {
     ExternalConnector,
     #[serde(other)]
     Host,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentRef {
+    name: String,
+    mime_type: String,
+    #[serde(rename = "ref")]
+    reference: StorageRef,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum StorageRef {
+    SessionFile {
+        relative_path: String,
+    },
+    SessionContext {
+        ref_id: String,
+    },
+    #[serde(other)]
+    Outside,
 }
 
 #[derive(Deserialize)]
@@ -168,14 +194,28 @@ enum Projection {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 enum ProjectionPart {
-    Text { text: String },
-    Artifact,
+    Text {
+        text: String,
+    },
+    Artifact {
+        media_type: String,
+        #[serde(rename = "ref")]
+        reference: StorageRef,
+    },
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 enum ResultContent {
     Text {
         text: String,
@@ -183,7 +223,11 @@ enum ResultContent {
     Json {
         value: Value,
     },
-    Image,
+    Image {
+        mime_type: String,
+        #[serde(rename = "ref")]
+        reference: StorageRef,
+    },
     #[serde(other)]
     Other,
 }
@@ -200,6 +244,7 @@ impl Text {
                 inline_references: self.inline_references,
                 ..self.text.into()
             },
+            attachments: self.attachments.into_iter().map(Attachment::from).collect(),
         })
     }
 
@@ -259,6 +304,37 @@ impl From<Quote> for QuoteRef {
     }
 }
 
+impl From<AttachmentRef> for Attachment {
+    fn from(attachment: AttachmentRef) -> Self {
+        Self {
+            name: attachment.name,
+            mime_type: attachment.mime_type,
+            file: attachment.reference.into_file(),
+        }
+    }
+}
+
+impl StorageRef {
+    fn into_file(self) -> Option<StoredFile> {
+        match self {
+            // The old apps wrote the id of the artifact into `relativePath`.
+            Self::SessionFile {
+                relative_path: artifact_id,
+            } => Some(StoredFile::Artifact(artifact_id)),
+            Self::SessionContext { ref_id } => Some(StoredFile::Offloaded(ref_id)),
+            Self::Outside => None,
+        }
+    }
+
+    fn into_image(self, mime_type: String) -> Shown {
+        Shown::Attachment(Attachment {
+            name: "image".into(),
+            mime_type,
+            file: self.into_file(),
+        })
+    }
+}
+
 impl ToolResponse {
     pub fn into_result(self) -> ToolResult {
         let failed = self
@@ -266,19 +342,22 @@ impl ToolResponse {
             .map_or(self.is_error, |outcome| outcome != ReportedOutcome::Success);
         let content = ResultContent::deserialize(&self.result).unwrap_or(ResultContent::Other);
         let (shown, rejected) = match self.model_projection {
-            Some(Projection::Text { text, is_error }) => (vec![text], is_error),
-            Some(Projection::Json { value, is_error }) => (vec![value.to_string()], is_error),
-            Some(Projection::Content { parts }) => (
-                parts.into_iter().map(ProjectionPart::shown).collect(),
-                false,
-            ),
+            Some(Projection::Text { text, is_error }) => (vec![Shown::Text(text)], is_error),
+            Some(Projection::Json { value, is_error }) => {
+                (vec![Shown::Text(value.to_string())], is_error)
+            }
+            Some(Projection::Content { parts }) => {
+                (parts.into_iter().map(Shown::from).collect(), false)
+            }
             Some(Projection::ExecutionDenied { reason }) => {
                 let reason = reason.unwrap_or_else(|| "The tool call was denied.".into());
-                (vec![reason], true)
+                (vec![Shown::Text(reason)], true)
             }
             // 0.2 failed to convert the images of 0.1, but still showed them to the model.
-            Some(Projection::Failure { message }) if !matches!(content, ResultContent::Image) => {
-                (vec![message], true)
+            Some(Projection::Failure { message })
+                if !matches!(content, ResultContent::Image { .. }) =>
+            {
+                (vec![Shown::Text(message)], true)
             }
             Some(Projection::Failure { .. }) | None => (vec![content.shown(&self.result)], false),
         };
@@ -291,12 +370,15 @@ impl ToolResponse {
 }
 
 impl ResultContent {
-    fn shown(&self, result: &Value) -> String {
+    fn shown(&self, result: &Value) -> Shown {
         match self {
-            Self::Text { text } => text.clone(),
-            Self::Json { value } => value.to_string(),
-            Self::Image => IMAGE.into(),
-            Self::Other => result.to_string(),
+            Self::Text { text } => Shown::Text(text.clone()),
+            Self::Json { value } => Shown::Text(value.to_string()),
+            Self::Image {
+                mime_type,
+                reference,
+            } => reference.clone().into_image(mime_type.clone()),
+            Self::Other => Shown::Text(result.to_string()),
         }
     }
 
@@ -304,16 +386,19 @@ impl ResultContent {
         match self {
             Self::Text { text } => ToolOutput::Text(text),
             Self::Json { value } => ToolOutput::Json(value),
-            Self::Image | Self::Other => ToolOutput::Json(result),
+            Self::Image { .. } | Self::Other => ToolOutput::Json(result),
         }
     }
 }
 
-impl ProjectionPart {
-    fn shown(self) -> String {
-        match self {
-            Self::Text { text } => text,
-            Self::Artifact => IMAGE.into(),
+impl From<ProjectionPart> for Shown {
+    fn from(part: ProjectionPart) -> Self {
+        match part {
+            ProjectionPart::Text { text } => Self::Text(text),
+            ProjectionPart::Artifact {
+                media_type,
+                reference,
+            } => reference.into_image(media_type),
         }
     }
 }

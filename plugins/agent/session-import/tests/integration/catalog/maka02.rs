@@ -28,7 +28,7 @@ use maka_capabilities::filesystem::{
     database::{self, Cell},
 };
 use maka_session_import::{
-    Error, ExactContent, ExactMessage, ExactPart, ExactRecord,
+    Error, ExactContent, ExactMessage, ExactPart, ExactRecord, MediaBody,
     source::{Location, Selection, Source},
 };
 use serde_json::{Value, json};
@@ -36,8 +36,12 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 const V0_1: &str = include_str!("maka02/0.1.11.sql");
 const V0_2: &str = include_str!("maka02/0.2.2.sql");
+const V0_2_OFFLOAD: &str = include_str!("maka02/0.2.2-offload.sql");
 const CHAT_OF_0_1: &str = "a412a4a6-c946-4a42-ae06-ba654b95d822";
 const CHAT_OF_0_2: &str = "26464e76-acca-4c24-9925-8ec3ff87dcc1";
+const IMAGE_OF_0_1: &str =
+    "artifacts/a412a4a6-c946-4a42-ae06-ba654b95d822/0e92f9f0-815b-468d-8c72-de8abe8d591d-red.png";
+const IMAGE_OF_0_2: &str = "context-offload-values/sha256/57/57cda64cead0869cd5f90dfebb024f4bd9a922aaea91d513de6fa3e949d88921";
 
 struct OldFolder {
     _directory: tempfile::TempDir,
@@ -85,6 +89,10 @@ impl OldFolder {
     }
 
     fn execute(&self, statements: &str) {
+        self.execute_in("runtime.sqlite", statements);
+    }
+
+    fn execute_in(&self, database: &str, statements: &str) {
         let queries: Vec<_> = statements
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with("--"))
@@ -93,7 +101,7 @@ impl OldFolder {
                 parameters: vec![],
             })
             .collect();
-        database::query::execute_fixture(&self.root.join("runtime.sqlite"), &queries).unwrap();
+        database::query::execute_fixture(&self.root.join(database), &queries).unwrap();
     }
 
     fn insert(&self, table: &str, columns: &str, cells: Vec<Cell>) {
@@ -112,6 +120,12 @@ impl OldFolder {
             ],
         )
         .unwrap();
+    }
+
+    fn file(&self, path: &str, bytes: &[u8]) {
+        let path = self.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
     }
 
     async fn views(&self) -> DatabaseSource {
@@ -195,7 +209,7 @@ fn outline(message: &ExactMessage) -> Value {
                     extended if *content != content.text.clone().into() => extended,
                     _ => json!(content.text),
                 });
-                assert!(media.is_empty());
+                parts.extend(media.iter().map(file));
             }
             ExactPart::Model {
                 part: ModelPart::Text {
@@ -228,13 +242,20 @@ fn outline(message: &ExactMessage) -> Value {
                     ExactContent::Text(text) => {
                         serde_json::from_str(text).unwrap_or_else(|_| json!(text))
                     }
-                    ExactContent::Media(_) => panic!("0.2 stored a file"),
+                    ExactContent::Media(media) => file(media),
                 }));
             }
             _ => panic!("0.2 stored no such part"),
         }
     }
     Value::Array(parts)
+}
+
+fn file(media: &maka_session_import::ExactMedia) -> Value {
+    let MediaBody::File(file) = &media.body else {
+        panic!("0.2 stored files");
+    };
+    json!({"file": media.name, "type": media.mime_type, "bytes": file.info().length})
 }
 
 fn listing(command: Option<&str>) -> Value {
@@ -285,6 +306,7 @@ fn store(old: &OldFolder, messages: Value) {
 #[tokio::test]
 async fn reads_a_chat_of_0_1_alike_before_and_after_the_update_to_0_2() {
     let old = OldFolder::new(V0_1);
+    old.file(IMAGE_OF_0_1, b"image");
     let after = old.read(CHAT_OF_0_1).await.unwrap();
     old.execute("DROP TABLE runtime_legacy_invocation_openings\nDROP TABLE session_message_chunks");
     let before = old.read(CHAT_OF_0_1).await.unwrap();
@@ -293,12 +315,13 @@ async fn reads_a_chat_of_0_1_alike_before_and_after_the_update_to_0_2() {
         [
             "session_metadata",
             "runtime_legacy_invocation_openings",
+            "artifact_records",
             "runtime_events"
         ]
     );
     assert_eq!(
         before.archived_tables,
-        ["session_metadata", "session_messages"]
+        ["session_metadata", "artifact_records", "session_messages"]
     );
     for chat in [after, before] {
         assert_eq!(chat.title, "Is the parser fine?");
@@ -316,7 +339,7 @@ async fn reads_a_chat_of_0_1_alike_before_and_after_the_update_to_0_2() {
                     {"maka02_0_0_1": {"Read": {"path": "/work/red.png"}}},
                 ]),
                 json!(["tool", "maka02_0_0_0", {"content": "def parse(x):\n    return x\n"}]),
-                json!(["tool", "maka02_0_0_1", "[image]"]),
+                json!(["tool", "maka02_0_0_1", {"file": "image", "type": "image/png", "bytes": 5}]),
                 json!([
                     "assistant",
                     {"thinking": "Now run it."},
@@ -486,6 +509,43 @@ async fn keeps_what_a_prompt_refers_to() {
 }
 
 #[tokio::test]
+async fn opens_the_uploads_of_a_prompt_and_names_missing_ones() {
+    let old = OldFolder::with_empty_chat();
+    old.file("artifacts/chat/plan", b"%PDF");
+    for id in ["plan", "gone"] {
+        old.insert(
+            "artifact_records",
+            "artifact_id,session_id,created_at,relative_path,record_json",
+            vec![
+                text(id),
+                text("chat"),
+                Cell::Integer(0),
+                text(&format!("chat/{id}")),
+                text(""),
+            ],
+        );
+    }
+    let attachments = ["plan", "gone", "deleted"].map(|id| {
+        json!({"name": format!("{id}.pdf"), "mimeType": "application/pdf",
+               "ref": {"kind": "session_file", "relativePath": id}})
+    });
+    store(
+        &old,
+        json!([{
+            "type": "user", "text": "Use the skill: check this", "displayText": "/check this",
+            "attachments": attachments,
+        }]),
+    );
+    assert_eq!(
+        old.read("chat").await.unwrap().messages,
+        [json!(["user", {
+            "text": "Use the skill: check this\n[gone.pdf]\n[deleted.pdf]",
+            "display_text": "/check this\n[gone.pdf]\n[deleted.pdf]",
+        }, {"file": "plan.pdf", "type": "application/pdf", "bytes": 4}])]
+    );
+}
+
+#[tokio::test]
 async fn tells_the_prompt_of_a_scheduled_task_from_one_the_user_wrote() {
     let messages = read_stored(json!([
         {"type": "user", "text": "Write the report", "displayText": "Report",
@@ -578,15 +638,30 @@ async fn refuses_a_chat_without_messages() {
     ));
 }
 
+#[tokio::test]
+async fn opens_only_files_inside_the_data_folder() {
+    let old = OldFolder::new(V0_1);
+    old.file("secret", b"secret");
+    std::fs::create_dir_all(old.root.join(IMAGE_OF_0_1)).unwrap();
+    assert!(matches!(old.read(CHAT_OF_0_1).await, Err(Error::Read(_))));
+    #[cfg(unix)]
+    {
+        let link = old.root.join(IMAGE_OF_0_1);
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(old.root.join("secret"), &link).unwrap();
+        assert!(matches!(old.read(CHAT_OF_0_1).await, Err(Error::Read(_))));
+    }
+    old.execute("UPDATE artifact_records SET relative_path='../secret'");
+    assert!(matches!(old.read(CHAT_OF_0_1).await, Err(Error::Read(_))));
+}
+
 const NOT_STARTED: &str = "TOOL_NOT_STARTED: The session was interrupted before the tool started.";
 const UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.";
 
 #[tokio::test]
 async fn reads_a_chat_of_0_2() {
-    let chat = OldFolder::new(V0_2).read(CHAT_OF_0_2).await.unwrap();
-    assert_eq!(chat.archived_tables, ["session_metadata", "runtime_events"]);
-    assert_eq!(
-        chat.messages,
+    let old = OldFolder::new(V0_2);
+    let expected = |image: Value| {
         [
             json!(["user", "Fix the parser please"]),
             json!([
@@ -600,7 +675,7 @@ async fn reads_a_chat_of_0_2() {
                 "content": "def parse(x):\n    return x\n",
                 "next": null, "offset": 0, "returnedLines": 3, "totalLines": 3,
             }]),
-            json!(["tool", "maka02_0_0_1", "[image]"]),
+            json!(["tool", "maka02_0_0_1", image]),
             json!([
                 "assistant",
                 {"thinking": "Now run it."},
@@ -611,6 +686,23 @@ async fn reads_a_chat_of_0_2() {
             json!(["user", "And a second question"]),
             json!(["assistant", "Second answer."]),
         ]
+    };
+    let without_the_database = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(without_the_database.messages, expected(json!("[image]")));
+
+    old.execute_in("context-offload.sqlite", V0_2_OFFLOAD);
+    let without_the_file = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(without_the_file.messages, expected(json!("[image]")));
+
+    old.file(IMAGE_OF_0_2, b"image");
+    let complete = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(
+        complete.messages,
+        expected(json!({"file": "image", "type": "image/png", "bytes": 5}))
+    );
+    assert_eq!(
+        complete.archived_tables,
+        ["session_metadata", "context_refs", "runtime_events"]
     );
 }
 
