@@ -91,6 +91,14 @@ export interface StoredAutomationDraft {
   draft: EditorDraft;
 }
 
+export function automationDraftKey(
+  rootId: string,
+  mode: AutomationEditorMode,
+  taskId: string | null,
+): string {
+  return `maka.automations.editorDraft.v2:${JSON.stringify([rootId, mode, taskId])}`;
+}
+
 export function parseStoredAutomationDraft(raw: string | null): StoredAutomationDraft | null {
   if (!raw) return null;
   try {

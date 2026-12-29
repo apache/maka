@@ -61,6 +61,7 @@ import {
   countAutomations,
   canBulkClearFinishedAutomations,
   createEditorDraft,
+  automationDraftKey,
   deriveAutomationTitle,
   filterAutomations,
   formatDateValue,
@@ -133,7 +134,6 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
-const AUTOMATION_DRAFT_KEY = 'maka.automations.editorDraft.v1';
 let automationDraftWrite: Promise<unknown> = Promise.resolve();
 
 export type AutomationsProps = {
@@ -144,7 +144,9 @@ export type AutomationsProps = {
   titleSlot?(): JSX.Element | undefined;
   commands(): void;
   openConversation(id: string, homeRoomSessionId?: string | null): void;
-  registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
+  registerLeaveGuard?(
+    guard: ((after: () => void, onCancel?: () => void) => boolean | Promise<boolean>) | null,
+  ): void;
 };
 
 type ScriptTestState =
@@ -2642,6 +2644,9 @@ export function Automations(props: AutomationsProps) {
     props.registerLeaveGuard?.(null);
   });
 
+  const draftKey = (mode: EditorSession['mode'], taskId: string | null) =>
+    automationDraftKey(host.rootId, mode, taskId);
+
   const writeAutomationDraft = (current: EditorSession, draft: EditorDraft): Promise<boolean> => {
     const record: StoredAutomationDraft = {
       rootId: host.rootId,
@@ -2650,7 +2655,8 @@ export function Automations(props: AutomationsProps) {
       taskRevision: current.detail?.revision ?? null,
       draft: { ...draft },
     };
-    return Storage.setItem(AUTOMATION_DRAFT_KEY, JSON.stringify(record)).then(
+    const key = draftKey(current.mode, record.taskId);
+    return Storage.setItem(key, JSON.stringify(record)).then(
       () => true,
       (reason) => {
         console.warn('Could not save automation draft:', reason);
@@ -2659,37 +2665,31 @@ export function Automations(props: AutomationsProps) {
     );
   };
 
-  const readAutomationDraft = async () =>
+  const readAutomationDraft = async (key: string) =>
     parseStoredAutomationDraft(
-      await Storage.getItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+      await Storage.getItem(key).catch((reason) => {
         console.warn('Could not read automation draft:', reason);
         return null;
       }),
     );
 
-  const clearAutomationDraft = () => {
-    automationDraftWrite = automationDraftWrite
-      .then(() => Storage.removeItem(AUTOMATION_DRAFT_KEY))
-      .catch((reason) => {
-        console.warn('Could not clear automation draft:', reason);
-      });
-  };
-
   const clearMatchingAutomationDraft = (current: EditorSession) => {
+    const taskId = current.detail?.task.id ?? null;
+    const key = draftKey(current.mode, taskId);
     automationDraftWrite = automationDraftWrite
       .then(async () => {
-        const saved = await readAutomationDraft();
+        const saved = await readAutomationDraft(key);
         if (
           !restorableAutomationDraft(
             saved,
             host.rootId,
             current.mode,
-            current.detail?.task.id ?? null,
+            taskId,
             current.detail?.revision ?? null,
           )
         )
           return;
-        await Storage.removeItem(AUTOMATION_DRAFT_KEY).catch((reason) => {
+        await Storage.removeItem(key).catch((reason) => {
           console.warn('Could not clear automation draft:', reason);
         });
       })
@@ -3023,20 +3023,24 @@ export function Automations(props: AutomationsProps) {
     })();
   });
 
-  const guardDirty = (action: () => void): boolean => {
+  const guardDirty = async (action: () => void, onCancel?: () => void): Promise<boolean> => {
     const current = editor();
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
       const snapshot = { ...draft };
-      automationDraftWrite = automationDraftWrite
-        .then(() => writeAutomationDraft(current, snapshot))
-        .then((ok) => {
-          toast.show({
-            id: 'automations.draft-saved',
-            tone: ok ? 'info' : 'danger',
-            message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
-          });
-        });
+      const write = automationDraftWrite.then(() => writeAutomationDraft(current, snapshot));
+      automationDraftWrite = write;
+      const ok = await write;
+      if (!alive) return false;
+      toast.show({
+        id: 'automations.draft-saved',
+        tone: ok ? 'info' : 'danger',
+        message: tr(ok ? 'Draft saved' : 'Could not save the draft.'),
+      });
+      if (!ok) {
+        onCancel?.();
+        return false;
+      }
     } else if (current) {
       clearMatchingAutomationDraft(current);
     }
@@ -3073,7 +3077,7 @@ export function Automations(props: AutomationsProps) {
     await automationDraftWrite;
     if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);
-    const saved = await readAutomationDraft();
+    const saved = await readAutomationDraft(draftKey(mode, loaded?.task.id ?? null));
     if (!alive) return;
     const restored = restorableAutomationDraft(
       saved,
@@ -3282,7 +3286,7 @@ export function Automations(props: AutomationsProps) {
               icon="plus"
               tone="primary"
               disabled={pending()}
-              onPress={() => guardDirty(() => void openEditor('create'))}
+              onPress={() => void guardDirty(() => void openEditor('create'))}
             />
           </If>
         }
@@ -3591,7 +3595,7 @@ export function Automations(props: AutomationsProps) {
                         accessibilityLabel={item().title}
                         selected={active()}
                         onPress={() =>
-                          guardDirty(() => {
+                          void guardDirty(() => {
                             editor.set(null);
                             editorDraft.set(null);
                             actionError.set('');
@@ -3700,7 +3704,7 @@ export function Automations(props: AutomationsProps) {
                   icon="back"
                   tone="quiet"
                   onPress={() =>
-                    guardDirty(() => {
+                    void guardDirty(() => {
                       editor.set(null);
                       editorDraft.set(null);
                       selectedId.set(null);
@@ -3744,7 +3748,7 @@ export function Automations(props: AutomationsProps) {
                     if (id) void openEditor('edit', id);
                   }}
                   onCancel={() =>
-                    guardDirty(() => {
+                    void guardDirty(() => {
                       editor.set(null);
                       editorDraft.set(null);
                       actionError.set('');
@@ -3775,7 +3779,7 @@ export function Automations(props: AutomationsProps) {
                   onOpenConversation={(id) => {
                     const target = current();
                     const home = id === target.sessionId ? target.homeRoomSessionId : undefined;
-                    guardDirty(() => props.openConversation(id, home));
+                    void guardDirty(() => props.openConversation(id, home));
                   }}
                   onTestScript={(sid, src, tid) => void handleTestScript(sid, src, tid)}
                 />

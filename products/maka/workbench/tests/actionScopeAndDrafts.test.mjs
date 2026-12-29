@@ -23,6 +23,7 @@ import {
   canBulkClearFinishedAutomations,
   createEditorDraft,
   hasActiveAutomationSearch,
+  automationDraftKey,
   parseStoredAutomationDraft,
   restorableAutomationDraft,
   shouldResetClearFinishedConfirmation,
@@ -139,4 +140,12 @@ test('Automation editor drafts round-trip and only restore for the same target a
   assert.equal(restorableAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 5), null);
   assert.equal(parseStoredAutomationDraft('{broken'), null);
   assert.equal(parseStoredAutomationDraft(null), null);
+
+  const keys = new Set([
+    automationDraftKey('root-1', 'create', null),
+    automationDraftKey('root-1', 'edit', 'task-1'),
+    automationDraftKey('root-1', 'edit', 'task-2'),
+    automationDraftKey('root-2', 'edit', 'task-1'),
+  ]);
+  assert.equal(keys.size, 4);
 });
