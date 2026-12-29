@@ -111,6 +111,10 @@ fn shell_config(
 }
 
 #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
+#[path = "../tests/fixtures/history_preview.rs"]
+mod history_preview;
+
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
 fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
     use std::path::Path;
     let out = tempfile::tempdir().unwrap();
