@@ -77,7 +77,7 @@ pub(crate) struct ServiceSelection {
 }
 
 /// Frozen declarations and binding evidence. These bytes are never live tool authority.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SelectionSnapshot {
     pub definitions: Vec<ToolDefinition>,
@@ -132,7 +132,110 @@ impl ServiceSelection {
     }
 }
 
+fn is_mcp_binding(binding: &Option<String>) -> bool {
+    binding.as_deref().is_none_or(|id| id.starts_with("mcp:"))
+}
+
+fn is_tool_provider_binding(binding: &Option<String>) -> bool {
+    binding
+        .as_deref()
+        .is_some_and(|id| id.starts_with("tool_provider:"))
+}
+
 impl SelectionSnapshot {
+    pub(crate) fn rebind_for_unadmitted(
+        &self,
+        live_tools: &Declarations,
+        live_services: &[SelectedTool],
+        live_bindings: &std::collections::BTreeMap<String, Option<String>>,
+        uses_host_services: bool,
+        excluded_host_tools: &[&str],
+    ) -> Self {
+        let live_by_name: std::collections::BTreeMap<&str, &ToolDefinition> = live_tools
+            .definitions()
+            .map(|definition| (definition.name.as_str(), definition))
+            .collect();
+        let live_direct_only: std::collections::BTreeSet<String> =
+            live_tools.direct_only_names().into_iter().collect();
+        let preserve_unloaded_provider = |name: &str, binding: &Option<String>| {
+            is_tool_provider_binding(binding) && !live_bindings.contains_key(name)
+        };
+
+        let mut definitions = Vec::new();
+        let mut direct_only = std::collections::BTreeSet::new();
+        for original_def in &self.definitions {
+            let name = original_def.name.as_str();
+            if uses_host_services
+                && self.internal_bindings.get(name).is_some_and(|binding| {
+                    is_mcp_binding(binding) || preserve_unloaded_provider(name, binding)
+                })
+            {
+                definitions.push(original_def.clone());
+                if self.direct_only.contains(name) {
+                    direct_only.insert(original_def.name.clone());
+                }
+                continue;
+            }
+            let Some(live_def) = live_by_name.get(name) else {
+                continue;
+            };
+            if original_def.provider != live_def.provider {
+                continue;
+            }
+            let is_direct_only = live_direct_only.contains(name);
+            if is_direct_only != self.direct_only.contains(name) {
+                continue;
+            }
+            if uses_host_services && !self.matches_service(name, live_services) {
+                continue;
+            }
+            if self.internal_bindings.get(name) != live_bindings.get(name) {
+                continue;
+            }
+            definitions.push((*live_def).clone());
+            if is_direct_only {
+                direct_only.insert(original_def.name.clone());
+            }
+        }
+
+        let services = if uses_host_services {
+            self.services
+                .iter()
+                .filter_map(|original| {
+                    live_services
+                        .iter()
+                        .find(|tool| {
+                            !excluded_host_tools.contains(&tool.name()) && original.matches(tool)
+                        })
+                        .map(SelectedTool::declaration)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let internal_bindings = if uses_host_services {
+            self.internal_bindings
+                .iter()
+                .filter(|(name, binding)| {
+                    is_mcp_binding(binding)
+                        || preserve_unloaded_provider(name.as_str(), binding)
+                        || live_bindings.get(name.as_str()) == Some(*binding)
+                })
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
+        Self {
+            definitions,
+            direct_only,
+            services,
+            internal_bindings,
+        }
+    }
+
     pub(crate) fn matches_service(&self, name: &str, actual: &[SelectedTool]) -> bool {
         let original = self.services.iter().find(|tool| tool.name() == name);
         let current = actual.iter().find(|tool| tool.name() == name);
@@ -1985,6 +2088,394 @@ mod tests {
         assert_eq!(
             resolved_cell.projection,
             DurableToolProjection::Json { value: payload }
+        );
+    }
+
+    #[test]
+    fn rebind_for_unadmitted_refreshes_schemas_within_frozen_authority() {
+        use maka_agent_facts::tools::{
+            ProviderTool, ToolDefinition, ToolHandler, ToolNesting, ToolRegistration, ToolSemantics,
+        };
+        use maka_plugin_core::contract::ServiceTarget;
+        use serde_json::json;
+
+        let make_reg = |name: &str,
+                        output_schema: Option<Value>,
+                        provider: Option<ProviderTool>,
+                        nesting: ToolNesting| {
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider,
+                    name: name.into(),
+                    description: format!("{name} desc"),
+                    input_schema: json!({"type": "object"}),
+                    freeform: None,
+                    output_schema,
+                },
+                nesting,
+                semantics: ToolSemantics::Parallel,
+                handler: ToolHandler::Declaration(name.into()),
+            }
+        };
+        let make_service = |name: &str,
+                            method: &str,
+                            confirmation: ToolConfirmation,
+                            result: ToolResult,
+                            nestable: bool| {
+            SelectedTool {
+                baka_memory_tool: false,
+                requires_turn: false,
+                selection: ServiceTool {
+                    nestable,
+                    input: ToolInput::Json,
+                    presentation: None,
+                    title: None,
+                    result,
+                    confirmation,
+                    name: name.into(),
+                    description: name.into(),
+                    target: ServiceTarget::Import { name: "svc".into() },
+                    method: method.into(),
+                },
+                binding: "svc-binding".into(),
+                discovery_group: crate::contract::DiscoveryToolGroup::Other,
+            }
+        };
+
+        let orig_services = vec![
+            make_service(
+                "UpgradeSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateConfirm",
+                "opA",
+                ToolConfirmation::Required,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateResult",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "ChangeMethod",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "Desktop",
+                "desktop",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                false,
+            ),
+        ];
+        let orig_catalog = Declarations::from_catalog(
+            ToolCatalog::new([
+                make_reg(
+                    "UpgradeSvc",
+                    Some(json!({"type": "object", "properties": {"v": {"const": 1}}})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateConfirm",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateResult",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ChangeMethod",
+                    Some(json!({"type": "object"})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("ProviderFlip", None, None, ToolNesting::Nestable),
+                make_reg("DirectRelax", None, None, ToolNesting::DirectOnly),
+                make_reg(
+                    "SamePlugin",
+                    Some(json!({"type": "object", "properties": {"v": {"const": 1}}})),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("SwappedPlugin", None, None, ToolNesting::Nestable),
+                make_reg("McpOldGen", None, None, ToolNesting::Nestable),
+                make_reg("Desktop", None, None, ToolNesting::DirectOnly),
+            ])
+            .expect("orig catalog"),
+        );
+        let original = SelectionSnapshot {
+            definitions: orig_catalog.definitions().cloned().collect(),
+            direct_only: orig_catalog.direct_only_names().into_iter().collect(),
+            services: orig_services
+                .iter()
+                .map(SelectedTool::declaration)
+                .collect(),
+            internal_bindings: std::collections::BTreeMap::from([
+                (
+                    "SamePlugin".into(),
+                    Some("tool_provider:pkg:tools:local".into()),
+                ),
+                (
+                    "SwappedPlugin".into(),
+                    Some("tool_provider:pkg_a:tools:local".into()),
+                ),
+                ("McpOldGen".into(), Some("mcp:srv:gen-1".into())),
+            ]),
+        };
+
+        // An in-memory base catalog without project/client MCP still produces an identical
+        // snapshot when local tools are unchanged, keeping hot-path admission write-free.
+        let orig_local_only = orig_catalog.excluding(&["McpOldGen"]);
+        let orig_local_bindings = std::collections::BTreeMap::from([
+            (
+                "SamePlugin".into(),
+                Some("tool_provider:pkg:tools:local".into()),
+            ),
+            (
+                "SwappedPlugin".into(),
+                Some("tool_provider:pkg_a:tools:local".into()),
+            ),
+        ]);
+        let unchanged = original.rebind_for_unadmitted(
+            &orig_local_only,
+            &orig_services,
+            &orig_local_bindings,
+            true,
+            &[],
+        );
+        assert!(unchanged == original);
+
+        // Absent plugin tools (unloaded or slow discovery) are preserved verbatim while
+        // driver_assembly::run_catalog filters genuinely uninstalled tools at run start.
+        let absent_plugins_catalog = orig_local_only.excluding(&["SamePlugin", "SwappedPlugin"]);
+        let absent_plugins_bindings = std::collections::BTreeMap::new();
+        let preserved_absent_plugins = original.rebind_for_unadmitted(
+            &absent_plugins_catalog,
+            &orig_services,
+            &absent_plugins_bindings,
+            true,
+            &[],
+        );
+        assert!(preserved_absent_plugins == original);
+
+        // A plugin present in live_bindings with a swapped provider identity must be rejected,
+        // while still-absent providers stay preserved for driver_assembly.
+        let partial_catalog = orig_local_only.excluding(&["SamePlugin"]);
+        let partial_bindings = std::collections::BTreeMap::from([(
+            "SwappedPlugin".into(),
+            Some("tool_provider:pkg_b:tools:local".into()),
+        )]);
+        let partial_rebind = original.rebind_for_unadmitted(
+            &partial_catalog,
+            &orig_services,
+            &partial_bindings,
+            true,
+            &[],
+        );
+        assert!(
+            partial_rebind
+                .definitions
+                .iter()
+                .any(|d| d.name == "SamePlugin")
+        );
+        assert!(
+            !partial_rebind
+                .definitions
+                .iter()
+                .any(|d| d.name == "SwappedPlugin")
+        );
+        assert!(partial_rebind.internal_bindings.contains_key("SamePlugin"));
+        assert!(
+            !partial_rebind
+                .internal_bindings
+                .contains_key("SwappedPlugin")
+        );
+
+        // Upgraded live catalog: schema evolves for UpgradeSvc & SamePlugin, plus unauthorized escalations.
+        let v2_schema = json!({"type": "object", "properties": {"v": {"const": 2}, "extra": {"type": "string"}}});
+        let live_services = vec![
+            make_service(
+                "UpgradeSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateConfirm",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "EscalateResult",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Image,
+                true,
+            ),
+            make_service(
+                "ChangeMethod",
+                "opB",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "BrandNewSvc",
+                "opA",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                true,
+            ),
+            make_service(
+                "Desktop",
+                "desktop",
+                ToolConfirmation::Preapproved,
+                ToolResult::Json,
+                false,
+            ),
+        ];
+        let live_catalog = Declarations::from_catalog(
+            ToolCatalog::new([
+                make_reg(
+                    "UpgradeSvc",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateConfirm",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "EscalateResult",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ChangeMethod",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "BrandNewSvc",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg(
+                    "ProviderFlip",
+                    None,
+                    Some(ProviderTool {
+                        id: "test.web_search".into(),
+                        args: json!({}),
+                    }),
+                    ToolNesting::Nestable,
+                ),
+                make_reg("DirectRelax", None, None, ToolNesting::Nestable),
+                make_reg(
+                    "SamePlugin",
+                    Some(v2_schema.clone()),
+                    None,
+                    ToolNesting::Nestable,
+                ),
+                make_reg("SwappedPlugin", None, None, ToolNesting::Nestable),
+                make_reg("McpOldGen", None, None, ToolNesting::Nestable),
+                make_reg("Desktop", None, None, ToolNesting::DirectOnly),
+            ])
+            .expect("live catalog"),
+        );
+        let live_bindings = std::collections::BTreeMap::from([
+            (
+                "SamePlugin".into(),
+                Some("tool_provider:pkg:tools:local".into()),
+            ),
+            (
+                "SwappedPlugin".into(),
+                Some("tool_provider:pkg_b:tools:local".into()),
+            ),
+            ("McpOldGen".into(), Some("mcp:srv:gen-2".into())),
+        ]);
+
+        let live_without_desktop = live_catalog.excluding(&["Desktop"]);
+        let rebound = original.rebind_for_unadmitted(
+            &live_without_desktop,
+            &live_services,
+            &live_bindings,
+            true,
+            &["Desktop"],
+        );
+
+        let names: Vec<&str> = rebound
+            .definitions
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["McpOldGen", "SamePlugin", "UpgradeSvc"]);
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "UpgradeSvc")
+                .expect("UpgradeSvc")
+                .output_schema,
+            Some(v2_schema.clone())
+        );
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "SamePlugin")
+                .expect("SamePlugin")
+                .output_schema,
+            Some(v2_schema)
+        );
+        assert_eq!(
+            rebound
+                .definitions
+                .iter()
+                .find(|d| d.name == "McpOldGen")
+                .expect("McpOldGen")
+                .output_schema,
+            None
+        );
+        let service_names: Vec<&str> = rebound
+            .services
+            .iter()
+            .map(ServiceSelection::name)
+            .collect();
+        assert_eq!(service_names, vec!["UpgradeSvc"]);
+        assert_eq!(
+            rebound.internal_bindings,
+            std::collections::BTreeMap::from([
+                ("McpOldGen".into(), Some("mcp:srv:gen-1".into())),
+                (
+                    "SamePlugin".into(),
+                    Some("tool_provider:pkg:tools:local".into()),
+                ),
+            ])
         );
     }
 }
