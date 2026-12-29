@@ -409,6 +409,8 @@ pub(crate) struct Surface {
     pub(crate) swap: RefCell<Option<crate::gfx::SwapChain>>,
     /// The scale the swap chain's target bitmap was made for.
     pub(crate) target_scale: Cell<f32>,
+    /// Only the invisible keyboard sink being edited synchronously.
+    typing_sink: Cell<Option<usize>>,
     /// A paint is requested.
     invalid: Cell<bool>,
     /// A frame is being drawn ([`Surface::paint`]).
@@ -686,6 +688,7 @@ impl Surface {
             fps_pressed: Cell::new(false),
             fps_mode: Cell::new(nsh_engine::perf::mode_by_env().unwrap_or_default()),
             target_scale: Cell::new(0.0),
+            typing_sink: Cell::new(None),
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
@@ -1746,10 +1749,48 @@ impl Surface {
         self.whole_change.get()
     }
 
+    /// RichEdit invalidates its hidden input before the engine has committed
+    /// the visible text. Drawing that input alone can use the only available
+    /// swap-chain slot. Scope the hint to this synchronous edit, including
+    /// RichEdit's reentrant invalidations.
+    pub(crate) fn typing_in_sink(&self, sink: &NshView, edit: impl FnOnce()) {
+        struct Restore<'a>(&'a Cell<Option<usize>>, Option<usize>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let slot = &self.typing_sink;
+        let _restore = Restore(slot, slot.replace(Some(sink.ptr_id())));
+        edit();
+    }
+
     /// Asks for `view` and its subtree to be drawn again: where it was
     /// drawn and where it draws now ([`Surface::take_damage`]).
     pub(crate) fn invalidate_view(&self, view: &NshView) {
         self.damage.view(view);
+        if self.typing_sink.get() == Some(view.ptr_id())
+            && !self.invalid.get()
+            && !self.painting.get()
+            && view.is_queued_in(ROOT_ID)
+        {
+            // Leave the damage queued. Any other view can schedule a paint
+            // immediately, normally the editor's document batch. Bound the
+            // wait even when that batch never comes. A consumed or detached
+            // sink must not trigger a second paint.
+            let key = self.key;
+            let sink = view.downgrade();
+            if crate::input::after_ms(10, move || {
+                if let Some(surface) = Surface::by_key(key)
+                    && let Some(view) = sink.upgrade()
+                    && view.is_queued_in(ROOT_ID)
+                {
+                    surface.request_paint();
+                }
+            }) {
+                return;
+            }
+        }
         self.request_paint();
     }
 
@@ -5859,6 +5900,55 @@ mod tests {
         props.beyond_root = true;
         apply(MountItem::ViewProps { id: 2, props });
         assert_ne!(trigger.changes(), before);
+    }
+
+    #[test]
+    fn editor_sink_keeps_damage_and_does_not_delay_other_views() {
+        use std::sync::atomic::AtomicUsize;
+        let surface = Surface::new(Environment::default());
+        let sink = NshView::new(11, nsh_core::ViewKind::Input);
+        let sibling = NshView::new(12, nsh_core::ViewKind::View);
+        sink.insert_before(&surface.root, None);
+        sibling.insert_before(&surface.root, None);
+        let _ = surface.take_damage();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let calls = wakes.clone();
+        *surface.terminal_wake.borrow_mut() = Some(Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }));
+        surface.typing_in_sink(&sink, || {
+            sink.changed();
+            assert!(surface.has_damage());
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+            let _editing_style = sibling.state_mut();
+            sibling.changed();
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        });
+        let _ = surface.take_damage();
+        assert!(!sink.is_queued_in(ROOT_ID));
+        // Simulate a focus/IME change outside the synchronous character edit.
+        sink.changed();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        let _ = surface.take_damage();
+        pump_until(Duration::from_millis(45), || false);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn editor_sink_without_a_document_batch_still_requests_paint() {
+        let surface = Surface::new(Environment::default());
+        let sink = NshView::new(11, nsh_core::ViewKind::Input);
+        sink.insert_before(&surface.root, None);
+        let _ = surface.take_damage();
+        let requested = Arc::new(AtomicBool::new(false));
+        let wake = requested.clone();
+        *surface.terminal_wake.borrow_mut() = Some(Arc::new(move || {
+            wake.store(true, Ordering::Relaxed);
+        }));
+        surface.typing_in_sink(&sink, || sink.changed());
+        assert!(!requested.load(Ordering::Relaxed));
+        assert!(pump_until(Duration::from_secs(1), || requested.load(Ordering::Relaxed)));
+        assert!(surface.has_damage());
     }
 
     #[test]
