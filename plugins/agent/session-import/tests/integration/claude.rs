@@ -335,6 +335,21 @@ async fn claude_exact_refuses_advisor_blocks_that_do_not_fit() {
         ),
         (vec![tool("a"), call("a")], "repeated Claude call id a"),
         (vec![call("a"), tool("a")], "repeated Claude call id a"),
+        // The import takes `call_id` before `id`, and has more kinds of calls.
+        (
+            vec![
+                call("a"),
+                json!({"type": "tool_use", "id": "b", "call_id": "a", "name": "Read", "input": {}}),
+            ],
+            "repeated Claude call id a",
+        ),
+        (
+            vec![
+                call("a"),
+                json!({"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"}),
+            ],
+            "repeated Claude call id a",
+        ),
         (
             vec![tool("b"), call("a"), advice("a")],
             "advisor result a inside an open tool call",

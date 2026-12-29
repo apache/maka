@@ -122,13 +122,18 @@ pub async fn read(
                             }
                         }
                         "assistant" => {
-                            ids.tool_call(block)?;
                             let part = if let Some(value) = block.as_str() {
                                 Some(content::text(value, false, content::options(message)))
                             } else {
                                 content::assistant(block, &mut calls, "claude-code")?
                             };
                             if let Some(part) = part {
+                                if let ExactPart::Model {
+                                    part: ModelPart::ToolCall { call },
+                                } = &part
+                                {
+                                    ids.tool_call(&call.id)?;
+                                }
                                 parts.push((HistoricalRole::Assistant, part));
                             }
                         }
@@ -235,13 +240,11 @@ enum CallId {
 
 impl CallIds {
     /// Only the ids of advisor calls are checked here, `content::assistant` checks the others.
-    fn tool_call(&mut self, block: &Value) -> Result<(), Error> {
-        if block["type"] == "tool_use"
-            && let Some(id) = block["id"].as_str()
-            && self
-                .0
-                .insert(id.into(), CallId::Tool)
-                .is_some_and(|old| old != CallId::Tool)
+    fn tool_call(&mut self, id: &str) -> Result<(), Error> {
+        if self
+            .0
+            .insert(id.into(), CallId::Tool)
+            .is_some_and(|old| old != CallId::Tool)
         {
             return Err(Error::Unsupported(format!("repeated Claude call id {id}")));
         }
