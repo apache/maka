@@ -86,8 +86,6 @@ export type RoleTarget = {
 function roleStatusBadge(role: RoleSummary): string | null {
   if (role.overridden) return tr('Overridden');
   switch (role.availability.kind) {
-    case 'disabled':
-      return tr('Disabled');
     case 'backendUnavailable':
       return tr('Model or runtime unavailable');
     case 'thinkingLevelUnavailable':

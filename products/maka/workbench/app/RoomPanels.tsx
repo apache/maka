@@ -102,8 +102,6 @@ import { visibleRoomRoles } from './roleSettingsCore';
 
 function roleUnavailableReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
-    case 'disabled':
-      return tr('Disabled');
     case 'backendUnavailable':
       return tr('Model or runtime unavailable');
     case 'thinkingLevelUnavailable':
