@@ -30,11 +30,13 @@
 //!   worker threads, with explicit panic/disconnect propagation and cancellation checks.
 
 use super::assets::{
-    AssetInstallStatus, VoiceAssetManager, WHISPER_BASE_INT8_ASSET_IDS,
-    WHISPER_BASE_INT8_DECODER_ASSET_ID, WHISPER_BASE_INT8_ENCODER_ASSET_ID,
-    WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID, WHISPER_BASE_INT8_TOKENS_ASSET_ID,
-    WHISPER_BASE_INT8_VERSION,
+    AssetInstallStatus, QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_LICENSE,
+    QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_VERSION, VoiceAssetManager,
+    WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_DECODER_ASSET_ID,
+    WHISPER_BASE_INT8_ENCODER_ASSET_ID, WHISPER_BASE_INT8_LICENSE, WHISPER_BASE_INT8_MODEL_ID,
+    WHISPER_BASE_INT8_TOKENS_ASSET_ID, WHISPER_BASE_INT8_VERSION,
 };
+use super::qwen3_asr::probe_qwen3_metal_support;
 use super::silero_vad::{
     OrtRuntimeSource, ensure_ort_environment, inspect_ort_runtime, resolve_ort_dylib_path,
 };
@@ -89,8 +91,10 @@ const MAX_NGRAM_REPEAT_COUNT: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalAsrBackendKind {
-    /// Dynamically loaded ONNX Runtime Whisper encoder-decoder model.
+    /// Dynamically loaded ONNX Runtime Whisper encoder-decoder model (cross-platform CPU fast tier).
     OnnxWhisper,
+    /// Candle Metal Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon GPU high-quality tier).
+    CandleQwen3Metal,
 }
 
 /// Declarative descriptor for a registered local ASR model.
@@ -119,21 +123,36 @@ impl Default for LocalAsrRegistry {
 }
 
 impl LocalAsrRegistry {
-    /// Construct the built-in registry containing MIT Whisper Base INT8.
+    /// Construct the built-in registry containing MIT Whisper Base INT8 (CPU fast tier)
+    /// and Apache-2.0 Qwen3-ASR 0.6B Q8_0 (Apple Silicon Metal GPU quality tier).
     pub fn builtin() -> Self {
         Self {
-            models: vec![LocalAsrModelDescriptor {
-                id: WHISPER_BASE_INT8_MODEL_ID.into(),
-                display_name: "Whisper Base (INT8)".into(),
-                version: WHISPER_BASE_INT8_VERSION.into(),
-                license: WHISPER_BASE_INT8_LICENSE.into(),
-                backend: LocalAsrBackendKind::OnnxWhisper,
-                required_asset_ids: WHISPER_BASE_INT8_ASSET_IDS
-                    .iter()
-                    .map(|id| (*id).to_owned())
-                    .collect(),
-                supports_language_hint: true,
-            }],
+            models: vec![
+                LocalAsrModelDescriptor {
+                    id: WHISPER_BASE_INT8_MODEL_ID.into(),
+                    display_name: "Whisper Base (INT8)".into(),
+                    version: WHISPER_BASE_INT8_VERSION.into(),
+                    license: WHISPER_BASE_INT8_LICENSE.into(),
+                    backend: LocalAsrBackendKind::OnnxWhisper,
+                    required_asset_ids: WHISPER_BASE_INT8_ASSET_IDS
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    supports_language_hint: true,
+                },
+                LocalAsrModelDescriptor {
+                    id: QWEN3_ASR_0_6B_Q8_MODEL_ID.into(),
+                    display_name: "Qwen3-ASR 0.6B (Q8_0 Metal)".into(),
+                    version: QWEN3_ASR_0_6B_VERSION.into(),
+                    license: QWEN3_ASR_0_6B_LICENSE.into(),
+                    backend: LocalAsrBackendKind::CandleQwen3Metal,
+                    required_asset_ids: QWEN3_ASR_0_6B_ASSET_IDS
+                        .iter()
+                        .map(|id| (*id).to_owned())
+                        .collect(),
+                    supports_language_hint: true,
+                },
+            ],
         }
     }
 
@@ -224,6 +243,19 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
         }
     };
 
+    if descriptor.backend == LocalAsrBackendKind::CandleQwen3Metal
+        && let Err(metal_reason) = probe_qwen3_metal_support()
+    {
+        return LocalAsrReadiness {
+            model_id: resolved_model_id,
+            ready: false,
+            assets_ready: false,
+            ort_ready,
+            blocked_reason: Some("local_metal_unsupported".into()),
+            detail: Some(metal_reason),
+        };
+    }
+
     if assets.is_none() && prefetched.is_none() {
         return LocalAsrReadiness {
             model_id: resolved_model_id,
@@ -269,6 +301,7 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
     }
 
     let assets_ready = missing.is_empty() && corrupted.is_empty();
+    let requires_ort = descriptor.backend == LocalAsrBackendKind::OnnxWhisper;
     let (blocked_reason, detail) = if !corrupted.is_empty() {
         (
             Some("local_assets_corrupted".into()),
@@ -279,7 +312,7 @@ pub(crate) fn inspect_local_asr_readiness_from_statuses(
             Some("local_assets_not_installed".into()),
             Some(format!("Missing local ASR assets: {}", missing.join(", "))),
         )
-    } else if !ort_ready {
+    } else if requires_ort && !ort_ready {
         (Some("local_runtime_missing".into()), ort_detail)
     } else {
         (None, None)
@@ -571,7 +604,7 @@ fn whisper_hann_window() -> &'static [f32; WHISPER_N_FFT] {
 
 /// Slaney Mel scale conversion matching `librosa.filters.mel(..., htk=False, norm='slaney')`
 /// used by OpenAI Whisper.
-fn hz_to_mel_slaney(freq_hz: f64) -> f64 {
+pub(crate) fn hz_to_mel_slaney(freq_hz: f64) -> f64 {
     const F_MIN: f64 = 0.0;
     const F_SP: f64 = 200.0 / 3.0;
     const MIN_LOG_HZ: f64 = 1000.0;
@@ -584,7 +617,7 @@ fn hz_to_mel_slaney(freq_hz: f64) -> f64 {
     }
 }
 
-fn mel_to_hz_slaney(mel: f64) -> f64 {
+pub(crate) fn mel_to_hz_slaney(mel: f64) -> f64 {
     const F_MIN: f64 = 0.0;
     const F_SP: f64 = 200.0 / 3.0;
     const MIN_LOG_HZ: f64 = 1000.0;
@@ -771,7 +804,10 @@ fn fft_16(buf: &mut [Complex; 16], w16: &[Complex; 8]) {
 }
 
 /// Exact 400-point real-to-power-spectrum FFT using Cooley-Tukey 25 x 16 factorization.
-fn fft_400_real_power(input: &[f32; WHISPER_N_FFT], power_out: &mut [f32; WHISPER_N_FREQ_BINS]) {
+pub(crate) fn fft_400_real_power(
+    input: &[f32; WHISPER_N_FFT],
+    power_out: &mut [f32; WHISPER_N_FREQ_BINS],
+) {
     let tables = fft_400_tables();
     // Arrange input[n] with n = 16*n1 + n2 (n1 in 0..25, n2 in 0..16)
     let mut mid = [[Complex::default(); 16]; 25];

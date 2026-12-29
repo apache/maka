@@ -98,6 +98,54 @@ pub const WHISPER_BASE_INT8_ASSET_IDS: &[&str] = &[
     WHISPER_BASE_INT8_TOKENS_ASSET_ID,
 ];
 
+pub const QWEN3_ASR_0_6B_Q8_MODEL_ID: &str = "qwen3-asr-0.6b-q8";
+pub const QWEN3_ASR_0_6B_VERSION: &str = "qwen3-asr-0.6b-5eb14417";
+pub const QWEN3_ASR_0_6B_LICENSE: &str = "Apache-2.0";
+
+/// Locally derived Q8_0 GGUF quantization cache built atomically from verified
+/// official `Qwen/Qwen3-ASR-0.6B` safetensors weights on Apple Silicon Metal.
+pub const QWEN3_ASR_0_6B_Q8_GGUF_RELATIVE_PATH: &str =
+    "asr/qwen3-asr-0.6b/qwen3-asr-0.6b-q8_0.gguf";
+
+pub const QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID: &str = "qwen3-asr-0.6b-weights";
+pub const QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH: &str = "asr/qwen3-asr-0.6b/model.safetensors";
+/// Pinned official `Qwen/Qwen3-ASR-0.6B` BF16 safetensors weights (Apache-2.0).
+pub const QWEN3_ASR_0_6B_WEIGHTS_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/model.safetensors";
+pub const QWEN3_ASR_0_6B_WEIGHTS_SHA256: &str =
+    "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea";
+pub const QWEN3_ASR_0_6B_WEIGHTS_BYTES: u64 = 1_876_091_704;
+
+pub const QWEN3_ASR_0_6B_CONFIG_ASSET_ID: &str = "qwen3-asr-0.6b-config";
+pub const QWEN3_ASR_0_6B_CONFIG_RELATIVE_PATH: &str = "asr/qwen3-asr-0.6b/config.json";
+/// Pinned official `Qwen/Qwen3-ASR-0.6B` model config (Apache-2.0).
+pub const QWEN3_ASR_0_6B_CONFIG_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/config.json";
+pub const QWEN3_ASR_0_6B_CONFIG_SHA256: &str =
+    "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c";
+pub const QWEN3_ASR_0_6B_CONFIG_BYTES: u64 = 6_193;
+
+pub const QWEN3_ASR_0_6B_VOCAB_ASSET_ID: &str = "qwen3-asr-0.6b-vocab";
+pub const QWEN3_ASR_0_6B_VOCAB_RELATIVE_PATH: &str = "asr/qwen3-asr-0.6b/vocab.json";
+/// Pinned official `Qwen/Qwen3-ASR-0.6B` byte-level BPE vocabulary (Apache-2.0).
+pub const QWEN3_ASR_0_6B_VOCAB_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/vocab.json";
+pub const QWEN3_ASR_0_6B_VOCAB_SHA256: &str =
+    "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910";
+pub const QWEN3_ASR_0_6B_VOCAB_BYTES: u64 = 2_776_833;
+
+pub const QWEN3_ASR_0_6B_MERGES_ASSET_ID: &str = "qwen3-asr-0.6b-merges";
+pub const QWEN3_ASR_0_6B_MERGES_RELATIVE_PATH: &str = "asr/qwen3-asr-0.6b/merges.txt";
+/// Pinned official `Qwen/Qwen3-ASR-0.6B` byte-level BPE merges (Apache-2.0).
+pub const QWEN3_ASR_0_6B_MERGES_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/merges.txt";
+pub const QWEN3_ASR_0_6B_MERGES_SHA256: &str =
+    "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5";
+pub const QWEN3_ASR_0_6B_MERGES_BYTES: u64 = 1_671_853;
+
+pub const QWEN3_ASR_0_6B_ASSET_IDS: &[&str] = &[
+    QWEN3_ASR_0_6B_CONFIG_ASSET_ID,
+    QWEN3_ASR_0_6B_VOCAB_ASSET_ID,
+    QWEN3_ASR_0_6B_MERGES_ASSET_ID,
+    QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
+];
+
 pub const ONNX_RUNTIME_ASSET_ID: &str = "onnxruntime";
 pub const ONNX_RUNTIME_VERSION: &str = "1.22.0";
 pub const ONNX_RUNTIME_LICENSE: &str = "MIT";
@@ -156,7 +204,7 @@ pub const MAX_ASSET_ID_CHARS: usize = 64;
 pub const MAX_RELATIVE_PATH_CHARS: usize = 256;
 pub const MAX_VOICE_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard ceiling
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_HTTP_REDIRECTS: usize = 5;
 const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -564,6 +612,74 @@ impl VoiceAssetSpec {
         }
     }
 
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B weights descriptor (Apple Silicon Metal).
+    pub fn qwen3_asr_0_6b_weights() -> Self {
+        Self {
+            id: QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 0.6B Weights".into(),
+            version: QWEN3_ASR_0_6B_VERSION.into(),
+            license: QWEN3_ASR_0_6B_LICENSE.into(),
+            relative_path: QWEN3_ASR_0_6B_WEIGHTS_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_0_6B_WEIGHTS_URL.into(),
+            sha256: QWEN3_ASR_0_6B_WEIGHTS_SHA256.into(),
+            expected_bytes: QWEN3_ASR_0_6B_WEIGHTS_BYTES,
+            platform: Some(AssetPlatform::MacosArm64),
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B model config descriptor (Apple Silicon Metal).
+    pub fn qwen3_asr_0_6b_config() -> Self {
+        Self {
+            id: QWEN3_ASR_0_6B_CONFIG_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 0.6B Config".into(),
+            version: QWEN3_ASR_0_6B_VERSION.into(),
+            license: QWEN3_ASR_0_6B_LICENSE.into(),
+            relative_path: QWEN3_ASR_0_6B_CONFIG_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_0_6B_CONFIG_URL.into(),
+            sha256: QWEN3_ASR_0_6B_CONFIG_SHA256.into(),
+            expected_bytes: QWEN3_ASR_0_6B_CONFIG_BYTES,
+            platform: Some(AssetPlatform::MacosArm64),
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B vocabulary descriptor (Apple Silicon Metal).
+    pub fn qwen3_asr_0_6b_vocab() -> Self {
+        Self {
+            id: QWEN3_ASR_0_6B_VOCAB_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 0.6B Vocabulary".into(),
+            version: QWEN3_ASR_0_6B_VERSION.into(),
+            license: QWEN3_ASR_0_6B_LICENSE.into(),
+            relative_path: QWEN3_ASR_0_6B_VOCAB_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_0_6B_VOCAB_URL.into(),
+            sha256: QWEN3_ASR_0_6B_VOCAB_SHA256.into(),
+            expected_bytes: QWEN3_ASR_0_6B_VOCAB_BYTES,
+            platform: Some(AssetPlatform::MacosArm64),
+            archive_extract: None,
+        }
+    }
+
+    /// Built-in pinned Apache-2.0 Qwen3-ASR 0.6B BPE merges descriptor (Apple Silicon Metal).
+    pub fn qwen3_asr_0_6b_merges() -> Self {
+        Self {
+            id: QWEN3_ASR_0_6B_MERGES_ASSET_ID.into(),
+            kind: VoiceAssetKind::AsrModel,
+            display_name: "Qwen3-ASR 0.6B BPE Merges".into(),
+            version: QWEN3_ASR_0_6B_VERSION.into(),
+            license: QWEN3_ASR_0_6B_LICENSE.into(),
+            relative_path: QWEN3_ASR_0_6B_MERGES_RELATIVE_PATH.into(),
+            download_url: QWEN3_ASR_0_6B_MERGES_URL.into(),
+            sha256: QWEN3_ASR_0_6B_MERGES_SHA256.into(),
+            expected_bytes: QWEN3_ASR_0_6B_MERGES_BYTES,
+            platform: Some(AssetPlatform::MacosArm64),
+            archive_extract: None,
+        }
+    }
+
     /// Built-in official MIT ONNX Runtime descriptor for the current build target, if supported.
     pub fn onnx_runtime_current_platform() -> Option<Self> {
         AssetPlatform::current().map(Self::onnx_runtime)
@@ -679,6 +795,10 @@ impl VoiceAssetCatalog {
             VoiceAssetSpec::whisper_base_int8_encoder(),
             VoiceAssetSpec::whisper_base_int8_decoder(),
             VoiceAssetSpec::whisper_base_int8_tokens(),
+            VoiceAssetSpec::qwen3_asr_0_6b_config(),
+            VoiceAssetSpec::qwen3_asr_0_6b_vocab(),
+            VoiceAssetSpec::qwen3_asr_0_6b_merges(),
+            VoiceAssetSpec::qwen3_asr_0_6b_weights(),
         ] {
             catalog
                 .register(spec)

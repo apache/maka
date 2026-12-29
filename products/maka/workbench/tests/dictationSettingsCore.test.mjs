@@ -31,6 +31,10 @@ import {
   createDictationPreferences,
   createVoiceAssetsController,
   summarizeVoiceAssetGroup,
+  hasQwen3AsrAssets,
+  QWEN3_ASR_BUNDLE_IDS,
+  QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+  selectedLocalVoiceModelId,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
   isTextDraftDirty,
@@ -1865,4 +1869,75 @@ test('createVoiceAssetsController runs in background mode and survives page deta
 
   detach2();
   shared.dispose();
+});
+
+test('Qwen3-ASR Metal tier helpers resolve model ID, bundle states, and unsupported platform block', () => {
+  assert.equal(selectedLocalVoiceModelId(null), 'whisper-base-int8');
+  assert.equal(
+    selectedLocalVoiceModelId({ kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID }),
+    'qwen3-asr-0.6b-q8',
+  );
+  assert.equal(
+    blockedReasonMessageKey('local_metal_unsupported'),
+    'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+  );
+
+  const qwenAssets = QWEN3_ASR_BUNDLE_IDS.map((id, idx) => ({
+    id,
+    kind: 'asr_model',
+    displayName: id,
+    version: 'qwen3-asr-0.6b-5eb14417',
+    license: 'Apache-2.0',
+    expectedBytes: 1000,
+    installedBytes: idx === 0 ? 1000 : 0,
+    downloadedBytes: idx === 0 ? 1000 : 0,
+    state: idx === 0 ? 'installed' : 'not_installed',
+    verified: idx === 0,
+    error: null,
+  }));
+  assert.equal(hasQwen3AsrAssets({ assets: qwenAssets }), true);
+  assert.equal(hasQwen3AsrAssets({ assets: [] }), false);
+
+  const partial = summarizeVoiceAssetGroup(qwenAssets);
+  assert.equal(partial.state, 'partial');
+  assert.equal(partial.installedBytes, 1000);
+
+  const readyStatus = {
+    revision: 3,
+    policy: {
+      target: { kind: 'local_native', modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID },
+      allowLoopback: false,
+      language: null,
+      prompt: null,
+    },
+    choices: [],
+    resolved: null,
+    localNative: {
+      modelId: QWEN3_ASR_LOCAL_VOICE_MODEL_ID,
+      ready: true,
+      assetsReady: true,
+      ortReady: false,
+      blockedReason: null,
+      detail: null,
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(readyStatus, false), {
+    kind: 'local_native',
+    modelId: 'qwen3-asr-0.6b-q8',
+  });
+
+  const unsupportedStatus = {
+    ...readyStatus,
+    localNative: {
+      ...readyStatus.localNative,
+      ready: false,
+      assetsReady: false,
+      blockedReason: 'local_metal_unsupported',
+      detail: 'Qwen3-ASR Metal requires Apple Silicon (macOS arm64)',
+    },
+  };
+  assert.deepEqual(resolveRecordingTarget(unsupportedStatus, false), {
+    kind: 'blocked',
+    messageKey: 'Qwen3-ASR Metal requires Apple Silicon. Choose Whisper Base on this device.',
+  });
 });

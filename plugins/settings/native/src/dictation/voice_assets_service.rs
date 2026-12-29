@@ -23,6 +23,7 @@
 use super::TranscriptionError;
 use super::assets::{
     AssetError, AssetInstallStatus, AssetSource, DownloadProgress, ONNX_RUNTIME_ASSET_ID,
+    QWEN3_ASR_0_6B_ASSET_IDS, QWEN3_ASR_0_6B_Q8_MODEL_ID, QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID,
     SharedInFlightMap, VoiceAssetCatalog, VoiceAssetKind, VoiceAssetManager,
     WHISPER_BASE_INT8_ASSET_IDS, WHISPER_BASE_INT8_MODEL_ID, default_voice_assets_dir,
     new_shared_in_flight,
@@ -30,6 +31,7 @@ use super::assets::{
 use super::local_asr::{
     LocalWhisperEngine, inspect_local_asr_readiness, inspect_local_asr_readiness_from_statuses,
 };
+use super::qwen3_asr::{Qwen3AsrEngine, qwen3_derived_gguf_path};
 use super::silero_vad::{OrtRuntimeSource, inspect_ort_runtime_from_status};
 use super::streaming::VoiceError;
 use crate::contract::{
@@ -110,7 +112,8 @@ pub struct VoiceAssetsCoordinator {
     /// Shared staging reservation map passed into every `VoiceAssetManager` instance
     /// so `cleanup_staging()` never deletes active downloads owned by concurrent tasks.
     in_flight: SharedInFlightMap,
-    cached_engine: Mutex<Option<Arc<LocalWhisperEngine>>>,
+    cached_whisper_engine: Mutex<Option<Arc<LocalWhisperEngine>>>,
+    cached_qwen3_engine: Mutex<Option<Arc<Qwen3AsrEngine>>>,
 }
 
 impl Default for VoiceAssetsCoordinator {
@@ -127,7 +130,8 @@ impl VoiceAssetsCoordinator {
             custom_source: None,
             active_ops: Arc::new(Mutex::new(HashMap::new())),
             in_flight: new_shared_in_flight(),
-            cached_engine: Mutex::new(None),
+            cached_whisper_engine: Mutex::new(None),
+            cached_qwen3_engine: Mutex::new(None),
         }
     }
 
@@ -144,7 +148,8 @@ impl VoiceAssetsCoordinator {
             custom_source: Some(source),
             active_ops: Arc::new(Mutex::new(HashMap::new())),
             in_flight: new_shared_in_flight(),
-            cached_engine: Mutex::new(None),
+            cached_whisper_engine: Mutex::new(None),
+            cached_qwen3_engine: Mutex::new(None),
         }
     }
 
@@ -175,6 +180,16 @@ impl VoiceAssetsCoordinator {
                 .map(|id| (*id).to_owned())
                 .collect());
         }
+        if trimmed == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+            let ids: Vec<String> = QWEN3_ASR_0_6B_ASSET_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect();
+            if ids.iter().all(|id| self.catalog.get(id).is_some()) {
+                return Ok(ids);
+            }
+            return Err(format!("Unknown voice asset '{trimmed}'"));
+        }
         if self.catalog.get(trimmed).is_some() {
             return Ok(vec![trimmed.to_owned()]);
         }
@@ -182,11 +197,16 @@ impl VoiceAssetsCoordinator {
     }
 
     fn invalidate_engine_cache(&self) {
-        let mut guard = self
-            .cached_engine
+        let mut whisper = self
+            .cached_whisper_engine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
+        *whisper = None;
+        let mut qwen3 = self
+            .cached_qwen3_engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *qwen3 = None;
     }
 
     /// Inspect local ASR readiness (used by `dictationStatus`).
@@ -220,8 +240,18 @@ impl VoiceAssetsCoordinator {
     }
 
     /// Query complete local voice assets status, live download progress, ORT runtime status,
-    /// and total disk usage off the Tokio executor.
+    /// and total disk usage off the Tokio executor for the default local ASR model.
     pub async fn status(&self, verify_hashes: bool) -> Result<VoiceAssetsStatus, String> {
+        self.status_for_model(None, verify_hashes).await
+    }
+
+    /// Query complete local voice assets status while evaluating `local_asr` readiness for
+    /// `active_model_id` (falling back to Whisper Base INT8 when `None`).
+    pub async fn status_for_model(
+        &self,
+        active_model_id: Option<String>,
+        verify_hashes: bool,
+    ) -> Result<VoiceAssetsStatus, String> {
         let manager = self.build_manager(maka_network::Policy::default()).ok();
         let active_snapshot: HashMap<String, (u64, u64)> = {
             let guard = self
@@ -325,7 +355,7 @@ impl VoiceAssetsCoordinator {
 
             let readiness = inspect_local_asr_readiness_from_statuses(
                 manager.as_ref(),
-                None,
+                active_model_id.as_deref(),
                 verify_hashes,
                 &ort_inspection,
                 manager.as_ref().map(|_| &prefetched_statuses),
@@ -640,11 +670,23 @@ impl VoiceAssetsCoordinator {
 
         let manager = self.build_manager(maka_network::Policy::default())?;
         let ids_for_task = asset_ids.clone();
+        let remove_qwen3_gguf = target_id.trim() == QWEN3_ASR_0_6B_Q8_MODEL_ID
+            || ids_for_task
+                .iter()
+                .any(|id| id == QWEN3_ASR_0_6B_WEIGHTS_ASSET_ID);
         let freed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, String> {
             let mut total_freed = 0u64;
             for id in &ids_for_task {
                 let removed = manager.remove(id).map_err(|err| err.to_string())?;
                 total_freed = total_freed.saturating_add(removed.freed_bytes);
+            }
+            if remove_qwen3_gguf {
+                let gguf_path = qwen3_derived_gguf_path(&manager);
+                if let Ok(meta) = std::fs::symlink_metadata(&gguf_path)
+                    && std::fs::remove_file(&gguf_path).is_ok()
+                {
+                    total_freed = total_freed.saturating_add(meta.len());
+                }
             }
             let _ = manager.cleanup_staging();
             Ok(total_freed)
@@ -662,7 +704,8 @@ impl VoiceAssetsCoordinator {
         })
     }
 
-    /// Transcribe WAV audio using the local on-device Whisper Base INT8 engine.
+    /// Transcribe WAV audio using the selected local on-device ASR engine
+    /// (Whisper Base INT8 CPU fast tier or Qwen3-ASR 0.6B Q8_0 Apple Silicon Metal GPU tier).
     pub async fn transcribe_local_wav(
         &self,
         wav: Vec<u8>,
@@ -674,7 +717,9 @@ impl VoiceAssetsCoordinator {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or(WHISPER_BASE_INT8_MODEL_ID);
-        if effective_model != WHISPER_BASE_INT8_MODEL_ID {
+        if effective_model != WHISPER_BASE_INT8_MODEL_ID
+            && effective_model != QWEN3_ASR_0_6B_Q8_MODEL_ID
+        {
             return Err(TranscriptionError::InvalidInput(format!(
                 "Unsupported local voice model '{effective_model}'"
             )));
@@ -689,17 +734,24 @@ impl VoiceAssetsCoordinator {
             .local_asr_readiness(Some(effective_model.to_owned()), false)
             .await;
         if !readiness.ready {
+            let model_label = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+                "Qwen3-ASR 0.6B"
+            } else {
+                "Whisper Base"
+            };
             let message = match readiness.blocked_reason.as_deref() {
-                Some("local_assets_not_installed") => {
-                    "Local voice model is not installed. Download Whisper Base in Dictation settings."
-                        .to_owned()
-                }
-                Some("local_assets_corrupted") => {
-                    "Local voice model failed integrity verification. Reinstall Whisper Base in Dictation settings."
-                        .to_owned()
-                }
+                Some("local_assets_not_installed") => format!(
+                    "Local voice model is not installed. Download {model_label} in Dictation settings."
+                ),
+                Some("local_assets_corrupted") => format!(
+                    "Local voice model failed integrity verification. Reinstall {model_label} in Dictation settings."
+                ),
                 Some("local_runtime_missing") => {
                     "ONNX Runtime library is not installed. Install ONNX Runtime or set ORT_DYLIB_PATH to use on-device dictation."
+                        .to_owned()
+                }
+                Some("local_metal_unsupported") => {
+                    "Qwen3-ASR Metal requires Apple Silicon (macOS arm64). Switch to Whisper Base in Dictation settings."
                         .to_owned()
                 }
                 _ => readiness
@@ -712,50 +764,62 @@ impl VoiceAssetsCoordinator {
             });
         }
 
-        let engine = {
-            let mut guard = self
-                .cached_engine
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = guard.as_ref() {
-                existing.clone()
-            } else {
-                let created = Arc::new(LocalWhisperEngine::from_asset_manager(manager));
-                *guard = Some(created.clone());
-                created
-            }
+        let result = if effective_model == QWEN3_ASR_0_6B_Q8_MODEL_ID {
+            let engine = {
+                let mut guard = self
+                    .cached_qwen3_engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = guard.as_ref() {
+                    existing.clone()
+                } else {
+                    let created = Arc::new(Qwen3AsrEngine::from_asset_manager(manager));
+                    *guard = Some(created.clone());
+                    created
+                }
+            };
+            engine.transcribe_wav(wav, language_hint, cancel).await
+        } else {
+            let engine = {
+                let mut guard = self
+                    .cached_whisper_engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = guard.as_ref() {
+                    existing.clone()
+                } else {
+                    let created = Arc::new(LocalWhisperEngine::from_asset_manager(manager));
+                    *guard = Some(created.clone());
+                    created
+                }
+            };
+            engine.transcribe_wav(wav, language_hint, cancel).await
         };
 
-        engine
-            .transcribe_wav(wav, language_hint, cancel)
-            .await
-            .map_err(|err| match err {
-                VoiceError::SessionCancelled => {
-                    TranscriptionError::InvalidInput("Dictation cancelled".into())
-                }
-                VoiceError::EmptyAudio => {
-                    TranscriptionError::InvalidAudio("Recording is empty".into())
-                }
-                VoiceError::InvalidAudio(msg) | VoiceError::UnsupportedAudioFormat(msg) => {
-                    TranscriptionError::InvalidAudio(msg)
-                }
-                VoiceError::InvalidConfig(msg) | VoiceError::InvalidState(msg) => {
-                    TranscriptionError::InvalidInput(msg)
-                }
-                VoiceError::BufferLimitExceeded { .. }
-                | VoiceError::DurationLimitExceeded { .. } => {
-                    TranscriptionError::InvalidAudio(err.to_string())
-                }
-                VoiceError::Backend(msg) => TranscriptionError::Transport {
-                    code: "dictation_local_asr_failed",
-                    message: msg,
-                },
-                VoiceError::SessionFinished => TranscriptionError::Transport {
-                    code: "dictation_local_asr_closed",
-                    message: "Local voice session closed".into(),
-                },
-                VoiceError::Transcription(inner) => inner,
-            })
+        result.map_err(|err| match err {
+            VoiceError::SessionCancelled => {
+                TranscriptionError::InvalidInput("Dictation cancelled".into())
+            }
+            VoiceError::EmptyAudio => TranscriptionError::InvalidAudio("Recording is empty".into()),
+            VoiceError::InvalidAudio(msg) | VoiceError::UnsupportedAudioFormat(msg) => {
+                TranscriptionError::InvalidAudio(msg)
+            }
+            VoiceError::InvalidConfig(msg) | VoiceError::InvalidState(msg) => {
+                TranscriptionError::InvalidInput(msg)
+            }
+            VoiceError::BufferLimitExceeded { .. } | VoiceError::DurationLimitExceeded { .. } => {
+                TranscriptionError::InvalidAudio(err.to_string())
+            }
+            VoiceError::Backend(msg) => TranscriptionError::Transport {
+                code: "dictation_local_asr_failed",
+                message: msg,
+            },
+            VoiceError::SessionFinished => TranscriptionError::Transport {
+                code: "dictation_local_asr_closed",
+                message: "Local voice session closed".into(),
+            },
+            VoiceError::Transcription(inner) => inner,
+        })
     }
 }
 

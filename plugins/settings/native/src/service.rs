@@ -880,7 +880,9 @@ async fn dispatch_voice_asset_rpc(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
     match method {
-        "voiceAssetsStatus" => super::connections::voice_assets_status(voice_assets, input).await,
+        "voiceAssetsStatus" => {
+            super::connections::voice_assets_status(store, voice_assets, input).await
+        }
         "voiceAssetInstall" => {
             if !has_operation {
                 return Err("settings_mutation_required".into());
