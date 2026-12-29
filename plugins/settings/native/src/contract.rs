@@ -111,6 +111,22 @@ pub struct DictationInput {
     pub prompt: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationPolishInput")]
+pub struct DictationPolishInput {
+    pub raw_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationPolishResult")]
+pub struct DictationPolishResult {
+    pub text: String,
+    pub raw_text: String,
+    pub polished: bool,
+}
+
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsVoiceAssetsStatusInput")]
@@ -783,6 +799,10 @@ pub fn contract() -> Contract {
                 (
                     "transcribeDictation".into(),
                     method::<DictationInput, String>(MethodMode::Query),
+                ),
+                (
+                    "polishDictation".into(),
+                    method::<DictationPolishInput, DictationPolishResult>(MethodMode::Query),
                 ),
                 (
                     "voiceAssetsStatus".into(),

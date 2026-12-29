@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "このルームでは他に {count} 人が共同作業中です。",
   "Deleting rooms keeps agents outside this selection.": "ルームを削除しても、選択していないエージェントは残ります。",
   "Group tasks": "タスクをまとめる",
-  "Linked choices": "関連する選択カード"
+  "Linked choices": "関連する選択カード",
+  "Post-processing": "文字起こし後処理",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "文字起こし後にフィラー語や言い直しを整理し、専門用語の表記と句読点を整えます。",
+  "Polish transcripts": "文字起こしを整形",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "既存の Maka モデルを使って音声入力テキストを整形します。利用できない場合は元の文字起こしをそのまま保持します。",
+  "Polish model": "整形モデル",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "既存の Maka 接続から高速なモデルを選ぶか、デフォルトモデルを使用します。",
+  "Default model ({model})": "デフォルトモデル（{model}）",
+  "Custom dictionary": "カスタム辞書",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "よく使う技術用語・プロジェクト名・略語を入力します（1行に1件またはカンマ区切り、最大 {max} 件、各 {maxChars} 文字まで）。",
+  "Each dictionary term can be at most 64 characters.": "各辞書用語は最大 64 文字までです。",
+  "You can add up to 200 dictionary terms.": "辞書用語は最大 200 件まで追加できます。",
+  "Dictionary terms cannot contain control characters.": "辞書用語に制御文字は含められません。"
 }

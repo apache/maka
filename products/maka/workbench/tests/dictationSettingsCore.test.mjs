@@ -36,9 +36,20 @@ import {
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
   resolveExpectedTextRevision,
+  decodePolishModelChoice,
+  encodePolishModelChoice,
+  formatPolishDictionaryTerms,
+  isPolishDictionaryDirty,
+  MAX_DICTATION_POLISH_DICTIONARY_TERMS,
+  MAX_DICTATION_POLISH_TERM_CHARS,
+  normalizeDictationPolishPolicy,
+  parsePolishDictionaryTerms,
+  POLISH_DEFAULT_MODEL_VALUE,
   resolveRecordingTarget,
+  savedPolishDictionaryDraft,
   savedTextDraft,
 } from '../app/dictationSettingsCore.ts';
+import { applyPolishedSpan } from '../app/composerDictation.ts';
 
 function cloudChoice(overrides = {}) {
   return {
@@ -1865,4 +1876,210 @@ test('createVoiceAssetsController runs in background mode and survives page deta
 
   detach2();
   shared.dispose();
+});
+
+test('parsePolishDictionaryTerms splits, trims, deduplicates, and enforces term and count limits', () => {
+  const parsed = parsePolishDictionaryTerms('  Maka , Qwen3-ASR\nMaka，AppKit\n\n  TypeScript  ');
+  assert.equal(parsed.errorKey, null);
+  assert.deepEqual(parsed.terms, ['Maka', 'Qwen3-ASR', 'AppKit', 'TypeScript']);
+  assert.equal(formatPolishDictionaryTerms(parsed.terms), 'Maka\nQwen3-ASR\nAppKit\nTypeScript');
+
+  const overChar = parsePolishDictionaryTerms('a'.repeat(MAX_DICTATION_POLISH_TERM_CHARS + 1));
+  assert.equal(overChar.errorKey, 'Each dictionary term can be at most 64 characters.');
+
+  const maxTerms = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS },
+    (_, i) => `term-${i}`,
+  ).join('\n');
+  assert.equal(parsePolishDictionaryTerms(maxTerms).errorKey, null);
+  const tooMany = Array.from(
+    { length: MAX_DICTATION_POLISH_DICTIONARY_TERMS + 1 },
+    (_, i) => `term-${i}`,
+  ).join('\n');
+  assert.equal(
+    parsePolishDictionaryTerms(tooMany).errorKey,
+    'You can add up to 200 dictionary terms.',
+  );
+
+  const control = parsePolishDictionaryTerms('Maka\u0007Bad');
+  assert.equal(control.errorKey, 'Dictionary terms cannot contain control characters.');
+});
+
+test('polish model encoding, normalization, and dictionary dirty detection round-trip cleanly', () => {
+  assert.equal(encodePolishModelChoice(null, null), POLISH_DEFAULT_MODEL_VALUE);
+  assert.deepEqual(decodePolishModelChoice(POLISH_DEFAULT_MODEL_VALUE), {
+    connectionId: null,
+    modelId: null,
+  });
+
+  const encoded = encodePolishModelChoice('conn-fast', 'gpt-4o-mini');
+  assert.deepEqual(decodePolishModelChoice(encoded), {
+    connectionId: 'conn-fast',
+    modelId: 'gpt-4o-mini',
+  });
+  assert.deepEqual(decodePolishModelChoice('not-json'), {
+    connectionId: null,
+    modelId: null,
+  });
+
+  // Unpaired connectionId without modelId normalizes to both null and default disabled.
+  assert.deepEqual(
+    normalizeDictationPolishPolicy({
+      enabled: false,
+      connectionId: 'conn-only',
+      modelId: null,
+      dictionaryTerms: ['  Maka ', '', 'Maka'],
+    }),
+    {
+      enabled: false,
+      connectionId: null,
+      modelId: null,
+      dictionaryTerms: ['Maka'],
+    },
+  );
+
+  const saved = savedPolishDictionaryDraft({
+    revision: 1,
+    policy: {
+      target: null,
+      allowLoopback: false,
+      language: null,
+      prompt: null,
+      polish: {
+        enabled: true,
+        connectionId: null,
+        modelId: null,
+        dictionaryTerms: ['Maka', 'NSH'],
+      },
+    },
+    choices: [],
+    resolved: null,
+  });
+  assert.equal(saved, 'Maka\nNSH');
+  assert.equal(isPolishDictionaryDirty('  Maka, NSH  ', saved), false);
+  assert.equal(isPolishDictionaryDirty('Maka\nNSH\nAppKit', saved), true);
+});
+
+test('createDictationPreferences persists polish settings and fails open on polishTranscript errors', async () => {
+  let serverStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [cloudChoice()],
+    resolved: null,
+  };
+  let polishReply = {
+    text: '请帮我运行 Maka 测试。',
+    rawText: '呃 请帮我运行 maka 测试',
+    polished: true,
+  };
+  let failPolish = false;
+  let polishQueryCalls = 0;
+
+  const prefs = createDictationPreferences({
+    host: {
+      dictationStoragePrefix: () => 'dictation:',
+      legacyDictationKey: () => false,
+      query: async (_ep, method) => {
+        if (method === 'polishDictation') {
+          polishQueryCalls += 1;
+          if (failPolish) throw new Error('network down');
+          return polishReply;
+        }
+        return serverStatus;
+      },
+      settingsMutation: async (_ep, _m, input) => {
+        serverStatus = {
+          ...serverStatus,
+          revision: serverStatus.revision + 1,
+          policy: input.mutation.value,
+        };
+        return { reply: { kind: 'committed', revision: serverStatus.revision } };
+      },
+    },
+    storage: makeMemoryStorage({ 'dictation:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.initialize();
+  await prefs.refresh({ force: true });
+
+  // Disabled by default: bypasses RPC completely and returns raw text.
+  const bypassed = await prefs.polishTranscript('呃 保持原样');
+  assert.deepEqual(bypassed, { text: '呃 保持原样', rawText: '呃 保持原样', polished: false });
+  assert.equal(polishQueryCalls, 0);
+
+  // Enable polish, choose model, and save dictionary terms.
+  await prefs.setPolishEnabled(true);
+  await prefs.setPolishModel({ connectionId: 'conn-fast', modelId: 'gpt-4o-mini' });
+  const saveRes = await prefs.saveTextFields(
+    { language: null, prompt: null, polishDictionaryTerms: ['Maka', 'Qwen3-ASR'] },
+    serverStatus.revision,
+  );
+  assert.equal(saveRes.kind, 'committed');
+  assert.deepEqual(serverStatus.policy.polish, {
+    enabled: true,
+    connectionId: 'conn-fast',
+    modelId: 'gpt-4o-mini',
+    dictionaryTerms: ['Maka', 'Qwen3-ASR'],
+  });
+
+  // Enabled polish succeeds and returns { text, rawText, polished: true }.
+  const okRes = await prefs.polishTranscript('呃 请帮我运行 maka 测试');
+  assert.deepEqual(okRes, polishReply);
+  assert.equal(polishQueryCalls, 1);
+
+  // IPC error fails open with rawText and polished: false.
+  failPolish = true;
+  const errRes = await prefs.polishTranscript('呃 断网了别丢字');
+  assert.deepEqual(errRes, {
+    text: '呃 断网了别丢字',
+    rawText: '呃 断网了别丢字',
+    polished: false,
+  });
+
+  // Empty polished response also fails open.
+  failPolish = false;
+  polishReply = { text: '   ', rawText: 'raw', polished: true };
+  const emptyRes = await prefs.polishTranscript('raw');
+  assert.deepEqual(emptyRes, { text: 'raw', rawText: 'raw', polished: false });
+});
+
+test('applyPolishedSpan replaces only untouched raw span so Cmd+Z reverts to rawText without clobbering edits', async () => {
+  const calls = [];
+  const editor = {
+    async replaceRange(args) {
+      calls.push(args);
+      return args.expectedText === 'Hello 呃 world!';
+    },
+  };
+
+  // Happy path: replaces [6, 13) ("呃 world") with "World." against expectedText "Hello 呃 world!".
+  const applied = await applyPolishedSpan(
+    editor,
+    'Hello !',
+    { start: 6, end: 6 },
+    '呃 world',
+    'World.',
+    () => true,
+  );
+  assert.equal(applied, true);
+  assert.deepEqual(calls[0], {
+    start: 6,
+    end: 13,
+    expectedText: 'Hello 呃 world!',
+    expectedSelection: { start: 13, end: 13 },
+    text: 'World.',
+  });
+
+  // No-op when text is unchanged or inactive.
+  assert.equal(
+    await applyPolishedSpan(editor, 'Hello !', { start: 6, end: 6 }, 'same', 'same', () => true),
+    false,
+  );
+  assert.equal(
+    await applyPolishedSpan(editor, 'Hello !', { start: 6, end: 6 }, 'raw', 'clean', () => false),
+    false,
+  );
 });

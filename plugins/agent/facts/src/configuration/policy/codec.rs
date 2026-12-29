@@ -238,6 +238,64 @@ fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
         MAX_DICTATION_LANGUAGE_CHARS,
     )?;
     normalize_dictation_optional("prompt", &mut value.prompt, MAX_DICTATION_PROMPT_CHARS)?;
+    dictation_polish(&mut value.polish)?;
+    Ok(())
+}
+
+const MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT: usize = 1000;
+
+fn dictation_polish(value: &mut DictationPolishPolicy) -> Result<(), String> {
+    normalize_dictation_optional(
+        "polish.connectionId",
+        &mut value.connection_id,
+        MAX_DICTATION_POLISH_CONNECTION_ID_CHARS,
+    )?;
+    normalize_dictation_optional(
+        "polish.modelId",
+        &mut value.model_id,
+        MAX_DICTATION_POLISH_MODEL_ID_CHARS,
+    )?;
+    if value.connection_id.is_some() != value.model_id.is_some() {
+        return Err(
+            "dictation.polish.connectionId and dictation.polish.modelId must be set together"
+                .into(),
+        );
+    }
+    if value.dictionary_terms.len() > MAX_RAW_DICTATION_POLISH_DICTIONARY_INPUT {
+        return Err(format!(
+            "dictation.polish.dictionaryTerms accepts at most {MAX_DICTATION_POLISH_DICTIONARY_TERMS} terms"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(
+        value
+            .dictionary_terms
+            .len()
+            .min(MAX_DICTATION_POLISH_DICTIONARY_TERMS),
+    );
+    for raw in std::mem::take(&mut value.dictionary_terms) {
+        if controls(&raw) {
+            return Err("dictation.polish.dictionaryTerms contains control characters".into());
+        }
+        let trimmed = trim(&raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_DICTATION_POLISH_TERM_CHARS {
+            return Err(format!(
+                "dictation.polish.dictionaryTerms entries may be at most {MAX_DICTATION_POLISH_TERM_CHARS} characters"
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            if normalized.len() >= MAX_DICTATION_POLISH_DICTIONARY_TERMS {
+                return Err(format!(
+                    "dictation.polish.dictionaryTerms accepts at most {MAX_DICTATION_POLISH_DICTIONARY_TERMS} terms"
+                ));
+            }
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    value.dictionary_terms = normalized;
     Ok(())
 }
 
@@ -582,6 +640,7 @@ mod tests {
                 allow_loopback: true,
                 language: Some("zh".into()),
                 prompt: Some("Maka".into()),
+                polish: DictationPolishPolicy::default(),
             }
         );
 
@@ -612,6 +671,105 @@ mod tests {
                     "kind": "set_dictation",
                     "value": {
                         "language": "en\u{0007}"
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Polish settings default disabled and serialize/deserialize cleanly with dedup & trimming.
+        let polish_norm = normalize_mutation(json!({
+            "expectedRevision": 5,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "polish": {
+                        "enabled": true,
+                        "connectionId": "  conn-fast  ",
+                        "modelId": "  gpt-4o-mini  ",
+                        "dictionaryTerms": ["  Maka  ", "", "   ", "Qwen3-ASR", "Maka", "NSH"]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value: polish_val } = polish_norm.operation
+        else {
+            panic!("expected set_dictation");
+        };
+        assert_eq!(
+            polish_val.polish,
+            DictationPolishPolicy {
+                enabled: true,
+                connection_id: Some("conn-fast".into()),
+                model_id: Some("gpt-4o-mini".into()),
+                dictionary_terms: vec!["Maka".into(), "Qwen3-ASR".into(), "NSH".into()],
+            }
+        );
+
+        // Paired connectionId/modelId requirement.
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "enabled": true,
+                            "connectionId": "conn-fast"
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject terms exceeding per-term length limit (> 64 chars).
+        let long_term = "a".repeat(MAX_DICTATION_POLISH_TERM_CHARS + 1);
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": [long_term]
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject > 200 unique dictionary terms.
+        let too_many: Vec<String> = (0..=MAX_DICTATION_POLISH_DICTIONARY_TERMS)
+            .map(|i| format!("term-{i}"))
+            .collect();
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": too_many
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+
+        // Reject control characters in dictionary terms.
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 5,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "polish": {
+                            "dictionaryTerms": ["Maka\nInject"]
+                        }
                     }
                 }
             }))

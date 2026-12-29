@@ -258,11 +258,14 @@ function createHoldDictationController() {
       overlayPhase.set('transcribing');
       void (async () => {
         try {
-          const text = await native.finish();
+          const rawText = await native.finish();
           if (token !== sessionToken) return;
-          if (!text.trim()) {
+          if (!rawText.trim()) {
             toast.show({ tone: 'info', message: tr('No speech detected') });
           } else {
+            const polished = await dictationPreferences.polishTranscript(rawText);
+            if (token !== sessionToken) return;
+            const text = polished.polished && polished.text.trim() ? polished.text : rawText;
             const inserted = await target.insertText(text, snapshot);
             if (!inserted) {
               toast.show({

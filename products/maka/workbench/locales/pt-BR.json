@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "Outras pessoas colaborando nesta sala ({count})",
   "Deleting rooms keeps agents outside this selection.": "Ao excluir salas, os agentes não selecionados serão mantidos.",
   "Group tasks": "Agrupar tarefas",
-  "Linked choices": "Cartões de escolha vinculados"
+  "Linked choices": "Cartões de escolha vinculados",
+  "Post-processing": "Pós-processamento",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Remove vícios de linguagem, ajusta autocorreções, corrige termos técnicos e adiciona pontuação natural.",
+  "Polish transcripts": "Refinar transcrições",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Reutiliza um modelo existente do Maka para refinar o texto ditado. Mantém a transcrição original se indisponível.",
+  "Polish model": "Modelo de refinamento",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "Escolha um modelo rápido nas suas conexões do Maka ou use o modelo padrão.",
+  "Default model ({model})": "Modelo padrão ({model})",
+  "Custom dictionary": "Dicionário personalizado",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Termos técnicos, nomes de projetos ou siglas preferidos (um por linha ou separados por vírgula, até {max} termos, {maxChars} caracteres cada).",
+  "Each dictionary term can be at most 64 characters.": "Cada termo do dicionário pode ter no máximo 64 caracteres.",
+  "You can add up to 200 dictionary terms.": "Você pode adicionar até 200 termos ao dicionário.",
+  "Dictionary terms cannot contain control characters.": "Os termos do dicionário não podem conter caracteres de controle."
 }

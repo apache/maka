@@ -21,6 +21,7 @@ pub mod assets;
 pub mod batch_adapter;
 pub mod local_asr;
 pub mod pipeline;
+pub mod polisher;
 pub mod silero_vad;
 pub mod streaming;
 mod transcribers;
@@ -1712,6 +1713,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1743,6 +1745,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1830,6 +1833,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1855,6 +1859,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -1960,6 +1965,7 @@ mod tests {
                     allow_loopback: true,
                     language: Some("zh".into()),
                     prompt: Some("Maka".into()),
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2021,6 +2027,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2092,6 +2099,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2138,6 +2146,7 @@ mod tests {
                     allow_loopback: true,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2200,6 +2209,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -2991,6 +3001,7 @@ mod tests {
                         allow_loopback: false,
                         language: None,
                         prompt: None,
+                        polish: Default::default(),
                     },
                 )
                 .await
@@ -3056,6 +3067,7 @@ mod tests {
                         allow_loopback: false,
                         language: None,
                         prompt: None,
+                        polish: Default::default(),
                     },
                 )
                 .await
@@ -3097,6 +3109,7 @@ mod tests {
                     allow_loopback: false,
                     language: Some("zh".into()),
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await
@@ -3155,6 +3168,7 @@ mod tests {
                     allow_loopback: false,
                     language: None,
                     prompt: None,
+                    polish: Default::default(),
                 },
             )
             .await

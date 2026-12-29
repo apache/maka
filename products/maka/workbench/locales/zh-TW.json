@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "房間裡還有 {count} 人正在協作。",
   "Deleting rooms keeps agents outside this selection.": "刪除房間時會保留未選取的 Agent。",
   "Group tasks": "合併任務",
-  "Linked choices": "關聯選擇卡"
+  "Linked choices": "關聯選擇卡",
+  "Post-processing": "轉寫後潤飾",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "轉寫後自動去除語助詞、合併自我更正、修正專有名詞拼寫並補全自然標點。",
+  "Polish transcripts": "潤飾轉寫文字",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "重複使用現有 Maka 模型潤飾聽寫文字。模型無法使用或逾時時靜默保留原始轉寫，絕不漏字。",
+  "Polish model": "潤飾模型",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "從現有 Maka 模型連線中選擇快速模型，或沿用預設模型。",
+  "Default model ({model})": "預設模型（{model}）",
+  "Custom dictionary": "自訂詞典",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "輸入常用技術專有名詞、專案名稱或縮寫（每行一個或以逗號分隔，最多 {max} 條，單條不超過 {maxChars} 字元）。",
+  "Each dictionary term can be at most 64 characters.": "每條詞典術語最多 64 個字元。",
+  "You can add up to 200 dictionary terms.": "最多可新增 200 條詞典術語。",
+  "Dictionary terms cannot contain control characters.": "詞典術語不能包含控制字元。"
 }

@@ -35,6 +35,32 @@ export async function dictateIntoDraft(
     return { kind: 'changed', text } as const;
 }
 
+/**
+ * Replaces a previously inserted raw dictation span with its polished version
+ * as a separate editor operation so Cmd+Z cleanly reverts to the raw transcript.
+ * Never overwrites if the user has already edited or moved the cursor.
+ */
+export async function applyPolishedSpan(
+  editor: ComposerEditor,
+  expectedBefore: string,
+  range: { start: number; end: number },
+  rawText: string,
+  polishedText: string,
+  current: () => boolean,
+): Promise<boolean> {
+  if (!current()) return false;
+  if (!polishedText.trim() || polishedText === rawText) return false;
+  const withRaw = expectedBefore.slice(0, range.start) + rawText + expectedBefore.slice(range.end);
+  const rawEnd = range.start + rawText.length;
+  return editor.replaceRange({
+    start: range.start,
+    end: rawEnd,
+    expectedText: withRaw,
+    expectedSelection: { start: rawEnd, end: rawEnd },
+    text: polishedText,
+  });
+}
+
 /** The native meter maps -55…0 dB to 0…1. Ignore short clicks before the first phrase. */
 export function speechEndpoint(started: number) {
   let voiceSince: number | undefined;

@@ -43,6 +43,10 @@ struct DictationHostState {
     target_model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
+    polish_enabled: bool,
+    polish_connection_id: Option<String>,
+    polish_model_id: Option<String>,
+    polish_dictionary_terms: Vec<String>,
     query_log: Vec<String>,
     seen_expected_revisions: Vec<Option<u64>>,
 }
@@ -97,6 +101,36 @@ impl DictationTestHost {
         {
             let mut state = self.state.lock().unwrap();
             state.query_log.push(format!("{endpoint}.{method}"));
+        }
+        if endpoint == "settings" && method == "models" {
+            return Ok(json!({
+                "kind": "page",
+                "revision": 7,
+                "defaultModel": {
+                    "kind": "ready",
+                    "choice": {
+                        "selection": { "connectionId": "conn-ds", "modelId": "deepseek-chat" },
+                        "connectionName": "Official DeepSeek",
+                        "label": "DeepSeek Chat",
+                        "providerId": "deepseek"
+                    }
+                },
+                "choices": [
+                    {
+                        "selection": { "connectionId": "conn-ds", "modelId": "deepseek-chat" },
+                        "connectionName": "Official DeepSeek",
+                        "label": "DeepSeek Chat",
+                        "providerId": "deepseek"
+                    },
+                    {
+                        "selection": { "connectionId": "conn-openai", "modelId": "gpt-4o-mini" },
+                        "connectionName": "OpenAI",
+                        "label": "GPT-4o mini",
+                        "providerId": "openai"
+                    }
+                ],
+                "next": null
+            }));
         }
         if endpoint == "settings" && method == "connections" {
             let state = self.state.lock().unwrap();
@@ -464,7 +498,13 @@ impl DictationTestHost {
                     },
                     "allowLoopback": state.allow_loopback,
                     "language": state.language,
-                    "prompt": state.prompt
+                    "prompt": state.prompt,
+                    "polish": {
+                        "enabled": state.polish_enabled,
+                        "connectionId": state.polish_connection_id,
+                        "modelId": state.polish_model_id,
+                        "dictionaryTerms": state.polish_dictionary_terms
+                    }
                 },
                 "choices": choices,
                 "resolved": resolved
@@ -583,6 +623,34 @@ impl DictationTestHost {
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if let Some(polish) = value.get("polish") {
+                state.polish_enabled = polish
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                state.polish_connection_id = polish
+                    .get("connectionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                state.polish_model_id = polish
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                state.polish_dictionary_terms = polish
+                    .get("dictionaryTerms")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            } else {
+                state.polish_enabled = false;
+                state.polish_connection_id = None;
+                state.polish_model_id = None;
+                state.polish_dictionary_terms.clear();
+            }
             state.revision += 1;
             let rev = state.revision;
             return Ok(json!({
@@ -1164,5 +1232,46 @@ fn hold_input_to_dictate_defaults_off_and_toggles_when_enabled() {
             .unwrap()
             .checked,
         Some(nsh_core::Checked::True)
+    );
+}
+
+#[test]
+fn post_processing_polish_defaults_off_and_saves_custom_dictionary() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("polish-ui:".into()),
+        revision: 1,
+        include_openai_choice: true,
+        target_connection_id: "conn-openai".into(),
+        target_protocol: "openai_audio_transcriptions".into(),
+        target_model: Some("gpt-4o-mini-transcribe".into()),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Post-processing").unwrap();
+    app.wait_for("role:switch[Polish transcripts]").unwrap();
+
+    // Progressive disclosure: model picker & custom dictionary stay hidden while polish is off.
+    assert!(!app.shows("Polish model"));
+    assert!(!app.shows("Custom dictionary"));
+
+    // Turning Polish transcripts on commits enabled=true and reveals model picker & custom dictionary.
+    app.press("role:switch[Polish transcripts]").unwrap();
+    app.wait_for("text:Polish model").unwrap();
+    app.wait_for("text:Custom dictionary").unwrap();
+    assert!(state.lock().unwrap().polish_enabled);
+
+    // Editing custom dictionary shows sticky Save footer and persists normalized terms.
+    app.type_text("label:Custom dictionary", "Maka, Qwen3-ASR")
+        .unwrap();
+    app.wait_for("role:button[Save dictation settings]")
+        .unwrap();
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for("text:2 / 200").unwrap();
+    let saved_terms = state.lock().unwrap().polish_dictionary_terms.clone();
+    assert_eq!(
+        saved_terms,
+        vec!["Maka".to_string(), "Qwen3-ASR".to_string()]
     );
 }

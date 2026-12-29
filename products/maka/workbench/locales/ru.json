@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "Другие участники, работающие в комнате ({count})",
   "Deleting rooms keeps agents outside this selection.": "При удалении комнат невыбранные агенты сохранятся.",
   "Group tasks": "Объединить задачи",
-  "Linked choices": "Связанные карточки выбора"
+  "Linked choices": "Связанные карточки выбора",
+  "Post-processing": "Постобработка",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Удаляет слова-паразиты, исправляет оговорки, уточняет термины и расставляет пунктуацию после распознавания.",
+  "Polish transcripts": "Улучшать расшифровку",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Использует существующую модель Maka для обработки диктовки. При недоступности сохраняет исходный текст без потерь.",
+  "Polish model": "Модель постобработки",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "Выберите быструю модель из существующих подключений Maka или используйте модель по умолчанию.",
+  "Default model ({model})": "Модель по умолчанию ({model})",
+  "Custom dictionary": "Пользовательский словарь",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Предпочтительные термины, названия проектов или аббревиатуры (по одному на строку или через запятую, до {max} терминов, до {maxChars} символов каждый).",
+  "Each dictionary term can be at most 64 characters.": "Каждый термин в словаре не может превышать 64 символа.",
+  "You can add up to 200 dictionary terms.": "Можно добавить не более 200 терминов в словарь.",
+  "Dictionary terms cannot contain control characters.": "Термины словаря не могут содержать управляющие символы."
 }

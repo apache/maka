@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "이 방에서 다른 사용자 {count}명이 협업 중입니다.",
   "Deleting rooms keeps agents outside this selection.": "방을 삭제해도 선택하지 않은 에이전트는 유지됩니다.",
   "Group tasks": "작업 묶기",
-  "Linked choices": "연결된 선택 카드"
+  "Linked choices": "연결된 선택 카드",
+  "Post-processing": "전사 후처리",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "전사 후 군더더기 말과 말 고침을 정리하고, 전문 용어 표기와 문장 부호를 다듬습니다.",
+  "Polish transcripts": "전사 텍스트 다듬기",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "기존 Maka 모델로 받아쓰기 텍스트를 다듬습니다. 모델을 사용할 수 없으면 원본 전사 텍스트를 그대로 유지합니다.",
+  "Polish model": "다듬기 모델",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "기존 Maka 연결에서 빠른 모델을 선택하거나 기본 모델을 사용하세요.",
+  "Default model ({model})": "기본 모델 ({model})",
+  "Custom dictionary": "사용자 지정 사전",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "자주 쓰는 기술 용어, 프로젝트 이름 또는 약어를 입력하세요 (줄바꿈 또는 쉼표로 구분, 최대 {max}개, 항목당 최대 {maxChars}자).",
+  "Each dictionary term can be at most 64 characters.": "각 사전 용어는 최대 64자까지 입력할 수 있습니다.",
+  "You can add up to 200 dictionary terms.": "사전 용어는 최대 200개까지 추가할 수 있습니다.",
+  "Dictionary terms cannot contain control characters.": "사전 용어에는 제어 문자를 포함할 수 없습니다."
 }

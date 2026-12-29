@@ -39,7 +39,7 @@ import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/co
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerEditor } from './ComposerEditor';
 import { errorMessage } from './text';
-import { dictateIntoDraft, speechEndpoint } from './composerDictation';
+import { applyPolishedSpan, dictateIntoDraft, speechEndpoint } from './composerDictation';
 
 type Attachment = {
   quickLauncher?: boolean;
@@ -297,32 +297,83 @@ function controller(id: string, open: () => Recording) {
       const original = view;
       const quotes = original?.quotes?.();
       try {
-        const text = await native.finish();
+        const rawText = await native.finish();
         if (recorder !== native) return;
-        if (!text.trim()) {
+        if (!rawText.trim()) {
           cancel();
           view?.error(tr('No speech detected'));
           return;
         }
-        pendingText.set(text);
+        pendingText.set(rawText);
         const editor = original?.editor();
+        const stillLive = () =>
+          original !== null && original === view && original.active() && recorder === native;
+        if (send) {
+          const polished = await dictationPreferences.polishTranscript(rawText);
+          if (recorder !== native) return;
+          const finalText = polished.polished && polished.text.trim() ? polished.text : rawText;
+          pendingText.set(finalText);
+          if (editor && original && original === view && original.active()) {
+            const result = await dictateIntoDraft(
+              editor,
+              expected,
+              range,
+              async () => finalText,
+              stillLive,
+            );
+            if (recorder !== native) return;
+            if (!result && original === view && original.active()) {
+              const message =
+                expected.slice(0, range.start) + finalText + expected.slice(range.end);
+              cancel();
+              if (original.quotes?.() === quotes) original.send(message, expected);
+              return;
+            }
+          }
+          phase.set('insert');
+          return;
+        }
         if (editor && original && original === view && original.active()) {
+          const insertRange = { ...range };
+          const expectedBefore = expected;
           const result = await dictateIntoDraft(
             editor,
-            expected,
-            range,
-            async () => text,
-            () => original === view && original.active() && recorder === native,
+            expectedBefore,
+            insertRange,
+            async () => rawText,
+            stillLive,
           );
           if (recorder !== native) return;
           if (!result && original === view && original.active()) {
-            const message = expected.slice(0, range.start) + text + expected.slice(range.end);
             cancel();
-            if (send && original.quotes?.() === quotes) original.send(message, expected);
+            // Apply post-processing asynchronously as a second undoable edit so rawText
+            // lands immediately (zero loss) and Cmd+Z reverts cleanly to rawText.
+            void dictationPreferences.polishTranscript(rawText).then((polished) => {
+              if (!polished.polished || polished.text === rawText) return;
+              void applyPolishedSpan(
+                editor,
+                expectedBefore,
+                insertRange,
+                rawText,
+                polished.text,
+                () => original === view && original.active(),
+              ).catch(() => {});
+            });
             return;
           }
         }
         phase.set('insert');
+        void dictationPreferences.polishTranscript(rawText).then((polished) => {
+          if (
+            recorder === native &&
+            phase() === 'insert' &&
+            pendingText() === rawText &&
+            polished.polished &&
+            polished.text.trim()
+          ) {
+            pendingText.set(polished.text);
+          }
+        });
       } catch (reason) {
         if (recorder === native) {
           // Capture errors have no saved WAV to retry; only transcription can be retried.

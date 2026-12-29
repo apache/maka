@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "房间里还有 {count} 人正在协作。",
   "Deleting rooms keeps agents outside this selection.": "删除房间时将保留未选中的 Agent。",
   "Group tasks": "归并任务",
-  "Linked choices": "关联选择卡"
+  "Linked choices": "关联选择卡",
+  "Post-processing": "转写后润色",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "转写后自动去口癖、合并自我改口、修正专有名词拼写并补全自然标点。",
+  "Polish transcripts": "润色转写文本",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "复用已有 Maka 模型润色听写文本。模型不可用或超时时静默保留原始转写，绝不丢字。",
+  "Polish model": "润色模型",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "从已有 Maka 模型连接中选择一个快速模型，或沿用默认模型。",
+  "Default model ({model})": "默认模型（{model}）",
+  "Custom dictionary": "自定义词典",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "输入常用技术专有名词、项目名或缩写（每行一个或用逗号分隔，最多 {max} 条，单条不超过 {maxChars} 字符）。",
+  "Each dictionary term can be at most 64 characters.": "每条词典术语最多 64 个字符。",
+  "You can add up to 200 dictionary terms.": "最多可添加 200 条词典术语。",
+  "Dictionary terms cannot contain control characters.": "词典术语不能包含控制字符。"
 }

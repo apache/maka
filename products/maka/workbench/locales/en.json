@@ -5314,5 +5314,17 @@
   "Others collaborating in this room ({count})": "Others collaborating in this room ({count})",
   "Deleting rooms keeps agents outside this selection.": "Deleting rooms keeps agents outside this selection.",
   "Group tasks": "Group tasks",
-  "Linked choices": "Linked choices"
+  "Linked choices": "Linked choices",
+  "Post-processing": "Post-processing",
+  "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.": "Clean up filler words, self-corrections, technical terms, and punctuation after transcription.",
+  "Polish transcripts": "Polish transcripts",
+  "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.": "Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.",
+  "Polish model": "Polish model",
+  "Choose a fast model from your existing Maka connections, or use the default model.": "Choose a fast model from your existing Maka connections, or use the default model.",
+  "Default model ({model})": "Default model ({model})",
+  "Custom dictionary": "Custom dictionary",
+  "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).": "Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).",
+  "Each dictionary term can be at most 64 characters.": "Each dictionary term can be at most 64 characters.",
+  "You can add up to 200 dictionary terms.": "You can add up to 200 dictionary terms.",
+  "Dictionary terms cannot contain control characters.": "Dictionary terms cannot contain control characters."
 }

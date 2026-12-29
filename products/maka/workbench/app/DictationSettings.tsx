@@ -18,7 +18,11 @@
  */
 
 import { host } from 'maka/host';
-import { cleanup, effect, signal, untracked, View, type JSX } from 'nsh';
+import { cleanup, effect, signal, Text, untracked, View, type JSX } from 'nsh';
+import type {
+  SettingsDefaultModel,
+  SettingsModelChoice,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import {
@@ -28,18 +32,27 @@ import {
 import {
   blockedReasonMessageKey,
   createVoiceAssetsController,
+  decodePolishModelChoice,
   DEFAULT_LOCAL_VOICE_MODEL_ID,
   defaultLanguagePlaceholder,
   defaultModelPlaceholder,
+  encodePolishModelChoice,
   hasRelevantLoopback,
   isLocalNativeTarget,
   isLoopbackDestination,
+  isPolishDictionaryDirty,
   isTextDraftDirty,
+  MAX_DICTATION_POLISH_DICTIONARY_TERMS,
+  MAX_DICTATION_POLISH_TERM_CHARS,
   nextBaselineAfterLocalDiscreteCommit,
+  normalizeDictationPolishPolicy,
   ONNX_RUNTIME_ASSET_ID,
+  parsePolishDictionaryTerms,
+  POLISH_DEFAULT_MODEL_VALUE,
   proprietaryProtocolLabelKey,
   protocolSupportsModelAndHints,
   resolveExpectedTextRevision,
+  savedPolishDictionaryDraft,
   savedTextDraft,
   summarizeVoiceAssetGroup,
   type DictationChoice,
@@ -48,6 +61,7 @@ import {
   type VoiceAssetsController,
 } from './dictationSettingsCore';
 import { createHost, uiHost } from './host';
+import { readSettingsModels } from './settingsModels';
 import {
   createSettingsOperations,
   settingsValue,
@@ -69,7 +83,9 @@ import {
   SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
+  SettingsTextArea,
 } from './SettingsPage';
+import { C, fontSizes } from './ui';
 
 const WHISPER_BUNDLE_IDS = [
   'whisper-base-int8-encoder',
@@ -91,25 +107,43 @@ export function createDictationDraft() {
   const model = signal('');
   const language = signal('');
   const prompt = signal('');
+  const dictionaryText = signal('');
   const syncedRevision = signal<number | null>(null);
   const syncedSignature = signal('');
   const baselineRevision = signal<number | null>(null);
 
   const saved = () => savedTextDraft(dictation.status());
+  const savedDictionary = () => savedPolishDictionaryDraft(dictation.status());
+  const snapshotSignature = (status: ReturnType<typeof dictation.status>) =>
+    JSON.stringify({
+      ...savedTextDraft(status),
+      dictionaryText: savedPolishDictionaryDraft(status),
+    });
+
+  const parsedDictionary = () => parsePolishDictionaryTerms(dictionaryText());
+  const dictionaryTerms = () => parsedDictionary().terms;
+  const dictionaryErrorKey = () => parsedDictionary().errorKey;
+  const dictionaryError = () => {
+    const key = dictionaryErrorKey();
+    return key ? tr(key) : null;
+  };
 
   const reset = () => {
-    const next = saved();
+    const currentStatus = dictation.status();
+    const next = savedTextDraft(currentStatus);
+    const nextDict = savedPolishDictionaryDraft(currentStatus);
     model.set(next.model);
     language.set(next.language);
     prompt.set(next.prompt);
-    const currentStatus = dictation.status();
+    dictionaryText.set(nextDict);
     baselineRevision.set(currentStatus?.revision ?? null);
     syncedRevision.set(currentStatus?.revision ?? null);
-    syncedSignature.set(JSON.stringify(next));
+    syncedSignature.set(snapshotSignature(currentStatus));
   };
 
   const dirty = () =>
-    isTextDraftDirty({ model: model(), language: language(), prompt: prompt() }, saved());
+    isTextDraftDirty({ model: model(), language: language(), prompt: prompt() }, saved()) ||
+    isPolishDictionaryDirty(dictionaryText(), savedDictionary());
 
   const confirm = createSettingsDiscard(dirty, reset);
 
@@ -117,29 +151,39 @@ export function createDictationDraft() {
     const currentStatus = dictation.status();
     if (!currentStatus) return;
     const next = savedTextDraft(currentStatus);
-    const signature = JSON.stringify(next);
+    const nextDict = savedPolishDictionaryDraft(currentStatus);
+    const signature = snapshotSignature(currentStatus);
     const prevSig = untracked(syncedSignature);
     const prevRev = untracked(syncedRevision);
     if (prevRev === null) {
       model.set(next.model);
       language.set(next.language);
       prompt.set(next.prompt);
+      dictionaryText.set(nextDict);
       baselineRevision.set(currentStatus.revision);
       syncedRevision.set(currentStatus.revision);
       syncedSignature.set(signature);
       return;
     }
     if (signature !== prevSig) {
-      const wasDirty = isTextDraftDirty(
-        { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
-        JSON.parse(prevSig) as { model: string; language: string; prompt: string },
-      );
+      const prevParsed = JSON.parse(prevSig) as {
+        model: string;
+        language: string;
+        prompt: string;
+        dictionaryText?: string;
+      };
+      const wasDirty =
+        isTextDraftDirty(
+          { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
+          prevParsed,
+        ) || isPolishDictionaryDirty(untracked(dictionaryText), prevParsed.dictionaryText ?? '');
       syncedRevision.set(currentStatus.revision);
       syncedSignature.set(signature);
       if (!wasDirty) {
         model.set(next.model);
         language.set(next.language);
         prompt.set(next.prompt);
+        dictionaryText.set(nextDict);
         baselineRevision.set(currentStatus.revision);
       }
     } else if (currentStatus.revision !== prevRev) {
@@ -160,7 +204,7 @@ export function createDictationDraft() {
     return protocolSupportsModelAndHints(protocol);
   };
 
-  const canSave = () => !dictation.busy() && dirty();
+  const canSave = () => !dictation.busy() && dirty() && dictionaryErrorKey() === null;
 
   const adoptLocalDiscreteCommit = (outcome: DiscreteCommitOutcome | null) => {
     if (!outcome) return;
@@ -170,13 +214,15 @@ export function createDictationDraft() {
       committedRevision: outcome.committedRevision,
       hadConflict: outcome.hadConflict,
       previousTextSignature: untracked(syncedSignature),
-      committedTextSignature: JSON.stringify(savedTextDraft(outcome.status)),
+      committedTextSignature: snapshotSignature(outcome.status),
     });
     baselineRevision.set(nextBaseline);
   };
 
   const save = async () => {
     if (!canSave()) return;
+    const parsedDict = parsedDictionary();
+    if (parsedDict.errorKey !== null) return;
     const currentStatus = dictation.status();
     const expectedRevision = resolveExpectedTextRevision(
       baselineRevision(),
@@ -188,6 +234,7 @@ export function createDictationDraft() {
           ...(supportsModelAndHints() ? { model: model() } : {}),
           language: language(),
           prompt: prompt(),
+          polishDictionaryTerms: parsedDict.terms,
         },
         expectedRevision,
       );
@@ -207,6 +254,9 @@ export function createDictationDraft() {
     model,
     language,
     prompt,
+    dictionaryText,
+    dictionaryTerms,
+    dictionaryError,
     dirty,
     canSave,
     reset,
@@ -252,6 +302,9 @@ export function DictationSettings(props: {
   const draft = props.draft ?? createDictationDraft();
   const operations = props.operations ?? createSettingsOperations(createHost(uiHost));
   const advancedOpen = signal(false);
+  const availableModels = signal<SettingsModelChoice[]>([]);
+  const defaultChatModel = signal<SettingsDefaultModel | null>(null);
+  let mounted = true;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const stopPolling = () => {
@@ -285,13 +338,25 @@ export function DictationSettings(props: {
   });
 
   cleanup(() => {
+    mounted = false;
     stopPolling();
     detachAssets();
   });
 
+  const loadAvailableModels = () => {
+    void readSettingsModels(createHost(uiHost), () => mounted)
+      .then((catalog) => {
+        if (!mounted || !catalog) return;
+        availableModels.set(catalog.choices);
+        defaultChatModel.set(catalog.defaultModel);
+      })
+      .catch(() => {});
+  };
+
   if (!props.managedLifecycle) {
     void dictation.refresh().catch(() => {});
   }
+  loadAvailableModels();
 
   effect(() => {
     draft.syncFromServer();
@@ -487,6 +552,58 @@ export function DictationSettings(props: {
 
   const previewProvider = (): string | null =>
     activeChoice()?.providerName ?? resolved()?.providerName ?? null;
+
+  const polishPolicy = () => normalizeDictationPolishPolicy(policy().polish);
+  const selectedPolishModelValue = () =>
+    encodePolishModelChoice(polishPolicy().connectionId, polishPolicy().modelId);
+  const polishModelChoices = () => {
+    const def = defaultChatModel();
+    const defaultTitle =
+      def?.kind === 'ready'
+        ? tr('Default model ({model})', { model: def.choice.label })
+        : tr('Default model');
+    const items: { value: string; title: string; detail?: string }[] = [
+      { value: POLISH_DEFAULT_MODEL_VALUE, title: defaultTitle },
+    ];
+    const seen = new Set<string>([POLISH_DEFAULT_MODEL_VALUE]);
+    for (const choice of availableModels()) {
+      const value = encodePolishModelChoice(
+        choice.selection.connectionId,
+        choice.selection.modelId,
+      );
+      if (seen.has(value)) continue;
+      seen.add(value);
+      items.push({
+        value,
+        title: choice.label,
+        detail: choice.connectionName,
+      });
+    }
+    const currentValue = selectedPolishModelValue();
+    if (currentValue !== POLISH_DEFAULT_MODEL_VALUE && !seen.has(currentValue)) {
+      items.push({
+        value: currentValue,
+        title: polishPolicy().modelId ?? tr('Unavailable'),
+        detail: tr('Unavailable'),
+      });
+    }
+    return items;
+  };
+  const polishModelProviderForValue = (value: string): string | null => {
+    if (value === POLISH_DEFAULT_MODEL_VALUE) {
+      const def = defaultChatModel();
+      return def?.kind === 'ready' ? (def.choice.providerId ?? null) : null;
+    }
+    const decoded = decodePolishModelChoice(value);
+    if (!decoded.connectionId || !decoded.modelId) return null;
+    const match = availableModels().find(
+      (choice) =>
+        choice.selection.connectionId === decoded.connectionId &&
+        choice.selection.modelId === decoded.modelId,
+    );
+    return match?.providerId ?? null;
+  };
+  const selectedPolishProvider = () => polishModelProviderForValue(selectedPolishModelValue());
 
   return (
     <>
@@ -715,6 +832,100 @@ export function DictationSettings(props: {
               </If>
             </If>
           </SettingsSection>
+
+          <SettingsAnchor id="dictation-polish">
+            <SettingsSection
+              title={tr('Post-processing')}
+              subtitle={tr(
+                'Clean up filler words, self-corrections, technical terms, and punctuation after transcription.',
+              )}
+            >
+              <SettingsSwitch
+                label={tr('Polish transcripts')}
+                description={tr(
+                  'Reuse an existing Maka model to refine dictated text. Falls back to the raw transcript if unavailable.',
+                )}
+                checked={Boolean(polishPolicy().enabled)}
+                disabled={busy()}
+                onPress={() =>
+                  runPolicyWrite(async () => {
+                    const outcome = await dictation.setPolishEnabled(!polishPolicy().enabled);
+                    draft.adoptLocalDiscreteCommit(outcome);
+                  })
+                }
+              />
+              <If when={Boolean(polishPolicy().enabled)}>
+                <SettingsAnchor id="dictation-polish-model">
+                  <SettingsSelect
+                    label={tr('Polish model')}
+                    description={tr(
+                      'Choose a fast model from your existing Maka connections, or use the default model.',
+                    )}
+                    preview={
+                      <If when={selectedPolishProvider() !== null}>
+                        <BrandIcon id={selectedPolishProvider() ?? ''} size={16} />
+                      </If>
+                    }
+                    choicePreview={(value) => {
+                      const providerId = polishModelProviderForValue(value);
+                      return providerId ? <BrandIcon id={providerId} size={16} /> : null;
+                    }}
+                    value={selectedPolishModelValue()}
+                    choices={polishModelChoices()}
+                    disabled={busy()}
+                    onOpen={loadAvailableModels}
+                    change={(value) => {
+                      if (busy() || value === selectedPolishModelValue()) return;
+                      const decoded = decodePolishModelChoice(value);
+                      const nextSelection =
+                        decoded.connectionId && decoded.modelId
+                          ? { connectionId: decoded.connectionId, modelId: decoded.modelId }
+                          : null;
+                      runPolicyWrite(async () => {
+                        const outcome = await dictation.setPolishModel(nextSelection);
+                        draft.adoptLocalDiscreteCommit(outcome);
+                      });
+                    }}
+                  />
+                </SettingsAnchor>
+              </If>
+            </SettingsSection>
+          </SettingsAnchor>
+
+          <If when={Boolean(polishPolicy().enabled)}>
+            <SettingsAnchor id="dictation-polish-dictionary">
+              <SettingsSection
+                title={tr('Custom dictionary')}
+                note={tr(
+                  'Preferred technical terms, project names, or acronyms (one per line or comma-separated, up to {max} terms, {maxChars} characters each).',
+                  {
+                    max: MAX_DICTATION_POLISH_DICTIONARY_TERMS,
+                    maxChars: MAX_DICTATION_POLISH_TERM_CHARS,
+                  },
+                )}
+                trailing={
+                  <Text
+                    style={{
+                      fontSize: fontSizes.caption,
+                      color: draft.dictionaryError() ? C.danger : C.muted,
+                    }}
+                  >
+                    {draft.dictionaryTerms().length + ' / ' + MAX_DICTATION_POLISH_DICTIONARY_TERMS}
+                  </Text>
+                }
+              >
+                <SettingsTextArea
+                  label={tr('Custom dictionary')}
+                  placeholder="Maka\nQwen3-ASR\nAppKit\nTypeScript"
+                  value={draft.dictionaryText()}
+                  change={(value) => draft.dictionaryText.set(value)}
+                  lines={4}
+                  disabled={busy()}
+                  error={draft.dictionaryError() ?? undefined}
+                />
+              </SettingsSection>
+            </SettingsAnchor>
+          </If>
 
           <If when={isLocalMode()}>
             <SettingsAnchor id="dictation-local-assets">
