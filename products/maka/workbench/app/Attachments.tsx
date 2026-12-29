@@ -836,6 +836,7 @@ export function HistoryAttachments(props: {
   through: number;
   position?: HistoryRowAddress;
   roomMessageId?: string;
+  messageKey?: string;
   attachments: AgentHistoryAttachment[];
   preview(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
@@ -843,6 +844,17 @@ export function HistoryAttachments(props: {
 }) {
   const host = useHost();
   const hasSource = () => props.position !== undefined || props.roomMessageId !== undefined;
+  const sourceIdentity = () => {
+    if (props.roomMessageId !== undefined) return 'room:' + props.roomMessageId;
+    if (props.messageKey !== undefined) return 'msg:' + props.messageKey;
+    if (props.position !== undefined) {
+      const p = props.position;
+      if (p.kind === 'live') return `live:${p.sequence}:${p.fact}:${p.itemIndex}`;
+      if (p.kind === 'snapshot') return `snap:${p.snapshot}:${p.sequence}:${p.fact}:${p.itemIndex}`;
+      return `imp:${p.snapshot}:${p.messageOrdinal}:${p.partOrdinal}`;
+    }
+    return 'session:' + props.sessionId;
+  };
   return (
     <Scroll
       horizontal
@@ -852,8 +864,14 @@ export function HistoryAttachments(props: {
     >
       <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8 }}>
         <Each
-          of={props.attachments.map((attachment, index) => ({ ...attachment, index }))}
-          key={(attachment) => attachment.index}
+          of={props.attachments.map((attachment, index) => ({
+            ...attachment,
+            index,
+            sourceKey: sourceIdentity(),
+          }))}
+          key={(attachment) =>
+            `${attachment.sourceKey}:${attachment.index}:${attachment.name}:${attachment.bytes}:${attachment.mimeType}:${attachment.kind}`
+          }
         >
           {(attachment) => {
             const attachmentSource = (): AgentAttachmentImageRead['source'] =>

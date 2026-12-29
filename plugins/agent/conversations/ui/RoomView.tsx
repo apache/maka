@@ -112,6 +112,7 @@ export function RoomView(props: {
     if (expectedCurrent !== undefined && sideId() !== expectedCurrent) return true;
     if (current && !(await resources.confirmLeaveSession(current, valid))) return false;
     if (!valid()) return false;
+    if (next !== null) rooms.evictRoom(next);
     sideHandle = null;
     batch(() => {
       sideId.set(next);
@@ -219,6 +220,11 @@ export function RoomView(props: {
       sidebarHover: input.sidebarHover,
     }),
     closeNavigation,
+    excludedRoomIds: () => {
+      const side = sideId();
+      const outer = input.besideRoomIds?.() ?? [];
+      return side ? [side, ...outer] : outer;
+    },
     inspecting: () => sideId(),
     openAgent: openAgentFromRoom,
     toggleAgent: toggleAgentFromRoom,
@@ -290,6 +296,7 @@ export function RoomView(props: {
       </HostProvider>
     ),
     open: rooms.open,
+    evictRoom: rooms.evictRoom,
     get openBeside() {
       return canOpenSide() && !input.blocked() ? openBeside : undefined;
     },
