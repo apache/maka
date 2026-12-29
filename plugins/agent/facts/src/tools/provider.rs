@@ -66,6 +66,7 @@ pub struct ModelToolContext {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderToolProtocol {
     OpenaiResponses,
+    OpenaiCompatibleResponses,
     DeepseekResponses,
     AnthropicMessages,
 }
@@ -73,7 +74,7 @@ pub enum ProviderToolProtocol {
 impl ProviderToolProtocol {
     pub fn accepts(self, id: &str) -> bool {
         let namespace = match self {
-            Self::OpenaiResponses => "openai",
+            Self::OpenaiResponses | Self::OpenaiCompatibleResponses => "openai",
             Self::DeepseekResponses => "deepseek",
             Self::AnthropicMessages => "anthropic",
         };
