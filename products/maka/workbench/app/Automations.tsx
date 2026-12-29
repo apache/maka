@@ -74,8 +74,10 @@ import {
   isValidTimeZone,
   localTimeZone,
   msToWallClock,
+  parseAutomationDraftKey,
   parseStoredAutomationDraft,
   restorableAutomationDraft,
+  shouldDiscardAutomationDraft,
   shouldResetClearFinishedConfirmation,
   supportedTimeZones,
   validateAndBuildInput,
@@ -2606,6 +2608,7 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
+  const draftSaving = signal(false);
   // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
   const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
@@ -2673,6 +2676,18 @@ export function Automations(props: AutomationsProps) {
       }),
     );
 
+  const removeAutomationDraft = (key: string) => {
+    automationDraftWrite = automationDraftWrite
+      .then(() =>
+        Storage.removeItem(key).catch((reason) => {
+          console.warn('Could not clear automation draft:', reason);
+        }),
+      )
+      .catch((reason) => {
+        console.warn('Could not clear automation draft:', reason);
+      });
+  };
+
   const clearMatchingAutomationDraft = (current: EditorSession) => {
     const taskId = current.detail?.task.id ?? null;
     const key = draftKey(current.mode, taskId);
@@ -2680,7 +2695,7 @@ export function Automations(props: AutomationsProps) {
       .then(async () => {
         const saved = await readAutomationDraft(key);
         if (
-          !restorableAutomationDraft(
+          !shouldDiscardAutomationDraft(
             saved,
             host.rootId,
             current.mode,
@@ -2697,6 +2712,28 @@ export function Automations(props: AutomationsProps) {
         console.warn('Could not clear automation draft:', reason);
       });
   };
+
+  automationDraftWrite = automationDraftWrite
+    .then(async () => {
+      for (const key of await Storage.keys()) {
+        const owner = parseAutomationDraftKey(key);
+        if (!owner || owner.rootId !== host.rootId) continue;
+        const saved = await readAutomationDraft(key);
+        if (
+          saved &&
+          saved.rootId === owner.rootId &&
+          saved.mode === owner.mode &&
+          saved.taskId === owner.taskId
+        )
+          continue;
+        await Storage.removeItem(key).catch((reason) => {
+          console.warn('Could not clean automation draft:', reason);
+        });
+      }
+    })
+    .catch((reason) => {
+      console.warn('Could not clean automation drafts:', reason);
+    });
 
   const fetchRemainingPages = async (
     initialRows: AgentScheduledSummary[],
@@ -3028,9 +3065,15 @@ export function Automations(props: AutomationsProps) {
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
       const snapshot = { ...draft };
-      const write = automationDraftWrite.then(() => writeAutomationDraft(current, snapshot));
-      automationDraftWrite = write;
-      const ok = await write;
+      draftSaving.set(true);
+      let ok = false;
+      try {
+        const write = automationDraftWrite.then(() => writeAutomationDraft(current, snapshot));
+        automationDraftWrite = write;
+        ok = await write;
+      } finally {
+        if (alive) draftSaving.set(false);
+      }
       if (!alive) return false;
       toast.show({
         id: 'automations.draft-saved',
@@ -3041,6 +3084,8 @@ export function Automations(props: AutomationsProps) {
         onCancel?.();
         return false;
       }
+      editorDraft.set(snapshot);
+      editor.set({ ...current, initial: snapshot });
     } else if (current) {
       clearMatchingAutomationDraft(current);
     }
@@ -3062,6 +3107,8 @@ export function Automations(props: AutomationsProps) {
         if (!alive) return;
         if (res.kind !== 'task' || !res.detail) {
           actionError.set(message('This automation no longer exists.'));
+          removeAutomationDraft(draftKey('edit', taskId));
+          removeAutomationDraft(draftKey('duplicate', taskId));
           return;
         }
         loaded = res.detail;
@@ -3077,7 +3124,8 @@ export function Automations(props: AutomationsProps) {
     await automationDraftWrite;
     if (!alive) return;
     const initial = createEditorDraft(loaded, defaultSession, localTz, Date.now(), mode);
-    const saved = await readAutomationDraft(draftKey(mode, loaded?.task.id ?? null));
+    const key = draftKey(mode, loaded?.task.id ?? null);
+    const saved = await readAutomationDraft(key);
     if (!alive) return;
     const restored = restorableAutomationDraft(
       saved,
@@ -3086,6 +3134,18 @@ export function Automations(props: AutomationsProps) {
       loaded?.task.id ?? null,
       loaded?.revision ?? null,
     );
+    if (
+      !restored &&
+      shouldDiscardAutomationDraft(
+        saved,
+        host.rootId,
+        mode,
+        loaded?.task.id ?? null,
+        loaded?.revision ?? null,
+      )
+    ) {
+      removeAutomationDraft(key);
+    }
     await ensureSessionLoaded(restored?.sessionId ?? initial.sessionId ?? defaultSession);
     if (!alive) return;
     editorDraft.set(restored ? { ...initial, ...restored } : { ...initial });
@@ -3167,6 +3227,8 @@ export function Automations(props: AutomationsProps) {
       revision: summary.revision,
     });
     if (res?.kind === 'committed') {
+      removeAutomationDraft(draftKey('edit', summary.id));
+      removeAutomationDraft(draftKey('duplicate', summary.id));
       if (selectedId() === summary.id) {
         selectedId.set(null);
         loadedDetailId = null;
@@ -3738,7 +3800,7 @@ export function Automations(props: AutomationsProps) {
                       void loadSessions(null);
                     }
                   }}
-                  pending={pending}
+                  pending={() => pending() || draftSaving()}
                   saveError={actionError}
                   conflict={saveConflict}
                   onDraftChange={(draft) => editorDraft.set(draft)}

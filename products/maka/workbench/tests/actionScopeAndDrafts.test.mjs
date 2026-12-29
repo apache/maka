@@ -24,8 +24,10 @@ import {
   createEditorDraft,
   hasActiveAutomationSearch,
   automationDraftKey,
+  parseAutomationDraftKey,
   parseStoredAutomationDraft,
   restorableAutomationDraft,
+  shouldDiscardAutomationDraft,
   shouldResetClearFinishedConfirmation,
 } from '../app/automationsCore.ts';
 
@@ -148,4 +150,17 @@ test('Automation editor drafts round-trip and only restore for the same target a
     automationDraftKey('root-2', 'edit', 'task-1'),
   ]);
   assert.equal(keys.size, 4);
+  assert.deepEqual(parseAutomationDraftKey(automationDraftKey('root-1', 'edit', 'task-1')), {
+    rootId: 'root-1',
+    mode: 'edit',
+    taskId: 'task-1',
+  });
+  assert.equal(parseAutomationDraftKey('maka.automations.editorDraft.v2:not-json'), null);
+  assert.equal(parseAutomationDraftKey('other'), null);
+
+  assert.equal(shouldDiscardAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 4), true);
+  assert.equal(shouldDiscardAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 5), true);
+  assert.equal(shouldDiscardAutomationDraft(editParsed, 'root-1', 'edit', 'task-1', 3), false);
+  assert.equal(shouldDiscardAutomationDraft(parsed, 'root-1', 'create', null, null), true);
+  assert.equal(shouldDiscardAutomationDraft(null, 'root-1', 'edit', 'task-1', 4), false);
 });
