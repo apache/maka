@@ -560,6 +560,7 @@ function JoinDialog(props: Props & { uri: string }) {
                     hostFs: selectedRoot()!.hostFs,
                     wslDistro: selectedRoot()!.wslDistro,
                     query: activeHost()!.query,
+                    subscribe: (input) => activeHost()!.subscribe('agent', 'fileCandidates', input),
                   }
                 : undefined
             }
