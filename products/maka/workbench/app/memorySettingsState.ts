@@ -161,32 +161,36 @@ export function createMemorySettings(
     });
   };
 
+  const restartSearch = (debounce = false) => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = null;
+    selected.set(null);
+    page.set(null);
+    offset.set(0);
+    if (!debounce) {
+      void loadList(0);
+      return;
+    }
+    ++requestToken;
+    fetching.set(true);
+    problem.set('');
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      void loadList(0);
+    }, 150);
+  };
+
   const setFilter = (next: string) => {
     requestFilterChange(filter(), next, discard.leave, (resolved) => {
       filter.set(resolved);
-      selected.set(null);
       draft.set(null);
-      void loadList(0);
+      restartSearch();
     });
   };
 
   const setQuery = (next: string) => {
     query.set(next);
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      searchTimer = null;
-      selected.set(null);
-      void loadList(0);
-    }, 150);
-  };
-
-  const submitSearch = () => {
-    if (searchTimer) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
-    selected.set(null);
-    void loadList(0);
+    restartSearch(true);
   };
 
   const stepPage = (forward: boolean) => {
@@ -385,7 +389,7 @@ export function createMemorySettings(
     toggle,
     setFilter,
     setQuery,
-    submitSearch,
+    submitSearch: () => restartSearch(),
     stepPage,
     startAdd,
     startEdit,
