@@ -36,22 +36,10 @@ export async function dictateIntoDraft(
 }
 
 /**
- * Replaces a previously inserted raw dictation span with its polished version
- * as a separate editor operation so Cmd+Z cleanly reverts to the raw transcript.
- * Never overwrites if the user has already edited or moved the cursor.
- */
-/**
- * Tracks monotonically increasing per-composer dictation generations so stale
- * async post-processing responses cannot write back after a newer recording
- * starts, cancels, or detaches (even if the session controller is recreated).
+ * Maximum number of composer IDs retained in a polish epoch tracker.
  */
 export const MAX_TRACKED_POLISH_EPOCHS = 256;
 
-/**
- * Direct-send ("Transcribe & Send") keeps the raw transcript verbatim so the
- * user never sends uninspected LLM rewrites. Polish is reserved for editable
- * draft paths where the user can inspect and Cmd+Z revert.
- */
 /**
  * Post-processing only runs on editable-draft paths whose editor preserves
  * isolated single-step undo back to rawText. Direct send and plain controlled

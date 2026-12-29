@@ -29,7 +29,7 @@ use maka_plugin_core::operation::RecoveryRef;
 /// bounding `agent_namespaces` to a single row per owner while keeping full usage accounting.
 const STATELESS_USAGE_SCOPE: &str = "agent:sample";
 
-/// Internal execution options for `Owner::sample_with_cancellation`.
+/// Internal execution options for `Owner::sample_with_options`.
 /// Ordinary `agent.sample` keeps `final_answer_only: false`; callers like
 /// dictation polish set `final_answer_only: true` so Responses commentary parts
 /// are never concatenated into the final transcript.

@@ -311,7 +311,8 @@ export function DictationSettings(props: {
   const availableModels = signal<SettingsModelChoice[]>([]);
   const defaultChatModel = signal<SettingsDefaultModel | null>(null);
   let mounted = true;
-  let modelsRequested = false;
+  let lastModelsStatus: ReturnType<typeof dictation.status> = null;
+  let modelsLoadGeneration = 0;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const stopPolling = () => {
@@ -351,13 +352,17 @@ export function DictationSettings(props: {
   });
 
   const loadAvailableModels = () => {
+    const generation = ++modelsLoadGeneration;
     void readSettingsModels(createHost(uiHost), () => mounted)
       .then((catalog) => {
-        if (!mounted || !catalog) return;
+        if (!mounted || !catalog || generation !== modelsLoadGeneration) return;
         availableModels.set(catalog.choices);
         defaultChatModel.set(catalog.defaultModel);
       })
       .catch(() => {});
+  };
+  const refreshPolishCatalog = () => {
+    void dictation.refresh({ force: true }).catch(() => {});
   };
 
   if (!props.managedLifecycle) {
@@ -562,10 +567,16 @@ export function DictationSettings(props: {
   const polishPolicy = () => normalizeDictationPolishPolicy(policy().polish);
   const polishTarget = () => status()?.polishTarget ?? null;
 
-  // Lazily load the full model catalog only after dictation & polish are enabled.
+  // Keep the model dropdown catalog synchronized with the authoritative
+  // dictationStatus snapshot, staying completely lazy while polish is disabled.
   effect(() => {
-    if (dictation.enabled() && Boolean(polishPolicy().enabled) && !modelsRequested) {
-      modelsRequested = true;
+    const currentStatus = status();
+    if (!dictation.enabled() || !Boolean(polishPolicy().enabled) || !currentStatus) {
+      lastModelsStatus = null;
+      return;
+    }
+    if (currentStatus !== lastModelsStatus) {
+      lastModelsStatus = currentStatus;
       loadAvailableModels();
     }
   });
@@ -575,12 +586,41 @@ export function DictationSettings(props: {
   const polishModelChoices = () => {
     const def = defaultChatModel();
     const target = polishTarget();
-    const defaultLabel =
-      def?.kind === 'ready'
-        ? def.choice.label
-        : polishPolicy().connectionId === null && target
-          ? target.modelId
-          : null;
+    const usingDefault = polishPolicy().connectionId === null;
+    const currentValue = selectedPolishModelValue();
+    const activeExplicitTarget =
+      !usingDefault &&
+      target &&
+      target.connectionId === polishPolicy().connectionId &&
+      target.modelId === polishPolicy().modelId
+        ? target
+        : null;
+    const activeExplicitUnavailable = !usingDefault && activeExplicitTarget === null;
+
+    // Derive the active target's label and availability strictly from the
+    // authoritative dictationStatus.polishTarget snapshot so the dropdown and
+    // data-destination callout can never diverge on stale caches.
+    let defaultLabel: string | null = null;
+    let defaultDetail: string | undefined;
+    if (usingDefault) {
+      if (target) {
+        const catalogMatch =
+          def?.kind === 'ready' &&
+          def.choice.selection.connectionId === target.connectionId &&
+          def.choice.selection.modelId === target.modelId
+            ? def.choice
+            : availableModels().find(
+                (choice) =>
+                  choice.selection.connectionId === target.connectionId &&
+                  choice.selection.modelId === target.modelId,
+              );
+        defaultLabel = catalogMatch?.label ?? target.modelId;
+        defaultDetail = target.connectionName;
+      }
+    } else if (def?.kind === 'ready') {
+      defaultLabel = def.choice.label;
+      defaultDetail = def.choice.connectionName;
+    }
     const defaultTitle = defaultLabel
       ? tr('Default model ({model})', { model: defaultLabel })
       : tr('Default model');
@@ -588,11 +628,7 @@ export function DictationSettings(props: {
       {
         value: POLISH_DEFAULT_MODEL_VALUE,
         title: defaultTitle,
-        ...(def?.kind === 'ready'
-          ? { detail: def.choice.connectionName }
-          : polishPolicy().connectionId === null && target
-            ? { detail: target.connectionName }
-            : {}),
+        ...(defaultDetail ? { detail: defaultDetail } : {}),
       },
     ];
     const seen = new Set<string>([POLISH_DEFAULT_MODEL_VALUE]);
@@ -602,52 +638,57 @@ export function DictationSettings(props: {
         choice.selection.modelId,
       );
       if (seen.has(value)) continue;
+      // Never let a stale cached model mask an authoritative unavailable active target.
+      if (activeExplicitUnavailable && value === currentValue) continue;
       seen.add(value);
       items.push({
         value,
         title: choice.label,
-        detail: choice.connectionName,
+        detail:
+          activeExplicitTarget && value === currentValue
+            ? activeExplicitTarget.connectionName
+            : choice.connectionName,
       });
     }
-    const currentValue = selectedPolishModelValue();
     if (currentValue !== POLISH_DEFAULT_MODEL_VALUE && !seen.has(currentValue)) {
-      const matchingTarget =
-        target &&
-        target.connectionId === polishPolicy().connectionId &&
-        target.modelId === polishPolicy().modelId
-          ? target
-          : null;
       items.push({
         value: currentValue,
         title: polishPolicy().modelId ?? tr('Unavailable'),
-        detail: matchingTarget?.connectionName ?? tr('Unavailable'),
+        detail: activeExplicitTarget?.connectionName ?? tr('Unavailable'),
       });
     }
     return items;
   };
   const polishModelProviderForValue = (value: string): string | null => {
     const target = polishTarget();
+    const usingDefault = polishPolicy().connectionId === null;
     if (value === POLISH_DEFAULT_MODEL_VALUE) {
+      if (usingDefault) return target?.providerName ?? null;
       const def = defaultChatModel();
-      if (def?.kind === 'ready') return def.choice.providerId ?? null;
-      return polishPolicy().connectionId === null ? (target?.providerName ?? null) : null;
+      return def?.kind === 'ready' ? (def.choice.providerId ?? null) : null;
     }
     const decoded = decodePolishModelChoice(value);
     if (!decoded.connectionId || !decoded.modelId) return null;
+    const isCurrentExplicit =
+      !usingDefault &&
+      decoded.connectionId === polishPolicy().connectionId &&
+      decoded.modelId === polishPolicy().modelId;
+    if (isCurrentExplicit) {
+      if (
+        !target ||
+        target.connectionId !== decoded.connectionId ||
+        target.modelId !== decoded.modelId
+      ) {
+        return null;
+      }
+      return target.providerName;
+    }
     const match = availableModels().find(
       (choice) =>
         choice.selection.connectionId === decoded.connectionId &&
         choice.selection.modelId === decoded.modelId,
     );
-    if (match?.providerId) return match.providerId;
-    if (
-      target &&
-      target.connectionId === decoded.connectionId &&
-      target.modelId === decoded.modelId
-    ) {
-      return target.providerName;
-    }
-    return null;
+    return match?.providerId ?? null;
   };
   const selectedPolishProvider = () => polishModelProviderForValue(selectedPolishModelValue());
   const polishRoutingNotice = (): { tone: 'warning' | 'info'; message: string } | null => {
@@ -939,7 +980,7 @@ export function DictationSettings(props: {
                     value={selectedPolishModelValue()}
                     choices={polishModelChoices()}
                     disabled={busy()}
-                    onOpen={loadAvailableModels}
+                    onOpen={refreshPolishCatalog}
                     change={(value) => {
                       if (busy() || value === selectedPolishModelValue()) return;
                       const decoded = decodePolishModelChoice(value);

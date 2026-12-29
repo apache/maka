@@ -20,7 +20,7 @@
 //! Speech-to-text transcript post-processing ("dictation polish") built on
 //! top of the existing conversationless `agent.sample` execution path.
 //!
-//! Consolidating onto `Owner::sample_with_cancellation` automatically inherits:
+//! Consolidating onto `Owner::sample_with_options` automatically inherits:
 //! - Disabling default thinking (`SampleThinking::Least` -> `capture_auxiliary`)
 //! - OAuth token refresh and connection `body_overlay`
 //! - Shared `ModelExecutor` connection pool and `agent:sample` usage accounting
@@ -494,9 +494,89 @@ mod tests {
     }
 
     #[test]
-    fn polish_sample_options_enable_final_answer_only_without_changing_default_sample() {
+    fn polish_sample_options_filter_responses_commentary_and_keep_final_answer_only() {
+        use crate::owner::auxiliary::TextPartAccumulator;
+        use maka_agent_facts::model::TextKind;
+        use maka_model::ModelEvent;
+
+        let commentary_opts =
+            Some(serde_json::json!({ "openai": { "messagePhase": "commentary" } }));
+        let final_opts = Some(serde_json::json!({ "openai": { "messagePhase": "final_answer" } }));
+        let stream_events = vec![
+            ModelEvent::PartStarted {
+                id: "p-commentary-1".into(),
+                text_kind: TextKind::Text,
+                provider_options: commentary_opts.clone(),
+            },
+            ModelEvent::PartDelta {
+                id: "p-commentary-1".into(),
+                text: "Cleaning up the transcript... ".into(),
+                provider_options: None,
+            },
+            ModelEvent::PartFinished {
+                id: "p-commentary-1".into(),
+                provider_options: commentary_opts.clone(),
+            },
+            // Late commentary phase tagged only on PartFinished must also be stripped.
+            ModelEvent::PartStarted {
+                id: "p-commentary-late".into(),
+                text_kind: TextKind::Text,
+                provider_options: None,
+            },
+            ModelEvent::PartDelta {
+                id: "p-commentary-late".into(),
+                text: "Draft note: ".into(),
+                provider_options: None,
+            },
+            ModelEvent::PartFinished {
+                id: "p-commentary-late".into(),
+                provider_options: commentary_opts,
+            },
+            ModelEvent::PartStarted {
+                id: "p-final".into(),
+                text_kind: TextKind::Text,
+                provider_options: final_opts.clone(),
+            },
+            ModelEvent::PartDelta {
+                id: "p-final".into(),
+                text: "请帮我运行 Maka 测试。".into(),
+                provider_options: None,
+            },
+            ModelEvent::PartFinished {
+                id: "p-final".into(),
+                provider_options: final_opts,
+            },
+        ];
+
         let token = CancellationToken::new();
-        assert!(polish_sample_options(token.clone()).final_answer_only);
-        assert!(!SampleOptions::for_cancellation(token).final_answer_only);
+        let polish_opts = polish_sample_options(token.clone());
+        let default_opts = SampleOptions::for_cancellation(token);
+        assert!(polish_opts.final_answer_only);
+        assert!(!default_opts.final_answer_only);
+
+        let mut polish_acc = TextPartAccumulator::new(polish_opts.final_answer_only);
+        let mut polish_deltas = String::new();
+        for event in &stream_events {
+            polish_acc.observe(event, &mut |chunk| polish_deltas.push_str(chunk));
+        }
+        let polish_text = polish_acc.into_text();
+        assert_eq!(polish_text, "请帮我运行 Maka 测试。");
+        assert!(!polish_deltas.contains("Cleaning up"));
+        let accepted = accept_sample_output(
+            "呃 请帮我运行 maka 测试",
+            &sample_output(&polish_text, ModelFinishReason::Stop),
+        );
+        assert!(accepted.polished);
+        assert_eq!(accepted.text, "请帮我运行 Maka 测试。");
+
+        // Default agent.sample keeps final_answer_only: false and preserves all text parts.
+        let mut default_acc = TextPartAccumulator::new(default_opts.final_answer_only);
+        for event in &stream_events {
+            default_acc.observe(event, &mut |_| {});
+        }
+        assert_eq!(
+            default_acc.into_text(),
+            "Cleaning up the transcript... Draft note: 请帮我运行 Maka 测试。"
+        );
     }
 }
