@@ -339,3 +339,254 @@ async fn remote_facts_deliver_once_including_on_detach() {
     );
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn adopted_session_blocked_only_by_live_runs_in_needs_you() {
+    use maka_agent_facts::{
+        durable::{
+            BackendSpec, BlockerId, BlockerKind, Budget, ExternalTaskId, Fact, RunOrigin, RunSpec,
+            SCHEMA_VERSION, Trigger, UnixMillis,
+        },
+        execution::{CollaborationMode, ModelBinding},
+        executor::Selection as ExecutorSelection,
+        input::RunInput,
+        language::Language,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob};
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+    let fx = Boundary::open(mock, true).await;
+    fx.owner.stop_baka_wake().await;
+    fx.mutate("openBaka", json!({})).await;
+    let session = fx.create_session_with_tools("monitor", &[]).await;
+    let resolved = fx.owner.session(&session).await.unwrap();
+
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::Message {
+        content: "check".to_owned().into(),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })
+    .unwrap();
+    let admit = |at: i64, external: bool| {
+        let backend = if external {
+            BackendSpec::Executor {
+                selection: ExecutorSelection {
+                    host_root_id: None,
+                    executor: "external".into(),
+                    settings: Default::default(),
+                },
+                descriptor: empty.reference().clone(),
+            }
+        } else {
+            BackendSpec::Model {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "conn-1".into(),
+                    connection_slug: "fixture".into(),
+                    model: "fixture".into(),
+                },
+                descriptor: empty.reference().clone(),
+            }
+        };
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: session.clone(),
+            owner: fx.owner.run_owner(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: format!("m_{at}_{}", Uuid::new_v4().simple()),
+            },
+            workspace: resolved.configuration.workspace.path.clone(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: resolved.configuration.binding,
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend,
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            work_facts_delta: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: empty.reference().clone(),
+            tool_selection: empty.reference().clone(),
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 1,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let blobs = vec![empty.clone(), input.clone()];
+        let durable = fx.owner.durable.clone();
+        async move {
+            let admitted = durable
+                .admit(Admission::new(spec, UnixMillis(at), blobs))
+                .await
+                .unwrap();
+            (admitted.facts[0].run, admitted.head)
+        }
+    };
+
+    let (failed_run, failed_head) = admit(1_000, true).await;
+    let failed_claim = fx.owner.durable.claim(failed_run).await.unwrap();
+    let task = ExternalTaskId::new();
+    fx.owner
+        .durable
+        .append(
+            &failed_claim,
+            failed_head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: empty.reference().clone(),
+                        live_workspace: false,
+                    },
+                    UnixMillis(1_050),
+                ),
+                Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(1_060)),
+                Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    UnixMillis(1_070),
+                ),
+                Change::new(
+                    Fact::Blocked {
+                        blocker: BlockerId::new(),
+                        reason: BlockerKind::ExternalTaskUnobservable {
+                            descriptor: empty.reference().clone(),
+                        },
+                    },
+                    UnixMillis(1_100),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Failed,
+                        diagnostic: Some("lost external task".into()),
+                    },
+                    UnixMillis(1_200),
+                ),
+            ],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap();
+
+    let (completed_run, completed_head) = admit(2_000, false).await;
+    let completed_claim = fx.owner.durable.claim(completed_run).await.unwrap();
+    fx.owner
+        .durable
+        .append(
+            &completed_claim,
+            completed_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(2_100),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    fx.mutate(
+        "changeBakaWorkItem",
+        json!({"kind":"adopt","sessionId":session}),
+    )
+    .await;
+
+    let item = fx
+        .owner
+        .baka_work_items()
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(item.bucket, WorkBucket::Done);
+    assert!(!item.members[0].waiting);
+    assert!(!item.members[0].failed);
+
+    let (live_run, live_head) = admit(3_000, false).await;
+    let live_claim = fx.owner.durable.claim(live_run).await.unwrap();
+    let live_head = fx
+        .owner
+        .durable
+        .append(
+            &live_claim,
+            live_head,
+            vec![Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalTaskUnobservable {
+                        descriptor: empty.reference().clone(),
+                    },
+                },
+                UnixMillis(3_100),
+            )],
+            vec![empty.clone()],
+        )
+        .await
+        .unwrap()
+        .head;
+
+    let waiting_item = fx
+        .owner
+        .baka_work_items()
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(waiting_item.bucket, WorkBucket::NeedsYou);
+    assert!(waiting_item.members[0].waiting);
+
+    fx.owner
+        .durable
+        .append(
+            &live_claim,
+            live_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(3_200),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let after_terminal = fx
+        .owner
+        .baka_work_items()
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(after_terminal.bucket, WorkBucket::InProgress);
+    assert!(!after_terminal.members[0].waiting);
+    fx.shutdown().await;
+}
