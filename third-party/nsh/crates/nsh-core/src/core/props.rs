@@ -1607,7 +1607,11 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
                         ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
-                        ScrollProp::ContentInset(i) => b.content_inset = i,
+                        ScrollProp::ContentInset(i) => {
+                            self.outer_geometry_changed |=
+                                !scroll.dependents.is_empty() && b.content_inset != i;
+                            b.content_inset = i;
+                        }
                         ScrollProp::ScrollbarInset(i) => {
                             // Negative insets count as none.
                             b.scrollbar_inset = i.map(|v| Points(v.0.max(0.0)));

@@ -798,6 +798,7 @@ impl<M: TextEngine> Core<M> {
         let Some(asked) = scroll.asked.take() else {
             return;
         };
+        self.outer_geometry_changed |= !scroll.dependents.is_empty();
         for i in 0..scroll.dependents.len() {
             let dependent = self.nodes[view as usize]
                 .scroll

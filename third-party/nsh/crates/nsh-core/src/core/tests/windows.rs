@@ -1180,6 +1180,54 @@ fn a_page_lists_spare_cells_are_hidden_when_its_rows_change() {
 }
 
 #[test]
+fn page_viewability_after_paint_scroll_resize_and_removal() {
+    let mut c = core();
+    page(&mut c, 0.0, &[20, 100]);
+    c.apply(Op::Listen {
+        id: 5,
+        event: EventKind::ViewableItemsChange,
+        enabled: true,
+    })
+    .unwrap();
+    let visible = |c: &mut Core<FakeEngine>| {
+        c.commit();
+        js_events(c)
+            .into_iter()
+            .filter_map(|(id, kind, event)| {
+                (id == 5 && kind == EventKind::ViewableItemsChange).then_some(event)
+            })
+            .collect::<Vec<_>>()
+    };
+    let range = |first, last| {
+        EventPayload::Map(vec![
+            ("first", PayloadValue::Number(first)),
+            ("last", PayloadValue::Number(last)),
+        ])
+    };
+    visible(&mut c);
+    assert_eq!(bound_items(&c, 4), (0..=16).collect::<Vec<_>>());
+    assert!(bound_items(&c, 5).is_empty());
+
+    c.apply(style_op(3, &[("opacity", StyleValue::Number(0.5))]))
+        .unwrap();
+    assert!(visible(&mut c).is_empty());
+    c.set_scroll_offset(2, point(px(0.0), px(1500.0)), 0);
+    assert_eq!(visible(&mut c), [range(10.0, 17.0)]);
+    c.apply(style_op(2, &[("height", StyleValue::Number(200.0))]))
+        .unwrap();
+    assert_eq!(visible(&mut c), [range(10.0, 13.0)]);
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    assert_eq!(visible(&mut c), [range(-1.0, -1.0)]);
+    c.apply(Op::Remove {
+        parent: 2,
+        child: 4,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 4 }).unwrap();
+    assert_eq!(visible(&mut c), [range(0.0, 3.0)]);
+}
+
+#[test]
 fn lists_in_one_page_scroll_with_it() {
     let mut c = core();
     // 20 rows (1000) then 100 rows, below no header.
