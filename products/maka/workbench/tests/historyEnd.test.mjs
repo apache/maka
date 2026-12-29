@@ -100,3 +100,18 @@ test('a newly mounted conversation waits for its own content measurement', () =>
   first.onLayout({ width: 800, height: 500 });
   assert.equal(first.maxOffset, 400);
 });
+
+test('initial fill follows unread messages first and stops when the viewport can scroll', () => {
+  const list = conversation();
+  assert.equal(list.fillEdge(false), null);
+  list.onLayout(size);
+  assert.equal(list.fillEdge(true), null);
+  list.onContentSizeChange(200);
+  assert.equal(list.fillEdge(true), 'after');
+  assert.equal(list.fillEdge(false), 'before');
+  list.onContentSizeChange(401);
+  assert.equal(list.fillEdge(true), null);
+  assert.equal(list.fillEdge(false), null);
+  list.onLayout({ width: 600, height: 500 });
+  assert.equal(list.fillEdge(false), null);
+});

@@ -3581,8 +3581,7 @@ export function Conversation(props: ConversationProps) {
   let followTask: Promise<void> | null = null;
   let followAgain = false;
   let historyIdentity: object = {};
-  let measuredHistory: object | null = null;
-  let historyScrolled = false;
+  let historyDirection: 'before' | 'after' | null = null;
   let deferOlderUntilScroll = false;
   let windowTask: Promise<boolean> | null = null;
   let windowTaskView: HistoryListView | null = null;
@@ -3809,7 +3808,7 @@ export function Conversation(props: ConversationProps) {
       return false;
     };
     historyIdentity = identity;
-    historyScrolled = false;
+    historyDirection = null;
     for (const state of groupStates.values()) {
       if (state.revealRow !== undefined) {
         state.revealRow = undefined;
@@ -4784,7 +4783,7 @@ export function Conversation(props: ConversationProps) {
       viewOffset: -resolved.offset,
       animated: false,
     });
-    if (resolved.index === 0 && pagingOwner('before') !== null) prefetchOlder();
+    fillReadingViewport();
   };
   const resolveRestoredIndex = (
     saved: ConversationReadingPosition,
@@ -5221,7 +5220,11 @@ export function Conversation(props: ConversationProps) {
     // once the loaded window already reaches the snapshot boundary.
     if (edge === 'before' && props.side && historyRows().ordered[0]?.position?.kind !== 'live')
       return null;
-    return (edge === 'before' ? !deferOlderUntilScroll : historyScrolled) &&
+    const direction = props.compact
+      ? 'before'
+      : (historyDirection ?? historyEnd.fillEdge(Boolean(owner?.after)));
+    return edge === direction &&
+      (edge !== 'before' || !deferOlderUntilScroll) &&
       owner?.[edge] &&
       ownsWindow(owner.identity) &&
       props.visible() &&
@@ -5246,6 +5249,11 @@ export function Conversation(props: ConversationProps) {
     loadPage: loadNewer,
   });
   const prefetchNewer = () => void newerHistory().catch(report);
+  const fillReadingViewport = () => {
+    if (historyDirection !== null) return;
+    if (pagingOwner('after')) prefetchNewer();
+    else if (pagingOwner('before')) prefetchOlder();
+  };
   let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
@@ -11744,7 +11752,10 @@ export function Conversation(props: ConversationProps) {
                 changedReadExposure();
                 turnToc.onViewportChange();
               }}
-              onContentSizeChange={({ size }) => historyEnd.onContentSizeChange(size.height)}
+              onContentSizeChange={({ size }) => {
+                historyEnd.onContentSizeChange(size.height);
+                fillReadingViewport();
+              }}
               each={historyList()}
               initialScrollAtEnd={!opensAwayFromTail}
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
@@ -11756,8 +11767,10 @@ export function Conversation(props: ConversationProps) {
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
-                historyScrolled = true;
-                if (offset.y <= 1) prefetchOlder();
+                if (offset.y <= 1) {
+                  historyDirection = 'before';
+                  prefetchOlder();
+                }
               }}
               onScrollEnd={({ offset }) => {
                 // Native scroll-end can arrive ahead of the last offset report.
@@ -11775,7 +11788,7 @@ export function Conversation(props: ConversationProps) {
                   cancelNavigation();
                   if (event.intent === 'scroll') {
                     if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-                    historyScrolled = true;
+                    historyDirection = (event.delta ?? 0) > 0 ? 'after' : 'before';
                     if (event.delta === undefined || event.delta < 0) deferOlderUntilScroll = false;
                     if (nearHistoryStart()) prefetchOlder();
                     if (nearHistoryEnd()) prefetchNewer();
@@ -11843,20 +11856,16 @@ export function Conversation(props: ConversationProps) {
                   choiceScrollTick.set(untracked(choiceScrollTick) + 1);
                 }
                 if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
+                if (scrolled && movement !== 0)
+                  historyDirection = movement > 0 ? 'after' : 'before';
                 if (scrolled && movement < 0) {
                   pausedAtUnread = false;
                   deferOlderUntilScroll = false;
                   if (distance > historyEndTolerance) historyFollowPaused.set(true);
                 } else if (scrolled && movement > 0) resumeHistoryAtEnd(offset);
-                const owner = pagingOwner('before');
-                if (owner !== null) {
-                  // An underfilled initial viewport needs history before the first gesture.
-                  const firstLayout = measuredHistory !== owner;
-                  measuredHistory = owner;
-                  if ((firstLayout || (scrolled && movement < 0)) && nearHistoryStart())
-                    prefetchOlder();
-                }
-                if (scrolled && movement > 0 && nearHistoryEnd()) prefetchNewer();
+                if (historyDirection === null) fillReadingViewport();
+                else if (scrolled && movement < 0 && nearHistoryStart()) prefetchOlder();
+                else if (scrolled && movement > 0 && nearHistoryEnd()) prefetchNewer();
                 const reader = innerReader();
                 const row = reader === null ? undefined : currentRow(reader);
                 const toolReader =

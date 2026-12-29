@@ -53,6 +53,12 @@ export function createHistoryEnd({
     historyBelow,
     historyZone,
     historyAwayFromEnd: () => historyZone() !== 'near',
+    fillEdge(hasNewer: boolean) {
+      if (!untracked(readingSizeMeasured) || historyContentHeight === null) return null;
+      const height = untracked(readingSize).height;
+      if (height <= 0 || historyContentHeight > height) return null;
+      return hasNewer ? 'after' : 'before';
+    },
     offset: 0,
     maxOffset: 0,
     onLayout(size: Size) {
