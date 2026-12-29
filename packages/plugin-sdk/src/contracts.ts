@@ -6594,6 +6594,11 @@ export const contracts: {
                       },
                     ],
                   },
+                  includeGit: {
+                    description:
+                      'Explicitly include repository history and staged content in the workspace.',
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -42302,6 +42307,11 @@ export const contracts: {
               parent: {
                 type: 'string',
               },
+              includeGit: {
+                description:
+                  'Permit materializing the repository history and index at this destination.',
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'parent'],
@@ -43646,6 +43656,11 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+              },
+              includeGit: {
+                description:
+                  'Explicitly include repository history and staged content in the workspace.',
+                type: 'boolean',
               },
             },
             additionalProperties: false,
@@ -50279,6 +50294,10 @@ export const contracts: {
               'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
             type: 'object',
             properties: {
+              includeGit: {
+                type: 'boolean',
+                default: false,
+              },
               checkpoint: {
                 $ref: '#/$defs/AgentHistoryCheckpointRead',
               },
@@ -61247,6 +61266,10 @@ export const contracts: {
                   'Restore files into a new child of a selected directory and rebind the same,\nunchanged local Session. It never starts a model/tool call or rewinds history.',
                 type: 'object',
                 properties: {
+                  includeGit: {
+                    type: 'boolean',
+                    default: false,
+                  },
                   checkpoint: {
                     $ref: '#/$defs/AgentHistoryCheckpointRead',
                   },

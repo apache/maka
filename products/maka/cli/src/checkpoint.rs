@@ -51,12 +51,18 @@ pub(super) enum Command {
         revision: Uuid,
         #[arg(long)]
         output: PathBuf,
+        /// Permit repository history and the staged index from a Git checkpoint.
+        #[arg(long)]
+        include_git: bool,
     },
     /// Verify and open a portable archive in a new inspection directory.
     Open {
         archive: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Permit repository history and the staged index from a Git checkpoint.
+        #[arg(long)]
+        include_git: bool,
         /// Maximum total file bytes published in the inspection directory.
         #[arg(long, default_value_t = 8 << 30)]
         max_bytes: u64,
@@ -78,6 +84,7 @@ impl Command {
                 session,
                 revision,
                 output,
+                include_git,
             } => {
                 tokio::task::spawn_blocking(move || {
                     let parent = parent(&output)?;
@@ -86,7 +93,13 @@ impl Command {
                         .make_in(parent, maka_event_log::root::windows::create_private_file)?;
                     #[cfg(not(windows))]
                     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-                    portable::export(&root, &session, Revision(revision), file.as_file_mut())?;
+                    portable::export(
+                        &root,
+                        &session,
+                        Revision(revision),
+                        include_git,
+                        file.as_file_mut(),
+                    )?;
                     file.as_file().sync_all()?;
                     file.persist_noclobber(&output)?;
                     sync_directory(parent)?;
@@ -97,13 +110,19 @@ impl Command {
             Self::Open {
                 archive,
                 output,
+                include_git,
                 max_bytes,
-            } => open(archive, output, max_bytes).await,
+            } => open(archive, output, max_bytes, include_git).await,
         }
     }
 }
 
-async fn open(archive: PathBuf, output: PathBuf, max_bytes: u64) -> Result<(), HostError> {
+async fn open(
+    archive: PathBuf,
+    output: PathBuf,
+    max_bytes: u64,
+    include_git: bool,
+) -> Result<(), HostError> {
     let target = output.clone();
     let (stage, scratch, inspected) =
         tokio::task::spawn_blocking(move || -> Result<_, HostError> {
@@ -128,6 +147,7 @@ async fn open(archive: PathBuf, output: PathBuf, max_bytes: u64) -> Result<(), H
                 stage.path(),
                 scratch.path(),
                 max_bytes,
+                include_git,
             )?;
             Ok((stage, scratch, inspected))
         })

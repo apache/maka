@@ -25,6 +25,7 @@ use crate::checkpoints::{
     Revision, Scope, invalid,
 };
 use std::future::Future;
+use tokio_util::sync::CancellationToken;
 pub(crate) mod authority;
 pub mod handoff;
 mod journal;
@@ -34,8 +35,10 @@ mod objects;
 pub mod portable;
 pub(crate) mod restore;
 pub(crate) mod workspace;
-use crate::checkpoints::repository::VerifiedCheckpoint;
+use crate::checkpoints::repository::{VerifiedCheckpoint, VerifiedWorkspace};
 use objects::Objects;
+pub use restore::WorkspaceRestoreStart;
+use workspace::InventoryUse;
 
 #[derive(Clone)]
 pub struct HistoryCheckpoints {
@@ -129,7 +132,8 @@ impl HistoryCheckpoints {
                 "workspace publication requires its original physical fence",
             ));
         }
-        self.publish_inner(publication, snapshot, None).await
+        self.publish_inner(publication, snapshot, None, CancellationToken::new())
+            .await
     }
 
     pub async fn publish_fenced(
@@ -138,8 +142,19 @@ impl HistoryCheckpoints {
         snapshot: std::fs::File,
         fence: &WorkspaceFence,
     ) -> Result<Publication, StoreError> {
+        self.publish_fenced_cancellable(publication, snapshot, fence, CancellationToken::new())
+            .await
+    }
+
+    pub async fn publish_fenced_cancellable(
+        &self,
+        publication: PublicationRequest,
+        snapshot: std::fs::File,
+        fence: &WorkspaceFence,
+        cancel: CancellationToken,
+    ) -> Result<Publication, StoreError> {
         fence.validate_owner(&self.session.owner()?.owned_root()?)?;
-        self.publish_inner(publication, snapshot, Some(fence.clone()))
+        self.publish_inner(publication, snapshot, Some(fence.clone()), cancel)
             .await
     }
 
@@ -148,7 +163,10 @@ impl HistoryCheckpoints {
         publication: PublicationRequest,
         snapshot: std::fs::File,
         fence: Option<WorkspaceFence>,
+        cancel: CancellationToken,
     ) -> Result<Publication, StoreError> {
+        let cancel = cancel.child_token();
+        let _on_drop = cancel.clone().drop_guard();
         let request = self.request(publication)?;
         let mut log = self.session.scoped().await?;
         if let Some(fence) = &fence {
@@ -169,7 +187,30 @@ impl HistoryCheckpoints {
                     return Ok(finish_cleanup(&log, &objects, &request, value).await);
                 }
                 boundary("claimed");
-                let prepared = capture(&objects, &request, snapshot, fence.as_ref());
+                let prepared = async {
+                    let base = if request
+                        .publication
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|source| source.include_git)
+                        && let Some(expected) = request.publication.expected_revision
+                    {
+                        authority::head(&log, request.scope.clone(), request.session_id.clone())
+                            .await?
+                            .filter(|head| head.revision == expected)
+                    } else {
+                        None
+                    };
+                    capture(
+                        &objects,
+                        &request,
+                        snapshot,
+                        fence.as_ref(),
+                        base.as_ref(),
+                        &cancel,
+                    )
+                }
+                .await;
                 let (manifest, verified) = match prepared {
                     Ok(captured) => captured,
                     Err(error) => {
@@ -231,6 +272,16 @@ impl HistoryCheckpoints {
     }
 
     pub async fn checkout_exact(&self, revision: Revision) -> Result<Checkout, StoreError> {
+        self.checkout(revision, InventoryUse::Verify)
+            .await
+            .map(|(checkout, _)| checkout)
+    }
+
+    async fn checkout(
+        &self,
+        revision: Revision,
+        usage: InventoryUse,
+    ) -> Result<(Checkout, VerifiedWorkspace), StoreError> {
         let scope = self.scope.clone();
         let session = self.session.id().to_owned();
         let log = self.session.scoped().await?;
@@ -238,31 +289,24 @@ impl HistoryCheckpoints {
             log,
             self.session.gates.clone(),
             move |log, objects| async move {
-                checkout(&log, &objects, scope, session, revision).await
+                let (head, manifest, files) =
+                    selected_checkpoint(&log, &objects, &scope, &session, revision, usage).await?;
+                let snapshot = objects.read(&manifest.history.object)?;
+                if authority::head(&log, scope, session).await?.as_ref() != Some(&head) {
+                    return Err(invalid("history checkpoint revision unavailable"));
+                }
+                Ok((
+                    Checkout {
+                        head,
+                        manifest,
+                        snapshot,
+                    },
+                    files,
+                ))
             },
         )
         .await
     }
-}
-
-async fn checkout(
-    log: &EventLog,
-    objects: &Objects,
-    scope: Scope,
-    session: String,
-    revision: Revision,
-) -> Result<Checkout, StoreError> {
-    let (head, manifest) = selected_checkpoint(log, objects, &scope, &session, revision).await?;
-    let snapshot = objects.read(&manifest.history.object)?;
-    // Confirm the retained revision again after expensive verification.
-    if authority::head(log, scope, session).await?.as_ref() != Some(&head) {
-        return Err(invalid("history checkpoint revision unavailable"));
-    }
-    Ok(Checkout {
-        head,
-        manifest,
-        snapshot,
-    })
 }
 
 async fn selected_checkpoint(
@@ -271,7 +315,8 @@ async fn selected_checkpoint(
     scope: &Scope,
     session: &str,
     revision: Revision,
-) -> Result<(Head, Manifest), StoreError> {
+    usage: InventoryUse,
+) -> Result<(Head, Manifest, VerifiedWorkspace), StoreError> {
     let head = authority::head(log, scope.clone(), session.to_owned())
         .await?
         .filter(|head| head.revision == revision)
@@ -286,10 +331,13 @@ async fn selected_checkpoint(
     if root_id != objects.root_id() || origin != scope || session_id != session {
         return Err(invalid("history checkpoint origin differs"));
     }
-    if let Some(snapshot) = manifest.workspace() {
-        workspace::verify(objects, snapshot)?;
-    }
-    Ok((head, manifest))
+    let files = if let Some(snapshot) = manifest.workspace() {
+        workspace::verify(objects, snapshot, usage)?
+    } else {
+        usage.check(false)?;
+        VerifiedWorkspace::default()
+    };
+    Ok((head, manifest, files))
 }
 
 fn capture(
@@ -297,6 +345,8 @@ fn capture(
     request: &Request,
     mut snapshot: std::fs::File,
     fence: Option<&WorkspaceFence>,
+    base: Option<&Head>,
+    cancel: &CancellationToken,
 ) -> Result<(ObjectRef, Option<VerifiedCheckpoint>), StoreError> {
     use std::io::{Read, Seek, SeekFrom};
     if !snapshot.metadata()?.is_file() {
@@ -329,7 +379,7 @@ fn capture(
         .map(|source| {
             let fence = fence.ok_or_else(|| invalid("workspace publication fence missing"))?;
             fence.validate_owner(&objects.owner)?;
-            workspace::capture(objects, request, source, fence.directory()?)
+            workspace::capture(objects, request, source, fence.directory()?, base, cancel)
         })
         .transpose()?;
     let manifest = Manifest {

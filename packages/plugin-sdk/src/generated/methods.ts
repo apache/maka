@@ -6682,6 +6682,10 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         parent: string;
+        /**
+         * Permit materializing the repository history and index at this destination.
+         */
+        includeGit?: boolean;
       };
       output: {
         operation: string;
@@ -6823,6 +6827,10 @@ export interface ServiceMethods {
          * Workspace consistency guarantee; other applications are never fenced.
          */
         workspaceConsistency: AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency | null;
+        /**
+         * Explicitly include repository history and staged content in the workspace.
+         */
+        includeGit?: boolean;
       };
       output: {
         state: AgentPublishCheckpointOutput_AgentHistoryCheckpointState;
@@ -7159,6 +7167,7 @@ export interface ServiceMethods {
        * unchanged local Session. It never starts a model/tool call or rewinds history.
        */
       input: {
+        includeGit?: boolean;
         checkpoint: AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead;
         /**
          * Absolute parent path. The Host captures and validates its directory identity.
@@ -10485,6 +10494,10 @@ export interface AgentCheckpointReceiptInput_AgentCheckpointPublish {
    * Workspace consistency guarantee; other applications are never fenced.
    */
   workspaceConsistency: AgentCheckpointReceiptInput_AgentCheckpointWorkspaceConsistency | null;
+  /**
+   * Explicitly include repository history and staged content in the workspace.
+   */
+  includeGit?: boolean;
 }
 export interface AgentCheckpointReceiptOutput_OperationObservation {
   reference: AgentCheckpointReceiptOutput_RecoveryRef;
@@ -12359,6 +12372,7 @@ export interface AgentSessionCheckpointRestoreReceiptInput_RecoveryContract {
  * unchanged local Session. It never starts a model/tool call or rewinds history.
  */
 export interface AgentSessionCheckpointRestoreReceiptInput_AgentSessionCheckpointRestore {
+  includeGit?: boolean;
   checkpoint: AgentSessionCheckpointRestoreReceiptInput_AgentHistoryCheckpointRead;
   /**
    * Absolute parent path. The Host captures and validates its directory identity.

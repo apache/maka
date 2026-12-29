@@ -19,7 +19,10 @@
 
 //! Physical workspace recovery and atomic metadata rebinding, not history admission.
 use super::*;
-use crate::checkpoints::{PreparedRestore, RestoreOperation, RestoredSession};
+use crate::checkpoints::{
+    HistorySnapshot, PreparedRestore, RestoreOperation, RestoredSession, WorkspaceSnapshot,
+    repository::Source,
+};
 use crate::writeback::{Notification, Prepared, Statement};
 use maka_sandbox::workspace::DirectoryIdentity;
 use rusqlite::{Connection, OptionalExtension};
@@ -43,6 +46,22 @@ impl RequestIdentity {
         crate::checkpoints::load_key(&self.scope, &self.session, self.operation.operation)
     }
 }
+/// A verified local selection. Only its history is available to the importing owner.
+pub struct WorkspaceRestoreStart {
+    head: Head,
+    source: Source,
+    history: HistorySnapshot,
+    workspace: WorkspaceSnapshot,
+    files: VerifiedWorkspace,
+    include_git: bool,
+}
+
+impl WorkspaceRestoreStart {
+    pub fn history(&self) -> &HistorySnapshot {
+        &self.history
+    }
+}
+
 struct Preparation {
     prepared: PreparedRestore,
     directory_identity: Option<DirectoryIdentity>,
@@ -265,12 +284,48 @@ impl HistoryCheckpoints {
             }).transpose().map(Option::flatten)
         }).await
     }
+    pub async fn checkout_workspace_restore(
+        &self,
+        revision: Revision,
+        include_git: bool,
+    ) -> Result<(WorkspaceRestoreStart, std::fs::File), StoreError> {
+        self.require_local_restore()?;
+        let (
+            Checkout {
+                head,
+                manifest,
+                snapshot,
+            },
+            files,
+        ) = self
+            .checkout(revision, InventoryUse::Workspace { include_git })
+            .await?;
+        Ok((
+            WorkspaceRestoreStart {
+                head,
+                source: Source {
+                    root_id: manifest.root_id,
+                    scope: manifest.scope,
+                    session: manifest.session_id,
+                },
+                history: manifest.history,
+                workspace: manifest
+                    .workspace
+                    .ok_or_else(|| invalid("checkpoint has no workspace"))?,
+                files,
+                include_git,
+            },
+            snapshot,
+        ))
+    }
+
     /// The parent was selected by the trusted Host. Always creates a new child,
     /// never overwrites an existing project. Partial destinations fail closed.
     pub async fn prepare_workspace_restore(
         &self,
         operation: RestoreOperation,
         parent: &RootWorkspace,
+        start: WorkspaceRestoreStart,
     ) -> Result<(PreparedRestore, WorkspaceFence), StoreError> {
         let owner = self.session.owner()?.owned_root()?;
         parent.validate(&owner)?;
@@ -286,6 +341,15 @@ impl HistoryCheckpoints {
             .scoped(physical_fence.clone());
         let gates = self.session.gates.clone();
         worker(log, gates.clone(), move |log, objects| async move {
+            let WorkspaceRestoreStart { head, source, history, workspace, files, include_git } = start;
+            if source.root_id != objects.root_id() || source.scope != request.scope
+                || source.session != request.session || head.revision != request.operation.revision
+                || include_git != request.operation.include_git {
+                return Err(invalid("checkpoint restore selection differs"));
+            }
+            if authority::head(&log, request.scope.clone(), request.session.clone()).await?.as_ref() != Some(&head) {
+                return Err(invalid("checkpoint restore head moved"));
+            }
             let directory = parent.directory();
             if !request.operation.parent_identity.matches(directory)? {
                 return Err(invalid("restore parent directory changed"));
@@ -314,9 +378,6 @@ impl HistoryCheckpoints {
                 }
                 return Ok((prior.prepared, fence));
             }
-            let (head, manifest) = selected_checkpoint(&log, &objects, &request.scope, &request.session, request.operation.revision).await?;
-            let Manifest { workspace, history, .. } = manifest;
-            let workspace = workspace.ok_or_else(|| invalid("checkpoint has no workspace"))?;
             let current = log.get_session::<Value>(&request.session).await?.ok_or(StoreError::SessionNotFound)?;
             if current.archived { return Err(invalid("archived Session cannot be restored")); }
             let prepared = PreparedRestore { head, history, workspace, path: parent_path.join(&name) };
@@ -334,7 +395,7 @@ impl HistoryCheckpoints {
             slot.create(&gates)?;
             let destination = fence.directory()?;
             let identity = directory_identity(destination)?;
-            workspace::materialize_in(&objects, &prepared.workspace, destination)?;
+            workspace::materialize_verified(files, destination, &objects)?;
             directory.open(".")?.sync_all()?;
             let key = request.key()?;
             let identity = serde_json::to_string(&identity)?;
@@ -609,7 +670,7 @@ pub(super) fn verify_workspace(
     use cap_std::fs::{Dir, OpenOptions};
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let entries = workspace::inventory(objects, snapshot)?;
+    let entries = workspace::inventory(objects, snapshot, InventoryUse::Verify)?;
     let expected: std::collections::BTreeSet<_> = entries
         .iter()
         .map(|entry| match entry {

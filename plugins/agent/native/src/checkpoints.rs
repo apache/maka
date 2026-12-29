@@ -164,6 +164,7 @@ impl CheckpointPublisher {
         operation: &RecoveryRef,
         material: maka_agent_state::session_history::snapshot::ExportedSnapshot,
         fence: Option<&maka_event_log::root_store::WorkspaceFence>,
+        cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<Publication, StoreError> {
         self.validate_request(&capture, operation)?;
         let request = self.request(&capture, operation, &material.history)?;
@@ -175,7 +176,7 @@ impl CheckpointPublisher {
         match fence {
             Some(fence) => {
                 repository
-                    .publish_fenced(request, material.file, fence)
+                    .publish_fenced_cancellable(request, material.file, fence, cancellation)
                     .await
             }
             None => repository.publish(request, material.file).await,

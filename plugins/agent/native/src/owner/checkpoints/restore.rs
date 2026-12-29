@@ -139,30 +139,22 @@ impl Owner {
                 }
                 let state = owner.checkpoint_state()?;
                 let history = state.session_history(owner.run_owner(), session.id.clone());
-                let checkout = repository
-                    .checkout_exact(storage::Revision(input.checkpoint.revision))
+                let (start, snapshot) = repository
+                    .checkout_workspace_restore(
+                        storage::Revision(input.checkpoint.revision),
+                        input.include_git,
+                    )
                     .await
                     .map_err(failure)?;
-                let source = match history
-                    .imported_snapshot(
+                let source = history
+                    .import_snapshot(
                         operation.operation,
-                        &checkout.manifest.history,
+                        start.history().clone(),
+                        snapshot,
                         scope.cancellation.child_token(),
                     )
                     .await
-                    .map_err(failure)?
-                {
-                    Some(source) => source,
-                    None => history
-                        .import_snapshot(
-                            operation.operation,
-                            checkout.manifest.history,
-                            checkout.snapshot,
-                            scope.cancellation.child_token(),
-                        )
-                        .await
-                        .map_err(failure)?,
-                };
+                    .map_err(failure)?;
                 history
                     .validate_restore_source(&source)
                     .await
@@ -183,6 +175,7 @@ impl Owner {
                 .map_err(|_| "agent_directory_unavailable")?
                 .map_err(|_| "agent_directory_unavailable")?;
                 let request = storage::RestoreOperation {
+                    include_git: input.include_git,
                     operation: operation.operation,
                     fingerprint,
                     revision: storage::Revision(input.checkpoint.revision),
@@ -194,7 +187,7 @@ impl Owner {
                     .map_err(|_| "agent_directory_unavailable")?;
                 let parent_cap = owner.store.workspace(parent_clone).await.map_err(failure)?;
                 let (prepared, physical) = repository
-                    .prepare_workspace_restore(request.clone(), &parent_cap)
+                    .prepare_workspace_restore(request.clone(), &parent_cap, start)
                     .await
                     .map_err(failure)?;
                 let physical = Arc::new(physical);
