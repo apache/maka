@@ -17,6 +17,14 @@
  * under the License.
  */
 
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+
+type RoomMember = Partial<Pick<AgentSession, 'homeRoom' | 'pinned'>>;
+
+export function hiddenInConversations(session: RoomMember): boolean {
+  return !session.pinned && session.homeRoom != null;
+}
+
 type Nestable = {
   id: string;
   parentSessionId: string | null;
@@ -68,7 +76,7 @@ export function descendsFrom(
   return false;
 }
 
-export function workspaceSessions<T extends { id: string }>(
+export function workspaceSessions<T extends { id: string } & RoomMember>(
   sessions: readonly T[],
   baka: string | null,
   filter: 'all' | 'archived' | 'needs_you',
@@ -76,7 +84,12 @@ export function workspaceSessions<T extends { id: string }>(
   nativeWorkers?: ReadonlySet<string>,
 ): T[] {
   const hidden = desktop && filter === 'all' ? nativeWorkers : undefined;
-  return sessions.filter((session) => session.id !== baka && !hidden?.has(session.id));
+  return sessions.filter(
+    (session) =>
+      session.id !== baka &&
+      !hidden?.has(session.id) &&
+      (filter !== 'all' || !hiddenInConversations(session)),
+  );
 }
 
 export function outsideBakaFamily<T extends Nestable>(

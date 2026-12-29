@@ -41,6 +41,16 @@ function row(id, overrides = {}) {
   };
 }
 
+test('a room rename or revocation updates a waiting member without a session edit', () => {
+  const member = row('agent', { activity: 'waiting' });
+  const joined = { ...member, homeRoomSessionId: 'joined-room', homeRoomTitle: 'Old' };
+  const mounted = new Map([['agent', joined]]);
+  updateMountedCatalogStatus(mounted, [{ ...joined, homeRoomTitle: 'Renamed' }]);
+  assert.equal(mounted.get('agent').homeRoomTitle, 'Renamed');
+  updateMountedCatalogStatus(mounted, [member]);
+  assert.deepEqual(mounted.get('agent'), member);
+});
+
 test('mergeMountedCatalogHead surfaces new sessions and renames without shrinking mounted tail', () => {
   const mounted = new Map([
     ['s2', row('s2', { title: 'Old title', updatedAt: 900 })],

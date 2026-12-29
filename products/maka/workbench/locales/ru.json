@@ -5319,5 +5319,13 @@
   "Stage": "Рабочая область",
   "Toggle right panel": "Показать или скрыть правую панель",
   "Appearance…": "Внешний вид…",
-  "Start over…": "Начать заново…"
+  "Start over…": "Начать заново…",
+  "This agent will run with full access.": "Этот агент будет работать с полным доступом.",
+  "Move to Conversations": "Переместить в диалоги",
+  "Moved “{title}” to Conversations": "«{title}» перемещено в диалоги",
+  "Also archive this agent": "Также архивировать этого агента",
+  "Keep room agents in Conversations": "Оставить агентов комнаты в диалогах",
+  "Room agents that will also be deleted ({count})": "Агенты комнаты, которые также будут удалены ({count})",
+  "Others collaborating in this room ({count})": "Другие участники, работающие в комнате ({count})",
+  "Deleting rooms keeps agents outside this selection.": "При удалении комнат невыбранные агенты сохранятся."
 }

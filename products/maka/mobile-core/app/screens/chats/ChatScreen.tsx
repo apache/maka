@@ -314,7 +314,7 @@ import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './sel
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
-import { watchRelatedSessions } from '../../state/sessions';
+import { moveToConversations, togglePinSession, watchRelatedSessions } from '../../state/sessions';
 import {
   bakaHistorySteps,
   currentWorkStatus,
@@ -855,6 +855,7 @@ export function ChatScreen(
         onShowChats: () => void;
         onStepChat: (step: -1 | 1) => void;
         onBakaRestarted: (item: ScopedSession) => void;
+        onHomeRoom: (session: AgentSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
@@ -878,6 +879,7 @@ export function ChatScreen(
         };
         mainChat?: never;
         onBakaRestarted?: never;
+        onHomeRoom?: never;
         onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
@@ -948,6 +950,7 @@ export function ChatScreen(
   let openedTranscript = false;
 
   const session = () => ctrl.observation()?.session ?? props.item.session;
+  const homeTitle = () => (pending ? undefined : session().homeRoomTitle);
   const side = () => !!session().branch?.side;
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBaka = computed(
@@ -3265,6 +3268,17 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(homeTitle()
+          ? [
+              {
+                id: 'move-to-conversations',
+                label: tr('Move to Conversations'),
+                icon: 'bubble.left',
+                disabled: !hostOnline(),
+              },
+              { id: 'pin', label: tr('Pin'), icon: 'pin', disabled: !hostOnline() },
+            ]
+          : []),
         ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
@@ -3354,6 +3368,14 @@ export function ChatScreen(
       clearSections();
       pagingDrag = undefined;
       searching.set(true);
+      return;
+    }
+    if ((id === 'move-to-conversations' || id === 'pin') && homeTitle()) {
+      const item = { ...props.item, session: session() };
+      const update = id === 'pin' ? togglePinSession(item) : moveToConversations(item);
+      void update.then((changed) => {
+        if (changed && props.active()) void ctrl.refreshAll();
+      });
       return;
     }
     if (id === 'select-messages') return startSelecting();
@@ -3891,6 +3913,7 @@ export function ChatScreen(
         contextHeight: contextHeight(),
         searchHeight: searching() ? searchHeight() : undefined,
         roomHeader:
+          !!homeTitle() ||
           ctrl.jumping() ||
           !!ctrl.roomWindow() ||
           showRoomPins() ||
@@ -4788,6 +4811,17 @@ export function ChatScreen(
                 paddingRight: right(),
               }}
             >
+              <If when={homeTitle()}>
+                {(name) => (
+                  <ActionButton
+                    title={'← ' + tr('Back to {name}', { name: name() })}
+                    variant="glassQuiet"
+                    compact
+                    minHeight={44}
+                    onPress={() => props.onHomeRoom?.(session())}
+                  />
+                )}
+              </If>
               <If when={ctrl.jumping()}>
                 <Text
                   style={{ ...type.footnote, textAlign: 'center', color: token('glass-muted') }}
@@ -6310,6 +6344,10 @@ export function ChatScreen(
             invitesOnly={detailsOpen() === 'invites'}
             onClose={() => detailsOpen.set(null)}
             onJump={(id) => void jumpTo(id)}
+            onOpenMember={(id) => {
+              detailsOpen.set(null);
+              props.onFamily?.({ kind: 'member', rootId, id });
+            }}
             onFiles={() => {
               detailsOpen.set(null);
               openFiles();

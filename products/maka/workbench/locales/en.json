@@ -5319,5 +5319,13 @@
   "Stage": "Stage",
   "Toggle right panel": "Toggle right panel",
   "Appearance…": "Appearance…",
-  "Start over…": "Start over…"
+  "Start over…": "Start over…",
+  "This agent will run with full access.": "This agent will run with full access.",
+  "Move to Conversations": "Move to Conversations",
+  "Moved “{title}” to Conversations": "Moved “{title}” to Conversations",
+  "Also archive this agent": "Also archive this agent",
+  "Keep room agents in Conversations": "Keep room agents in Conversations",
+  "Room agents that will also be deleted ({count})": "Room agents that will also be deleted ({count})",
+  "Others collaborating in this room ({count})": "Others collaborating in this room ({count})",
+  "Deleting rooms keeps agents outside this selection.": "Deleting rooms keeps agents outside this selection."
 }

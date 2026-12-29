@@ -449,9 +449,14 @@ import {
 } from '../../../../products/maka/workbench/app/MessageEdit';
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
-import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import {
+  isDirectSessionAction,
+  type SessionMenuAction,
+} from '../../../../products/maka/workbench/app/SessionMenu';
 import {
   forkRejectionError,
+  sessionActionTarget,
   type SessionAction,
   type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
@@ -741,6 +746,7 @@ type ConversationProps = {
   rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
   openSessionHere?(sessionId: string): void;
+  openHomeRoom?(sessionId: string): void;
   attach(handle: ConversationHandle): void;
   detach(handle: ConversationHandle): void;
   focusComposer(): void;
@@ -1832,7 +1838,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     if (!props.changeSession) return;
-    if (action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore') {
+    if (isDirectSessionAction(action)) {
       void props.changeSession({ kind: action, session: target }).catch((reason) => {
         if (!alive) return;
         toast.show({
@@ -11187,24 +11193,75 @@ export function Conversation(props: ConversationProps) {
     }
     inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
   });
+  const headerTitle = () =>
+    displayTitle() === null
+      ? tr('New conversation')
+      : displayTitle() || tr('Untitled conversation');
+  const homeRoom = () => permissions.snapshot()?.homeRoomSessionId;
+  const backToRoom = () =>
+    tr('Back to {name}', { name: permissions.snapshot()?.homeRoomTitle?.trim() || tr('Rooms') });
   const header = () => {
     return (
       <Header
         backToChat={reading() === 'trajectory' ? backToChat : undefined}
-        title={
-          displayTitle() === null
-            ? tr('New conversation')
-            : displayTitle() || tr('Untitled conversation')
-        }
+        title={headerTitle()}
         titleSlot={
-          hasFamilyParent() ? (
+          homeRoom() ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0, gap: 4 }}>
+              <If when={props.openHomeRoom}>
+                <Button
+                  accessibilityLabel={backToRoom()}
+                  onPress={() => props.openHomeRoom!(homeRoom()!)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    minWidth: 0,
+                    flexShrink: 1,
+                  }}
+                  surface="subtle"
+                >
+                  <Icon name="back" size={14} color={C.secondary} />
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      flexShrink: 1,
+                      color: C.secondary,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {backToRoom()}
+                  </Text>
+                </Button>
+              </If>
+              <Text
+                style={{
+                  minWidth: 0,
+                  flexShrink: 1,
+                  color: C.text,
+                  fontWeight: fontWeights.medium,
+                  numberOfLines: 1,
+                }}
+              >
+                {headerTitle()}
+              </Text>
+              <IconButton
+                compact
+                icon="conversation"
+                label={tr('Move to Conversations')}
+                disabled={familyActionsDisabled() || archived()}
+                onPress={() =>
+                  handleFamilyAction(
+                    sessionActionTarget(permissions.snapshot()!),
+                    'move_to_conversations',
+                  )
+                }
+              />
+            </View>
+          ) : hasFamilyParent() ? (
             <SessionFamilyBreadcrumb
               sessionId={sessionId}
-              title={() =>
-                displayTitle() === null
-                  ? tr('New conversation')
-                  : displayTitle() || tr('Untitled conversation')
-              }
+              title={headerTitle}
               parent={() => familyParent()!}
               siblings={familySiblings}
               onOpenChange={(next) => familySiblingsOpen.set(next)}

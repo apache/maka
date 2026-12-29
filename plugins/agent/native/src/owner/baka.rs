@@ -2785,6 +2785,8 @@ impl Owner {
         ];
         let create = Create {
             baka_work_mode: None,
+            home_room: None,
+            guest_agent: false,
             layout: None,
             host_capabilities: Default::default(),
             incognito: false,

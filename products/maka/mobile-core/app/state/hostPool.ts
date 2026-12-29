@@ -135,7 +135,7 @@ export function clearPendingDeepLink() {
 }
 
 // Inline notices & transient feedback toast.
-const toastMessage = signal<string | null>(null);
+const toast = signal<{ message: string; undo?: () => void } | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Per-host connection check status (for DeviceDetailScreen).
@@ -171,7 +171,8 @@ export const currentPendingTicket = () => pendingTicket();
 export const currentDeviceLabel = () => pendingDeviceLabel();
 export const isPairingBusy = () => pairingBusy();
 export const currentPairingError = () => pairingError();
-export const currentToastMessage = () => toastMessage();
+export const currentToastMessage = () => toast()?.message;
+export const toastUndo = () => toast()?.undo;
 
 export function hostConnectionState(rootId: string): HostConnectionState {
   const connections = snapshot()?.connections;
@@ -319,17 +320,15 @@ export function hostCheckMessage(rootId: string): string | null {
   return hostCheckStatus()[rootId] ?? null;
 }
 
-export function showToast(message: string) {
+export function showToast(message: string, undo?: () => void) {
   if (toastTimer) clearTimeout(toastTimer);
-  toastMessage.set(message);
-  toastTimer = setTimeout(() => {
-    toastMessage.set(null);
-  }, 3200);
+  toast.set({ message, undo });
+  toastTimer = setTimeout(dismissToast, undo ? 6000 : 3200);
 }
 
 export function dismissToast() {
   if (toastTimer) clearTimeout(toastTimer);
-  toastMessage.set(null);
+  toast.set(null);
 }
 
 export function selectScope(scope: string | null) {

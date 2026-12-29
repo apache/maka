@@ -5319,5 +5319,13 @@
   "Stage": "워크스페이스",
   "Toggle right panel": "오른쪽 패널 전환",
   "Appearance…": "모양…",
-  "Start over…": "처음부터 다시 시작…"
+  "Start over…": "처음부터 다시 시작…",
+  "This agent will run with full access.": "이 에이전트는 전체 접근 권한으로 실행됩니다.",
+  "Move to Conversations": "대화로 이동",
+  "Moved “{title}” to Conversations": "‘{title}’을(를) 대화로 이동했습니다",
+  "Also archive this agent": "이 에이전트도 보관",
+  "Keep room agents in Conversations": "방 전용 에이전트를 대화에 유지",
+  "Room agents that will also be deleted ({count})": "방 전용 에이전트 {count}개도 삭제됩니다.",
+  "Others collaborating in this room ({count})": "이 방에서 다른 사용자 {count}명이 협업 중입니다.",
+  "Deleting rooms keeps agents outside this selection.": "방을 삭제해도 선택하지 않은 에이전트는 유지됩니다."
 }

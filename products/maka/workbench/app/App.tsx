@@ -2003,9 +2003,30 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: Selection, anchor?: RecallAnchor) => {
+  const openScoped = async (
+    ref: Selection,
+    anchor?: RecallAnchor,
+    homeRoomSessionId?: string | null,
+  ) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
+    if (
+      homeRoomSessionId &&
+      ref.sessionId &&
+      !terminal &&
+      workbenchLayout(sidebarWidth(), 0, false).sideLimit > 0
+    ) {
+      if (
+        !(await openSessionOn(ref.rootId, homeRoomSessionId, { kind: 'room', generation })) ||
+        !current()
+      )
+        return false;
+      const beside = roomWorkspace()?.openBeside;
+      if (beside) {
+        beside(ref.sessionId, anchor);
+        return true;
+      }
+    }
     const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
@@ -3301,9 +3322,9 @@ function App(
       computerFilter.set(next);
       if (next !== null) chooseTarget(next);
     },
-    openSession: (ref) => {
+    openSession: (ref, homeRoomSessionId) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
-      void openScoped(ref);
+      void openScoped(ref, undefined, homeRoomSessionId);
     },
     newConversationOn: (targetId, nextCheckout) => {
       if (isCompactViewport() || menuOpen()) setSidebarExpanded(false);
@@ -4339,7 +4360,7 @@ function App(
             fleet={fleet}
             initialRootId={shellSearch()!}
             origin={null}
-            open={(_, target) => openScoped(target.ref, target.anchor)}
+            open={(_, target) => openScoped(target.ref, target.anchor, target.homeRoomSessionId)}
             close={() => shellSearch.set(null)}
           />
         </If>

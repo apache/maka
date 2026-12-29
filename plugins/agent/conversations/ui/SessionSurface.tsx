@@ -3615,14 +3615,15 @@ export function createConversationUi(
       }
     });
   };
-  if (!side)
-    effect(() => {
-      const owner = handle();
-      if (!owner) return;
-      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
-      if (anchor)
-        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
-    });
+  effect(() => {
+    const owner = handle();
+    if (!owner) return;
+    const anchor = side
+      ? shell()?.takeRecallAnchor?.(owner.sessionId)
+      : effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+    if (anchor)
+      untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+  });
   const rawBakaOpenChoices = computed<readonly BakaOpenChoiceLike[]>(() => {
     const fromHead = notificationBakaHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.bakaStates().get(host.rootId)?.openChoices ?? [];
@@ -5519,6 +5520,16 @@ export function createConversationUi(
                     openSessionHere={(sessionId) => {
                       void shell()?.openSession(sessionId).catch(report);
                     }}
+                    openHomeRoom={
+                      side || !effectiveFleet()
+                        ? undefined
+                        : (sessionId) =>
+                            effectiveFleet()?.openSession({
+                              rootId: host.rootId,
+                              sessionId,
+                              kind: 'room',
+                            })
+                    }
                     focusComposer={focusComposer}
                     stopAction={stopAction}
                     restartBaka={restartBaka}
@@ -5957,8 +5968,14 @@ export function createConversationUi(
                 registerLeaveGuard={(guard) => {
                   automationsLeaveGuard = guard;
                 }}
-                openConversation={(id) => {
-                  void commitSelectBrowsed(id, selected());
+                openConversation={(id, homeRoomSessionId) => {
+                  const fleet = effectiveFleet();
+                  if (homeRoomSessionId && fleet)
+                    fleet.openSession(
+                      { rootId: host.rootId, sessionId: id, kind: 'agent' },
+                      homeRoomSessionId,
+                    );
+                  else void commitSelectBrowsed(id, selected());
                 }}
               />
             </If>
@@ -6016,9 +6033,15 @@ export function createConversationUi(
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>
-                        target.ref.rootId === host.rootId && target.ref.kind === 'agent'
+                        target.ref.rootId === host.rootId &&
+                        target.ref.kind === 'agent' &&
+                        (!target.homeRoomSessionId || !effectiveFleet()?.recall)
                           ? openRecalled(current.instance, origin, target)
-                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                          : effectiveFleet()!.recall!.open(
+                              target.ref,
+                              target.anchor,
+                              target.homeRoomSessionId,
+                            )
                       }
                       onImport={() => {
                         closeOverlay(current.instance);

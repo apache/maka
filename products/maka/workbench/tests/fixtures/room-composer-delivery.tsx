@@ -115,6 +115,7 @@ const idleStream = () => ({
 });
 
 const GUEST_ROOM = {
+  activity: 'idle' as const,
   sessionId: 'joined_room_1',
   membershipId: 'm_guest_1',
   title: 'Shared Room',

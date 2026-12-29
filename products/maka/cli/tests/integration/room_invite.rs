@@ -825,6 +825,28 @@ async fn room_cli_invite_join_leave() {
         assert_eq!(entry["membershipId"], joined["membershipId"]);
         if binding.contains(&"--new-role") {
             assert_eq!(room_cli(&b, &args).await, joined);
+            let detail = agent(
+                &guest,
+                "observe",
+                json!({"sessionId":entry["localSessionId"]}),
+            )
+            .await;
+            assert_eq!(
+                detail["session"]["homeRoom"]["membershipId"],
+                joined["membershipId"]
+            );
+            assert_eq!(
+                detail["session"]["permissions"]["access"],
+                "danger_full_access"
+            );
+        } else if binding.contains(&"--session") {
+            let detail = agent(
+                &guest,
+                "observe",
+                json!({"sessionId":entry["localSessionId"]}),
+            )
+            .await;
+            assert!(detail["session"].get("homeRoom").is_none());
         }
         assert_eq!(
             room_cli(&b, &["leave", joined[key].as_str().unwrap()]).await,
@@ -3840,6 +3862,130 @@ async fn agent_reply(
             other => Err(format!("{other:?}")),
         },
         other => Err(format!("{other:?}")),
+    }
+}
+
+#[tokio::test]
+async fn guest_agent_is_room_scoped_until_leave_and_archives_only_on_request() {
+    use crate::host_support::Host as Process;
+
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (home, _) = first.ready().await.unwrap();
+    let (guest, _) = second.ready().await.unwrap();
+    for archive in [false, true] {
+        let room = agent(
+            &home,
+            "create",
+            json!({
+                "kind":"room", "title":"Planning", "labels":[],
+                "workspace":{"kind":"directory","path":a.workspace}
+            }),
+        )
+        .await;
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 120_000;
+        let invite = agent(&home, "createRoomInvite", json!({
+            "sessionId":room["session"]["id"], "mode":"collaborate","maxUses":1,"expiresAtMs":expires
+        })).await;
+        let created = agent(
+            &guest,
+            "create",
+            json!({
+                "title":"Local agent","labels":[], "guestAgent":true,
+                "workspace":{"kind":"directory","path":b.workspace}
+            }),
+        )
+        .await;
+        let id = &created["session"]["id"];
+        assert_eq!(
+            created["session"]["permissions"]["access"],
+            "danger_full_access"
+        );
+        let joined = agent(
+            &guest,
+            "joinRoom",
+            json!({
+                "uri":invite["uri"],"name":"Ada","sessionId":id,"newAgent":true
+            }),
+        )
+        .await;
+        let observed = agent(&guest, "observe", json!({"sessionId":id})).await;
+        assert_eq!(
+            observed["session"]["homeRoom"],
+            json!({
+                "kind":"joined","membershipId":joined["membershipId"]
+            })
+        );
+        assert_eq!(
+            observed["session"]["homeRoomSessionId"],
+            joined["sessionId"]
+        );
+        let listed = async |filter: &str| {
+            let page = agent(
+                &guest,
+                "list",
+                json!({
+                    "kind":"agent","filter":filter,"rootsOnly":true,"position":{"kind":"start"}
+                }),
+            )
+            .await;
+            page["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == *id)
+        };
+        assert!(!listed("all").await);
+        let status = async || agent(&guest, "joinedRooms", json!({})).await["rooms"][0].clone();
+        assert_eq!(status().await["canArchiveAgent"], true);
+        if archive {
+            let local = agent(
+                &guest,
+                "create",
+                json!({
+                    "kind":"room","title":"Also here","labels":[],
+                    "workspace":{"kind":"directory","path":b.workspace}
+                }),
+            )
+            .await;
+            let member = async |kind: &str| {
+                agent(&guest, "roomManage", json!({
+                "sessionId":local["session"]["id"],"action":{"kind":kind,"memberSessionIds":[id]}
+            })).await
+            };
+            assert_eq!(member("add_members").await["added"], json!([id]));
+            assert!(status().await.get("canArchiveAgent").is_none());
+            let refused = agent_reply(
+                &guest,
+                "leaveRoom",
+                json!({
+                    "sessionId":joined["sessionId"], "archiveAgent":true
+                }),
+            )
+            .await;
+            assert!(refused.is_err(), "{refused:?}");
+            assert_eq!(status().await["membershipId"], joined["membershipId"]);
+            assert!(!listed("archived").await);
+            assert_eq!(member("remove_members").await["removed"], json!([id]));
+            assert_eq!(status().await["canArchiveAgent"], true);
+        }
+        let left = agent(
+            &guest,
+            "leaveRoom",
+            json!({
+                "sessionId":joined["sessionId"],"archiveAgent":archive
+            }),
+        )
+        .await;
+        assert_eq!(left, true);
+        assert_eq!(listed("all").await, !archive);
+        assert_eq!(listed("archived").await, archive);
     }
 }
 

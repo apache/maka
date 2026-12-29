@@ -28,6 +28,7 @@ import {
   withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
+import { workspaceSessions } from '../app/sessionNesting.ts';
 
 function makeProject(id, name = id) {
   return { reference: { id }, archived: false, name };
@@ -44,6 +45,33 @@ function makeSession(id, overrides = {}) {
     ...overrides,
   };
 }
+
+test('room agents stay reachable in Needs you without adding chats or unread badges', () => {
+  const homeRoom = { kind: 'local', roomSessionId: 'room' };
+  const sessions = [
+    makeSession('local', { homeRoom, groupId: 'group' }),
+    makeSession('guest', { homeRoom: { kind: 'joined', membershipId: 'membership' } }),
+    makeSession('pinned', { homeRoom, pinned: true }),
+    makeSession('existing'),
+    makeSession('revoked', { homeRoom: null }),
+  ].map((s) => ({ ...s, activity: 'waiting', hasUnread: true, tailMessageId: 'message' }));
+  const ids = (rows) => rows.map((s) => s.id);
+  assert.deepEqual(ids(workspaceSessions(sessions, null, 'all', true)), [
+    'pinned',
+    'existing',
+    'revoked',
+  ]);
+  assert.deepEqual(ids(workspaceSessions(sessions, null, 'needs_you', true)), [
+    'local',
+    'guest',
+    'pinned',
+    'existing',
+    'revoked',
+  ]);
+  const unread = collectUnread(sessions, null);
+  assert.equal(unread.count, 3);
+  assert.deepEqual(ids(unread.sessions), ['pinned', 'existing', 'revoked']);
+});
 
 test('collectUnread aligns badge count with non-archived sessions and Baka outbox', () => {
   const sessions = [

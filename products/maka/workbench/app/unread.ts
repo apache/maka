@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { descendsFrom } from './sessionNesting.ts';
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import { descendsFrom, hiddenInConversations } from './sessionNesting.ts';
 
 export type UnreadSessionLike = {
   id: string;
@@ -27,6 +28,7 @@ export type UnreadSessionLike = {
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;
+  homeRoom?: AgentSession['homeRoom'];
   groupId?: string | null;
   activity?: 'idle' | 'working' | 'waiting';
 };
@@ -104,7 +106,7 @@ export function collectUnread<T extends UnreadSessionLike>(
     : undefined;
   const unreadSessions: T[] = [];
   for (const session of list) {
-    if (session.archived) continue;
+    if (session.archived || hiddenInConversations(session)) continue;
     if (isBakaFamilySession(session, bakaSessionId, parents)) continue;
     if (
       session.parentSessionId != null &&
