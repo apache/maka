@@ -11743,6 +11743,7 @@ export function Conversation(props: ConversationProps) {
               ref={list}
               onLayout={({ bounds: frame }) => {
                 historyEnd.onLayout(frame.size);
+                fillReadingViewport();
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
@@ -11760,17 +11761,14 @@ export function Conversation(props: ConversationProps) {
               initialScrollAtEnd={!opensAwayFromTail}
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
               onLoadMoreAtStart={prefetchOlder}
-              onScrollDragStart={({ offset }) => {
+              onScrollDragStart={() => {
                 cancelPendingChoiceJump();
                 cancelPendingRestore();
                 stopPlacing();
                 turnToc.cancelPendingJump();
                 cancelNavigation();
                 historyScrollInput = 'dragging';
-                if (offset.y <= 1) {
-                  historyDirection = 'before';
-                  prefetchOlder();
-                }
+                historyDirection = null;
               }}
               onScrollEnd={({ offset }) => {
                 // Native scroll-end can arrive ahead of the last offset report.
@@ -11788,12 +11786,15 @@ export function Conversation(props: ConversationProps) {
                   cancelNavigation();
                   if (event.intent === 'scroll') {
                     if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';
-                    historyDirection = (event.delta ?? 0) > 0 ? 'after' : 'before';
-                    if (event.delta === undefined || event.delta < 0) deferOlderUntilScroll = false;
-                    if (nearHistoryStart()) prefetchOlder();
-                    if (nearHistoryEnd()) prefetchNewer();
-                    // At the edge, further downward input may leave the offset unchanged.
-                    if ((event.delta ?? 0) > 0) resumeHistoryAtEnd(historyEnd.offset);
+                    if (event.delta === undefined || event.delta === 0) return;
+                    historyDirection = event.delta > 0 ? 'after' : 'before';
+                    if (historyDirection === 'before') {
+                      deferOlderUntilScroll = false;
+                      if (nearHistoryStart()) prefetchOlder();
+                    } else {
+                      if (nearHistoryEnd()) prefetchNewer();
+                      resumeHistoryAtEnd(historyEnd.offset);
+                    }
                   } else if (atHistoryTail()) {
                     followLatestActivity();
                     resumeHistoryFollowing();

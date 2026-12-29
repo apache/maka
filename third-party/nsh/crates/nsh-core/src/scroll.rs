@@ -2382,6 +2382,18 @@ pub fn wheel_line(
     point(axis(delta.x, line.x), axis(delta.y, line.y))
 }
 
+fn scroll_intent(host: &impl ScrollHost, delta: f32) {
+    if delta != 0.0 && host.listens(EventKind::ScrollIntent) {
+        host.event(
+            EventKind::ScrollIntent,
+            EventPayload::Map(vec![
+                ("intent", crate::PayloadValue::Str("scroll".into())),
+                ("delta", crate::PayloadValue::Number(delta.into())),
+            ]),
+        );
+    }
+}
+
 fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_glide::Notches>) {
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
@@ -2403,7 +2415,7 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_
     let notches = notches.filter(|_| !gesture);
     let smooth = notches.is_some();
     let now = host.now();
-    let Some((to, total, glide)) = host.scroll(|s, size| {
+    let Some((to, total, glide, intent)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(dx, dy)
@@ -2415,7 +2427,8 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_
             // Vertical wheels scroll horizontal views too.
             Offset::new(dy, 0.0)
         };
-        let total = total + d.along(s.horizontal);
+        let delta = d.along(s.horizontal);
+        let total = total + delta;
         let pos = s.pos();
         // Past an edge (the refresh space) wheels only move back.
         let stop = |from: Offset, d: Offset| {
@@ -2437,7 +2450,7 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_
                 now,
                 |from, d| stop(from.into(), d.into()).into(),
             );
-            return (to.into(), total, glide);
+            return (to.into(), total, glide, delta);
         }
         // A smooth wheel's notches add up from where the last one pointed,
         // not from where its glide has got to.
@@ -2451,10 +2464,12 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_
             Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
             _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
         };
-        (to, total, glide)
+        let intent = if gesture && to != pos { 0.0 } else { delta };
+        (to, total, glide, intent)
     }) else {
         return;
     };
+    scroll_intent(host, intent);
     set_phase(
         host,
         Phase::Wheel {
@@ -2548,11 +2563,11 @@ pub fn wheel_step(host: &impl ScrollHost, delta: Point<Points>) {
         if pos < min - 0.5 || pos > max + 0.5 {
             return None;
         }
-        Some((s.goal() + d).clamp(min, max))
+        Some(((s.goal() + d).clamp(min, max), d))
     }) else {
         return;
     };
-    let Some(to) = target else {
+    let Some((to, d)) = target else {
         wheel(host, delta);
         return;
     };
@@ -2560,6 +2575,7 @@ pub fn wheel_step(host: &impl ScrollHost, delta: Point<Points>) {
         // A touchpad's scroll is going on: it keeps the view.
         return;
     }
+    scroll_intent(host, d);
     let goal = host.scroll(|s, _| s.goal()).unwrap_or(to);
     if (to - goal).abs() < 0.5 {
         // Headed there already (at an edge): nothing changes.
@@ -2687,16 +2703,21 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         m => m,
     };
     let to = key_target(moved, base, viewport, min, max);
-    if host.listens(EventKind::ScrollIntent) {
-        let intent = match m {
-            KeyMove::Start => "start",
-            KeyMove::End => "end",
-            _ => "scroll",
-        };
-        host.event(
-            EventKind::ScrollIntent,
-            EventPayload::Map(vec![("intent", crate::PayloadValue::Str(intent.into()))]),
-        );
+    match moved {
+        KeyMove::Points(d) => scroll_intent(host, d.0),
+        KeyMove::Pages(n) => scroll_intent(host, n * (viewport * KEY_PAGE).max(KEY_LINE.0)),
+        KeyMove::Start | KeyMove::End if host.listens(EventKind::ScrollIntent) => {
+            let intent = if matches!(moved, KeyMove::Start) {
+                "start"
+            } else {
+                "end"
+            };
+            host.event(
+                EventKind::ScrollIntent,
+                EventPayload::Map(vec![("intent", crate::PayloadValue::Str(intent.into()))]),
+            );
+        }
+        _ => {}
     }
     interrupt(host);
     // Home and End from far away jump: an animation would fly through
@@ -3893,6 +3914,7 @@ mod tests {
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
+        intents: std::cell::RefCell<Vec<f64>>,
         settles: std::cell::Cell<u32>,
         viewport: std::cell::Cell<Size<Points>>,
     }
@@ -3910,6 +3932,7 @@ mod tests {
                 reports: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
+                intents: Default::default(),
                 settles: std::cell::Cell::new(0),
                 viewport: std::cell::Cell::new(sz(300.0, 500.0)),
             }
@@ -3934,7 +3957,18 @@ mod tests {
         fn listens(&self, _: EventKind) -> bool {
             true
         }
-        fn event(&self, kind: EventKind, _: EventPayload) {
+        fn event(&self, kind: EventKind, payload: EventPayload) {
+            if kind == EventKind::ScrollIntent
+                && let EventPayload::Map(fields) = payload
+            {
+                for (name, value) in fields {
+                    if name == "delta"
+                        && let crate::PayloadValue::Number(d) = value
+                    {
+                        self.intents.borrow_mut().push(d);
+                    }
+                }
+            }
             self.events.borrow_mut().push(kind);
         }
         fn report(&self, offset: Point<Points>, _: u32) {
@@ -4222,6 +4256,22 @@ mod tests {
             host.state.borrow().live.phase,
             Phase::Animate { .. }
         ));
+    }
+
+    #[test]
+    fn scroll_intent_preserves_direction_when_the_offset_cannot_change() {
+        let host = TestHost::new(scroll_state((300.0, 500.0), false));
+        wheel_step(&host, pt(0.0, -48.0));
+        wheel(&host, pt(0.0, 12.0));
+        wheel_begin(&host);
+        wheel(&host, pt(0.0, -3.0));
+        wheel_settle(&host);
+        key_scroll(&host, KeyMove::Pages(1.0), false);
+        let intents = host.intents.borrow();
+        assert_eq!(intents.len(), 4);
+        assert_eq!(intents[..3], [-48.0, 12.0, -3.0]);
+        assert!(intents[3] > 0.0);
+        assert_eq!(host.state.borrow().y.0, 0.0);
     }
 
     #[test]

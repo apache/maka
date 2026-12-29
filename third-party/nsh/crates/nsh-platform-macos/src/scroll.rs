@@ -4503,12 +4503,13 @@ pub(crate) fn key_scroll(
             max.along(axis),
         ),
     );
-    let intent = match m {
-        KeyMove::Start => "start",
-        KeyMove::End => "end",
-        _ => "scroll",
+    let (intent, delta) = match m {
+        KeyMove::Start => ("start", None),
+        KeyMove::End => ("end", None),
+        KeyMove::Points(d) => ("scroll", Some(d)),
+        KeyMove::Pages(n) => ("scroll", Some(n * (viewport * KEY_PAGE).max(KEY_LINE))),
     };
-    scroll_intent(surface, &view, intent, None);
+    scroll_intent(surface, &view, intent, delta);
     interrupt(surface, &view);
     let doc_edge = !axis
         && matches!(m, KeyMove::Start | KeyMove::End)
