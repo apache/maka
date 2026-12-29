@@ -65,6 +65,7 @@ import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
   hostQuery,
+  hasAgentEndpoint,
   watchHost,
   type AgentHistoryChunk,
   type AgentObservation,
@@ -132,6 +133,11 @@ import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
+  changeHostBakaWorkItem,
+  hostBakaWorkError,
+  hostBakaWorkItemForSession,
+  hostBakaWorkItems,
+  isKnownHostBakaSession,
   markHostBakaRead,
   markSessionRead,
   bakaChoices,
@@ -140,6 +146,16 @@ import {
   watchSideQuestions,
   type ScopedSession,
 } from '../../state/sessions';
+import {
+  canAdoptSession,
+  groupBakaWorkItems,
+  insertWorkMemberReferenceDraft,
+  isWorkActionDisabled,
+  showManualBadge,
+  sortWorkMembers,
+  workMemberMenuId,
+  workMemberStatusKey,
+} from '../../state/bakaWorkItems';
 import {
   createSideDraft,
   sideDraftAnchor,
@@ -283,10 +299,15 @@ import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
 import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
-import { insertWorkerReferenceDraft } from '../../../../workbench/app/bakaWorkerStatus';
+
 import { BakaPrompts } from './BakaPrompts';
-import { BakaTaskButton, ChatFamily, type FamilyTarget } from './ChatFamily';
-import { activeTaskRows } from './familyRows';
+import {
+  BakaTaskButton,
+  BakaWorkSheet,
+  bakaWorkActionMenuItems,
+  performBakaWorkAction,
+} from './BakaWorkSheet';
+import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { finishOnPrepend, scrollingSelectionStroke, scrollViewport } from './selectionStroke';
@@ -928,7 +949,16 @@ export function ChatScreen(
 
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const side = () => !!session().branch?.side;
-  const supportsFamily = () => !pending && !ctrl.isRoom() && activeHostInfo(rootId) != null;
+  const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
+  const isBaka = computed(
+    () =>
+      ctrl.isBaka() ||
+      scopedBakas().some(
+        (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
+      ),
+  );
+  const supportsFamily = () =>
+    !pending && !ctrl.isRoom() && !isBaka() && activeHostInfo(rootId) != null;
   const familyEnabled = computed(() => supportsFamily() && props.active());
   const childrenCatalog = watchRelatedSessions(
     rootId,
@@ -944,14 +974,8 @@ export function ChatScreen(
         session().parentSessionId || childrenCatalog.sessions()?.length || childrenCatalog.error(),
       ),
   );
-  const familyOpen = signal<'all' | 'active' | null>(null);
-  const taskGroup = computed(() =>
-    activeTaskRows(
-      props.bakaHome && !childrenCatalog.error() ? (childrenCatalog.sessions() ?? []) : [],
-      sessionId,
-    ),
-  );
-  const bakaTasks = () => taskGroup().rows;
+  const familyOpen = signal(false);
+  const workSheetOpen = signal(false);
   const resolvedTitle = () => {
     const title = session().title;
     return isBaka() && !title ? 'Baka' : title;
@@ -974,14 +998,111 @@ export function ChatScreen(
       return savedHosts().length > 1 ? tr('{name} Baka', { name: hostName() }) : 'Baka';
     return side() && showContext() ? resolvedTitle() : backTitle();
   };
-  const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
-  const isBaka = computed(
-    () =>
-      ctrl.isBaka() ||
-      scopedBakas().some(
-        (entry) => entry.host.rootId === rootId && entry.outbox?.sessionId === sessionId,
-      ),
+  const bakaWork = computed(() => {
+    if (!isBaka()) return [];
+    const snapshot = hostBakaWorkItems(rootId);
+    return snapshot?.sessionId === sessionId ? snapshot.items : [];
+  });
+  const workGroups = computed(() => groupBakaWorkItems(bakaWork()));
+  const workMatch = computed(() =>
+    !pending && !isBaka() && !ctrl.isRoom()
+      ? hostBakaWorkItemForSession(rootId, sessionId)
+      : undefined,
   );
+  const workMembers = computed(() => {
+    const match = workMatch();
+    return match && match.item.members.length > 1 ? sortWorkMembers(match.item.members) : [];
+  });
+  const workActionBusy = signal(false);
+  const manualWorkMode = () => {
+    const match = workMatch();
+    return !!match && showManualBadge(match.item, match.availability.hasActiveMember);
+  };
+  const workMenu = computed(() => {
+    const match = workMatch();
+    if (!match || session().archived) return { items: [], lookup: new Map() };
+    return bakaWorkActionMenuItems(
+      match.item,
+      activeHostInfo(match.managerRootId)?.generation,
+      { rootId, sessionId },
+      workActionBusy(),
+      undefined,
+      match.availability,
+    );
+  });
+  const canAdoptChat = computed(
+    () =>
+      !pending &&
+      !ctrl.isRoom() &&
+      canAdoptSession({
+        session: session(),
+        isBaka:
+          isBaka() ||
+          isKnownHostBakaSession(rootId, sessionId) ||
+          (!side() && !ctrl.nonBakaSession()),
+        hasBaka: hostBakaWorkItems(rootId)?.sessionId != null,
+        managed: !!workMatch(),
+        online: hostOnline(),
+      }),
+  );
+  const adoptActionId = () => `work-adopt:${session().revision}:${generation()}`;
+  const workMemberItems = computed(() =>
+    workMembers().map((member) => {
+      const statusKey = workMemberStatusKey(member);
+      const sameHost = member.rootId === rootId;
+      const host = sameHost ? undefined : hostById(member.rootId);
+      const conn = sameHost ? activeHostInfo(rootId) : activeHostInfo(member.rootId);
+      const online = sameHost
+        ? hostOnline() && hasAgentEndpoint(conn)
+        : !!host && hasAgentEndpoint(conn);
+      const hostTag = sameHost
+        ? undefined
+        : host
+          ? !conn
+            ? host.hostName + ' · ' + tr('Offline')
+            : hasAgentEndpoint(conn)
+              ? host.hostName
+              : host.hostName + ' · ' + tr('Unavailable')
+          : tr('Unavailable');
+      return {
+        id: workMemberMenuId(member.rootId, member.sessionId),
+        rootId: member.rootId,
+        sessionId: member.sessionId,
+        disabled: !online,
+        label: [member.title, hostTag, statusKey ? tr(statusKey) : undefined]
+          .filter(Boolean)
+          .join(' · '),
+        checked: sameHost && member.sessionId === sessionId,
+      };
+    }),
+  );
+  const workMemberBadge = () => {
+    const members = workMembers();
+    if (members.length < 2) return '';
+    const idx = members.findIndex(
+      (member) => member.rootId === rootId && member.sessionId === sessionId,
+    );
+    return formatCount((idx >= 0 ? idx : 0) + 1) + '/' + formatCount(members.length);
+  };
+  const switchWorkMember = (
+    target: { rootId: string; sessionId: string; disabled?: boolean } | undefined,
+  ) => {
+    if (!target || target.disabled || (target.rootId === rootId && target.sessionId === sessionId))
+      return;
+    if (
+      target.rootId !== rootId &&
+      (!hostById(target.rootId) || !hasAgentEndpoint(activeHostInfo(target.rootId)))
+    ) {
+      showToast(tr('Unavailable'));
+      return;
+    }
+    props.onFamily?.({
+      kind: 'member',
+      rootId: target.rootId,
+      id: target.sessionId,
+      replace: true,
+    });
+  };
   const assistantName = () => (isBaka() ? 'Baka' : 'Maka');
   const subtitleLine = () =>
     resolveChatSubtitleLine({
@@ -990,6 +1111,7 @@ export function ChatScreen(
       mainChatTitle: props.mainChat?.session.title,
       side: side(),
       isBaka: isBaka(),
+      manualLabel: manualWorkMode() ? tr('Manual') : undefined,
       hostName: hostName(),
       workspacePath: session().workspace?.path,
       multiHost: !props.bakaHome && savedHosts().length > 1,
@@ -1121,10 +1243,10 @@ export function ChatScreen(
     inputRef.insertText(insertion.insert);
     return insertion.value;
   };
-  const referenceTask = (task: AgentSession) => {
+  const referenceTask = (task: { id: string; title: string; rootId: string }) => {
     if (
       !props.active() ||
-      !props.bakaHome ||
+      !isBaka() ||
       !hostOnline() ||
       session().archived ||
       !inputRef ||
@@ -1135,7 +1257,12 @@ export function ChatScreen(
     )
       return;
     const source = composerSource();
-    const { next, inserted } = insertWorkerReferenceDraft(source, task);
+    const rootName = task.rootId !== rootId ? hostById(task.rootId)?.hostName : undefined;
+    const { next, inserted } = insertWorkMemberReferenceDraft(
+      source,
+      { ...task, rootName },
+      rootId,
+    );
     const end = composerText().length;
     inputRef.focus();
     if (inserted) insertComposer({ start: end, end }, next.slice(source.length));
@@ -1990,6 +2117,7 @@ export function ChatScreen(
     !tocOpen() &&
     !goalOpen() &&
     !familyOpen() &&
+    !workSheetOpen() &&
     !sideList() &&
     !thinkingOpen() &&
     !composerSheet() &&
@@ -2196,6 +2324,7 @@ export function ChatScreen(
     !picker() &&
     !goalOpen() &&
     !familyOpen() &&
+    !workSheetOpen() &&
     !sideList() &&
     !thinkingOpen() &&
     !detailsOpen() &&
@@ -2460,6 +2589,7 @@ export function ChatScreen(
       !composerSheet() &&
       !detailsOpen() &&
       !familyOpen() &&
+      !workSheetOpen() &&
       !goalOpen(),
     input: () => inputRef,
     display,
@@ -3096,7 +3226,33 @@ export function ChatScreen(
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
-        ...(familyAvailable()
+        ...(isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId))
+          ? [
+              {
+                id: 'baka-work',
+                label:
+                  workGroups().needsYou > 0
+                    ? tr('{title} · {count} needs you', {
+                        title: tr('Tasks'),
+                        count: formatCount(workGroups().needsYou),
+                      })
+                    : tr('Tasks'),
+                icon: 'checklist',
+              },
+            ]
+          : []),
+        ...(canAdoptChat()
+          ? [
+              {
+                id: adoptActionId(),
+                label: tr('Hand to Baka'),
+                icon: 'arrow.turn.up.right',
+                disabled: workActionBusy(),
+              },
+            ]
+          : []),
+        ...workMenu().items,
+        ...(!isBaka() && familyAvailable()
           ? [
               {
                 id: 'family',
@@ -3202,6 +3358,36 @@ export function ChatScreen(
     }
     if (id === 'select-messages') return startSelecting();
     if (id.startsWith('restart-baka:')) return void restartBaka(id);
+    if (id === 'baka-work') {
+      if (isBaka() && (workGroups().total > 0 || !!hostBakaWorkError(rootId)))
+        workSheetOpen.set(true);
+      return;
+    }
+    if (id === adoptActionId()) {
+      if (workActionBusy()) return;
+      const epoch = generation();
+      workActionBusy.set(true);
+      void changeHostBakaWorkItem(
+        rootId,
+        { kind: 'adopt', rootId, sessionId, mode: 'delegated' },
+        epoch,
+      )
+        .catch((cause) => showToast(cause instanceof Error ? cause.message : String(cause)))
+        .finally(() => workActionBusy.set(false));
+      return;
+    }
+    if (workMenu().lookup.has(id)) {
+      const match = workMatch();
+      const action = workMenu().lookup.get(id)!;
+      if (!match || workActionBusy() || isWorkActionDisabled(action)) return;
+      workActionBusy.set(true);
+      void performBakaWorkAction(
+        match.managerRootId,
+        activeHostInfo(match.managerRootId)?.generation,
+        action,
+      ).finally(() => workActionBusy.set(false));
+      return;
+    }
     closeSearch();
     if (id.startsWith('child:')) {
       const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
@@ -3218,7 +3404,7 @@ export function ChatScreen(
         computer.set(computer() ? null : previewRun());
         return;
       case 'family':
-        if (familyAvailable()) familyOpen.set('all');
+        if (!isBaka() && familyAvailable()) familyOpen.set(true);
         return;
       case 'fork':
         return fork(null);
@@ -3307,6 +3493,22 @@ export function ChatScreen(
                     },
                   ]
                 : []),
+            ...(workMembers().length > 1 && props.onFamily
+              ? [
+                  {
+                    key: 'work-members',
+                    symbol: 'person.2',
+                    title: workMemberBadge(),
+                    label: tr('Switch conversation'),
+                    menu: workMemberItems().map((entry) => ({
+                      label: entry.label,
+                      checked: entry.checked,
+                      disabled: entry.disabled,
+                      onSelect: () => switchWorkMember(entry),
+                    })),
+                  },
+                ]
+              : []),
             ...(canBringBack()
               ? [
                   {
@@ -3390,6 +3592,44 @@ export function ChatScreen(
         >
           <Icon name="folder" color={token('glass-accent')} size={20} />
         </Button>
+      </If>
+      <If when={workMembers().length > 1 && props.onFamily}>
+        <MenuButton
+          accessibilityLabel={tr('Switch conversation')}
+          title={tr('Switch conversation')}
+          items={workMemberItems().map(({ id, label, checked, disabled }) => ({
+            id,
+            label,
+            checked,
+            disabled,
+          }))}
+          onSelect={({ id }) =>
+            switchWorkMember(workMemberItems().find((entry) => entry.id === id))
+          }
+        >
+          <View
+            style={{
+              minWidth: spacing.rowMinHeight,
+              minHeight: spacing.rowMinHeight,
+              paddingHorizontal: 6,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 4,
+            }}
+          >
+            <Icon name="users" color={token('glass-accent')} size={17} />
+            <Text
+              style={{
+                ...type.caption,
+                fontVariant: ['tabular-nums'],
+                color: token('glass-accent'),
+              }}
+            >
+              {workMemberBadge()}
+            </Text>
+          </View>
+        </MenuButton>
       </If>
       <If when={canBringBack()}>
         <Button
@@ -4423,9 +4663,9 @@ export function ChatScreen(
       />
     );
 
-    const canShowBakaBar = () =>
-      !!props.bakaHome &&
-      familyEnabled() &&
+    const canShowBakaTasksBar = () =>
+      isBaka() &&
+      props.active() &&
       hostOnline() &&
       !selection.active() &&
       !searching() &&
@@ -4438,6 +4678,7 @@ export function ChatScreen(
       !dictation.active() &&
       !suggestions.visible() &&
       !dropHint();
+    const canShowBakaBar = () => !!props.bakaHome && canShowBakaTasksBar();
     const predictionVisible = signal(false);
     const showPins = () =>
       canShowBakaBar() &&
@@ -4446,7 +4687,7 @@ export function ChatScreen(
       canUsePinnedPrompts(ctrl.settledObservation()) &&
       !hasInteractions() &&
       !showLatest() &&
-      !bakaTasks().length &&
+      !workGroups().activeCount &&
       !hasContent() &&
       !predictionVisible();
     const pendingCount = () => choices().length + inlineInteractions().length;
@@ -4467,7 +4708,7 @@ export function ChatScreen(
       if (top + spacing.rowMinHeight > pageHeight() - transcriptBottom()) return 'down';
     });
     const showPending = () => !!pendingDirection();
-    const showTasks = () => canShowBakaBar() && !showPending() && bakaTasks().length > 0;
+    const showTasks = () => canShowBakaTasksBar() && !showPending() && workGroups().activeCount > 0;
     const pendingLabel = () =>
       tr('This chat: {count} awaiting your reply', { count: formatCount(pendingCount()) });
     const jumpToPending = () => {
@@ -5397,7 +5638,7 @@ export function ChatScreen(
             </Button>
           </If>
           <If when={showTasks()}>
-            <BakaTaskButton group={taskGroup()} onPress={() => familyOpen.set('active')} />
+            <BakaTaskButton groups={workGroups()} onPress={() => workSheetOpen.set(true)} />
           </If>
           <If when={hasChatSettings()}>
             <If when={props.bakaHome}>
@@ -5920,17 +6161,25 @@ export function ChatScreen(
             onClose={() => moving.set(null)}
           />
         </If>
+        <If when={workSheetOpen() && isBaka() && props.active()}>
+          <BakaWorkSheet
+            rootId={rootId}
+            groups={workGroups}
+            onOpenMember={(_item, member) =>
+              props.onFamily?.({ kind: 'member', rootId: member.rootId, id: member.sessionId })
+            }
+            onReference={(member, title) =>
+              referenceTask({ id: member.sessionId, rootId: member.rootId, title })
+            }
+            onClose={() => workSheetOpen.set(false)}
+          />
+        </If>
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
             rootId={rootId}
             session={session()}
             childrenCatalog={childrenCatalog}
-            sides={familyOpen() === 'all' && canBranch() ? sideCatalog : undefined}
-            tasks={
-              familyOpen() === 'active'
-                ? { group: taskGroup(), reference: referenceTask }
-                : undefined
-            }
+            sides={canBranch() ? sideCatalog : undefined}
             onOpenSide={openContextSide}
             onOpen={(target) => {
               // The picker row disappears with its sheet. Only children have a card on this page.
@@ -5938,7 +6187,7 @@ export function ChatScreen(
                 target.kind === 'session' && target.session.parentSessionId === sessionId;
               props.onFamily!(target, child ? contextSource('family') : undefined);
             }}
-            onClose={() => familyOpen.set(null)}
+            onClose={() => familyOpen.set(false)}
           />
         </If>
         <If when={canBranch() || sideDraft?.uncertain()}>

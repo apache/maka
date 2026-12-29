@@ -98,6 +98,10 @@ import {
   type JoinedRoom,
   scopedCatalogComplete,
   scopedSessionLoad,
+  changeHostBakaWorkItem,
+  hostBakaWorkItemForSession,
+  hostBakaWorkItems,
+  isKnownHostBakaSession,
   openHostBaka,
   markHostBakaRead,
   readRoom,
@@ -141,6 +145,13 @@ import {
   selectableChats,
   type Selection,
 } from './chatListSelection';
+import {
+  canAdoptSession,
+  enabledAccessibilityActions,
+  isWorkActionDisabled,
+  showManualBadge,
+} from '../../state/bakaWorkItems';
+import { bakaWorkActionMenuItems, performBakaWorkAction } from './BakaWorkSheet';
 import {
   animateEditing,
   ChatListSelectionBar,
@@ -621,15 +632,55 @@ function SessionRow(props: {
       });
   });
 
+  const workActionBusy = signal(false);
+  const workMatch = computed(() => hostBakaWorkItemForSession(rootId(), s().id));
+  const manualMode = () => {
+    const match = workMatch();
+    return !!match && showManualBadge(match.item, match.availability.hasActiveMember);
+  };
+  const adoptable = computed(() =>
+    canAdoptSession({
+      session: s(),
+      isBaka: isKnownHostBakaSession(rootId(), s().id),
+      hasBaka: hostBakaWorkItems(rootId())?.sessionId != null,
+      managed: !!workMatch(),
+      online: generation() !== undefined,
+    }),
+  );
+  const workMenu = computed(() => {
+    const match = workMatch();
+    if (!match || s().archived) return { items: [], lookup: new Map() };
+    return bakaWorkActionMenuItems(
+      match.item,
+      activeHostInfo(match.managerRootId)?.generation,
+      { rootId: rootId(), sessionId: s().id },
+      workActionBusy(),
+      undefined,
+      match.availability,
+    );
+  });
+
   // UIKit can deliver a selection after dismissal, when the mounted row has already changed.
-  const actionId = (action: 'archive' | 'restore' | 'delete') =>
+  const actionId = (action: 'archive' | 'restore' | 'delete' | 'adopt') =>
     `${action}:${s().revision}:${generation()}`;
   const archiveId = () => actionId(s().archived ? 'restore' : 'archive');
+  const adoptId = () => actionId('adopt');
   const actions = computed(() => {
     const { archived, pinned } = s();
     const items = archived
       ? [{ id: archiveId(), label: tr('Restore'), icon: 'arrow.uturn.backward' }]
       : [
+          ...(adoptable()
+            ? [
+                {
+                  id: adoptId(),
+                  label: tr('Hand to Baka'),
+                  icon: 'arrow.turn.up.right',
+                  disabled: workActionBusy(),
+                },
+              ]
+            : []),
+          ...workMenu().items,
           {
             id: 'pin',
             label: pinned ? tr('Unpin') : tr('Pin'),
@@ -651,7 +702,28 @@ function SessionRow(props: {
     else if (id === 'rename') props.onRequestRename(props.item);
     else if (id === actionId('delete')) props.onDelete(props.item);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
-    else showToast(tr('Refresh and try again.'));
+    else if (id === adoptId()) {
+      if (workActionBusy()) return;
+      const epoch = generation();
+      workActionBusy.set(true);
+      void changeHostBakaWorkItem(
+        rootId(),
+        { kind: 'adopt', rootId: rootId(), sessionId: s().id, mode: 'delegated' },
+        epoch,
+      )
+        .catch((cause) => showToast(cause instanceof Error ? cause.message : String(cause)))
+        .finally(() => workActionBusy.set(false));
+    } else if (workMenu().lookup.has(id)) {
+      const match = workMatch();
+      const action = workMenu().lookup.get(id)!;
+      if (!match || workActionBusy() || isWorkActionDisabled(action)) return;
+      workActionBusy.set(true);
+      void performBakaWorkAction(
+        match.managerRootId,
+        activeHostInfo(match.managerRootId)?.generation,
+        action,
+      ).finally(() => workActionBusy.set(false));
+    } else showToast(tr('Refresh and try again.'));
   };
 
   const statusKind = () => {
@@ -720,6 +792,8 @@ function SessionRow(props: {
       role="button"
       accessibilityLabel={[
         tr('Conversation: {title}', { title: s().title }),
+        workMatch() && 'Baka',
+        manualMode() && tr('Manual'),
         s().activity === 'waiting' && pendingLabel(),
         prompt(),
         unread(props.item) && tr('Unread'),
@@ -734,9 +808,7 @@ function SessionRow(props: {
         selected: checked() || highlighted(),
         disabled: disabled(),
       }}
-      accessibilityActions={
-        selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
-      }
+      accessibilityActions={selection.editing() ? [] : enabledAccessibilityActions(actions())}
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
       onPress={(event) => {
         if (disabled() || selection.suppressPress(event) || selection.dismiss()) return;
@@ -798,6 +870,9 @@ function SessionRow(props: {
           </If>
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
+          </If>
+          <If when={workMatch()}>
+            <Icon name="baka" color={token('muted-foreground')} size={14} />
           </If>
           <If when={s().activity === 'working' || s().activity === 'waiting' || workerRunning()}>
             <ThinkingMark
@@ -866,6 +941,11 @@ function SessionRow(props: {
               style={type.caption}
               surface="surface"
             />
+          </If>
+          <If when={manualMode()}>
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {tr('Manual')}
+            </Text>
           </If>
           <If when={s().kind === 'room' && s().activity === 'idle'}>
             <Text style={{ ...type.caption, color: token('primary') }}>{tr('Room')}</Text>

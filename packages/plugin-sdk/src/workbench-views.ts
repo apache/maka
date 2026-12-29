@@ -449,8 +449,17 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
   'maka.conversations.preview',
 );
 
+export interface RoomNavigationLayout {
+  contentHeight?: () => number | undefined;
+  contentStyle?: () => Record<string, unknown> | undefined;
+  scrollbarInset?: () => { left?: number; right?: number } | undefined;
+  listMarginEnd?: number;
+}
+
 export interface RoomWorkspaceHandle<Element = unknown> {
-  navigation(): Element;
+  navigation(layout?: RoomNavigationLayout): Element;
+  navigationExpanded?(): boolean;
+  navigationContentHeight?(): number;
   sides(): readonly { render(): Element }[];
   closeSide(): void;
   preferredSide(): number;

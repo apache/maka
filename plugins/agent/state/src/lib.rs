@@ -33,6 +33,7 @@ pub mod interactions;
 pub mod memory;
 mod migrate_v101;
 mod migrate_v115;
+mod migrate_v118;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -716,6 +717,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "retire reported Baka watches predating work items",
         include_str!("../migrations/0117_retire_reported_baka_watches.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        118,
+        "archive retired Baka workers",
+        include_str!("../migrations/0118_archive_retired_baka_workers.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v118::migrate),
 ];
 
 fn v87_session_is_quiescent(

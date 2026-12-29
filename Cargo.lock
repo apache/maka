@@ -7238,6 +7238,7 @@ dependencies = [
  "nsh-platform-tui",
  "nsh-platform-windows",
  "nsh-terminal",
+ "nsh-testing",
  "ratatui",
  "rcgen",
  "reqwest",

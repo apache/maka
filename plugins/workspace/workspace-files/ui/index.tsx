@@ -48,9 +48,11 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const input = signal<WorkspaceViewInput | null>(null);
   const resources = createResources(host, {
     runtime: context.runtime,
+    stagePanel: () => input()?.stagePanel,
     sessions: () => input()?.sessions() ?? [],
     onToggle: (open) => {
-      if (platform.idiom !== 'terminal') void sidebarPreferences.stage.set({ open });
+      if (platform.idiom !== 'terminal' && !input()?.stagePanel)
+        void sidebarPreferences.stage.set({ open });
     },
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
@@ -63,6 +65,11 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
   bindStageShortcuts(context.runtime, resources, {
     active: () => !(input()?.blocked() ?? true),
+    run(action) {
+      const panel = input()?.stagePanel;
+      if (panel) panel.run(action);
+      else action();
+    },
     sessionId: () =>
       resources.shown()
         ? resources.sessionId()
@@ -101,6 +108,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const renderStage = () => (
     <HostProvider value={host}>
       <ResourcePane
+        compact={!!input()?.stagePanel}
+        hidden={input()?.stagePanel?.hidden()}
         resources={resources}
         docked={input()?.docked ?? true}
         sidebarDocked={input()?.sidebarDocked}
@@ -124,6 +133,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   {() => (
                     <ResourcePane
                       resources={resources}
+                      compact={!!next.stagePanel}
+                      hidden={next.stagePanel?.hidden()}
                       docked={next.docked}
                       sidebarDocked={next.sidebarDocked}
                       fileDropTarget={next.fileDropTarget}

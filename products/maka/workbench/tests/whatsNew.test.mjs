@@ -296,6 +296,16 @@ test('canDockWhatsNewInSidebar docks only when measured list+dock room preserves
   // Taller measured cards require proportionally more container height before docking.
   assert.equal(canDockWhatsNewInSidebar(220, 130), false);
   assert.equal(canDockWhatsNewInSidebar(234, 130), true);
+  // Multi-section sidebar refuses docking if tasks body would collapse to 0pt (e.g. 324pt).
+  const threeLongSections = {
+    sectionGap: 8,
+    tasks: { visible: true, expanded: true, headerHeight: 32, contentHeight: 320 },
+    rooms: { visible: true, expanded: true, headerHeight: 32, contentHeight: 96 },
+    chats: { visible: true, expanded: true, headerHeight: 32, contentHeight: 320 },
+  };
+  assert.equal(canDockWhatsNewInSidebar(324, 0, threeLongSections), false);
+  assert.equal(canDockWhatsNewInSidebar(404, 0, threeLongSections), false);
+  assert.equal(canDockWhatsNewInSidebar(424, 0, threeLongSections), true);
 });
 
 test('computeWhatsNewTopRightLayout keeps floating card clear of title bar and inside viewport edges', () => {

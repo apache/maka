@@ -46,7 +46,7 @@ fn workbench_on(os: Os) -> nsh_testing::Headless {
 }
 
 const BAKA: &str = "role:button[Baka · Waiting for you]";
-const BOARD: &str = "role:button[Task board]";
+const BOARD: &str = "role:button[Toggle right panel]";
 const CHAT: &str = "role:button[Open conversation Main task]";
 const WAITING: &str = "id:navigation >> role:button[Deploy staging, Needs you]";
 const REVIEW: &str = "id:navigation >> role:button[Release notes, To review]";
@@ -56,6 +56,121 @@ const TAKE: &str = "id:main >> role:button[Take over]";
 const HAND_BACK: &str = "id:main >> role:button[Hand back to Baka]";
 const DEPLOY: &str = "id:main >> role:button[Record for Deploy staging · Waiting]";
 const PREP: &str = "id:main >> role:button[Record for staging setup · Working]";
+
+#[test]
+fn reading_keeps_the_capsule_and_panel_toggle_in_place() {
+    let mut app = workbench();
+    app.wait_for(INBOX).unwrap();
+    app.send_host_event("baka-capsule", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:baka-capsule").unwrap();
+    let chrome = |app: &nsh_testing::Headless| {
+        ["id:baka-capsule", BOARD].map(|selector| {
+            (
+                app.screen().id(selector).unwrap(),
+                app.screen().layout(selector).unwrap().unwrap().bounds,
+            )
+        })
+    };
+    let start = chrome(&app);
+    app.press("id:baka-capsule").unwrap();
+    app.press("role:button[Trajectory]").unwrap();
+    app.wait_for(BACK).unwrap();
+    assert_eq!(chrome(&app), start);
+    let back = app.screen().layout(BACK).unwrap().unwrap().bounds;
+    assert!(back.right() < start[0].1.left());
+    assert!((back.center().y.0 - start[1].1.center().y.0).abs() < 1.);
+    app.press(BACK).unwrap();
+    app.wait_for_gone(BACK, Duration::from_secs(1)).unwrap();
+    assert_eq!(chrome(&app), start);
+}
+
+#[test]
+fn floating_panel_clears_the_sidebar_and_leaves_the_conversation_in_place() {
+    let mut app = workbench();
+    app.set_viewport(Size::new(px(804.), px(820.))).unwrap();
+    app.wait_for(BOARD).unwrap();
+    let conversation =
+        |app: &nsh_testing::Headless| app.screen().layout("id:main").unwrap().unwrap().bounds;
+    let before = conversation(&app);
+    app.press(BOARD).unwrap();
+    app.wait_for("id:baka-panel-tasks").unwrap();
+    let panel = app.screen().layout("id:board").unwrap().unwrap().bounds;
+    assert!(panel.left() > before.left());
+    assert_eq!(panel.right(), before.right());
+    assert!((px(318.)..=px(320.)).contains(&panel.size.width));
+    app.press("id:board >> role:button[Close]").unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(conversation(&app), before);
+}
+
+#[test]
+fn opening_tasks_from_fullscreen_restores_the_conversation_and_navigation() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.press("id:baka-panel-stage").unwrap();
+    app.press("role:button[Enter fullscreen]").unwrap();
+    app.wait_for_gone("id:baka-panel-tasks", Duration::from_secs(1))
+        .unwrap();
+    assert!(app.shows("Stage content"));
+    app.press("id:navigation >> role:button[Open task board]")
+        .unwrap();
+    app.wait_for("id:board >> role:button[New task]").unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+}
+
+#[test]
+fn reversing_panel_exit_keeps_the_page_and_reduced_motion_closes_immediately() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.), px(800.)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: false,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    let nav = |app: &nsh_testing::Headless| {
+        ["tasks", "discovery", "stage", "details"].map(|id| {
+            let selector = format!("id:baka-panel-{id}");
+            let bounds = app.screen().layout(&selector).unwrap().unwrap().bounds;
+            assert_eq!(bounds.size, Size::new(px(28.), px(28.)));
+            (app.screen().id(&selector).unwrap(), bounds.origin)
+        })
+    };
+    let first = nav(&app);
+    app.pause_clock().unwrap();
+    app.press("id:baka-panel-stage").unwrap();
+    app.wait_for("text:Stage content").unwrap();
+    let stage = app.screen().id("id:fixture-stage").unwrap();
+    app.press("id:baka-panel-details").unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    assert_eq!(nav(&app), first);
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(48)).unwrap();
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    assert_eq!(nav(&app), first);
+    assert!(app.shows("Session assets"));
+    app.press("id:baka-panel-stage").unwrap();
+    assert_eq!(app.screen().id("id:fixture-stage").unwrap(), stage);
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    app.press(BOARD).unwrap();
+    assert!(!app.screen().matches("id:board").unwrap());
+    app.press(BOARD).unwrap();
+    assert!(app.shows("Stage content"));
+    assert_ne!(app.screen().id("id:fixture-stage").unwrap(), stage);
+}
 
 #[test]
 fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
@@ -88,8 +203,9 @@ fn baka_capsule_saves_the_selected_shape_and_color_for_its_host() {
             );
         }
         app.press("id:baka-capsule").unwrap();
-        app.wait_for("text:Fixture Runtime").unwrap();
-        app.press("role:button[Appearance]").unwrap();
+        app.wait_for("role:button[Appearance…]").unwrap();
+        assert!(!app.screen().matches("text:Fixture Runtime").unwrap());
+        app.press("role:button[Appearance…]").unwrap();
         app.wait_for("role:button[Cat]").unwrap();
         assert_eq!(
             app.screen().accessibility_state(toggle).unwrap().checked,
@@ -138,8 +254,9 @@ fn baka_and_conversations_share_one_sidebar() {
     );
     assert!(!app.screen().matches(BACK).unwrap());
     assert!(!app.screen().matches("text:/^Record for/").unwrap());
+    let running = "id:navigation >> role:button[Build package, In progress]";
     assert!(!app.shows("Publish docs"));
-    assert!(!app.shows("Build package"));
+    app.wait_for(running).unwrap();
 
     app.wait_for("role:button[Release room]").unwrap();
     let navigation = app.screen().id("id:navigation").unwrap();
@@ -150,7 +267,8 @@ fn baka_and_conversations_share_one_sidebar() {
     assert!(bounds(search).origin.y < bounds(BAKA).origin.y);
     assert!(bounds(BAKA).origin.y < bounds(WAITING).origin.y);
     assert!(bounds(WAITING).origin.y < bounds(REVIEW).origin.y);
-    assert!(bounds(REVIEW).origin.y < bounds(room).origin.y);
+    assert!(bounds(REVIEW).origin.y < bounds(running).origin.y);
+    assert!(bounds(running).origin.y < bounds(room).origin.y);
     assert!(bounds(room).origin.y < bounds(CHAT).origin.y);
     assert!(bounds(CHAT).origin.y < bounds("role:button[Automations]").origin.y);
     assert!(bounds(CHAT).origin.y < bounds("role:button[Open settings]").origin.y);
@@ -171,18 +289,14 @@ fn baka_and_conversations_share_one_sidebar() {
     assert_eq!(app.screen().id("id:navigation").unwrap(), navigation);
     app.wait_for(CHAT).unwrap();
 
-    app.press("role:button[Tasks (2)]").unwrap();
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
     app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
     assert!(!app.screen().matches(REVIEW).unwrap());
-    assert!(
-        !app.screen()
-            .matches("role:button[In progress (1)]")
-            .unwrap()
-    );
+    assert!(!app.screen().matches(running).unwrap());
     app.wait_for(CHAT).unwrap();
-    app.press("role:button[Tasks (2)]").unwrap();
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
     app.wait_for(WAITING).unwrap();
-    app.wait_for("role:button[In progress (1)]").unwrap();
+    app.wait_for(running).unwrap();
     app.press("role:button[Automations]").unwrap();
     app.wait_for("text:Opened automations").unwrap();
 }
@@ -253,6 +367,7 @@ fn conversation_header_collapses_and_opens_the_archive_without_hiding_rooms() {
 fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
     let mut app = workbench();
     app.wait_for(BOARD).unwrap();
+    app.wait_for("id:baka-panel-dot").unwrap();
     let sidebar = app
         .screen()
         .layout("id:navigation")
@@ -261,6 +376,12 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
         .bounds;
     app.press(BOARD).unwrap();
     app.wait_for("role:tab[Tasks]").unwrap();
+    assert!(!app.screen().matches("id:baka-panel-dot").unwrap());
+    assert!(
+        app.screen()
+            .matches("id:baka-panel-tasks >> text:1")
+            .unwrap()
+    );
     let card = app.screen().layout("id:board").unwrap().unwrap().bounds;
     let main = app.screen().layout("id:main").unwrap().unwrap().bounds;
     assert!(card.origin.x >= main.origin.x + main.size.width);
@@ -275,20 +396,355 @@ fn task_board_opens_beside_baka_and_keeps_the_sidebar_in_place() {
         sidebar
     );
     assert!(app.screen().selected("role:tab[Tasks]").unwrap());
-    app.press("role:tab[Discovery]").unwrap();
+    app.press("role:tab[Proactive discovery]").unwrap();
     app.wait_for("id:board >> text:Discovery plans").unwrap();
+    assert!(app.screen().matches("id:baka-panel-dot").unwrap());
     assert!(!app.screen().matches("role:button[New task]").unwrap());
-    assert!(app.screen().selected("role:tab[Discovery]").unwrap());
+    assert!(
+        app.screen()
+            .selected("role:tab[Proactive discovery]")
+            .unwrap()
+    );
     app.press("role:tab[Tasks]").unwrap();
     app.wait_for("id:board >> role:button[Done (1)]").unwrap();
-    app.press("id:board >> role:button[Close]").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:board >> role:button[Close]")
+            .unwrap()
+    );
+    app.press(BOARD).unwrap();
     app.wait_for_gone("id:board", Duration::from_secs(2))
         .unwrap();
     app.wait_for(INBOX).unwrap();
-    app.press("id:navigation >> role:button[In progress (1)]")
+    app.press("id:navigation >> role:button[Open task board]")
         .unwrap();
     app.wait_for("id:board >> role:button[Build package, In progress]")
         .unwrap();
+}
+
+#[test]
+fn task_board_sections_collapse_and_expand_independently() {
+    let mut app = workbench();
+    app.wait_for(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+
+    let needs_you_header = "id:board >> role:button[Needs you (1)]";
+    let in_progress_header = "id:board >> role:button[In progress (1)]";
+    let to_review_header = "id:board >> role:button[To review (1)]";
+    let done_header = "id:board >> role:button[Done (1)]";
+
+    let needs_you_row = "id:board >> role:button[Deploy staging, Needs you]";
+    let in_progress_row = "id:board >> role:button[Build package, In progress]";
+    let to_review_row = "id:board >> role:button[Release notes, To review]";
+    let done_row = "id:board >> role:button[Publish docs, Done]";
+
+    app.wait_for(needs_you_header).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    app.wait_for(in_progress_row).unwrap();
+    app.wait_for(to_review_row).unwrap();
+    assert!(!app.screen().matches(done_row).unwrap());
+
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(in_progress_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(to_review_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state(done_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+
+    let in_progress_before = app
+        .screen()
+        .layout(in_progress_header)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for_gone(needs_you_row, Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().matches(needs_you_header).unwrap());
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(app.screen().matches(in_progress_row).unwrap());
+    assert!(app.screen().matches(to_review_row).unwrap());
+    let in_progress_after = app
+        .screen()
+        .layout(in_progress_header)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+    assert!(in_progress_after < in_progress_before);
+
+    app.press(to_review_header).unwrap();
+    app.wait_for_gone(to_review_row, Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(to_review_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(app.screen().matches(in_progress_row).unwrap());
+
+    app.press(done_header).unwrap();
+    app.wait_for(done_row).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(done_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(!app.screen().matches(needs_you_row).unwrap());
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    assert!(!app.screen().matches(to_review_row).unwrap());
+    assert!(app.screen().matches(done_row).unwrap());
+
+    app.press("role:tab[Proactive discovery]").unwrap();
+    app.wait_for("id:board >> text:Discovery plans").unwrap();
+    app.press("role:tab[Tasks]").unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert!(!app.screen().matches(to_review_row).unwrap());
+    assert!(app.screen().matches(done_row).unwrap());
+
+    app.press(BOARD).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for(needs_you_row).unwrap();
+    assert!(!app.screen().matches(to_review_row).unwrap());
+    assert!(app.screen().matches(done_row).unwrap());
+
+    app.press("id:board >> role:button[Accept all To review tasks]")
+        .unwrap();
+    app.wait_for_gone(to_review_header, Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("id:board >> role:button[Done (2)]").unwrap();
+}
+
+#[test]
+fn sidebar_bucket_headers_collapse_in_place_remember_state_and_accept_all_review() {
+    let mut app = workbench();
+    let needs_you_header = "id:navigation >> role:button[Needs you (1)]";
+    let to_review_header = "id:navigation >> role:button[To review (1)]";
+    let in_progress_header = "id:navigation >> role:button[In progress (1)]";
+    let running_row = "id:navigation >> role:button[Build package, In progress]";
+
+    app.wait_for(needs_you_header).unwrap();
+    app.wait_for(to_review_header).unwrap();
+    app.wait_for(in_progress_header).unwrap();
+    app.wait_for(WAITING).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.wait_for(running_row).unwrap();
+
+    let y = |selector| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    assert!(y(needs_you_header) < y(to_review_header));
+    assert!(y(to_review_header) < y(in_progress_header));
+    assert!(
+        !app.screen()
+            .matches("id:navigation >> role:button[Deploy staging, Needs you] >> text:Needs you")
+            .unwrap()
+    );
+
+    app.press(needs_you_header).unwrap();
+    app.wait_for_gone(WAITING, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().matches("id:board").unwrap());
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(app.screen().matches(REVIEW).unwrap());
+    assert!(app.screen().matches(running_row).unwrap());
+
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[To review (2)]")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(needs_you_header)
+            .unwrap()
+            .expanded,
+        Some(false)
+    );
+    assert!(!app.screen().matches(WAITING).unwrap());
+
+    app.press("id:navigation >> role:button[Open task board]")
+        .unwrap();
+    app.wait_for("id:board >> role:button[Deploy staging, Needs you]")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("id:board >> role:button[Needs you (1)]")
+            .unwrap()
+            .expanded,
+        Some(true)
+    );
+    app.press(BOARD).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(2))
+        .unwrap();
+
+    app.press("id:navigation >> role:button[Accept all To review tasks]")
+        .unwrap();
+    app.wait_for_gone(
+        "id:navigation >> role:button[To review (2)]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(!app.screen().matches(REVIEW).unwrap());
+    assert!(app.screen().matches(running_row).unwrap());
+
+    app.send_host_event("accept-all-to-done", serde_json::json!(true))
+        .unwrap();
+    app.wait_for_gone("id:sidebar-tasks-section", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn accept_all_review_reports_partial_failure_and_blocks_duplicate_submit_before_watch() {
+    let mut app = workbench();
+    let accept_all = "id:navigation >> role:button[Accept all To review tasks]";
+    app.wait_for(REVIEW).unwrap();
+    app.send_host_event("remote-task", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[To review (2)]")
+        .unwrap();
+    app.send_host_event("accept-fail", serde_json::json!("remote"))
+        .unwrap();
+    app.press(accept_all).unwrap();
+    app.wait_for("text:Could not accept 1 of 2 tasks: The computer is unavailable.")
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[To review (1)]")
+        .unwrap();
+    assert!(!app.screen().matches(REVIEW).unwrap());
+
+    app.send_host_event("accept-fail", serde_json::Value::Null)
+        .unwrap();
+    app.send_host_event("accept-hold", serde_json::json!(true))
+        .unwrap();
+    app.press(accept_all).unwrap();
+    app.wait_for("text:accept-calls:2").unwrap();
+    assert!(!app.screen().enabled(accept_all).unwrap());
+    assert_eq!(
+        app.screen().accessibility_state(accept_all).unwrap().busy,
+        true
+    );
+    app.send_host_event("accept-hold", serde_json::json!(false))
+        .unwrap();
+    app.wait_for_gone(
+        "id:navigation >> role:button[To review (1)]",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+}
+
+#[test]
+fn room_view_plugin_wires_navigation_height_into_sidebar() {
+    let mut app = super::stage_session_isolation::session_app("room-sidebar-wiring.tsx");
+    let room_row = "id:navigation >> role:button[Production room]";
+    app.wait_for(room_row).unwrap();
+    let row_height = app
+        .screen()
+        .layout(room_row)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert!(
+        row_height > px(0.0),
+        "Production RoomView row must be visible with non-zero height"
+    );
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for_gone(room_row, Duration::from_secs(2)).unwrap();
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for(room_row).unwrap();
+}
+
+#[test]
+fn sidebar_tasks_expand_to_fill_height_when_rooms_and_chats_collapse() {
+    let mut app = workbench();
+    app.wait_for(WAITING).unwrap();
+    app.send_host_event("many-tasks", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Needs you (9)]")
+        .unwrap();
+
+    let height = |app: &nsh_testing::Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    let sections_height = height(&app, "id:sidebar-sections");
+    let before = height(&app, "id:sidebar-tasks-list");
+    assert!(height(&app, "id:sidebar-chats-section") >= px(120.0));
+
+    app.press("id:navigation >> role:button[Rooms]").unwrap();
+    app.wait_for_gone("role:button[Release room]", Duration::from_secs(2))
+        .unwrap();
+    app.press("role:button[Collapse Conversations]").unwrap();
+    app.wait_for_gone(CHAT, Duration::from_secs(2)).unwrap();
+
+    let after = height(&app, "id:sidebar-tasks-list");
+    assert!(after > before + px(120.0));
+    let expected_max = sections_height - px(32.0 * 3.0 + 16.0);
+    assert!((after.0 - expected_max.0).abs() <= 2.0);
 }
 
 #[test]
@@ -298,8 +754,8 @@ fn work_buckets_open_their_conversations_in_the_main_pane() {
     let mut previous = None;
     for (heading, title) in [
         ("Needs you", "Deploy staging"),
-        ("In progress", "Build package"),
         ("To review", "Release notes"),
+        ("In progress", "Build package"),
         ("Done", "Publish docs"),
     ] {
         app.wait_for(BOARD).unwrap();
@@ -394,9 +850,7 @@ fn task_header_switches_members_and_hides_the_strip_for_a_single_chat() {
     assert!(app.screen().selected(DEPLOY).unwrap());
     assert!(!app.screen().selected(PREP).unwrap());
 
-    app.press("id:navigation >> role:button[In progress (1)]")
-        .unwrap();
-    let build = "id:board >> role:button[Build package, In progress]";
+    let build = "id:navigation >> role:button[Build package, In progress]";
     app.wait_for(build).unwrap();
     app.press(build).unwrap();
     app.wait_for("id:record >> text:Record for Build package")
@@ -510,6 +964,17 @@ fn handoff_card_opens_the_named_member_in_place_or_beside_the_inbox() {
     assert!(side.origin.x >= main.origin.x + main.size.width);
     assert!(app.screen().matches(INBOX).unwrap());
     assert!(!app.screen().matches(split).unwrap());
+    app.set_viewport(Size::new(px(1600.), px(800.))).unwrap();
+    let record = app.screen().id(prep).unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for("id:baka-panel-tasks").unwrap();
+    assert_eq!(app.screen().id(prep).unwrap(), record);
+    app.press("id:baka-panel-details").unwrap();
+    app.press(BOARD).unwrap();
+    app.press(BOARD).unwrap();
+    app.wait_for("text:Session assets").unwrap();
+    assert_eq!(app.screen().id(prep).unwrap(), record);
+    app.press(BOARD).unwrap();
     app.press("id:side >> role:button[Close side pane]")
         .unwrap();
     app.wait_for(split).unwrap();

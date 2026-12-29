@@ -465,6 +465,10 @@
       "plugins/agent/state/migrations/0117_retire_reported_baka_watches.sql": {
         "version": 117,
         "sha384": "ebc42e73dc3bda9f24a4387da96df5e9b9c5db69dded9978fb196eace108b4c73eae8f34564e4c07e6802448512d4b75"
+      },
+      "plugins/agent/state/migrations/0118_archive_retired_baka_workers.sql": {
+        "version": 118,
+        "sha384": "e92643a22e01e1e30a82a0eb0f7a2b9bf35f2f1d33118d12d3b4c67d225fea94187040c951a07692f15ba4110f9cb8a8"
       }
     },
     "checkpoint-repository": {

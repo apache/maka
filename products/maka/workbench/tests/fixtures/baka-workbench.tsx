@@ -24,8 +24,13 @@ import { BakaCapsule, bakaCapsuleLayout } from '../../app/BakaCapsule';
 import type { WorkspaceBrowserFleet } from '../../app/ComputerFilterPopover';
 import { BakaComposerActions } from '../../app/BakaComposerActions';
 import { BakaHandoffCard } from '../../app/BakaReply';
-import { BakaTaskBoard } from '../../app/BakaTaskBoard';
-import { type BakaWorkbench, createBakaWorkCatalog, type WorkItem } from '../../app/bakaWorkbench';
+import { BakaPanel, BakaPanelToggle } from '../../app/BakaPanel';
+import {
+  type BakaWorkbench,
+  createBakaPanel,
+  createBakaWorkCatalog,
+  type WorkItem,
+} from '../../app/bakaWorkbench';
 import { sameSession, workMember, workRef } from '../../app/bakaWorkbenchCore';
 import { createBrowsing, type BrowserProject, type BrowserSession } from '../../app/browsing';
 import { DiscoveryPanel } from '../../app/DiscoveryPanel';
@@ -37,8 +42,13 @@ import { createRootCatalog } from '../../app/rootCatalog';
 import type { RootInfo, ScopedSessionRef } from '../../app/scopedRoots';
 import { UiError } from '../../app/text';
 import { selectBakaOnRoot } from '../../app/sidebarMultiComputer';
-import { BakaNavigationProvider, Button, Header } from '../../app/ui';
-import { DEFAULT_SIDEBAR_WIDTH, Workbench, WorkbenchTitleBar } from '../../app/Workbench';
+import { BakaNavigationProvider, Header } from '../../app/ui';
+import {
+  canDockPreview,
+  DEFAULT_SIDEBAR_WIDTH,
+  Workbench,
+  WorkbenchTitleBar,
+} from '../../app/Workbench';
 import { WorkspaceBrowser } from '../../app/WorkspaceBrowser';
 
 const workspacePath = '/work/maka';
@@ -116,7 +126,9 @@ function Fixture() {
   const baseNow = Date.now();
   const side = signal<{ ref?: ScopedSessionRef; render(): JSX.Element } | null>(null);
   const closeSide = () => side.set(null);
-  const board = () => side() === boardPane;
+  const fullscreen = signal(false);
+  const panel = createBakaPanel(() => ({ setFullscreen: fullscreen.set }), canDockPreview);
+  const reading = signal<'chat' | 'trajectory'>('chat');
   const action = signal('');
   const taskDraft = Symbol('task');
   const selection = signal<ScopedSessionRef | null | typeof taskDraft>(null);
@@ -188,6 +200,14 @@ function Fixture() {
     selfActivity.set(status === 'working' ? 'working' : 'idle');
     unread.set(status === 'unread');
   });
+  nshHost.on('many-tasks', () => {
+    const extra: WorkItem[] = [];
+    for (let i = 1; i <= 8; i++) extra.push(task(`wait-${i}`, `Waiting task ${i}`, 'needs_you'));
+    for (let i = 1; i <= 6; i++) extra.push(task(`rev-${i}`, `Review task ${i}`, 'to_review'));
+    for (let i = 1; i <= 6; i++) extra.push(task(`run-${i}`, `Running task ${i}`, 'in_progress'));
+    items = [...items, ...extra];
+    notify({ sessionId: 'baka-root', items });
+  });
   nshHost.on('remote-task', (connected: unknown) => {
     roots.set([
       {
@@ -219,7 +239,22 @@ function Fixture() {
       rootId: 'remote',
       sessionId: 'session-notes',
     };
-    notify({ sessionId: 'baka-root', items: [...items, remote] });
+    items = [...items.filter((item) => item.id !== remote.id), remote];
+    notify({ sessionId: 'baka-root', items });
+  });
+  let failAcceptId: string | null = null;
+  let holdAcceptWatch = false;
+  let acceptCalls = 0;
+  nshHost.on('accept-fail', (id: unknown) => {
+    failAcceptId = typeof id === 'string' ? id : null;
+  });
+  nshHost.on('accept-hold', (hold: unknown) => {
+    holdAcceptWatch = hold === true;
+    if (!holdAcceptWatch) notify({ sessionId: 'baka-root', items });
+  });
+  nshHost.on('accept-all-to-done', () => {
+    items = items.map((item) => ({ ...item, bucket: 'accepted', statusOverride: 'accepted' }));
+    notify({ sessionId: 'baka-root', items });
   });
   const remoteHost = {
     async query(endpoint: string, method: string, input: { sessionId?: string }) {
@@ -384,9 +419,17 @@ function Fixture() {
       } else if (input.kind === 'set_mode') {
         items = items.map((item) => (item.id === input.id ? { ...item, mode: input.mode } : item));
       } else if (input.kind === 'accept') {
+        if (failAcceptId && input.id === failAcceptId) {
+          throw new UiError('The computer is unavailable.');
+        }
+        acceptCalls++;
         items = items.map((item) =>
           item.id === input.id ? { ...item, bucket: 'accepted', statusOverride: 'accepted' } : item,
         );
+        action.set(`accept-calls:${acceptCalls}`);
+        if (holdAcceptWatch) {
+          return reply({ id: input.id });
+        }
       } else throw new Error('Unexpected work change ' + JSON.stringify(input));
       notify({ sessionId: 'baka-root', items });
       return reply({ id: 'sessionId' in input ? input.sessionId : input.id });
@@ -412,10 +455,12 @@ function Fixture() {
   });
   const select = (id: string | null | typeof taskDraft | ScopedSessionRef) => {
     closeSide();
+    panel.dismiss();
     selection.set(typeof id === 'string' ? { rootId: 'local', sessionId: id, kind: 'agent' } : id);
   };
   const work: BakaWorkbench = {
     ...workCatalog,
+    panel,
     visualState: () => visualState(work.avatar()),
     openBakaOn: async (rootId) => {
       select({ rootId, sessionId: 'baka-root', kind: 'agent' });
@@ -477,24 +522,13 @@ function Fixture() {
       });
     },
     openBoard() {
-      select(work.sessionId());
-      side.set(boardPane);
+      if (!work.isBakaSelected()) select(work.sessionId());
+      panel.select('tasks');
     },
     openAutomations: () => action.set('Opened automations'),
   };
   work.openBaka();
   const inbox = () => work.active() && work.isBakaSelected();
-  const boardPane = {
-    render: () => (
-      <View testID="board" style={{ flex: 1 }}>
-        <BakaTaskBoard
-          work={work}
-          close={closeSide}
-          discoveries={() => <Text>Discovery plans</Text>}
-        />
-      </View>
-    ),
-  };
   const catalog = createRootCatalog(
     () => false,
     roots,
@@ -576,10 +610,36 @@ function Fixture() {
         expanded={expanded}
         sidebarWidth={sidebarWidth}
         setSidebarWidth={sidebarWidth.set}
-        previewShown={() => false}
+        compactPreview={() => true}
+        previewFullscreen={fullscreen}
+        previewShown={() => panel.current() !== null}
         previewDialog={() => false}
-        closePreview={() => {}}
-        preview={() => null}
+        closePreview={panel.close}
+        preview={(docked) => (
+          <BakaPanel
+            work={work}
+            docked={docked()}
+            fullscreen={fullscreen()}
+            newDiscovery={false}
+            discovery={(header) => (
+              <>
+                {header(null)}
+                <Text>Discovery plans</Text>
+              </>
+            )}
+            details={() => <Text>Session assets</Text>}
+          >
+            <Text testID="fixture-stage">Stage content</Text>
+            <View
+              role="button"
+              accessibilityLabel="Enter fullscreen"
+              onPress={() => fullscreen.set(true)}
+              style={{ height: 32, marginTop: 36 }}
+            >
+              <Text>Enter fullscreen</Text>
+            </View>
+          </BakaPanel>
+        )}
         sides={() => {
           const pane = side();
           return pane ? [pane] : [];
@@ -629,13 +689,7 @@ function Fixture() {
             ownsDiscovery: work.enabled,
             board: () => (
               <If when={inbox()}>
-                <Button
-                  accessibilityLabel="Task board"
-                  selected={board()}
-                  onPress={() => (board() ? closeSide() : work.openBoard())}
-                >
-                  <Text>Task board</Text>
-                </Button>
+                <BakaPanelToggle work={work} newDiscovery={false} />
               </If>
             ),
             canOpenBeside,
@@ -674,13 +728,10 @@ function Fixture() {
                 memory={() => action.set('Opened memory')}
                 restart={async () => {}}
                 chat={{
-                  model: () => 'Fixture Runtime',
                   empty: () => false,
-                  role: () => undefined,
-                  chooseModel() {},
-                  discovery: () => null,
-                  trajectory() {},
-                  toggleInspector() {},
+                  reading,
+                  trajectory: () => reading.set('trajectory'),
+                  backToChat: () => reading.set('chat'),
                 }}
               />
             </If>

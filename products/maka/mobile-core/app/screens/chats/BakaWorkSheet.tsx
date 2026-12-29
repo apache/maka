@@ -1,0 +1,744 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  computed,
+  fontScale,
+  keyboardFrame,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  windowSize,
+} from 'nsh';
+import { ContextMenu, Dialog, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { parseWorkerPillTitle } from '../../../../workbench/app/bakaWorkerStatus';
+import {
+  hasAgentEndpoint,
+  type AgentWorkBucket,
+  type AgentWorkItem,
+  type AgentWorkMember,
+} from '../../bridge';
+import { formatCount, tr } from '../../locale';
+import {
+  enabledAccessibilityActions,
+  isWorkActionDisabled,
+  pickPrimaryWorkMember,
+  showManualBadge,
+  workItemActions,
+  workMemberStatusKey,
+  type BakaWorkAction,
+  type BakaWorkGroups,
+  type BakaWorkItemAvailability,
+  type BakaWorkMemberTarget,
+} from '../../state/bakaWorkItems';
+import { activeHostInfo, hostById, showToast } from '../../state/hostPool';
+import {
+  changeHostBakaWorkItem,
+  hostBakaWorkError,
+  retryHostBakaWorkItems,
+} from '../../state/sessions';
+import { spacing, type } from '../../theme/tokens';
+import {
+  BannerNotice,
+  Button,
+  GroupDivider,
+  Icon,
+  InsetGroup,
+  StatusDot,
+  glassSurfaceStyle,
+  useLiquidGlass,
+} from '../../ui';
+import { sheetInsets } from '../../ui/SheetHeader';
+import { familyDetent } from './familyRows';
+
+const taskTarget = platform.os === 'android' ? 48 : spacing.rowMinHeight;
+
+export function bakaWorkBucketLabel(bucket: AgentWorkBucket): string {
+  switch (bucket) {
+    case 'needs_you':
+      return tr('Needs you');
+    case 'in_progress':
+      return tr('In progress');
+    case 'to_review':
+      return tr('To review');
+    case 'accepted':
+      return tr('Work bucket: Done');
+  }
+}
+
+export function bakaWorkActionMenuItems(
+  item: Pick<AgentWorkItem, 'id' | 'mode' | 'bucket' | 'mutedNeedsYou' | 'members'>,
+  generation: number | undefined,
+  target?: BakaWorkMemberTarget,
+  busy = false,
+  isOnline?: (rootId: string) => boolean,
+  availability?: BakaWorkItemAvailability,
+): { items: MenuButtonItem[]; lookup: Map<string, BakaWorkAction> } {
+  const lookup = new Map<string, BakaWorkAction>();
+  if (generation === undefined) return { items: [], lookup };
+  const items: MenuButtonItem[] = [];
+  for (const action of workItemActions(item, { target, isOnline, availability })) {
+    if (action.kind === 'set_mode') {
+      const id = `work-mode:${item.id}:${action.mode}:${generation}`;
+      lookup.set(id, action);
+      items.push({
+        id,
+        label: action.mode === 'direct' ? tr('Take over') : tr('Hand back to Baka'),
+        icon: action.mode === 'direct' ? 'hand.raised' : 'arrow.uturn.left',
+        disabled: busy,
+      });
+    } else if (action.kind === 'mute_needs_you') {
+      const id = `work-mute:${item.id}:${action.muted ? '1' : '0'}:${generation}`;
+      lookup.set(id, action);
+      items.push({
+        id,
+        label: action.muted ? tr('Mute reminder') : tr('Unmute reminder'),
+        icon: action.muted ? 'bell.slash' : 'bell',
+        disabled: busy,
+      });
+    } else if (action.kind === 'accept') {
+      const id = `work-accept:${item.id}:${generation}`;
+      lookup.set(id, action);
+      items.push({
+        id,
+        label: tr('Mark as done'),
+        icon: 'checkmark.circle',
+        disabled: busy || action.disabled,
+      });
+    } else if (action.kind === 'detach_item') {
+      const id = `work-detach-item:${action.id}:${generation}`;
+      lookup.set(id, action);
+      items.push({
+        id,
+        label: tr('Move to Chats'),
+        icon: 'bubble.left.and.bubble.right',
+        disabled: busy,
+      });
+    } else {
+      const id = `work-detach:${action.rootId}:${action.sessionId}:${generation}`;
+      lookup.set(id, action);
+      items.push({
+        id,
+        label: tr('Move to Chats'),
+        icon: 'bubble.left.and.bubble.right',
+        disabled: busy,
+      });
+    }
+  }
+  return { items, lookup };
+}
+
+export async function performBakaWorkAction(
+  rootId: string,
+  generation: number | undefined,
+  action: BakaWorkAction,
+): Promise<boolean> {
+  if (isWorkActionDisabled(action)) return false;
+  if (generation === undefined || activeHostInfo(rootId)?.generation !== generation) {
+    showToast(tr('Refresh and try again.'));
+    return false;
+  }
+  try {
+    if (action.kind === 'set_mode') {
+      await changeHostBakaWorkItem(
+        rootId,
+        { kind: 'set_mode', id: action.id, mode: action.mode },
+        generation,
+      );
+    } else if (action.kind === 'mute_needs_you') {
+      await changeHostBakaWorkItem(
+        rootId,
+        { kind: 'mute_needs_you', id: action.id, muted: action.muted },
+        generation,
+      );
+    } else if (action.kind === 'accept') {
+      await changeHostBakaWorkItem(rootId, { kind: 'accept', id: action.id }, generation);
+    } else if (action.kind === 'detach_item') {
+      await changeHostBakaWorkItem(rootId, { kind: 'detach_item', id: action.id }, generation);
+    } else {
+      await changeHostBakaWorkItem(
+        rootId,
+        { kind: 'detach', rootId: action.rootId, sessionId: action.sessionId },
+        generation,
+      );
+    }
+    return true;
+  } catch (cause) {
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    return false;
+  }
+}
+
+export function BakaTaskButton(props: { groups: BakaWorkGroups; onPress: () => void }) {
+  const lead = () => props.groups.leadItem;
+  const needsYou = () => props.groups.needsYou;
+  const inProgress = () => props.groups.inProgress;
+  const toReview = () => props.groups.toReview;
+  const fullSummary = () =>
+    [
+      needsYou() && tr('{count} needs you', { count: formatCount(needsYou()) }),
+      inProgress() && tr('{count} in progress', { count: formatCount(inProgress()) }),
+      toReview() && tr('{count} to review', { count: formatCount(toReview()) }),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const compactSummary = () => {
+    if (needsYou() > 0) return tr('{count} needs you', { count: formatCount(needsYou()) });
+    if (inProgress() > 0) return tr('{count} in progress', { count: formatCount(inProgress()) });
+    if (toReview() > 0) return tr('{count} to review', { count: formatCount(toReview()) });
+    return '';
+  };
+  const title = () => {
+    const first = lead()?.title ?? '';
+    return [tr('Tasks'), parseWorkerPillTitle(first).shortLabel || first]
+      .filter(Boolean)
+      .join(' · ');
+  };
+  const dotKind = () => (needsYou() ? 'waiting' : inProgress() ? 'working' : 'unread');
+  return (
+    <Button
+      testID="baka-tasks"
+      accessibilityLabel={[tr('Tasks'), fullSummary(), lead()?.title].filter(Boolean).join(' · ')}
+      onPress={props.onPress}
+      style={{
+        ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+        flexDirection: 'row',
+        alignItems: 'center',
+        minHeight: taskTarget,
+        paddingHorizontal: 14,
+        gap: 8,
+        marginBottom: 6,
+      }}
+    >
+      <StatusDot kind={dotKind()} />
+      <Text
+        testID="baka-tasks-title"
+        style={{
+          ...type.subheadlineMedium,
+          color: token('glass-foreground'),
+          flex: 1,
+          minWidth: 0,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {title()}
+      </Text>
+      <If when={compactSummary()}>
+        {(text) => (
+          <Text
+            testID="baka-tasks-summary"
+            style={{
+              ...type.footnote,
+              color: token(needsYou() ? 'warning-ink' : 'glass-muted'),
+              flexShrink: 0,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {text()}
+          </Text>
+        )}
+      </If>
+      <Icon name="chevronRight" color={token('glass-muted')} size={14} />
+    </Button>
+  );
+}
+
+function BakaWorkRow(props: {
+  rootId: string;
+  generation: () => number | undefined;
+  item: AgentWorkItem;
+  divider: boolean;
+  onOpen: (item: AgentWorkItem, member: AgentWorkMember) => void;
+  onReference?: (member: AgentWorkMember, title: string) => void;
+}) {
+  const isHostReachable = (targetRootId: string) =>
+    hasAgentEndpoint(activeHostInfo(targetRootId)) &&
+    (targetRootId === props.rootId || hostById(targetRootId) != null);
+  const openTarget = computed(() =>
+    pickPrimaryWorkMember(props.item, (member) => isHostReachable(member.rootId)),
+  );
+  const displayMember = computed(() => openTarget() ?? pickPrimaryWorkMember(props.item));
+  const unavailable = () => props.item.members.length > 0 && !openTarget();
+  const manual = () => showManualBadge(props.item);
+  const busy = signal(false);
+  const menu = computed(() =>
+    bakaWorkActionMenuItems(props.item, props.generation(), undefined, busy(), isHostReachable),
+  );
+  const selectMenu = (id: string) => {
+    if (busy()) return;
+    const action = menu().lookup.get(id);
+    if (!action) return showToast(tr('Refresh and try again.'));
+    if (isWorkActionDisabled(action)) return;
+    busy.set(true);
+    void performBakaWorkAction(props.rootId, props.generation(), action).finally(() =>
+      busy.set(false),
+    );
+  };
+  const computerTag = () => {
+    const member = displayMember();
+    if (!member || member.rootId === props.rootId) return undefined;
+    const host = hostById(member.rootId);
+    if (!host) return tr('Unavailable');
+    const conn = activeHostInfo(member.rootId);
+    if (!conn) return host.hostName + ' · ' + tr('Offline');
+    return hasAgentEndpoint(conn) ? host.hostName : host.hostName + ' · ' + tr('Unavailable');
+  };
+  const detail = () => {
+    const member = displayMember();
+    const computer = computerTag();
+    const count =
+      props.item.members.length > 1
+        ? tr('{count} chats', { count: formatCount(props.item.members.length) })
+        : undefined;
+    const preview = member?.preview?.replace(/\s+/g, ' ').trim();
+    const statusKey = member && workMemberStatusKey(member);
+    const status = statusKey ? tr(statusKey) : undefined;
+    return [computer, count, preview || status].filter(Boolean).join(' · ');
+  };
+  const rowLabel = () =>
+    [
+      bakaWorkBucketLabel(props.item.bucket),
+      props.item.title,
+      manual() ? tr('Manual') : undefined,
+      detail(),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const mainStyle = {
+    flex: 1,
+    minWidth: 0,
+    minHeight: spacing.rowMinHeight,
+    paddingLeft: spacing.pageX,
+    paddingRight: 0,
+    paddingVertical: 11,
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    gap: 10,
+  };
+  const renderMainBody = () => (
+    <>
+      <View
+        accessibilityElementsHidden
+        style={{ width: 18, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+      >
+        <If when={props.item.bucket === 'needs_you'}>
+          <Icon name="warning" size={16} color={token('warning-ink')} />
+        </If>
+        <If when={props.item.bucket === 'in_progress'}>
+          <StatusDot kind="working" />
+        </If>
+        <If when={props.item.bucket === 'to_review'}>
+          <StatusDot kind="unread" />
+        </If>
+        <If when={props.item.bucket === 'accepted'}>
+          <Icon name="checkCircle" size={15} color={token('muted-foreground')} />
+        </If>
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text
+            style={{
+              ...type.body,
+              color: token(unavailable() ? 'muted-foreground' : 'foreground'),
+              flexShrink: 1,
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.item.title}
+          </Text>
+          <If when={manual()}>
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1.5,
+                borderRadius: 6,
+                borderCurve: 'continuous',
+                backgroundColor: token('surface-muted'),
+                flexShrink: 0,
+              }}
+            >
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {tr('Manual')}
+              </Text>
+            </View>
+          </If>
+        </View>
+        <If when={detail()}>
+          {(text) => (
+            <Text
+              style={{
+                ...type.footnote,
+                color: token(
+                  unavailable()
+                    ? 'warning-ink'
+                    : props.item.bucket === 'needs_you'
+                      ? 'warning-ink'
+                      : 'muted-foreground',
+                ),
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {text()}
+            </Text>
+          )}
+        </If>
+      </View>
+    </>
+  );
+  const accessibilityActions = () => (busy() ? [] : enabledAccessibilityActions(menu().items));
+  const rowContent = (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 6 }}>
+      <If
+        when={openTarget()}
+        else={
+          <View
+            testID={'baka-work-row:' + props.item.id}
+            accessible
+            accessibilityLabel={rowLabel()}
+            accessibilityState={unavailable() ? { disabled: true } : undefined}
+            accessibilityActions={accessibilityActions()}
+            onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
+            style={mainStyle}
+          >
+            {renderMainBody()}
+          </View>
+        }
+      >
+        {(member) => (
+          <Button
+            testID={'baka-work-row:' + props.item.id}
+            accessibilityLabel={rowLabel()}
+            accessibilityActions={accessibilityActions()}
+            onAccessibilityAction={({ actionName }) => selectMenu(actionName)}
+            onPress={() => props.onOpen(props.item, member())}
+            style={mainStyle}
+          >
+            {renderMainBody()}
+          </Button>
+        )}
+      </If>
+      <If when={props.onReference && displayMember()}>
+        <Button
+          testID={'baka-reference:' + props.item.id}
+          accessibilityLabel={tr('Add a reference') + ' · ' + props.item.title}
+          accessibilityHint={tr('Insert into input')}
+          pressScale="icon"
+          onPress={() => {
+            const target = displayMember();
+            if (target) props.onReference?.(target, props.item.title);
+          }}
+          style={{
+            height: taskTarget,
+            width: taskTarget,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Text style={{ ...type.headline, color: token('muted-foreground') }}>@</Text>
+        </Button>
+      </If>
+      <If when={menu().items.length > 0}>
+        <MenuButton
+          testID={'baka-work-menu:' + props.item.id}
+          accessibilityLabel={tr('More') + ' · ' + props.item.title}
+          title={props.item.title}
+          disabled={busy()}
+          items={menu().items}
+          onSelect={({ id }) => selectMenu(id)}
+          style={{
+            height: taskTarget,
+            width: taskTarget,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="more" size={17} color={token('muted-foreground')} />
+        </MenuButton>
+      </If>
+    </View>
+  );
+  return (
+    <View>
+      <ContextMenu
+        disabled={busy() || menu().items.length === 0}
+        items={menu().items}
+        onSelect={({ id }) => selectMenu(id)}
+        trigger={rowContent}
+      />
+      <If when={props.divider}>
+        <GroupDivider />
+      </If>
+    </View>
+  );
+}
+
+export function BakaWorkSheet(props: {
+  rootId: string;
+  groups: () => BakaWorkGroups;
+  onOpenMember: (item: AgentWorkItem, member: AgentWorkMember) => void;
+  onReference?: (member: AgentWorkMember, title: string) => void;
+  onClose: () => void;
+}) {
+  const open = signal(true);
+  const doneExpanded = signal(false);
+  let action: (() => void) | undefined;
+  const finish = (next?: () => void) => {
+    if (!open()) return;
+    action = next;
+    open.set(false);
+  };
+  const generation = computed(() => activeHostInfo(props.rootId)?.generation);
+  const visibleRows = () => {
+    const groups = props.groups();
+    return groups.activeCount + (groups.accepted ? (doneExpanded() ? groups.accepted : 1) : 0);
+  };
+  const detent = () =>
+    familyDetent(
+      Math.max(1, visibleRows()),
+      windowSize().height,
+      fontScale(),
+      keyboardFrame().height,
+    );
+  return (
+    <Dialog
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
+      open={open()}
+      accessibilityLabel={tr('Tasks')}
+      detents={[detent()]}
+      grabber
+      closeOnSwipe
+      onOpenChange={({ open }) => {
+        if (!open) finish();
+      }}
+      onClose={() => {
+        const next = action;
+        action = undefined;
+        props.onClose();
+        next?.();
+      }}
+      style={{ flex: 1, minHeight: 0 }}
+    >
+      <BakaWorkContent
+        rootId={props.rootId}
+        generation={generation}
+        groups={props.groups}
+        doneExpanded={doneExpanded}
+        onOpen={(item, member) => finish(() => props.onOpenMember(item, member))}
+        onReference={
+          props.onReference
+            ? (member, title) => finish(() => props.onReference!(member, title))
+            : undefined
+        }
+        onClose={() => finish()}
+      />
+    </Dialog>
+  );
+}
+
+export function BakaWorkContent(props: {
+  rootId: string;
+  generation: () => number | undefined;
+  groups: () => BakaWorkGroups;
+  doneExpanded: ReturnType<typeof signal<boolean>>;
+  onOpen: (item: AgentWorkItem, member: AgentWorkMember) => void;
+  onReference?: (member: AgentWorkMember, title: string) => void;
+  onClose: () => void;
+}) {
+  const layout = sheetInsets();
+  const workError = () => hostBakaWorkError(props.rootId);
+  return (
+    <View
+      style={{
+        flex: 1,
+        minHeight: 0,
+        ...layout.extraGutters(),
+        paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+        paddingBottom: 'env(keyboard-inset-height)',
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          flexShrink: 0,
+          paddingHorizontal: spacing.pageX,
+          paddingVertical: 6,
+          gap: 12,
+        }}
+      >
+        <Text
+          role="header"
+          style={{
+            ...type.headline,
+            flex: 1,
+            minWidth: 0,
+            color: token('foreground'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {tr('Tasks')}
+        </Text>
+        <Button
+          bare
+          accessibilityLabel={tr('Close')}
+          activeStyle={
+            useLiquidGlass() ? undefined : { backgroundColor: token('glass-pressed-bg') }
+          }
+          onPress={props.onClose}
+          style={{
+            width: 44,
+            height: 44,
+            ...glassSurfaceStyle(22, { interactive: true }),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="close" size={20} color={token('foreground')} />
+        </Button>
+      </View>
+      <Scroll
+        testID="baka-work-sheet"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingTop: 4, paddingBottom: layout.bottomPadding() }}
+        keyboardShouldPersistTaps="handled"
+      >
+        <If when={workError()}>
+          {(error) => (
+            <View style={{ marginBottom: 16 }}>
+              <BannerNotice
+                source={tr('Tasks')}
+                title={error()}
+                tone="destructive"
+                actionLabel={tr('Retry')}
+                onAction={() => retryHostBakaWorkItems(props.rootId)}
+              />
+            </View>
+          )}
+        </If>
+        <If
+          when={props.groups().buckets.length > 0}
+          else={
+            <If when={!workError()}>
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  paddingHorizontal: spacing.pageX + 16,
+                  paddingVertical: 12,
+                }}
+              >
+                {tr('No tasks')}
+              </Text>
+            </If>
+          }
+        >
+          <Each of={props.groups().buckets} key={(group) => group.bucket}>
+            {(group) => {
+              const isAccepted = () => group().bucket === 'accepted';
+              const expanded = () => !isAccepted() || props.doneExpanded();
+              const headerLabel = () =>
+                bakaWorkBucketLabel(group().bucket) +
+                ' (' +
+                formatCount(group().items.length) +
+                ')';
+              return (
+                <View>
+                  <If
+                    when={isAccepted()}
+                    else={
+                      <Text
+                        role="header"
+                        style={{
+                          ...type.subheadlineMedium,
+                          color: token(
+                            group().bucket === 'needs_you' ? 'warning-ink' : 'muted-foreground',
+                          ),
+                          paddingHorizontal: spacing.pageX + 16,
+                          paddingBottom: 6,
+                        }}
+                      >
+                        {headerLabel()}
+                      </Text>
+                    }
+                  >
+                    <Button
+                      testID="baka-work-done-toggle"
+                      accessibilityLabel={headerLabel()}
+                      accessibilityState={{ expanded: expanded() }}
+                      onPress={() => props.doneExpanded.update((value) => !value)}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        minHeight: spacing.rowMinHeight,
+                        paddingHorizontal: spacing.pageX + 16,
+                        paddingBottom: expanded() ? 6 : 0,
+                      }}
+                    >
+                      <Icon
+                        name={expanded() ? 'chevronDown' : 'chevronRight'}
+                        size={13}
+                        color={token('muted-foreground')}
+                      />
+                      <Text
+                        role="header"
+                        style={{
+                          ...type.subheadlineMedium,
+                          color: token('muted-foreground'),
+                        }}
+                      >
+                        {headerLabel()}
+                      </Text>
+                    </Button>
+                  </If>
+                  <If when={expanded()}>
+                    <InsetGroup elevated>
+                      <Each of={group().items} key={(item) => item.id}>
+                        {(item, index) => (
+                          <BakaWorkRow
+                            rootId={props.rootId}
+                            generation={props.generation}
+                            item={item()}
+                            divider={index() + 1 < group().items.length}
+                            onOpen={props.onOpen}
+                            onReference={props.onReference}
+                          />
+                        )}
+                      </Each>
+                    </InsetGroup>
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
+        </If>
+      </Scroll>
+    </View>
+  );
+}

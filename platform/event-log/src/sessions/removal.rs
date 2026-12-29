@@ -72,7 +72,7 @@ pub(crate) fn rooms_containing_member(
 /// Rooms referencing a session as a member, advancing agent_rooms.revision
 /// inside the caller's transaction so remote Stream::View watermarks observe
 /// member archive/restore transitions.
-pub(crate) fn bump_rooms_containing_member(
+pub fn bump_rooms_containing_member(
     connection: &rusqlite::Connection,
     session: &str,
 ) -> Result<Vec<String>, StoreError> {
