@@ -118,6 +118,7 @@ impl AutomationTools {
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
             baka::GROUP_WORK,
+            baka::GET_RUNTIME_SNAPSHOT,
             "Desktop",
             "Browser",
             "CreateGoal",
@@ -130,7 +131,6 @@ impl AutomationTools {
         ];
         if !owner.baka.is(session_id) {
             excluded.push(discovery::MEMORY);
-            excluded.push(baka::GET_RUNTIME_SNAPSHOT);
         }
         let mcp: BTreeMap<_, _> = effective
             .effective_background_bindings()

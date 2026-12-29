@@ -469,7 +469,7 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
-pub(super) fn open_choices_key(session: &str) -> String {
+pub(in crate::owner) fn open_choices_key(session: &str) -> String {
     format!("outbox/{session}/open_choices")
 }
 
@@ -853,6 +853,11 @@ impl Baka {
             }
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::owner) fn storage(&self) -> &Arc<maka_host_runtime::storage::Storage> {
+        &self.storage
     }
 
     pub(super) async fn read_open_choices(
@@ -1541,9 +1546,8 @@ impl ToolPreparer for Baka {
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
             if name == GET_RUNTIME_SNAPSHOT {
-                let raw: super::runtime_snapshot::RuntimeSnapshotInput =
+                let _: super::runtime_snapshot::RuntimeSnapshotInput =
                     serde_json::from_value(input).map_err(invalid)?;
-                let options = super::runtime_snapshot::RuntimeSnapshotOptions::from_input(raw);
                 owner
                     .check_baka_invocation(&context)
                     .await
@@ -1560,9 +1564,8 @@ impl ToolPreparer for Baka {
                             .await
                             .map_err(ToolError::Failed)?;
                         let snapshot = owner
-                            .collect_runtime_snapshot(
+                            .collect_runtime_snapshot_verified(
                                 &context.execution.session_id,
-                                options,
                                 &cancellation,
                             )
                             .await
@@ -3388,11 +3391,7 @@ pub(super) fn baka_prompt(
         } else {
             "\n\n"
         });
-        text.push_str(match language {
-            Language::ZH_CN => "回答进度、近况或回归类追问时，先调用 GetRuntimeSnapshot 获取最新运行态快照；按「阻塞 > 新交付 > 失败 > 运行中」压缩为 3-5 行，其余后台活动折叠为尾部计数。保留并指向已有的未决选择卡，不要调用 DismissChoice 覆盖旧卡；空闲无阻塞时用简短纯文本说明即可。",
-            Language::ZH_TW | Language::ZH_HK => "回答進度、近況或回歸類追問時，先呼叫 GetRuntimeSnapshot 取得最新運行態快照；按「受阻 > 新交付 > 失敗 > 執行中」壓縮為 3-5 行，其餘背景活動折疊為尾部計數。保留並指向已有的未決選擇卡，不要呼叫 DismissChoice 覆蓋舊卡；空閒無受阻時用簡短純文字說明即可。",
-            _ => "When asked for a status update or catch-up, call GetRuntimeSnapshot first. Compress the reply to 3-5 lines ordered blocked > newly delivered > failed > running, folding remaining background activity into a trailing count. Keep and point to existing open choice cards instead of calling DismissChoice to replace them; when idle with no blockers, reply with brief plain text.",
-        });
+        text.push_str(baka_i18n::prompt_runtime_snapshot(language));
     }
     text
 }
