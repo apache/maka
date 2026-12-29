@@ -1086,7 +1086,8 @@ export class MakaWebRpcClient {
 
   /**
    * Opens a true pull-driven Host subscription: each `next()` sends one wire
-   * `pull` and resolves to `null` on normal `finished` EOF or `close()`.
+   * `pull` and resolves to the handler's final value on `finished` when it is
+   * non-null, then to `null` on EOF or `close()`.
    */
   async openSubscription<T>(
     endpoint: string,
@@ -1138,8 +1139,9 @@ export class MakaWebRpcClient {
             if (reply.result && 'Err' in reply.result) {
               throw new Error(reply.result.Err);
             }
+            const result = reply.result && 'Ok' in reply.result ? reply.result.Ok : null;
             teardown(false);
-            return null;
+            return result === null || result === undefined ? null : (result as T);
           }
           if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
             throw new Error(reply.reason ?? 'Subscription ended.');
