@@ -21,13 +21,14 @@ import type { ScrollEvent, Size } from 'nsh';
 import { historyEndZone } from '../../../../products/maka/workbench/app/turnNavigationCore.ts';
 
 export const historyEndTolerance = 1;
+const reboundTolerance = 0.5;
 
 export function historyScrollMovement(offset: number, delta: number, maxOffset: number) {
   // UIKit and Safari report elastic offsets. A pull from the edge can be the
   // only direction signal, but its rebound isn't a new gesture.
   const previous = offset - delta;
-  if (previous < 0) return Math.max(0, offset);
-  if (previous > maxOffset) return Math.min(0, offset - maxOffset);
+  if (previous < 0) return offset <= reboundTolerance ? 0 : offset;
+  if (previous > maxOffset) return offset >= maxOffset - reboundTolerance ? 0 : offset - maxOffset;
   return delta;
 }
 

@@ -29,6 +29,10 @@ test('an elastic pull signals its edge without reversing direction on rebound', 
     offsets.slice(1).map((y, i) => historyScrollMovement(y, y - offsets[i], 600));
   assert.deepEqual(movements([0, -16, -8, 0, 10]), [-16, 0, 0, 10]);
   assert.deepEqual(movements([600, 616, 608, 600, 590]), [16, 0, 0, -10]);
+  assert.deepEqual(movements([0.5, -16, -8, 0.5, 0.75]), [-16.5, 0, 0, 0.25]);
+  assert.deepEqual(movements([599.5, 616, 608, 599.5, 599.25]), [16.5, 0, 0, -0.25]);
+  assert.deepEqual(movements([-8, 0.75]), [0.75]);
+  assert.deepEqual(movements([608, 599.25]), [-0.75]);
   assert.deepEqual(movements([-16, 4]), [4]);
   assert.deepEqual(movements([616, 596]), [-4]);
 });
