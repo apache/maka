@@ -288,6 +288,142 @@ export interface TerminalSearchState {
   current: number;
 }
 
+/** Inline styles of a `TextView`'s parts (`styles={{ link: { color: "#2563eb" } }}`), over its classes. */
+export interface TextViewStyles {
+  /** The native document viewport: outer geometry and text styles. Text styles pass to every part; `contentStyle` lays out its rows. */
+  root?: StyleProp<TextStyle> | null;
+  /** Every paragraph. */
+  paragraph?: StyleProp<TextStyle> | null;
+  /** Every heading (then its level's part). */
+  heading?: StyleProp<TextStyle> | null;
+  /** Level 1 headings. */
+  heading1?: StyleProp<TextStyle> | null;
+  /** Level 2 headings. */
+  heading2?: StyleProp<TextStyle> | null;
+  /** Level 3 headings. */
+  heading3?: StyleProp<TextStyle> | null;
+  /** Level 4 headings. */
+  heading4?: StyleProp<TextStyle> | null;
+  /** Level 5 headings. */
+  heading5?: StyleProp<TextStyle> | null;
+  /** Level 6 headings. */
+  heading6?: StyleProp<TextStyle> | null;
+  /** Headings immediately following a horizontal rule (after `heading` and their level's part). */
+  headingAfterRule?: StyleProp<TextStyle> | null;
+  /** Quotations (a column of their blocks, a line at their side) and alerts. */
+  blockquote?: StyleProp<TextStyle> | null;
+  /** Every alert (`> [!NOTE]`: a tinted box, a row of its icon and the column of its blocks), after `blockquote` (then its kind's part). */
+  alert?: StyleProp<TextStyle> | null;
+  /** `[!NOTE]` alerts. */
+  alertNote?: StyleProp<TextStyle> | null;
+  /** `[!TIP]` alerts. */
+  alertTip?: StyleProp<TextStyle> | null;
+  /** `[!IMPORTANT]` alerts. */
+  alertImportant?: StyleProp<TextStyle> | null;
+  /** `[!WARNING]` alerts. */
+  alertWarning?: StyleProp<TextStyle> | null;
+  /** `[!CAUTION]` alerts. */
+  alertCaution?: StyleProp<TextStyle> | null;
+  /** The icon of an alert (a ring with a glyph in the alert's color). */
+  alertIcon?: StyleProp<TextStyle> | null;
+  /** Every list (a column of its items). */
+  list?: StyleProp<TextStyle> | null;
+  /** Numbered lists, after `list`. */
+  orderedList?: StyleProp<TextStyle> | null;
+  /** Bulleted lists, after `list`. */
+  unorderedList?: StyleProp<TextStyle> | null;
+  /** Every item (a row: its marker, then its blocks). */
+  listItem?: StyleProp<TextStyle> | null;
+  /** The marker of an item (`•`, `◦`, `▪` by depth, or `1.`): placed over the indent, right-aligned against the item's content. */
+  listMarker?: StyleProp<TextStyle> | null;
+  /** The marker of a task item (a box drawn as a view, filled with a `✓` when done), after `listMarker`. */
+  taskMarker?: StyleProp<TextStyle> | null;
+  /** The marker of a done task item, after `taskMarker`. */
+  taskMarkerChecked?: StyleProp<TextStyle> | null;
+  /** The column of an item's blocks. */
+  listItemContent?: StyleProp<TextStyle> | null;
+  /** Code blocks (the code, the actions floating over it). */
+  codeBlock?: StyleProp<TextStyle> | null;
+  /** The row of a code block's actions (`codeBlockActions`), floating over its top right corner (only with actions). */
+  codeBlockHeader?: StyleProp<TextStyle> | null;
+  /** The language a code block names (```` ```rust ````), at the start of its header; empty when it names none. */
+  codeBlockLanguage?: StyleProp<TextStyle> | null;
+  /** The horizontal scroll view of unwrapped code (`wrap: false`). */
+  codeBlockScroll?: StyleProp<TextStyle> | null;
+  /** The code of a code block (monospace, as written). */
+  codeBlockCode?: StyleProp<TextStyle> | null;
+  /** Code in text (monospace). */
+  code?: StyleProp<TextStyle> | null;
+  /** Keys (`<kbd>`, monospace). */
+  keyboard?: StyleProp<TextStyle> | null;
+  /** Strong text (semibold). */
+  strong?: StyleProp<TextStyle> | null;
+  /** Emphasized text (italic). */
+  emphasis?: StyleProp<TextStyle> | null;
+  /** Struck-through text. */
+  strikethrough?: StyleProp<TextStyle> | null;
+  /** Underlined text. */
+  underline?: StyleProp<TextStyle> | null;
+  /** Highlighted text (`<mark>`; on the document's color when it gives one). */
+  highlight?: StyleProp<TextStyle> | null;
+  /** A search match (`searchMatches`; a translucent amber behind it). */
+  searchMatch?: StyleProp<TextStyle> | null;
+  /** The current search match (`currentSearchMatch`), after `searchMatch`'s look (a stronger amber). */
+  currentSearchMatch?: StyleProp<TextStyle> | null;
+  /** Text in styles the document gives it (`<span style="color: …">`, `<font color>`; in the document's color when it gives one). */
+  textStyle?: StyleProp<TextStyle> | null;
+  /** Superscript (smaller, raised: `verticalAlign: "super"`). */
+  superscript?: StyleProp<TextStyle> | null;
+  /** Subscript (smaller, lowered: `verticalAlign: "sub"`). */
+  subscript?: StyleProp<TextStyle> | null;
+  /** Smaller text (`<small>`). */
+  small?: StyleProp<TextStyle> | null;
+  /** Links (in the theme's link color, underlined). */
+  link?: StyleProp<TextStyle> | null;
+  /** Marked prose passages (`marks`: surrounding ink, accent underline). */
+  mark?: StyleProp<TextStyle> | null;
+  /** Active marked prose passages (`marks` with `active: true`). */
+  activeMark?: StyleProp<TextStyle> | null;
+  /** Images: alone in a paragraph or a cell, as wide as they ask (their natural size when they ask for nothing), at most the text's width; in a line of text, the size they ask for, else three quarters of a line tall. */
+  image?: StyleProp<TextStyle> | null;
+  /** Formulas in text, without a `renderMath` (typeset; TeX it cannot read monospace). */
+  math?: StyleProp<TextStyle> | null;
+  /** Formula blocks, without a `renderMath` (typeset and centered; TeX it cannot read monospace, in a box as a code block's). */
+  mathBlock?: StyleProp<TextStyle> | null;
+  /** Tables (a column: the app's `renderTableActions`, then the scroll view of the cells). */
+  table?: StyleProp<TextStyle> | null;
+  /** The horizontal scroll view of a table's cells: they scroll when the columns cannot shrink further. */
+  tableScroll?: StyleProp<TextStyle> | null;
+  /** The grid of a table's cells, in its scroll view. It draws the table's top and left lines, each cell its right and bottom ones. While a table streams in, its rows sit in blocks inside this view, so grid settings such as `gap` do not reach them. */
+  tableGrid?: StyleProp<TextStyle> | null;
+  /** The header row of a table, after `tableRow`. */
+  tableHead?: StyleProp<TextStyle> | null;
+  /** Every row of a table: a view behind its cells, for backgrounds and borders (text styles go on the cells). */
+  tableRow?: StyleProp<TextStyle> | null;
+  /** Every cell of a table. */
+  tableCell?: StyleProp<TextStyle> | null;
+  /** The header row's cells, after `tableCell`. */
+  tableHeaderCell?: StyleProp<TextStyle> | null;
+  /** Thematic breaks (a line: a top border). */
+  rule?: StyleProp<TextStyle> | null;
+  /** Disclosures (`<details>`). */
+  details?: StyleProp<TextStyle> | null;
+  /** The summary of a disclosure (a press toggles it). */
+  summary?: StyleProp<TextStyle> | null;
+  /** The marker of a summary (`▸`, `▾`). */
+  summaryMarker?: StyleProp<TextStyle> | null;
+  /** The footnotes after the blocks (a column). */
+  footnotes?: StyleProp<TextStyle> | null;
+  /** A footnote (a row: its number, then its blocks). */
+  footnote?: StyleProp<TextStyle> | null;
+  /** The number of a footnote. */
+  footnoteLabel?: StyleProp<TextStyle> | null;
+  /** A reference to a footnote in text (its number, smaller). */
+  footnoteReference?: StyleProp<TextStyle> | null;
+  /** Custom nodes shown as their content (no `renderCustom`). */
+  custom?: StyleProp<TextStyle> | null;
+}
+
 export interface WslEnvironmentInfo {
   distro: string;
   wslVersion: number;
@@ -362,6 +498,7 @@ export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "acces
   linkColor: string;
   accessibilityLabel: string;
   styles: RichEditorStyles;
+  previewStyles?: TextViewStyles;
   renderDiagram?: (value: string) => JSX.Element;
   onChange?: (event: { value: string }) => void;
   onSave?: () => void;
