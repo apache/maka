@@ -31,6 +31,9 @@ const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u2
 const PROMPT_WRAPPER_TAGS =
   /<\/?(?:command-name|command-message|command-args|skills_instructions|environment_context|app-context|user_instructions|user_shell_command|turn_aborted|collaboration_mode|goal_context)\b[^>]*>/gi;
 const SUMMARY_LIMIT = 80;
+const PROMPT_SUFFIX_PREFIXES = [
+  '若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>',
+];
 
 function normalizeRaw(raw: string): string {
   return raw
@@ -41,29 +44,26 @@ function normalizeRaw(raw: string): string {
     .trim();
 }
 
+function matchesPromptSuffix(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  return PROMPT_SUFFIX_PREFIXES.some(
+    (prefix) => trimmed.startsWith(prefix) || prefix.startsWith(trimmed),
+  );
+}
+
 function stripPromptSuffix(text: string): string {
   let value = text;
   for (;;) {
-    const next = value.replace(/\s*【[^【】]*】\s*$/u, '').trim();
-    if (next === value) break;
-    value = next;
+    const match = /\s*【([^【】]*)】\s*$/u.exec(value);
+    if (!match || !matchesPromptSuffix(match[1])) break;
+    value = value.slice(0, match.index).trim();
   }
   // Stored titles are cut to a fixed budget, so an appended bracketed
   // instruction can arrive without its closing bracket.
-  let depth = 0;
-  let start = -1;
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    if (char === '【') {
-      if (depth === 0) start = index;
-      depth += 1;
-    } else if (char === '】' && depth > 0) {
-      depth -= 1;
-    }
-  }
-  if (depth > 0 && start >= 0) {
-    const tail = Array.from(value.slice(start + 1).trim());
-    if (tail.length >= 16) value = value.slice(0, start).trim();
+  const open = value.lastIndexOf('【');
+  if (open >= 0 && !value.includes('】', open) && matchesPromptSuffix(value.slice(open + 1))) {
+    value = value.slice(0, open).trim();
   }
   return value;
 }
@@ -82,13 +82,13 @@ function truncateSummary(text: string): string {
   return `${codePoints.slice(0, SUMMARY_LIMIT - 1).join('')}…`;
 }
 
-export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): string {
+function cleanSessionTitle(raw: string, labels: SessionTitleLabels): string {
   const normalized = normalizeRaw(raw);
   if (!normalized) return labels.untitled;
   const command = /^<command-name>\s*([^<]*?)\s*<\/command-name>/i.exec(normalized);
   const partialCommand = /^<command-name>\s*([^<]*)$/i.exec(normalized);
   if (command || partialCommand)
-    return truncateSummary((command?.[1] ?? partialCommand?.[1] ?? '').trim() || labels.command);
+    return (command?.[1] ?? partialCommand?.[1] ?? '').trim() || labels.command;
   if (/^<skills_instructions\b/i.test(normalized)) return labels.skills;
   if (/^<(?:environment_context|app-context)\b/i.test(normalized)) return labels.context;
   if (/^<user_instructions\b/i.test(normalized)) return labels.instructions;
@@ -99,13 +99,13 @@ export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): st
     normalized.length > 60
   )
     return labels.systemPrompt;
-  const cleaned = stripPromptSuffix(stripMarkup(normalized));
-  if (!cleaned) return labels.untitled;
-  return truncateSummary(cleaned);
+  return stripPromptSuffix(stripMarkup(normalized)) || labels.untitled;
+}
+
+export function sessionTitleSummary(raw: string, labels: SessionTitleLabels): string {
+  return truncateSummary(cleanSessionTitle(raw, labels));
 }
 
 export function sessionTitleFull(raw: string, labels: SessionTitleLabels): string {
-  const normalized = normalizeRaw(raw);
-  if (!normalized) return labels.untitled;
-  return stripPromptSuffix(normalized) || normalized;
+  return cleanSessionTitle(raw, labels);
 }

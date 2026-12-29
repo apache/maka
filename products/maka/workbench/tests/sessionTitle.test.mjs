@@ -58,10 +58,14 @@ test('session title summaries strip prompt-template suffixes and markup', () => 
     'Context',
   );
   assert.equal(
-    sessionTitleSummary('【temporary instruction only】', labels),
+    sessionTitleSummary(
+      '【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。只标记最终交付物。】',
+      labels,
+    ),
     'Untitled conversation',
   );
-  assert.equal(sessionTitleSummary('【first】【second】', labels), 'Untitled conversation');
+  assert.equal(sessionTitleSummary('修复登录【P0】', labels), '修复登录【P0】');
+  assert.equal(sessionTitleSummary('发布 v2 【WIP】', labels), '发布 v2 【WIP】');
   assert.equal(
     sessionTitleSummary(
       'Fix <command-name>/clear</command-name> parsing in transcript import',
@@ -100,5 +104,39 @@ test('session title summaries recognize system wrappers and bound long titles', 
   const long = sessionTitleSummary('a'.repeat(90), labels);
   assert.equal(Array.from(long).length, 80);
   assert.equal(long.endsWith('…'), true);
-  assert.equal(sessionTitleFull('  a   b 【temporary instruction】 ', labels), 'a b');
+  assert.equal(
+    sessionTitleFull(
+      `  a   b 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。】 `,
+      labels,
+    ),
+    'a b',
+  );
+  assert.equal(
+    sessionTitleSummary(
+      'a'.repeat(72) +
+        ' 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。】',
+      labels,
+    ),
+    'a'.repeat(72),
+  );
+  assert.equal(
+    sessionTitleSummary(
+      Array.from(
+        'a'.repeat(72) +
+          ' 【若你生成了要交付给用户的文件或图片，请在最终回复中对每个文件单独一行写 MEDIA:<绝对路径>。】',
+      )
+        .slice(0, 80)
+        .join(''),
+      labels,
+    ),
+    'a'.repeat(72),
+  );
+  assert.equal(sessionTitleFull('<skills_instructions> ## Skills ...', labels), 'Skills');
+  assert.equal(
+    sessionTitleFull(
+      '<command-name>/clear</command-name> <command-message>clear</command-message>',
+      labels,
+    ),
+    '/clear',
+  );
 });
