@@ -98,6 +98,7 @@ mod queue;
 pub(crate) mod quick_tools_tools;
 mod recall;
 mod runs;
+mod runtime_snapshot;
 pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
@@ -732,6 +733,7 @@ impl Owner {
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
             baka::SLEEP,
+            baka::GET_RUNTIME_SNAPSHOT,
             image_generation::NAME,
             video_view::NAME,
         ]
@@ -1392,6 +1394,7 @@ impl Owner {
                     || name == baka::DISMISS_CHOICE
                     || name == baka::GROUP_WORK
                     || name == baka::SLEEP
+                    || name == baka::GET_RUNTIME_SNAPSHOT
             })
         }) {
             return Ok(creation::PreparedCreation::Rejected(
@@ -1949,7 +1952,8 @@ impl Owner {
                 let baka_only = *name == baka::SEND_USER
                     || *name == baka::DISMISS_CHOICE
                     || *name == baka::GROUP_WORK
-                    || *name == baka::SLEEP;
+                    || *name == baka::SLEEP
+                    || *name == baka::GET_RUNTIME_SNAPSHOT;
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
                     || (memory && (!self.settings.scheduled_tasks || !(baka || investigation)))

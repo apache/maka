@@ -337,6 +337,7 @@ impl Owner {
             baka::SEND_USER,
             baka::DISMISS_CHOICE,
             baka::SLEEP,
+            baka::GET_RUNTIME_SNAPSHOT,
             super::image_generation::NAME,
             super::video_view::NAME,
         ]

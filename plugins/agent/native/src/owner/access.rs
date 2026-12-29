@@ -699,6 +699,7 @@ impl RunAccess {
                 baka::DISMISS_CHOICE.to_owned(),
                 baka::GROUP_WORK.to_owned(),
                 baka::SLEEP.to_owned(),
+                baka::GET_RUNTIME_SNAPSHOT.to_owned(),
             ]);
         }
         current.permissions.request_permissions &= self

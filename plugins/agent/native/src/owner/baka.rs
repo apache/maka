@@ -40,6 +40,7 @@ pub(super) const GROUP_WORK: &str = "GroupWork";
 pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
+pub(super) const GET_RUNTIME_SNAPSHOT: &str = super::runtime_snapshot::NAME;
 const SLEEP_RECEIPT: &str = "Turn ended. You will be woken by a user message, a background task result or a scheduled event.";
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "ScheduledTask",
@@ -504,6 +505,7 @@ fn message_key(session: &str, sequence: u64) -> String {
 }
 
 mod choices;
+pub(super) use choices::is_baka_choice_expired;
 mod publication;
 mod wake;
 mod work;
@@ -742,6 +744,12 @@ impl Baka {
                 },
                 nesting: ToolNesting::DirectOnly,
                 semantics: ToolSemantics::FinishTurn,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: super::runtime_snapshot::tool_definition(),
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::Parallel,
                 handler: ToolHandler::Prepared(self.clone()),
             },
         ]
@@ -1485,6 +1493,7 @@ impl ToolPreparer for Baka {
             DISMISS_CHOICE.into(),
             GROUP_WORK.into(),
             SLEEP.into(),
+            GET_RUNTIME_SNAPSHOT.into(),
         ]
     }
     fn prepare(
@@ -1499,10 +1508,48 @@ impl ToolPreparer for Baka {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != DISMISS_CHOICE && name != GROUP_WORK && name != SLEEP {
+            if name != SEND_USER
+                && name != DISMISS_CHOICE
+                && name != GROUP_WORK
+                && name != SLEEP
+                && name != GET_RUNTIME_SNAPSHOT
+            {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == GET_RUNTIME_SNAPSHOT {
+                let raw: super::runtime_snapshot::RuntimeSnapshotInput =
+                    serde_json::from_value(input).map_err(invalid)?;
+                let options = super::runtime_snapshot::RuntimeSnapshotOptions::from_input(raw);
+                owner
+                    .check_baka_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed(
+                                "GetRuntimeSnapshot call cancelled".into(),
+                            ));
+                        }
+                        owner
+                            .check_baka_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let snapshot = owner
+                            .collect_runtime_snapshot(
+                                &context.execution.session_id,
+                                options,
+                                &cancellation,
+                            )
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let payload = serde_json::to_value(&snapshot)
+                            .map_err(|error| ToolError::Failed(error.to_string()))?;
+                        Ok(ToolOutput::Json(payload).into())
+                    })
+                }));
+            }
             if name == GROUP_WORK {
                 let group: WorkGroup = serde_json::from_value(input).map_err(invalid)?;
                 owner
@@ -3304,6 +3351,18 @@ pub(super) fn baka_prompt(
         text.push_str(if notes { "\n" } else { "\n\n" });
         text.push_str(baka_i18n::prompt_scheduled_task(language));
     }
+    if has(GET_RUNTIME_SNAPSHOT) {
+        text.push_str(if notes || has("ScheduledTask") {
+            "\n"
+        } else {
+            "\n\n"
+        });
+        text.push_str(match language {
+            Language::ZH_CN => "回答进度、近况或回归类追问时，先调用 GetRuntimeSnapshot 获取最新运行态快照；按「阻塞 > 新交付 > 失败 > 运行中」压缩为 3-5 行，其余后台活动折叠为尾部计数。保留并指向已有的未决选择卡，不要调用 DismissChoice 覆盖旧卡；空闲无阻塞时用简短纯文本说明即可。",
+            Language::ZH_TW | Language::ZH_HK => "回答進度、近況或回歸類追問時，先呼叫 GetRuntimeSnapshot 取得最新運行態快照；按「受阻 > 新交付 > 失敗 > 執行中」壓縮為 3-5 行，其餘背景活動折疊為尾部計數。保留並指向已有的未決選擇卡，不要呼叫 DismissChoice 覆蓋舊卡；空閒無受阻時用簡短純文字說明即可。",
+            _ => "When asked for a status update or catch-up, call GetRuntimeSnapshot first. Compress the reply to 3-5 lines ordered blocked > newly delivered > failed > running, folding remaining background activity into a trailing count. Keep and point to existing open choice cards instead of calling DismissChoice to replace them; when idle with no blockers, reply with brief plain text.",
+        });
+    }
     text
 }
 
@@ -5012,13 +5071,19 @@ mod prompt_tests {
     async fn baka_tool_contracts_register_expected_nesting_semantics_and_schema() {
         let (_dir, _store, baka) = temp_baka_store("tool_desc_").await;
         let defs = baka.tools();
-        for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
+        for name in [SEND_USER, DISMISS_CHOICE, SLEEP, GET_RUNTIME_SNAPSHOT] {
             let tool = defs
                 .iter()
                 .find(|t| t.definition.name == name)
                 .unwrap_or_else(|| panic!("{name} registered"));
             assert!(!tool.definition.description.trim().is_empty(), "{name}");
         }
+        let snapshot = defs
+            .iter()
+            .find(|t| t.definition.name == GET_RUNTIME_SNAPSHOT)
+            .expect("GetRuntimeSnapshot registered");
+        assert_eq!(snapshot.nesting, ToolNesting::Nestable);
+        assert_eq!(snapshot.semantics, ToolSemantics::Parallel);
         let sleep = defs
             .iter()
             .find(|t| t.definition.name == SLEEP)
