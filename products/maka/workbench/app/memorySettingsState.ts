@@ -84,16 +84,23 @@ export function createMemorySettings(
     fetching.set(true);
     problem.set('');
     try {
-      const result = await host.query('agent', 'memories', {
+      const request = {
         filter: filter(),
         query: query().trim() || null,
         includeExpired: true,
         offset: nextOffset,
         limit: pageSize,
-      });
+      };
+      let result = await host.query('agent', 'memories', request);
       if (token !== requestToken) return;
+      let pageOffset = nextOffset;
+      if (result.total > 0 && nextOffset >= result.total) {
+        pageOffset = Math.floor((result.total - 1) / pageSize) * pageSize;
+        result = await host.query('agent', 'memories', { ...request, offset: pageOffset });
+        if (token !== requestToken) return;
+      }
       page.set(result);
-      offset.set(nextOffset);
+      offset.set(result.total === 0 ? 0 : pageOffset);
       const current = selected();
       if (current) {
         const refreshed = result.entries.find((item) => item.id === current.id) ?? null;
