@@ -19,7 +19,7 @@
 
 import { platform, cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
-import { pathLabel } from '../../bridge';
+import { pathLabel, type SavedHostItem } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
 import {
   activeHostInfo,
@@ -46,6 +46,7 @@ import {
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
 import { SettingSwitchControl } from './SettingsForm';
+import { hostSourceLabel, duplicateHostNames } from './hostDisplay';
 import {
   BannerNotice,
   GroupRow,
@@ -131,6 +132,7 @@ export function SettingsRootScreen(props: {
         });
     }
   });
+  const duplicateNames = computed(() => duplicateHostNames(savedHosts()));
   const hostSubtitle = (rootId: string): string => {
     const info = activeHostInfo(rootId);
     const model = defaultModels()[rootId];
@@ -139,6 +141,18 @@ export function SettingsRootScreen(props: {
       return tr('Connected') + ' · ' + pathLabel(hostPath(info.rootId), info.transport);
     return hostStatusText(rootId);
   };
+
+  const hostDescription = (host: SavedHostItem) =>
+    [
+      tr(hostSourceLabel(host)),
+      duplicateNames().has(host.hostName.trim().toLowerCase())
+        ? `${tr('Root ID')}: ${host.rootId}`
+        : undefined,
+      host.platform,
+      hostSubtitle(host.rootId),
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
   const appearanceMenuItems = (): MenuButtonItem[] => {
     const current = appearancePreference();
@@ -171,7 +185,7 @@ export function SettingsRootScreen(props: {
             <BannerNotice tone="destructive" title={languagePreferenceError()!} />
           </If>
 
-          <InsetGroup header={tr('Paired Computers')}>
+          <InsetGroup header={tr('Computers')}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (
                 <GroupRow
@@ -184,9 +198,8 @@ export function SettingsRootScreen(props: {
                     />
                   }
                   title={host().hostName}
-                  subtitle={[host().platform, hostSubtitle(host().rootId)]
-                    .filter(Boolean)
-                    .join(' · ')}
+                  subtitle={hostDescription(host())}
+                  multiline={duplicateNames().has(host().hostName.trim().toLowerCase())}
                   trailing={<StatusDot kind={hostStatusKind(host().rootId)} size={8} />}
                   chevron
                   divider

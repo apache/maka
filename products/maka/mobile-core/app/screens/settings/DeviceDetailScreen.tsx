@@ -54,6 +54,7 @@ import {
   StatusDot,
 } from '../../ui';
 import { confirmDiscard } from '../../ui/SheetHeader';
+import { hostSourceLabel } from './hostDisplay';
 
 export function DeviceDetailScreen(props: {
   rootId: string;
@@ -224,79 +225,86 @@ export function DeviceDetailScreen(props: {
                   connectionError() ?? reconnecting()?.error ?? host()?.platform ?? undefined
                 }
                 leading={<StatusDot kind={hostStatusKind(props.rootId)} />}
+                divider
+              />
+              <GroupRow
+                title={tr('Source')}
+                value={tr(hostSourceLabel(host()!))}
                 divider={!conn()}
               />
-              <If when={!conn()}>
+              <If when={!conn() && !host()?.ephemeral}>
                 <GroupRow
                   title={tr('Reconnect')}
                   tone="primary"
                   disabled={busy() || !!hostConnectionProgress(props.rootId)}
-                  divider
+                  divider={!host()?.mirrored}
                   onPress={() => void handleConnect()}
                 />
-                <GroupRow
-                  title={tr('Reconnect with relay token')}
-                  accessibilityLabel={tr('Relay Bearer for {name}', {
-                    name: host()!.hostName,
-                  })}
-                  chevron={!showRelayAuth()}
-                  onPress={() => {
-                    hapticSelection();
-                    showRelayAuth.update((v) => !v);
-                  }}
-                />
-                <If when={showRelayAuth()}>
-                  <GroupDivider inset={16} />
-                  <View style={{ padding: 16, gap: 12 }}>
-                    <View style={{ gap: 4 }}>
-                      <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                        {tr('Relay URL (optional)')}
-                      </Text>
-                      <Input
-                        accessibilityLabel={tr('Saved Host relay URL')}
-                        value={relayUrl()}
-                        placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
-                        onChange={({ value }) => relayUrl.set(value)}
-                        style={{
-                          minHeight: 44,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: token('grouped-bg'),
-                          ...type.body,
-                          color: token('foreground'),
-                        }}
+                <If when={!host()?.mirrored}>
+                  <GroupRow
+                    title={tr('Reconnect with relay token')}
+                    accessibilityLabel={tr('Relay Bearer for {name}', {
+                      name: host()!.hostName,
+                    })}
+                    chevron={!showRelayAuth()}
+                    onPress={() => {
+                      hapticSelection();
+                      showRelayAuth.update((v) => !v);
+                    }}
+                  />
+                  <If when={showRelayAuth()}>
+                    <GroupDivider inset={16} />
+                    <View style={{ padding: 16, gap: 12 }}>
+                      <View style={{ gap: 4 }}>
+                        <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                          {tr('Relay URL (optional)')}
+                        </Text>
+                        <Input
+                          accessibilityLabel={tr('Saved Host relay URL')}
+                          value={relayUrl()}
+                          placeholder={relays()[0]?.url ?? 'https://relay.example.com'}
+                          onChange={({ value }) => relayUrl.set(value)}
+                          style={{
+                            minHeight: 44,
+                            paddingHorizontal: 10,
+                            borderRadius: 8,
+                            backgroundColor: token('grouped-bg'),
+                            ...type.body,
+                            color: token('foreground'),
+                          }}
+                        />
+                      </View>
+                      <View style={{ gap: 4 }}>
+                        <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                          {tr('Relay Bearer token')}
+                        </Text>
+                        <Input
+                          accessibilityLabel={tr('Saved Host relay Bearer token')}
+                          value={relayToken()}
+                          placeholder={tr('Paste relay token')}
+                          masked
+                          onChange={({ value }) => relayToken.set(value)}
+                          style={{
+                            minHeight: 44,
+                            paddingHorizontal: 10,
+                            borderRadius: 8,
+                            backgroundColor: token('grouped-bg'),
+                            ...type.body,
+                            color: token('foreground'),
+                          }}
+                        />
+                      </View>
+                      <ActionButton
+                        title={tr('Connect with Bearer token')}
+                        accessibilityLabel={tr('Connect with Bearer token')}
+                        disabled={
+                          busy() || !!hostConnectionProgress(props.rootId) || !relayToken().trim()
+                        }
+                        compact
+                        onPress={() => void handleConnect(true)}
                       />
                     </View>
-                    <View style={{ gap: 4 }}>
-                      <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                        {tr('Relay Bearer token')}
-                      </Text>
-                      <Input
-                        accessibilityLabel={tr('Saved Host relay Bearer token')}
-                        value={relayToken()}
-                        placeholder={tr('Paste relay token')}
-                        masked
-                        onChange={({ value }) => relayToken.set(value)}
-                        style={{
-                          minHeight: 44,
-                          paddingHorizontal: 10,
-                          borderRadius: 8,
-                          backgroundColor: token('grouped-bg'),
-                          ...type.body,
-                          color: token('foreground'),
-                        }}
-                      />
-                    </View>
-                    <ActionButton
-                      title={tr('Connect with Bearer token')}
-                      accessibilityLabel={tr('Connect with Bearer token')}
-                      disabled={
-                        busy() || !!hostConnectionProgress(props.rootId) || !relayToken().trim()
-                      }
-                      compact
-                      onPress={() => void handleConnect(true)}
-                    />
-                  </View>
+                  </If>
                 </If>
               </If>
             </InsetGroup>
@@ -314,7 +322,7 @@ export function DeviceDetailScreen(props: {
               </InsetGroup>
             </If>
             {props.settings}
-            <If when={!host()?.ephemeral}>
+            <If when={!host()?.ephemeral && !host()?.mirrored}>
               <InsetGroup header={tr('Computer name')}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 }}>
                   <Input
@@ -358,7 +366,7 @@ export function DeviceDetailScreen(props: {
                   divider
                   onPress={() => void run('connection', () => checkHostConnection(props.rootId))}
                 />
-                <If when={props.settings && !host()?.ephemeral}>
+                <If when={props.settings && !host()?.ephemeral && !host()?.mirrored}>
                   <GroupRow
                     title={tr('Reconnect')}
                     tone="primary"
@@ -436,14 +444,16 @@ export function DeviceDetailScreen(props: {
                 </Each>
               </If>
             </InsetGroup>
-            <InsetGroup>
-              <GroupRow
-                title={tr('Remove Computer')}
-                tone="destructive"
-                disabled={busy()}
-                onPress={() => void handleRemove()}
-              />
-            </InsetGroup>
+            <If when={!host()?.mirrored && !host()?.ephemeral}>
+              <InsetGroup>
+                <GroupRow
+                  title={tr('Remove Computer')}
+                  tone="destructive"
+                  disabled={busy()}
+                  onPress={() => void handleRemove()}
+                />
+              </InsetGroup>
+            </If>
           </If>
         </Scroll>
       </View>

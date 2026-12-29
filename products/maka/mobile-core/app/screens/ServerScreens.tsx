@@ -63,6 +63,7 @@ import {
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 import { LinkPaste } from '../ui/LinkPaste';
+import { duplicateHostNames } from './settings/hostDisplay';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -105,6 +106,7 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
 export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
   const insets = safeAreaInsets();
   const computers = computed(() => savedHosts().filter((host) => host.mirrored));
+  const duplicateNames = computed(() => duplicateHostNames(computers()));
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -156,7 +158,15 @@ export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
                     first={index() === 0}
                     divider={index() < computers().length - 1}
                     title={host().hostName}
-                    subtitle={hostStatusText(rootId)}
+                    subtitle={[
+                      duplicateNames().has(host().hostName.trim().toLowerCase())
+                        ? `${tr('Root ID')}: ${host().rootId}`
+                        : undefined,
+                      hostStatusText(rootId),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    multiline={duplicateNames().has(host().hostName.trim().toLowerCase())}
                     value={canRetry() ? tr('Retry') : undefined}
                     onPress={
                       canRetry()
