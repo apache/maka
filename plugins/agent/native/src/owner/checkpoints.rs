@@ -155,6 +155,7 @@ impl Owner {
                     side: maka_agent_state::session_catalog::SideQuestions::Any,
                     exclude_incognito: false,
                     grouped_only: false,
+                    exclude_scheduled: false,
                 },
                 1,
             )

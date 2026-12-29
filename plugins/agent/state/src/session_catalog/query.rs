@@ -208,6 +208,7 @@ struct KeysSpec {
     side: SideQuestions,
     exclude_incognito: bool,
     grouped_only: bool,
+    exclude_scheduled: bool,
 }
 struct SqlParams(Vec<SqlValue>);
 impl SqlParams {
@@ -318,6 +319,7 @@ impl Selection {
                 side: filter.side.clone(),
                 exclude_incognito: filter.exclude_incognito,
                 grouped_only: filter.grouped_only,
+                exclude_scheduled: filter.exclude_scheduled,
             },
         })
     }
@@ -434,6 +436,13 @@ impl Selection {
         if s.exclude_incognito {
             where_clauses
                 .push("COALESCE(json_extract(s.configuration,'$.incognito'),0)=0".to_owned());
+        }
+        if s.exclude_scheduled {
+            // A check's first request id opens with the tail of its own session id.
+            where_clauses.push(
+                "NOT EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.session=s.id AND q.request BETWEEN substr(s.id,-32) AND substr(s.id,-32)||'g' AND q.entry_json->>'$.request.spec.trigger.kind'='schedule')"
+                    .to_owned(),
+            );
         }
         if include_roots_only && s.roots_only {
             if s.title.is_empty() && !matches!(s.activity, ActivityFilter::NeedsYou) {

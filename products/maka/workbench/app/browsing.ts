@@ -702,13 +702,14 @@ export function createBrowsing(
   );
   const parent = computed(() => (scope().kind === 'all' ? work()?.sessionId : null));
   // The root-only catalog omits idle, unpinned children even after a handoff.
+  // A schedule lists its own runs, so its conversations stay out of the sidebar.
   const children = createScopedCatalog(
     host,
     () => {
       const id = parent();
       return id ? { kind: 'children', sessionId: id } : null;
     },
-    { kind: 'agent', filter: 'all', rootsOnly: false },
+    { kind: 'agent', filter: 'all', rootsOnly: false, excludeScheduled: true },
   );
   const chats = computed(() => {
     const snapshot = work();

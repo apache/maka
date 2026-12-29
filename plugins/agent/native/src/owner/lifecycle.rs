@@ -405,7 +405,7 @@ impl Owner {
         if !self
             .observe_quiescence_with_repair(&guard)
             .await?
-            .is_quiescent()
+            .admits_run()
         {
             return Ok(session_rejected(Rejection::Busy));
         }
@@ -418,7 +418,7 @@ impl Owner {
             if !self
                 .observe_quiescence_with_repair(&descendant_guard)
                 .await?
-                .is_quiescent()
+                .admits_run()
             {
                 return Ok(session_rejected(Rejection::Busy));
             }
@@ -678,7 +678,7 @@ impl Owner {
                 }
                 Err(error) => return Err(RetirementFailure::from(error)),
             }
-            if guard.observe().await?.is_quiescent() {
+            if guard.observe().await?.admits_run() {
                 tokio::select! {
                     _ = self.stop.cancelled() => return Ok(()),
                     _ = wake.notified() => continue,
@@ -686,7 +686,7 @@ impl Owner {
                         result.map_err(RetirementFailure::from)?;
                     }
                 }
-                if !guard.observe().await?.is_quiescent() {
+                if !guard.observe().await?.admits_run() {
                     continue;
                 }
                 let ready = self.store.session_retirement_ready(session).await?;
@@ -998,7 +998,7 @@ impl Statement for SessionLifecycle {
             (true, notification, removed)
         } else {
             for guard in std::iter::once(&self.guard).chain(&self.additional_guards) {
-                guard.validate(connection)?;
+                guard.validate_settled(connection)?;
             }
             let mut archive_room_notice = Notification::NONE;
             if matches!(self.action, SessionAction::Archive) {

@@ -594,6 +594,7 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
                     side: SideQuestions::Hidden,
                     exclude_incognito: false,
                     grouped_only: false,
+                    exclude_scheduled: false,
                 },
                 32,
             )
@@ -766,6 +767,17 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
         queue.read("s_grandchild".into()).await.unwrap().entries[0].placement,
         Placement::Held
     );
+    let guard = store
+        .quiescence_guard(owner.clone(), "s_grandchild".into())
+        .unwrap();
+    assert!(!guard.observe().await.unwrap().is_quiescent());
+    let c = rusqlite::Connection::open(temp.path().join("root/runtime-rust.sqlite")).unwrap();
+    maka_event_log::content::register_sql_functions(&c).unwrap();
+    assert!(guard.validate(&c).is_err());
+    guard
+        .validate_settled(&c)
+        .expect("a stopped conversation can be archived with its held message");
+    drop(c);
     assert!(
         root.has_message_completions("s_", "s_grandchild", "s_child")
             .await

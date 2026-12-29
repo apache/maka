@@ -208,6 +208,16 @@ impl SessionQuiescenceGuard {
             Err(StoreError::SessionBusy)
         }
     }
+
+    /// Archive and removal also accept held messages: only the user can start those,
+    /// they survive a restore, and removal deletes them.
+    pub fn validate_settled(&self, c: &Connection) -> Result<(), StoreError> {
+        if observe(c, &self.owner, &self.session)?.admits_run() {
+            Ok(())
+        } else {
+            Err(StoreError::SessionBusy)
+        }
+    }
 }
 struct ReadQuiescence(RunOwner, String);
 impl Query for ReadQuiescence {
