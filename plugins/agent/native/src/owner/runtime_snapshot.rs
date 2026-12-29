@@ -55,7 +55,7 @@ pub(super) const DEFAULT_MAX_ROOM_MENTIONS: usize = 6;
 pub(super) const HARD_MAX_ROOM_MENTIONS: usize = 16;
 
 pub(super) const DEFAULT_MAX_BYTES: usize = 8_192;
-pub(super) const MIN_SNAPSHOT_BYTES: usize = 512;
+pub(super) const MIN_SNAPSHOT_BYTES: usize = 1_024;
 pub(super) const HARD_MAX_BYTES: usize = 16_384;
 
 const MAX_QUEUE_SCAN: usize = 64;
@@ -94,7 +94,7 @@ pub(super) struct RuntimeSnapshotInput {
     /// Maximum pending room mentions to include (default 6, max 16).
     #[serde(default)]
     pub max_room_mentions: Option<usize>,
-    /// Maximum serialized JSON byte budget (default 8192, min 512, max 16384).
+    /// Maximum serialized JSON byte budget (default 8192, min 1024, max 16384).
     #[serde(default)]
     pub max_bytes: Option<usize>,
 }
@@ -440,6 +440,36 @@ pub(super) fn short_session_id(session_id: &str) -> String {
     tail.into_iter().rev().collect()
 }
 
+const KNOWN_SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "pk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "glpat-",
+    "npm_",
+    "pypi-",
+    "hf_",
+];
+
+fn has_known_secret_prefix(raw: &str) -> bool {
+    KNOWN_SECRET_PREFIXES
+        .iter()
+        .any(|prefix| raw.starts_with(prefix) && raw.len() > prefix.len())
+}
+
 fn looks_like_secret_token(raw: &str) -> bool {
     let trimmed = raw.trim_matches(|c: char| {
         matches!(
@@ -447,34 +477,11 @@ fn looks_like_secret_token(raw: &str) -> bool {
             '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '[' | '{' | '}' | '.' | ':'
         )
     });
+    if has_known_secret_prefix(trimmed) {
+        return true;
+    }
     if trimmed.len() < 12 {
         return false;
-    }
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "pk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "glpat-",
-        "npm_",
-        "pypi-",
-        "hf_",
-    ];
-    if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
-        return true;
     }
     if trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2 && trimmed.len() >= 24 {
         return true;
@@ -514,12 +521,41 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower == "auth"
 }
 
+fn is_auth_scheme(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    });
+    bare.eq_ignore_ascii_case("bearer")
+        || bare.eq_ignore_ascii_case("basic")
+        || bare.eq_ignore_ascii_case("token")
+        || bare.eq_ignore_ascii_case("digest")
+        || bare.eq_ignore_ascii_case("apikey")
+        || bare.eq_ignore_ascii_case("api-key")
+}
+
 fn redact_url_userinfo(word: &str) -> Option<String> {
     let scheme_end = word.find("://")?;
+    let scheme =
+        word[..scheme_end].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '<'));
     let rest = &word[scheme_end + 3..];
     let at_pos = rest.find('@')?;
     let authority_prefix = &rest[..at_pos];
-    if authority_prefix.contains('/') || !authority_prefix.contains(':') {
+    if authority_prefix.is_empty()
+        || authority_prefix.contains('/')
+        || authority_prefix.contains('?')
+        || authority_prefix.contains('#')
+    {
+        return None;
+    }
+    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let should_redact = authority_prefix.contains(':')
+        || is_http
+        || looks_like_secret_token(authority_prefix)
+        || is_sensitive_key(authority_prefix);
+    if !should_redact {
         return None;
     }
     let mut out = String::with_capacity(word.len());
@@ -540,17 +576,23 @@ pub(crate) fn redact_secrets_in_text(input: &str) -> String {
             out.push(' ');
         }
         if redact_next {
+            if is_auth_scheme(word) {
+                out.push_str(word);
+                continue;
+            }
             out.push_str("[REDACTED]");
             redact_next = false;
             continue;
         }
-        let bare = word.trim_end_matches(':');
+        let bare = word
+            .trim_end_matches(':')
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{'));
         if bare.eq_ignore_ascii_case("bearer") || bare.eq_ignore_ascii_case("basic") {
             out.push_str(word);
             redact_next = true;
             continue;
         }
-        if bare.eq_ignore_ascii_case("authorization") && word.ends_with(':') {
+        if word.ends_with(':') && is_sensitive_key(bare) {
             out.push_str(word);
             redact_next = true;
             continue;
@@ -1965,6 +2007,63 @@ mod tests {
         assert_eq!(snap.open_choices[0].id, "critical-decision");
         assert!(snap.todos.is_empty());
         assert_eq!(snap.counts.todos.omitted, 6);
+
+        // Multi-byte UTF-8 (Chinese + emoji) under tight byte budget must truncate safely with valid UTF-8.
+        let utf8_goal = sample_goal(
+            GoalStatus::Active,
+            "推进多语言运行态快照与字节预算截断边界验证 🚀🔥✨ 并确保中文与表情符号在极端紧凑预算下绝不触发非法 UTF-8 切片恐慌 🎯",
+            false,
+        );
+        let utf8_todos = vec![
+            (
+                "检查多字节字符截断与预算保护逻辑 🧪🚀 防止按字节索引切坏 UTF-8 边界".to_owned(),
+                TodoStatus::InProgress,
+            ),
+            (
+                "验证中文标题与表情符号在压缩后仍保持合法 JSON 📦✅".to_owned(),
+                TodoStatus::Pending,
+            ),
+        ];
+        let tight_budget = 1_220;
+        let utf8_snap = build_snapshot(
+            now_ms,
+            "baka-utf8-budget",
+            LOCAL_ROOT,
+            RuntimeSnapshotOptions {
+                max_bytes: tight_budget,
+                ..RuntimeSnapshotOptions::default()
+            },
+            Vec::new(),
+            &progress,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(utf8_goal),
+            utf8_todos,
+            Vec::new(),
+            false,
+        );
+        let utf8_bytes = serde_json::to_vec(&utf8_snap).expect("serialize utf8 budgeted snapshot");
+        assert!(
+            utf8_bytes.len() <= tight_budget,
+            "utf8 serialized size {} exceeded tight budget {tight_budget}",
+            utf8_bytes.len()
+        );
+        let utf8_str = std::str::from_utf8(&utf8_bytes).expect("valid utf8 JSON");
+        let roundtrip: RuntimeSnapshot =
+            serde_json::from_str(utf8_str).expect("roundtrip valid utf8 snapshot");
+        assert!(roundtrip.truncated);
+        assert!(roundtrip.budget_truncated);
+        assert!(roundtrip.counts.has_active_goal);
+        assert!(
+            roundtrip
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.objective.ends_with('…')),
+            "expected multi-byte UTF-8 goal objective to be truncated cleanly: {:?}",
+            roundtrip.goal
+        );
     }
 
     #[test]
@@ -2019,6 +2118,30 @@ mod tests {
         assert!(!sanitized.contains("s3cr3t"), "{sanitized}");
         assert!(!sanitized.contains('\n'), "{sanitized}");
         assert!(sanitized.contains("[REDACTED]"), "{sanitized}");
+
+        // Authorization headers with auth scheme must preserve the scheme and redact the credential.
+        let auth_bearer = sanitize_single_line("Authorization: Bearer myshortsecret", 200);
+        assert_eq!(auth_bearer, "Authorization: Bearer [REDACTED]");
+
+        let auth_basic = sanitize_single_line("Authorization: Basic dXNlcjpwYXNz", 200);
+        assert_eq!(auth_basic, "Authorization: Basic [REDACTED]");
+
+        // Space-separated sensitive key: value pairs.
+        let spaced_token = sanitize_single_line("token: myshortsecret", 200);
+        assert_eq!(spaced_token, "token: [REDACTED]");
+
+        let spaced_password = sanitize_single_line("password: p@ss123", 200);
+        assert_eq!(spaced_password, "password: [REDACTED]");
+
+        let spaced_api_key = sanitize_single_line("api_key: shortkey99", 200);
+        assert_eq!(spaced_api_key, "api_key: [REDACTED]");
+
+        // Colonless URL userinfo token (e.g., GitHub PAT in HTTPS URL).
+        let url_pat = sanitize_single_line("https://ghp_1234567890abcdef@github.com/org/repo", 200);
+        assert_eq!(url_pat, "https://[REDACTED]@github.com/org/repo");
+
+        let short_url_pat = sanitize_single_line("https://ghp_xxx@github.com/org/repo", 200);
+        assert_eq!(short_url_pat, "https://[REDACTED]@github.com/org/repo");
 
         let pem = "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA -----END RSA PRIVATE KEY-----";
         assert_eq!(sanitize_single_line(pem, 200), "[REDACTED_PRIVATE_KEY]");
