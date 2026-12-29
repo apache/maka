@@ -1237,5 +1237,20 @@
   "Back to {name}": "{name} に戻る",
   "Archived “{title}”": "「{title}」をアーカイブしました",
   "Search chats": "会話を検索",
-  "Group tasks": "タスクをまとめる"
+  "Group tasks": "タスクをまとめる",
+  "No items": "項目はありません",
+  "Sparkline": "スパークライン",
+  "Line chart": "折れ線グラフ",
+  "Area chart": "面グラフ",
+  "Bar chart": "棒グラフ",
+  "Pie chart": "円グラフ",
+  "Scatter chart": "散布図",
+  "Heatmap": "ヒートマップ",
+  "Value": "値",
+  "Slice {index}": "スライス {index}",
+  "Confirm": "確認",
+  "Show spec source": "仕様ソースを表示",
+  "Hide spec source": "仕様ソースを非表示",
+  "Could not display this interface.": "この画面を表示できませんでした。",
+  "Rendering interface…": "インターフェースを描画しています…"
 }

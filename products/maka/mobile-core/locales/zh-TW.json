@@ -1237,5 +1237,20 @@
   "Back to {name}": "返回 {name}",
   "Archived “{title}”": "已封存「{title}」",
   "Search chats": "搜尋對話",
-  "Group tasks": "合併任務"
+  "Group tasks": "合併任務",
+  "No items": "暫無內容",
+  "Sparkline": "趨勢微圖",
+  "Line chart": "折線圖",
+  "Area chart": "面積圖",
+  "Bar chart": "長條圖",
+  "Pie chart": "圓餅圖",
+  "Scatter chart": "散佈圖",
+  "Heatmap": "熱力圖",
+  "Value": "值",
+  "Slice {index}": "分片 {index}",
+  "Confirm": "確認",
+  "Show spec source": "顯示介面原始碼",
+  "Hide spec source": "隱藏介面原始碼",
+  "Could not display this interface.": "這個互動介面暫時無法顯示。",
+  "Rendering interface…": "正在產生介面…"
 }

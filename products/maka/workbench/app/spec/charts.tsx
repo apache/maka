@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, Text, View, type JSX } from 'nsh';
+import { platform, Text, View, type JSX, type TextStyle, type ViewStyle } from 'nsh';
 import {
   Area,
   Bar,
@@ -30,18 +30,41 @@ import {
   PlotAxis,
   type Curve,
 } from 'nsh/base/plot';
-import { tr } from '../locale';
-import {
-  C,
-  captionTextStyle,
-  chartColors,
-  lineWidth,
-  secondaryTextStyle,
-  sheetStyle,
-  fontSizes,
-  fontWeights,
-} from '../ui';
 import type { SpecElementRenderContext } from './runtime.tsx';
+
+export type ChartMessage =
+  | 'No items'
+  | 'Sparkline'
+  | 'Line chart'
+  | 'Area chart'
+  | 'Bar chart'
+  | 'Pie chart'
+  | 'Scatter chart'
+  | 'Heatmap'
+  | 'Value'
+  | 'Slice {index}';
+
+export type ChartTheme = {
+  colors: Record<
+    | 'accent'
+    | 'success'
+    | 'warning'
+    | 'danger'
+    | 'muted'
+    | 'secondary'
+    | 'text'
+    | 'line'
+    | 'cardRaised',
+    string
+  >;
+  palette: () => string[];
+  frameStyle: () => ViewStyle;
+  captionTextStyle: TextStyle;
+  secondaryTextStyle: TextStyle;
+  captionSize: number;
+  titleWeight: TextStyle['fontWeight'];
+  tr: (key: ChartMessage, values?: Readonly<Record<string, string | number>>) => string;
+};
 
 type SeriesItem = {
   key: string;
@@ -49,7 +72,7 @@ type SeriesItem = {
   color: string;
 };
 
-function resolveSemanticColor(raw: unknown, fallback: string): string {
+function resolveSemanticColor(raw: unknown, fallback: string, C: ChartTheme['colors']): string {
   if (typeof raw !== 'string' || !raw) return fallback;
   switch (raw) {
     case 'accent':
@@ -79,8 +102,8 @@ function str(raw: unknown, fallback = ''): string {
   return typeof raw === 'string' ? raw : fallback;
 }
 
-function parseSeries(raw: unknown): SeriesItem[] {
-  const palette = chartColors();
+function parseSeries(raw: unknown, theme: ChartTheme): SeriesItem[] {
+  const palette = theme.palette();
   if (!Array.isArray(raw)) return [];
   const out: SeriesItem[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -94,7 +117,7 @@ function parseSeries(raw: unknown): SeriesItem[] {
     const key = typeof obj.key === 'string' ? obj.key : '';
     if (!key) continue;
     const label = typeof obj.label === 'string' && obj.label ? obj.label : key;
-    const color = resolveSemanticColor(obj.color, palette[i % palette.length]!);
+    const color = resolveSemanticColor(obj.color, palette[i % palette.length]!, theme.colors);
     out.push({ key, label, color });
   }
   return out;
@@ -114,7 +137,11 @@ function defaultChartHeight(raw: unknown, fallback = 180): number {
   return platform.idiom === 'terminal' ? Math.max(64, Math.min(160, clamped)) : clamped;
 }
 
-function LegendRow(props: { items: () => readonly { label: string; color: string }[] }) {
+function LegendRow(props: {
+  theme: ChartTheme;
+  items: () => readonly { label: string; color: string }[];
+}) {
+  const { colors: C, captionTextStyle } = props.theme;
   return (
     <If when={props.items().length > 1}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
@@ -139,33 +166,30 @@ function LegendRow(props: { items: () => readonly { label: string; color: string
 }
 
 function ChartFrame(props: {
+  theme: ChartTheme;
   title: () => string;
   empty: () => boolean;
   legend?: () => readonly { label: string; color: string }[];
   children: JSX.Element;
 }) {
+  const { colors: C, captionTextStyle, secondaryTextStyle, titleWeight, tr } = props.theme;
   return (
     <View
       style={{
         width: '100%',
         gap: 8,
         padding: platform.idiom === 'terminal' ? 8 : 12,
-        ...(platform.idiom === 'terminal'
-          ? {
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: 0,
-            }
-          : sheetStyle(10)),
+        ...props.theme.frameStyle(),
       }}
     >
       <If when={props.title()}>
-        <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+        <Text style={{ ...secondaryTextStyle, fontWeight: titleWeight, color: C.text }}>
           {props.title()}
         </Text>
       </If>
-      <If when={props.legend}>{props.legend ? <LegendRow items={props.legend} /> : null}</If>
+      <If when={props.legend}>
+        {props.legend ? <LegendRow theme={props.theme} items={props.legend} /> : null}
+      </If>
       <If
         when={!props.empty()}
         else={<Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No items')}</Text>}
@@ -177,12 +201,14 @@ function ChartFrame(props: {
 }
 
 export function MiniSparkline(props: {
+  theme: ChartTheme;
   values: () => number[];
   width?: () => number;
   height?: () => number;
   color?: () => string;
   label?: () => string;
 }) {
+  const { colors: C, tr } = props.theme;
   const rows = () => props.values().map((v, idx) => ({ idx, value: v }));
   const w = () => props.width?.() ?? (platform.idiom === 'terminal' ? 96 : 112);
   const h = () => props.height?.() ?? (platform.idiom === 'terminal' ? 32 : 36);
@@ -202,7 +228,8 @@ export function MiniSparkline(props: {
   );
 }
 
-export function renderSparkline(ctx: SpecElementRenderContext): JSX.Element {
+export function renderSparkline(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle } = theme;
   const p = ctx.props;
   const values = () => {
     const raw = p().data;
@@ -210,7 +237,7 @@ export function renderSparkline(ctx: SpecElementRenderContext): JSX.Element {
     return raw.map(Number).filter(Number.isFinite);
   };
   const label = () => str(p().label);
-  const color = () => resolveSemanticColor(p().color, C.accent);
+  const color = () => resolveSemanticColor(p().color, C.accent, C);
   const width = () =>
     typeof p().width === 'number' && Number.isFinite(p().width)
       ? Math.max(48, Math.round(p().width as number))
@@ -229,15 +256,23 @@ export function renderSparkline(ctx: SpecElementRenderContext): JSX.Element {
       <If when={label()}>
         <Text style={{ ...captionTextStyle, color: C.secondary }}>{label()}</Text>
       </If>
-      <MiniSparkline values={values} width={width} height={height} color={color} label={label} />
+      <MiniSparkline
+        theme={theme}
+        values={values}
+        width={width}
+        height={height}
+        color={color}
+        label={label}
+      />
     </View>
   );
 }
 
-export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
+export function renderLineChart(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const rows = () => parseRows(p().data);
-  const series = () => parseSeries(p().series ?? p().yKeys);
+  const series = () => parseSeries(p().series ?? p().yKeys, theme);
   const xKey = () => str(p().xKey, 'x');
   const title = () => str(p().title);
   const curve = () => resolveCurve(p().curve);
@@ -247,6 +282,7 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
 
   return (
     <ChartFrame
+      theme={theme}
       title={title}
       empty={() => rows().length === 0 || series().length === 0}
       legend={series}
@@ -266,7 +302,7 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
             ticks={4}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingRight: 6,
             }}
@@ -280,7 +316,7 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
             }}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingTop: 6,
             }}
@@ -307,10 +343,11 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
   );
 }
 
-export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
+export function renderAreaChart(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const rawRows = () => parseRows(p().data);
-  const series = () => parseSeries(p().series);
+  const series = () => parseSeries(p().series, theme);
   const stacked = () => Boolean(p().stacked);
   const rows = () => {
     const base = rawRows();
@@ -335,6 +372,7 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
 
   return (
     <ChartFrame
+      theme={theme}
       title={title}
       empty={() => rows().length === 0 || series().length === 0}
       legend={series}
@@ -353,7 +391,7 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
             ticks={4}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingRight: 6,
             }}
@@ -367,7 +405,7 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
             }}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingTop: 6,
             }}
@@ -405,10 +443,11 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
   );
 }
 
-export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
+export function renderBarChart(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const rows = () => parseRows(p().data);
-  const explicitSeries = () => parseSeries(p().series);
+  const explicitSeries = () => parseSeries(p().series, theme);
   const series = (): SeriesItem[] => {
     const s = explicitSeries();
     if (s.length > 0) return s;
@@ -427,6 +466,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
 
   return (
     <ChartFrame
+      theme={theme}
       title={title}
       empty={() => rows().length === 0}
       legend={() => (series().length > 1 ? series() : [])}
@@ -444,7 +484,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
             ticks={4}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingRight: 6,
             }}
@@ -458,7 +498,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
             }}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingTop: 6,
             }}
@@ -476,7 +516,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
                 }
                 labelStyle={{
                   ...captionTextStyle,
-                  fontSize: fontSizes.caption,
+                  fontSize: theme.captionSize,
                   color: C.secondary,
                   paddingBottom: 2,
                 }}
@@ -490,16 +530,17 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
   );
 }
 
-export function renderPieChart(ctx: SpecElementRenderContext): JSX.Element {
+export function renderPieChart(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const slices = () => {
-    const palette = chartColors();
+    const palette = theme.palette();
     const raw = parseRows(p().data);
     return raw
       .map((row, idx) => ({
         label: String(row.label ?? row.name ?? tr('Slice {index}', { index: idx + 1 })),
         value: Math.max(0, Number(row.value ?? 0) || 0),
-        color: resolveSemanticColor(row.color, palette[idx % palette.length]!),
+        color: resolveSemanticColor(row.color, palette[idx % palette.length]!, C),
       }))
       .filter((s) => s.value > 0);
   };
@@ -509,7 +550,7 @@ export function renderPieChart(ctx: SpecElementRenderContext): JSX.Element {
   const size = () => defaultChartHeight(p().height, 160);
 
   return (
-    <ChartFrame title={title} empty={() => slices().length === 0}>
+    <ChartFrame theme={theme} title={title} empty={() => slices().length === 0}>
       <View
         style={{
           flexDirection: platform.idiom === 'terminal' ? 'column' : 'row',
@@ -590,7 +631,8 @@ export function renderPieChart(ctx: SpecElementRenderContext): JSX.Element {
   );
 }
 
-export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
+export function renderScatterChart(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const rows = () => parseRows(p().data);
   const xKey = () => str(p().xKey, 'x');
@@ -600,7 +642,7 @@ export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
   const height = () => defaultChartHeight(p().height);
 
   return (
-    <ChartFrame title={title} empty={() => rows().length === 0}>
+    <ChartFrame theme={theme} title={title} empty={() => rows().length === 0}>
       <View style={{ paddingLeft: 36, paddingBottom: 22, paddingRight: 8, paddingTop: 4 }}>
         <Plot
           data={rows()}
@@ -617,7 +659,7 @@ export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
             ticks={4}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingRight: 6,
             }}
@@ -627,7 +669,7 @@ export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
             ticks={5}
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingTop: 6,
             }}
@@ -643,7 +685,8 @@ export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
   );
 }
 
-export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
+export function renderHeatmap(ctx: SpecElementRenderContext, theme: ChartTheme): JSX.Element {
+  const { colors: C, captionTextStyle, tr } = theme;
   const p = ctx.props;
   const xLabels = () => (Array.isArray(p().xLabels) ? (p().xLabels as unknown[]).map(String) : []);
   const yLabels = () => (Array.isArray(p().yLabels) ? (p().yLabels as unknown[]).map(String) : []);
@@ -669,7 +712,7 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
   const height = () => defaultChartHeight(p().height, Math.max(120, yLabels().length * 36));
 
   return (
-    <ChartFrame title={title} empty={() => cells().length === 0}>
+    <ChartFrame theme={theme} title={title} empty={() => cells().length === 0}>
       <View style={{ paddingLeft: 56, paddingBottom: 22, paddingRight: 8, paddingTop: 4 }}>
         <Plot
           data={cells()}
@@ -683,7 +726,7 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
             placement="left"
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingRight: 6,
             }}
@@ -692,7 +735,7 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
             placement="bottom"
             labelStyle={{
               ...captionTextStyle,
-              fontSize: fontSizes.caption,
+              fontSize: theme.captionSize,
               color: C.muted,
               paddingTop: 6,
             }}
@@ -703,7 +746,7 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
             value="value"
             cornerRadii={3}
             label={(d: { x: string; y: string; value: number }) => String(d.value)}
-            labelStyle={{ ...captionTextStyle, fontSize: fontSizes.caption, color: C.text }}
+            labelStyle={{ ...captionTextStyle, fontSize: theme.captionSize, color: C.text }}
           />
         </Plot>
       </View>

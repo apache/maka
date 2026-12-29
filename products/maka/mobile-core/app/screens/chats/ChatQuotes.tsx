@@ -47,6 +47,8 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { ChatMarkdown } from '../../CodeBlockModal';
+import { splitSpecMarkdown } from '../../../../workbench/app/spec/session';
+import { SpecView, specExtensions } from '../../spec/SpecView';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
 import {
@@ -305,24 +307,28 @@ function GalleryThumbnail(props: {
 export function ReplyMarkdown(
   props: TextViewProps & {
     body: string;
+    live?: boolean;
     media?: ReplyMedia;
     onLink: (url: string) => void;
     onShareFile?: (path: string) => void;
   },
 ) {
   const resolve = (url: string): ReplyImageSource | undefined => {
-    const artifact = props.media?.artifact(url);
+    if (!props.media) return;
+    const artifact = props.media.artifact(url);
     if (artifact) return artifact;
     const target = chatLinkTarget(url);
     if (typeof target === 'object' && /\.(?:png|jpe?g|gif|webp|avif)$/i.test(target.path))
       return { kind: 'workspace', path: target.path };
   };
-  const candidate = () =>
-    !!props.media &&
-    /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
+  const candidate = computed(
+    () =>
+      !!props.media &&
+      /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body),
+  );
   const gallery = computed(() =>
     candidate() && !props.options?.streaming
-      ? collectReplyImages(TextView.parse(props.body, props.options), resolve)
+      ? collectReplyImages(TextView.parse(props.body, props.options, specExtensions), resolve)
       : undefined,
   );
   const open = (source: ReplyImageSource, zoomSource?: string) =>
@@ -332,25 +338,34 @@ export function ReplyMarkdown(
     if (source) open(source);
     else props.onLink(url);
   };
-  return (
+  const renderImage: NonNullable<TextViewProps['renderImage']> = (image, context) =>
+    props.media
+      ? renderReplyImage(image, context, () => resolve(image.src), {
+          ...props.media,
+          onPreviewImage: (request) => {
+            const source = resolve(image.src);
+            if (source) open(source, request.zoomSource);
+          },
+        })
+      : null;
+  const markdown = (body: () => string, grouped: () => boolean) => (
     <ChatMarkdown
+      extensions={specExtensions}
       {...props}
-      markdown={gallery()?.groups.length ? undefined : props.body}
-      document={gallery()?.groups.length ? gallery()?.document : undefined}
+      markdown={grouped() ? undefined : body()}
+      document={grouped() ? gallery()?.document : undefined}
       onLinkPress={({ url }) => link(url)}
-      renderImage={
-        candidate()
-          ? (image, context) =>
-              renderReplyImage(image, context, () => resolve(image.src), {
-                ...props.media!,
-                onPreviewImage: (request) => {
-                  const source = resolve(image.src);
-                  if (source) open(source, request.zoomSource);
-                },
-              })
-          : undefined
-      }
+      renderImage={candidate() ? renderImage : undefined}
       renderCustom={(node) => {
+        if (node.name === 'spec')
+          return (
+            <SpecView
+              source={node.text ?? ''}
+              streaming={!!props.options?.streaming}
+              onLink={link}
+              renderImage={renderImage}
+            />
+          );
         const group = gallery()?.groups[Number(node.attributes?.group)];
         if (node.name !== 'reply-gallery' || !group) return null;
         const visible = signal(new Set<number>());
@@ -383,6 +398,35 @@ export function ReplyMarkdown(
         );
       }}
     />
+  );
+
+  const grouped = () => !!gallery()?.groups.length;
+  if (!props.live || !specExtensions) return markdown(() => props.body, grouped);
+
+  // TextView remounts a custom node when its text changes. Keep live cards keyed
+  // by fence rather than by their growing patch stream.
+  const parts = computed(() => splitSpecMarkdown(props.body));
+  return (
+    <Each of={parts()} key={(part) => part.key}>
+      {(part) => {
+        const current = part();
+        if (current.kind === 'markdown') {
+          return markdown(
+            () => (part() as typeof current).text,
+            () => parts().length === 1 && grouped(),
+          );
+        }
+        const card = () => part() as typeof current;
+        return (
+          <SpecView
+            source={card().source}
+            streaming={!!props.options?.streaming && !card().closed}
+            onLink={link}
+            renderImage={renderImage}
+          />
+        );
+      }}
+    </Each>
   );
 }
 

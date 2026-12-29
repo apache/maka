@@ -1237,5 +1237,20 @@
   "Back to {name}": "Zurück zu {name}",
   "Archived “{title}”": "„{title}“ archiviert",
   "Search chats": "Unterhaltungen suchen",
-  "Group tasks": "Aufgaben gruppieren"
+  "Group tasks": "Aufgaben gruppieren",
+  "No items": "Keine Einträge",
+  "Sparkline": "Sparkline",
+  "Line chart": "Liniendiagramm",
+  "Area chart": "Flächendiagramm",
+  "Bar chart": "Balkendiagramm",
+  "Pie chart": "Kreisdiagramm",
+  "Scatter chart": "Streudiagramm",
+  "Heatmap": "Heatmap",
+  "Value": "Wert",
+  "Slice {index}": "Segment {index}",
+  "Confirm": "Bestätigen",
+  "Show spec source": "Spezifikationsquelle anzeigen",
+  "Hide spec source": "Spezifikationsquelle ausblenden",
+  "Could not display this interface.": "Diese Oberfläche konnte nicht angezeigt werden.",
+  "Rendering interface…": "Oberfläche wird gerendert…"
 }

@@ -1237,5 +1237,20 @@
   "Back to {name}": "返回 {name}",
   "Archived “{title}”": "已归档“{title}”",
   "Search chats": "搜索对话",
-  "Group tasks": "归并任务"
+  "Group tasks": "归并任务",
+  "No items": "暂无内容",
+  "Sparkline": "趋势微图",
+  "Line chart": "折线图",
+  "Area chart": "面积图",
+  "Bar chart": "柱状图",
+  "Pie chart": "饼图",
+  "Scatter chart": "散点图",
+  "Heatmap": "热力图",
+  "Value": "值",
+  "Slice {index}": "分片 {index}",
+  "Confirm": "确认",
+  "Show spec source": "显示界面源码",
+  "Hide spec source": "隐藏界面源码",
+  "Could not display this interface.": "界面暂时无法显示。",
+  "Rendering interface…": "正在生成界面…"
 }

@@ -26,6 +26,50 @@ use nsh_testing::Headless;
 use serde_json::json;
 use std::path::Path;
 
+fn start_form(path: &str, channel: HostChannel, runtime: &tokio::runtime::Runtime) -> Headless {
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new(path),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut config = engine_config(channel, runtime.handle().clone());
+    let mut bundle = maka_mobile_core::mobile_bundle();
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    config.app = bundle.into();
+    config.viewport = Size::new(Points(402.0), Points(874.0));
+    config.environment.os = nsh_core::platform::Os::Ios;
+    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn spec_form_preserves_local_edits_across_stream_updates_and_isolates_historical_cards() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = start_form("tests/specForm.tsx", HostChannel::new(), &runtime);
+    app.wait_for("text:Pending").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+    app.press("role:button[Append]").unwrap();
+    app.wait_for("text:New field").unwrap();
+    assert!(app.screen().matches("text:Accepted").unwrap());
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:End of reply").unwrap();
+    assert!(app.screen().matches("text:Accepted").unwrap());
+    app.press("role:button[History]").unwrap();
+    app.wait_for("text:Pending").unwrap();
+    app.wait_for("text:Could not display this interface.")
+        .unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("text:Accepted").unwrap();
+}
+
 #[test]
 fn creation_actions_follow_live_form_state() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -60,26 +104,7 @@ fn creation_actions_follow_live_form_state() {
         tx.send(call.take_data()).unwrap();
         call.reply(Ok(json!({"rejected":"Not allowed"})));
     });
-    let out = tempfile::tempdir().unwrap();
-    let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new("tests/forms.tsx"),
-        out.path(),
-        Some(Path::new("../../..")),
-        "fixture",
-        vec![
-            nsh_extra::registry().into(),
-            nsh_system_controls::registry().into(),
-        ],
-    )
-    .unwrap();
-    let mut config = engine_config(channel, runtime.handle().clone());
-    let mut bundle = maka_mobile_core::mobile_bundle();
-    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    config.app = bundle.into();
-    config.viewport = Size::new(Points(402.0), Points(874.0));
-    config.environment.os = nsh_core::platform::Os::Ios;
-    config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
-    let mut app = Headless::start(config).unwrap();
+    let mut app = start_form("tests/forms.tsx", channel, &runtime);
     app.wait_for("text:Connect your computer to chat and track tasks.")
         .unwrap();
     let manual = "role:button[Paste link or connect manually]";

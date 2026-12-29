@@ -5119,6 +5119,7 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <View selectable ios={{ detectSelectionData: true }}>
                       <ReplyMarkdown
+                        live
                         body={ctrl.livePreview().body}
                         options={{
                           streaming: isRunning(),
