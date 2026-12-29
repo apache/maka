@@ -23,7 +23,6 @@ import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loadi
 import {
   Button,
   DisclosureChevron,
-  motion,
   radius,
   textTooltip,
   fontSizes,
@@ -94,6 +93,7 @@ import { defaultBakaAppearance } from './bakaAppearance';
 import { BakaSidebarAvatar } from './BakaSidebarAvatar';
 import { allocateSidebarSectionHeights, canHandOff } from './bakaWorkbenchCore';
 import { createSidebarWorkSection } from './BakaTaskBoard';
+import { SidebarStatusDot } from './SidebarStatusDot';
 import { handoffLabel } from './BakaTaskHeader';
 import type { ObservedState } from './bakaTranscriptCore';
 import { Icon } from './Icon';
@@ -443,7 +443,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listDockHeight = signal<number | null>(null);
   const listDockWidth = signal<number | null>(null);
   const sectionsHeight = signal<number | null>(null);
-  const sidebarWork = work ? createSidebarWorkSection(work, hovered) : null;
+  const browserVisible = () => props.visible?.() ?? true;
+  const sidebarWork = work ? createSidebarWorkSection(work, hovered, browserVisible) : null;
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     return collectUnread(browser.sessions(), {
@@ -3826,7 +3827,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       style={[
                                         {
                                           ...captionTextStyle,
-                                          color: C.accentText,
+                                          color: C.warning,
                                           fontWeight: fontWeights.medium,
                                           flexShrink: 0,
                                         },
@@ -3904,7 +3905,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                                   ...menuDetailTextStyle,
                                                   color:
                                                     tok().kind === 'waiting'
-                                                      ? C.accentText
+                                                      ? C.warning
                                                       : computerTok()?.offline
                                                         ? C.warning
                                                         : C.muted,
@@ -3973,42 +3974,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       { pointerEvents: 'none' },
                                     ]}
                                   >
-                                    <If
-                                      when={lane() === 'working' || lane() === 'waiting'}
-                                      else={
-                                        <View
-                                          style={{
-                                            width: 6,
-                                            height: 6,
-                                            borderRadius: 3,
-                                            backgroundColor: C.accent,
-                                          }}
-                                        />
+                                    <SidebarStatusDot
+                                      testID={`sidebar-session-status-${key()}`}
+                                      kind={() =>
+                                        lane() === 'waiting'
+                                          ? 'waiting'
+                                          : lane() === 'working'
+                                            ? 'working'
+                                            : 'unread'
                                       }
-                                    >
-                                      <View
-                                        style={{
-                                          width: 14,
-                                          height: 14,
-                                          animationName:
-                                            lane() === 'working' &&
-                                            (props.visible?.() ?? true) &&
-                                            !reduceMotion()
-                                              ? 'spin'
-                                              : 'none',
-                                          animationDuration: motion.spin,
-                                          animationTimingFunction: 'linear',
-                                          animationIterationCount: 'infinite',
-                                          animationFrameRate: 30,
-                                        }}
-                                      >
-                                        <Icon
-                                          name={lane() === 'waiting' ? 'activity' : 'loader'}
-                                          size={14}
-                                          color={C.text}
-                                        />
-                                      </View>
-                                    </If>
+                                      visible={browserVisible}
+                                    />
                                   </View>
                                 }
                               >

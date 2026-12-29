@@ -49,8 +49,11 @@ import {
   SIDEBAR_WORK_BUCKETS,
   toggleWorkBucket,
   visibleBucketItems,
+  distinctWorkItemPreview,
+  workItemPreview,
   workItemReviewVersion,
   workItemsOn,
+  workItemTooltip,
   workMember,
 } from '../app/bakaWorkbenchCore.ts';
 
@@ -705,4 +708,56 @@ test('task board and sidebar bucket defaults and collapse toggles stay independe
   const afterExpandDone = toggleWorkBucket(afterCollapseNeedsYou, 'accepted');
   assert.equal(afterExpandDone.has('needs_you'), true);
   assert.equal(afterExpandDone.has('accepted'), false);
+});
+
+test('workItemPreview picks the highest-priority non-empty member preview and normalizes whitespace', () => {
+  const item = {
+    members: [
+      { updatedAt: 400, preview: '   ' },
+      { updatedAt: 300, working: true, preview: 'Running\n  cargo   test' },
+      { updatedAt: 100, waiting: true, preview: 'Approve staging deploy?' },
+      { updatedAt: 50, failed: true, preview: 'Build failed with exit 101' },
+    ],
+  };
+  assert.equal(workItemPreview(item), 'Build failed with exit 101');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 3) }), 'Approve staging deploy?');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 2) }), 'Running cargo test');
+  assert.equal(workItemPreview({ members: item.members.slice(0, 1) }), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', 'Build package'), undefined);
+  assert.equal(distinctWorkItemPreview('Build package', '  Build package  '), undefined);
+  assert.equal(
+    distinctWorkItemPreview('Build package', 'Running cargo test'),
+    'Running cargo test',
+  );
+
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Running cargo test',
+    }),
+    'Running cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package on Studio',
+      clipped: false,
+      hasComputers: true,
+      preview: 'Running cargo test',
+    }),
+    'Build package on Studio\nRunning cargo test',
+  );
+  assert.equal(
+    workItemTooltip({
+      title: 'Build package',
+      rowTitle: 'Build package',
+      clipped: false,
+      hasComputers: false,
+      preview: 'Build package',
+    }),
+    undefined,
+  );
 });

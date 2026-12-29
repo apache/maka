@@ -603,6 +603,40 @@ function Fixture() {
   };
   const showCapsule = signal(false);
   nshHost.on('baka-capsule', () => showCapsule.set(true));
+  const sidebarVisible = signal(true);
+  nshHost.on('sidebar-visible', (value: unknown) => sidebarVisible.set(value === true));
+  nshHost.on('status-dot-scenario', () => {
+    const failedTask = task('broken', 'Fix migration', 'needs_you');
+    failedTask.members[0] = {
+      ...failedTask.members[0]!,
+      waiting: false,
+      failed: true,
+      preview: 'Exit code 101 in workbench_ui',
+    };
+    items = [
+      ...items.map((item) => {
+        if (item.id === 'build') {
+          return {
+            ...item,
+            members: item.members.map((member, index) =>
+              index === 0 ? { ...member, preview: 'Running cargo test --workspace' } : member,
+            ),
+          };
+        }
+        if (item.id === 'notes') {
+          return {
+            ...item,
+            members: item.members.map((member, index) =>
+              index === 0 ? { ...member, preview: 'Release notes' } : member,
+            ),
+          };
+        }
+        return item;
+      }),
+      failedTask,
+    ];
+    notify({ sessionId: 'baka-root', items });
+  });
   return (
     <HostProvider value={stubHost}>
       <WorkbenchTitleBar showToggle expanded={expanded()} toggle={toggle} />
@@ -658,6 +692,7 @@ function Fixture() {
               fleet={fleet}
               browsing={browsing}
               docked={() => true}
+              visible={sidebarVisible}
               connectionLost={() => false}
               selected={selected}
               switching={() => false}

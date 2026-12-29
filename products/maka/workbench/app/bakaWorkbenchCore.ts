@@ -473,6 +473,47 @@ export function workMember(
   return best ? workRef(best) : null;
 }
 
+export function workItemPreview(item: Pick<WorkItem, 'members'>): string | undefined {
+  const priority = (member: Member) =>
+    member.failed ? 3 : member.waiting ? 2 : member.working ? 1 : 0;
+  let best: Member | undefined;
+  let bestText = '';
+  for (const member of item.members) {
+    const text = member.preview?.replace(/\s+/g, ' ').trim() ?? '';
+    if (!text) continue;
+    if (
+      !best ||
+      priority(member) > priority(best) ||
+      (priority(member) === priority(best) && member.updatedAt > best.updatedAt)
+    ) {
+      best = member;
+      bestText = text;
+    }
+  }
+  return best ? bestText : undefined;
+}
+
+export function distinctWorkItemPreview(title: string, preview?: string): string | undefined {
+  const trimmed = preview?.trim();
+  if (!trimmed || trimmed === title.trim()) return undefined;
+  return trimmed;
+}
+
+export function workItemTooltip(input: {
+  title: string;
+  rowTitle: string;
+  clipped: boolean;
+  hasComputers: boolean;
+  preview?: string;
+}): string | undefined {
+  const titleText = input.clipped || input.hasComputers ? input.rowTitle : undefined;
+  const preview = distinctWorkItemPreview(input.title, input.preview);
+  if (!preview || preview === input.rowTitle.trim()) {
+    return titleText;
+  }
+  return titleText ? `${titleText}\n${preview}` : preview;
+}
+
 type Snapshot = Output<'agent', 'bakaWorkItems'>;
 type BakaStream<T> = { next(): Promise<T | null>; close(): Promise<void> };
 

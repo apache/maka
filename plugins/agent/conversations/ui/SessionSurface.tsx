@@ -490,6 +490,7 @@ export function createConversationUi(
 ) {
   const runtime = context.runtime;
   const shell = signal<ConversationShell | null>(null);
+  const navigationShell = signal<ConversationShell | null>(null);
   const bind = (next: ConversationShell) => {
     if (shell() !== next) shell.set(next);
   };
@@ -4679,13 +4680,15 @@ export function createConversationUi(
     bakaSession,
     sessionHandle,
     navigation(input: ConversationNavigationInput<JSX.Element>) {
-      bind(input.shell);
+      if (navigationShell() !== input.shell) navigationShell.set(input.shell);
+      if (shell() === null) bind(input.shell);
       const nextFleet = (input.fleet ?? input.shell.fleet) as WorkspaceBrowserProps['fleet'];
       if (navigationFleet() !== nextFleet) navigationFleet.set(nextFleet);
       return (
         <WorkspaceBrowser
           {...browserProps}
-          active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
+          visible={() => navigationShell()?.visible() ?? true}
+          active={() => (navigationShell()?.visible() ?? false) && !hasOpenModalSurface()}
           fleet={nextFleet}
           pinSidebar={input.pinSidebar}
         />
@@ -4743,6 +4746,7 @@ export function createConversationUi(
                 work={work}
                 docked={input.docked}
                 fullscreen={resources.fullscreen()}
+                visible={() => shell()?.visible() ?? true}
                 newDiscovery={handle()?.newDiscovery?.() ?? false}
                 discovery={(header) => (
                   <DiscoveryWorkspace

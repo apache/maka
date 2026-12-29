@@ -68,6 +68,7 @@ export function BakaPanel(props: {
   work: BakaWorkbench;
   docked: boolean;
   fullscreen: boolean;
+  visible?: () => boolean;
   newDiscovery: boolean;
   discovery(header: (action: JSX.Element) => JSX.Element): JSX.Element;
   details(): JSX.Element;
@@ -119,7 +120,10 @@ export function BakaPanel(props: {
             onPress={work.newTask}
           />,
         )}
-        <BakaTaskBoard work={work} />
+        <BakaTaskBoard
+          work={work}
+          visible={() => (props.visible?.() ?? true) && work.panel.current() === 'tasks'}
+        />
       </If>
       <If when={page() === 'discovery'}>{props.discovery(header)}</If>
       <If when={page() === 'details'}>

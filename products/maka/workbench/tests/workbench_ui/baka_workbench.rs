@@ -1448,3 +1448,262 @@ fn baka_capsule_hover_styles_glass_body_without_trigger_fill() {
     assert_eq!(glass_after_bg, glass_rest_bg);
     assert_eq!(glass_after_border, glass_rest_border);
 }
+
+#[test]
+fn sidebar_status_dots_pulse_when_visible_stop_when_hidden_or_reduced_and_show_preview_tooltip() {
+    use nsh_core::{Keyframes, MountItem, NodeId};
+    use std::collections::HashSet;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/baka-workbench.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            reduce_motion: false,
+            ..Environment::default()
+        },
+        true,
+    );
+
+    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let pulsing_obs = pulsing.clone();
+    let saw_spin = Arc::new(AtomicBool::new(false));
+    let spin_obs = saw_spin.clone();
+    app.observe(move |_, batch| {
+        let mut set = pulsing_obs.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { style, .. }
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
+                {
+                    spin_obs.store(true, Ordering::Release);
+                }
+                MountItem::ViewStyle { id, style } => {
+                    if style.animation.is_some_and(|a| {
+                        a.keyframes == Keyframes::Pulse && (2200.0..=2600.0).contains(&a.duration)
+                    }) {
+                        set.insert(*id);
+                    } else {
+                        set.remove(id);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    set.remove(id);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    app.wait_for("id:navigation >> role:button[Build package, In progress]")
+        .unwrap();
+    app.send_host_event("status-dot-scenario", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("id:navigation >> role:button[Fix migration, Needs you]")
+        .unwrap();
+
+    let build_dot_id = app.screen().id("id:sidebar-task-status-build").unwrap();
+    let deploy_dot_id = app.screen().id("id:sidebar-task-status-deploy").unwrap();
+    let failed_dot_id = app.screen().id("id:sidebar-task-status-broken").unwrap();
+    let header_dot_id = app
+        .screen()
+        .id("id:sidebar-bucket-status-in_progress")
+        .unwrap();
+
+    let is_pulsing = |id: NodeId| pulsing.lock().unwrap().contains(&id);
+    assert!(is_pulsing(build_dot_id));
+    assert!(!is_pulsing(deploy_dot_id));
+    assert!(!is_pulsing(failed_dot_id));
+    assert!(!is_pulsing(header_dot_id));
+
+    let working_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-build")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    let waiting_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-deploy")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    let failed_color = app
+        .screen()
+        .view_style("id:sidebar-task-status-broken")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    assert_ne!(working_color, waiting_color);
+    assert_ne!(working_color, failed_color);
+    assert_ne!(waiting_color, failed_color);
+
+    // Compact sidebar row shows preview in tooltip without inflating row height.
+    let build_row = "id:navigation >> role:button[Build package, In progress]";
+    let deploy_row = "id:navigation >> role:button[Deploy staging, Needs you]";
+    assert_eq!(
+        app.screen()
+            .layout(build_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        app.screen()
+            .layout(deploy_row)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+    );
+    app.hover(build_row).unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.wait_for("text:Running cargo test --workspace").unwrap();
+
+    // Collapsing In progress transfers the calm pulse to the group header dot.
+    app.press("id:navigation >> role:button[In progress (1)]")
+        .unwrap();
+    app.wait_for_gone(build_row, Duration::from_secs(1))
+        .unwrap();
+    let collapsed_header_dot_id = app
+        .screen()
+        .id("id:sidebar-bucket-status-in_progress")
+        .unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+    assert!(!is_pulsing(build_dot_id));
+
+    // Hiding the sidebar or enabling Reduce Motion stops all pulses immediately.
+    app.send_host_event("sidebar-visible", false.into())
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    app.send_host_event("sidebar-visible", true.into()).unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    app.set_environment("restore motion", |env| env.reduce_motion = false)
+        .unwrap();
+    assert!(is_pulsing(collapsed_header_dot_id));
+
+    // Right task board displays the restrained preview subtitle, skips duplicate title previews, and stops pulsing when closed.
+    app.press(BOARD).unwrap();
+    app.wait_for("id:board >> text:Running cargo test --workspace")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .layout("id:board >> role:button[Release notes, To review]")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        px(36.0),
+    );
+    assert_eq!(
+        app.screen()
+            .layout("id:board >> role:button[Build package, In progress]")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height,
+        px(44.0),
+    );
+    let board_build_dot = app.screen().id("id:board-task-status-build").unwrap();
+    assert!(is_pulsing(board_build_dot));
+    app.press(BOARD).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wait_for_gone("id:board", Duration::from_secs(1))
+        .unwrap();
+    assert!(!is_pulsing(board_build_dot));
+
+    // Collapsing the whole Tasks section unmounts the list and leaves no pulsing dots.
+    app.press("id:navigation >> role:button[Tasks]").unwrap();
+    app.wait_for_gone("id:sidebar-tasks-list", Duration::from_secs(1))
+        .unwrap();
+    assert!(pulsing.lock().unwrap().is_empty());
+    assert!(!saw_spin.load(Ordering::Acquire));
+}
+
+#[test]
+fn sidebar_stays_visible_in_rooms_and_pauses_in_settings() {
+    use nsh_core::{Keyframes, MountItem, NodeId};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    let mut app = super::stage_session_isolation::session_app("sidebar-surface-visibility.tsx");
+    let pulsing = Arc::new(Mutex::new(HashSet::<NodeId>::new()));
+    let pulsing_obs = pulsing.clone();
+    app.observe(move |_, batch| {
+        let mut set = pulsing_obs.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { id, style } => {
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Pulse)
+                    {
+                        set.insert(*id);
+                    } else {
+                        set.remove(id);
+                    }
+                }
+                MountItem::Delete { id } => {
+                    set.remove(id);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    app.wait_for("id:navigation >> text:Active build chat")
+        .unwrap();
+    app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
+    let working_dot = app
+        .screen()
+        .id("id:sidebar-session-status-chat-working")
+        .unwrap();
+    let is_pulsing = || pulsing.lock().unwrap().contains(&working_dot);
+    assert!(is_pulsing());
+
+    // Switching to Rooms hides the conversation surface, while the shared sidebar keeps
+    // BakaSidebarAvatar mounted and its breathing status dot running.
+    app.send_host_event("surface", serde_json::json!("rooms"))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=false convVisible=false")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("id:baka-sidebar-avatar-canvas")
+            .unwrap()
+    );
+    assert!(is_pulsing());
+
+    // Opening Settings hides the shared sidebar, pausing the pulse and unmounting the avatar canvas.
+    app.send_host_event("settings", serde_json::json!(true))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=true convVisible=false")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:baka-sidebar-avatar-canvas")
+            .unwrap()
+    );
+    assert!(!is_pulsing());
+
+    // Closing Settings while still in Rooms restores both the avatar canvas and the breathing dot.
+    app.send_host_event("settings", serde_json::json!(false))
+        .unwrap();
+    app.wait_for("text:surface=rooms settings=false convVisible=false")
+        .unwrap();
+    app.wait_for("id:baka-sidebar-avatar-canvas").unwrap();
+    assert!(is_pulsing());
+}
