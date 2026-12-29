@@ -72,10 +72,21 @@ function memoryMeta(record: MemoryRecord): string {
   return parts.join(' · ');
 }
 
+function pinCounts(owner: MemorySettingsOwner) {
+  const page = owner.page();
+  return page ? { count: page.pinnedCount ?? 0, max: page.maxPinned || 20 } : null;
+}
+
 function MemoryEditor(props: { owner: MemorySettingsOwner }) {
   const owner = props.owner;
   const edit = () => owner.draft()!;
   const expiryValid = () => parseExpiryDate(edit().expiresDate).ok;
+  const pinDescription = () => {
+    const counts = pinCounts(owner);
+    return counts
+      ? tr('Keep this memory pinned at the top of Baka conversations ({count}/{max}).', counts)
+      : undefined;
+  };
   return (
     <>
       <SettingsTextArea
@@ -89,13 +100,7 @@ function MemoryEditor(props: { owner: MemorySettingsOwner }) {
       />
       <SettingsSwitch
         label={tr('Pin memory')}
-        description={tr(
-          'Keep this memory pinned at the top of Baka conversations ({count}/{max}).',
-          {
-            count: owner.page()?.pinnedCount ?? 0,
-            max: owner.page()?.maxPinned || 20,
-          },
-        )}
+        description={pinDescription()}
         checked={edit().pinned}
         onPress={() => owner.changePinned(!edit().pinned)}
         disabled={owner.busy()}
@@ -176,16 +181,16 @@ export function MemorySettings(props: { owner: MemorySettingsOwner }) {
   const owner = props.owner;
   const disabled = () => owner.busy() || owner.loading();
   const waiting = () => disabled() || owner.fetching();
-  const filterChoices = () => [
-    { value: 'all', title: tr('All') },
-    {
-      value: 'pinned',
-      title: tr('Pinned ({count}/{max})', {
-        count: owner.page()?.pinnedCount ?? 0,
-        max: owner.page()?.maxPinned || 20,
-      }),
-    },
-  ];
+  const filterChoices = () => {
+    const counts = pinCounts(owner);
+    return [
+      { value: 'all', title: tr('All') },
+      {
+        value: 'pinned',
+        title: counts ? tr('Pinned ({count}/{max})', counts) : tr('Pinned'),
+      },
+    ];
+  };
   return (
     <>
       <SettingsBody>
